@@ -42,6 +42,23 @@ ENV_DEFAULTS = {
 }
 
 
+def owner_aliases(home):
+    path = Path(home) / 'bailey-owner-identities.json'
+    if not path.exists():
+        return []
+    if path.is_symlink() or path.stat().st_mode & 0o077:
+        raise ValueError('Owner identity aliases must be private and not symlinked')
+    doc = json.loads(path.read_text())
+    aliases = doc.get('photon_email_aliases') if isinstance(doc, dict) else None
+    if not isinstance(doc, dict) or set(doc) != {'schema', 'photon_email_aliases'} or doc.get('schema') != 1 or not isinstance(aliases, list) or len(aliases) > 5:
+        raise ValueError('Invalid owner identity alias document')
+    if any(not isinstance(a, str) for a in aliases):
+        raise ValueError('Invalid owner email alias')
+    if len(set(aliases)) != len(aliases) or any(not isinstance(a, str) or not re.fullmatch(r'[A-Za-z0-9._+%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', a) for a in aliases):
+        raise ValueError('Invalid owner email alias')
+    return aliases
+
+
 def validate_whatsapp_credentials(env):
     for key in ("WHATSAPP_CLOUD_PHONE_NUMBER_ID", "WHATSAPP_CLOUD_ACCESS_TOKEN",
                 "WHATSAPP_CLOUD_APP_SECRET", "WHATSAPP_CLOUD_VERIFY_TOKEN"):
@@ -170,6 +187,9 @@ def validate(home, require_credentials=False):
     if cfg.get("stt") in ({"provider": "local", "language": "en", "local": {"model": "base"}},
                            {"provider": "local", "language": "en", "local": {"model": "small"}}):
         expected["stt"] = cfg["stt"]
+    # Native slash-command confirmation preference is UI state, not payment authority.
+    if cfg.get("approvals") in ({"destructive_slash_confirm": True}, {"destructive_slash_confirm": False}):
+        expected["approvals"] = cfg["approvals"]
     # Exact policy prevents accidental extra MCP servers/providers/tools or fallback defaults.
     if cfg != expected:
         raise ValueError("Profile differs from reviewed Phase 1 policy")
@@ -192,9 +212,9 @@ def validate(home, require_credentials=False):
     }
     if set(env) - permitted_env:
         raise ValueError("Unreviewed dotenv settings; keep only Phase 1 settings and credentials")
-    phone = env.get("PHOTON_ALLOWED_USERS", "")
-    if not PHONE.fullmatch(phone) or env.get("PHOTON_HOME_CHANNEL") != phone:
-        raise ValueError("Exactly one owner number and identical delivery target are required")
+    phone = env.get("PHOTON_HOME_CHANNEL", "")
+    if not PHONE.fullmatch(phone) or env.get("PHOTON_ALLOWED_USERS") != ",".join([phone] + owner_aliases(home)):
+        raise ValueError("Only the owner number and explicitly configured owner email aliases are permitted")
     if (env.get("WHATSAPP_CLOUD_ALLOWED_USERS") != phone[1:] or
             env.get("WHATSAPP_CLOUD_HOME_CHANNEL") != phone[1:]):
         raise ValueError("WhatsApp must use the same single owner and delivery target")

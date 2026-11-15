@@ -5,7 +5,7 @@ from pathlib import Path
 import os
 import tempfile
 from datetime import datetime, timezone
-from bailey.profile import ENV_DEFAULTS, PHONE, ROOT, read_env, validate_whatsapp_credentials, validate_slack_credentials, profile_phase, reviewed_config
+from bailey.profile import ENV_DEFAULTS, PHONE, ROOT, read_env, validate_whatsapp_credentials, validate_slack_credentials, profile_phase, reviewed_config, owner_aliases
 
 
 def replace_private(path, text):
@@ -61,7 +61,7 @@ def migrate(home, phone, enable_whatsapp=None, enable_slack=None, phase=None):
     # Local Whisper keeps transcription independent of another hosted API key.
     config["stt"] = {"provider": "local", "language": "en", "local": {"model": "small"}}
     env.update(ENV_DEFAULTS)
-    env["PHOTON_ALLOWED_USERS"] = phone
+    env["PHOTON_ALLOWED_USERS"] = ",".join([phone] + owner_aliases(home))
     env["PHOTON_HOME_CHANNEL"] = phone
     env["WHATSAPP_CLOUD_ALLOWED_USERS"] = phone[1:]
     env["WHATSAPP_CLOUD_HOME_CHANNEL"] = phone[1:]
@@ -79,6 +79,6 @@ if __name__ == "__main__":
     parser.add_argument("--phone", help="Defaults to the existing private Photon owner number")
     parser.add_argument("--enable-whatsapp", action="store_const", const=True, default=None)
     args = parser.parse_args()
-    phone = args.phone or read_env(args.home / ".env").get("PHOTON_ALLOWED_USERS", "")
+    phone = args.phone or read_env(args.home / ".env").get("PHOTON_HOME_CHANNEL", "")
     migrate(args.home, phone, args.enable_whatsapp)
     print("Reviewed messaging profile applied; credentials/history preserved; gateway not restarted")

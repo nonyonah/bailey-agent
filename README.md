@@ -1,4 +1,31 @@
-# Bailey — private Hermes personal assistant
+# Bailey
+
+**Current product direction (15 November 2026):** a chat-first stablecoin payment
+agent that funds and spends through users' existing cards. Read the
+[new scope](docs/STABLECOIN_SCOPE.md) and
+[feasibility assessment](docs/research/STABLECOIN_FEASIBILITY_2026-11-15.md).
+See the [phased delivery plan](docs/ROADMAP.md) for dependencies and acceptance gates.
+Phases 0–1 are underway: [decision register](docs/payments/PHASE0_DECISIONS.md)
+and [offline journey demo](docs/payments/DEMO.md). Live payments are disabled.
+
+## Payment prototype
+
+See the [iMessage / Base Sepolia tester flow](docs/payments/TESTER_PROTOTYPE.md):
+passkey-reviewed funding/shopping rehearsals and optional testnet wallet checks.
+Paycrest fiat and merchant execution remain simulated; guest chat access is gated.
+
+Nigeria only, Paycrest (KYB completed per owner), Base; Verve excluded.
+Start the local terminal rehearsal with:
+
+```sh
+python3 -m bailey.payments.prototype chat
+```
+
+[Prototype instructions](docs/payments/DEMO.md) include public Paycrest rate reads
+and the `bailey_payments` agent tool for owner-only chat previews/simulated proposals.
+Order completion is simulated; NGN bank payouts are not claimed as direct card top-ups.
+
+## Existing Hermes personal-assistant prototype
 
 Bailey uses **Nous Research Hermes Agent**, hosted on the existing InstaBox Free
 machine `box-1dcd5f`. The primary interface is **iMessage via Photon**.

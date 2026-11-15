@@ -1,0 +1,31 @@
+[Unit]
+Description=Bailey invite-only testnet review service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bailey
+Group=bailey
+WorkingDirectory=/opt/bailey
+Environment=PYTHONPATH=/opt/bailey
+EnvironmentFile=/etc/bailey/payment-test.env
+ExecStart=/opt/bailey-payment-venv/bin/python -m bailey.payment_service.server serve --host 0.0.0.0 --port 8765
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+InaccessiblePaths=/data
+BindPaths=/home/bailey/data/payment-testers
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ReadWritePaths=/home/bailey/data/payment-testers
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Root-only rollout: validate current release, test staging, archive, then apply with rollback.
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 [[ $EUID == 0 ]] || { echo 'Run as root on the existing box' >&2; exit 2; }
 staging=${1:?Provide the root-owned staging directory}
@@ -17,7 +17,7 @@ run_bailey "$HERMES_PYTHON" -m bailey.runtime_check
 (
   cd "$staging"
   export PYTHONPATH="$staging:$HERMES_SOURCE"
-  run_bailey "$HERMES_PYTHON" -m unittest discover -s tests -q
+  run_bailey "$HERMES_PYTHON" -m unittest discover -s "$staging/tests" -q
   run_bailey /home/bailey/.local/bin/hermes plugins validate "$staging/plugins/bailey_productivity"
   run_bailey "$HERMES_PYTHON" "$staging/deploy/check-write-contracts.py"
 )

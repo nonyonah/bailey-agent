@@ -31,7 +31,8 @@
       "tts",
       "bailey_tasks",
       "bailey_accounts",
-      "bailey_writes"
+      "bailey_writes",
+      "bailey_payments"
     ],
     "cron": [
       "memory",
@@ -43,7 +44,8 @@
       "tts",
       "bailey_tasks",
       "bailey_accounts",
-      "bailey_writes"
+      "bailey_writes",
+      "bailey_payments"
     ],
     "whatsapp_cloud": [
       "memory",
@@ -56,7 +58,8 @@
       "tts",
       "bailey_tasks",
       "bailey_accounts",
-      "bailey_writes"
+      "bailey_writes",
+      "bailey_payments"
     ]
   },
   "memory": {
@@ -107,27 +110,32 @@
     "cli": [
       "bailey_tasks",
       "bailey_accounts",
-      "bailey_writes"
+      "bailey_writes",
+      "bailey_payments"
     ],
     "cron": [
       "bailey_tasks",
       "bailey_accounts",
-      "bailey_writes"
+      "bailey_writes",
+      "bailey_payments"
     ],
     "photon": [
       "bailey_tasks",
       "bailey_accounts",
-      "bailey_writes"
+      "bailey_writes",
+      "bailey_payments"
     ],
     "whatsapp_cloud": [
       "bailey_tasks",
       "bailey_accounts",
-      "bailey_writes"
+      "bailey_writes",
+      "bailey_payments"
     ],
     "slack": [
       "bailey_tasks",
       "bailey_accounts",
-      "bailey_writes"
+      "bailey_writes",
+      "bailey_payments"
     ]
   }
 }

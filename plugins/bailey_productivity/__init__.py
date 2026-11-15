@@ -58,3 +58,6 @@ def register(ctx):
 
     from .writes import SCHEMA as write_schema, handle as write_handler
     ctx.register_tool(name="bailey_writes",toolset="bailey_writes",schema=write_schema,handler=write_handler)
+
+    from .payments import SCHEMA as payment_schema, handle as payment_handler
+    ctx.register_tool(name="bailey_payments", toolset="bailey_payments", schema=payment_schema, handler=payment_handler)

@@ -6,3 +6,9 @@ auth.json
 *.db*
 local/
 .DS_Store
+
+.venv-payments/
+node_modules/
+.env.*
+*-recovery-file.json
+*.pem

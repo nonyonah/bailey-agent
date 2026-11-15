@@ -51,7 +51,7 @@ def main():
     if not private_backup.exists():
         replace_private(private_backup, env_path.read_text())
     replace_private(env_path, "".join(f"{key}='{value}'\n" for key, value in env.items()))
-    migrate(home, env["PHOTON_ALLOWED_USERS"], enable_whatsapp=False, enable_slack=True)
+    migrate(home, env["PHOTON_HOME_CHANNEL"], enable_whatsapp=False, enable_slack=True)
     print("Slack credentials verified and saved; iMessage preserved. Gateway restart is pending.")
 
 

@@ -1,0 +1,31 @@
+[Unit]
+Description=Bailey passkey-approved Base Sepolia worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/bailey
+Environment=PYTHONPATH=/opt/bailey
+EnvironmentFile=/etc/bailey/payment-test.env
+EnvironmentFile=/etc/bailey/privy-worker.env
+ExecStart=/opt/bailey-payment-venv/bin/python -m bailey.payment_service.worker
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+InaccessiblePaths=/data /etc/bailey
+BindPaths=/home/bailey/data/payment-testers
+ReadWritePaths=/home/bailey/data/payment-testers
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+
+[Install]
+WantedBy=multi-user.target

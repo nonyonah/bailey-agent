@@ -1,0 +1,7 @@
+{
+  "name": "bailey-circle-testnet",
+  "private": true,
+  "type": "module",
+  "dependencies": {"@circle-fin/developer-controlled-wallets": "9.2.0"},
+  "scripts": {"provision": "node provision.mjs"}
+}
