@@ -116,3 +116,12 @@ export function extractCart(): {
     signedIn: document.body.getAttribute('data-signed-in') === 'true',
   };
 }
+
+export function extractOrders(): Array<{ reference: string; title: string; total: string; status: string }> {
+  return Array.from(document.querySelectorAll('[data-order-row], article.order, tr.order')).map((row) => ({
+    reference: row.getAttribute('data-order-id') ?? '',
+    title: (row.querySelector('[data-order-title]')?.textContent ?? '').trim(),
+    total: (row.querySelector('[data-order-total]')?.textContent ?? '').trim(),
+    status: (row.querySelector('[data-order-status]')?.textContent ?? '').trim(),
+  }));
+}

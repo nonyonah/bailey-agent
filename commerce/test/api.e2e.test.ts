@@ -213,6 +213,98 @@ describe('the quickstart, end to end', () => {
     assert.ok(!/cvv|pan|password/i.test(serialized));
   });
 
+  it('advances an approved order only from what the merchant page shows', async () => {
+    const client = new CommerceClient({ baseUrl, apiKey });
+    const found = await client.search('notebook');
+    const item = found.items[0];
+    assert.ok(item);
+    const quote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 });
+    const order = await client.createOrder({
+      quoteId: quote.quote_id,
+      mode: 'handoff',
+      idempotencyKey: 'observe-1',
+      maxSpend: { amount: '7000.00', currency: 'NGN' },
+      userRef: 'buyer-observe',
+    });
+
+    const observe = (signature: string, observedAt: number) =>
+      fetch(`${baseUrl}/v1/orders/${order.order_id}/observe`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'x-worker-signature': signature },
+        body: JSON.stringify({ observed_at: observedAt }),
+      });
+
+    // Nothing to observe before the person approves.
+    let at = Date.now();
+    assert.equal((await observe(sign(approvalSecret, JSON.stringify({ order_id: order.order_id, scope: 'observe', observed_at: at }), at), at)).status, 409);
+
+    const termsHash = decodeURIComponent((new URL(`https://x.test/${order.approval_url ?? ''}`).hash.split('terms=')[1] ?? ''));
+    const approvalBody = { order_id: order.order_id, terms_hash: termsHash, challenge_id: 'apt_' + 'c'.repeat(24), verified_at: Date.now() };
+    await fetch(`${baseUrl}/v1/orders/${order.order_id}/approval`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'x-approval-signature': sign(approvalSecret, JSON.stringify(approvalBody)) },
+      body: JSON.stringify(approvalBody),
+    });
+
+    // Approved, but the merchant still shows no order.
+    at = Date.now();
+    assert.equal((await observe(sign(approvalSecret, JSON.stringify({ order_id: order.order_id, scope: 'observe', observed_at: at }), at), at)).status, 404);
+
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    at = Date.now();
+    const forged = await observe(sign('n'.repeat(40), JSON.stringify({ order_id: order.order_id, scope: 'observe', observed_at: at }), at), at);
+    assert.equal(forged.status, 401);
+
+    store.placeOrder({ title: 'Generic Notebook A5', total: '6,700.00', status: 'Processing', reference: 'JM-9001' });
+    at = Date.now();
+    const advanced = await observe(sign(approvalSecret, JSON.stringify({ order_id: order.order_id, scope: 'observe', observed_at: at }), at), at);
+    assert.equal(advanced.status, 200);
+    const body = (await advanced.json()) as { status: string; receipt: string | null; evidence: string | null };
+    assert.equal(body.status, 'placed');
+    assert.equal(body.receipt, 'JM-9001');
+    assert.match(body.evidence ?? '', /Processing/);
+
+    const events = await client.events();
+    const types = events.events.map((event) => event['type']);
+    assert.ok(types.includes('paid'));
+    assert.ok(types.includes('placed'));
+  });
+
+  it('refuses to advance when the merchant total disagrees with the approval', async () => {
+    const client = new CommerceClient({ baseUrl, apiKey });
+    const found = await client.search('notebook');
+    const item = found.items[0];
+    assert.ok(item);
+    const quote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 });
+    const order = await client.createOrder({
+      quoteId: quote.quote_id,
+      mode: 'handoff',
+      idempotencyKey: 'observe-mismatch',
+      maxSpend: { amount: '7000.00', currency: 'NGN' },
+      userRef: 'buyer-mismatch',
+    });
+    const termsHash = decodeURIComponent((new URL(`https://x.test/${order.approval_url ?? ''}`).hash.split('terms=')[1] ?? ''));
+    const approvalBody = { order_id: order.order_id, terms_hash: termsHash, challenge_id: 'apt_' + 'd'.repeat(24), verified_at: Date.now() };
+    await fetch(`${baseUrl}/v1/orders/${order.order_id}/approval`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'x-approval-signature': sign(approvalSecret, JSON.stringify(approvalBody)) },
+      body: JSON.stringify(approvalBody),
+    });
+    store.placeOrder({ title: 'Generic Notebook A5', total: '7,200.00', status: 'Processing', reference: 'JM-9002' });
+    const at = Date.now();
+    const response = await fetch(`${baseUrl}/v1/orders/${order.order_id}/observe`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': apiKey,
+        'x-worker-signature': sign(approvalSecret, JSON.stringify({ order_id: order.order_id, scope: 'observe', observed_at: at }), at),
+      },
+      body: JSON.stringify({ observed_at: at }),
+    });
+    assert.equal(response.status, 409);
+    assert.equal((await client.order(order.order_id)).status, 'awaiting_user');
+  });
+
   it('exposes the same four steps to MCP callers', async () => {
     const client = new CommerceClient({ baseUrl, apiKey, client: 'mcp' });
     const tools = createToolHandlers({ client });

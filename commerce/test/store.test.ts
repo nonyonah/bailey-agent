@@ -32,7 +32,7 @@ function orderInput(overrides: Partial<Parameters<Store['createOrder']>[0]> = {}
     quantity: 1,
     total: naira('5200.00'),
     maxSpend: naira('6000.00'),
-    userRefHash: 'u_hash_value',
+    userRefHash: store.userRefHash('buyer-' + counter, salt),
     idempotencyKey: 'key-' + counter,
     ...overrides,
   };
@@ -108,7 +108,8 @@ describe('caps and reservations', () => {
     const first = store.createOrder(input, caps);
     const again = store.createOrder(input, caps);
     assert.equal(again.id, first.id);
-    assert.throws(() => store.createOrder({ ...input, termsHash: 'other-terms' }, caps), /different terms/);
+    assert.throws(() => store.createOrder({ ...input, termsHash: 'other-terms' }, caps), /different order/);
+    assert.throws(() => store.createOrder({ ...input, maxSpend: naira('7000.00') }, caps), /different order/);
   });
 });
 
@@ -138,6 +139,33 @@ describe('order lifecycle', () => {
     assert.equal(store.spend(developer.id, 'NGN')[0]?.units, before - 600_000 + 520_000);
     const placed = store.recordEvent(developer.id, order.id, { type: 'merchant_confirmed', actor: 'merchant' });
     assert.equal(placed.status, 'placed');
+  });
+
+  it('keeps a settled charge spent when the order later fails', () => {
+    const order = store.createOrder(orderInput(), caps);
+    store.recordEvent(developer.id, order.id, { type: 'approval_opened', actor: 'system' });
+    store.recordEvent(developer.id, order.id, { type: 'approval_verified', actor: 'human' }, {
+      approval: { challengeId: 'apt_' + 'c'.repeat(24), verifiedAt: Date.now(), termsHash: order.termsHash },
+    });
+    store.recordEvent(developer.id, order.id, { type: 'payment_confirmed', actor: 'rail' }, { receipt: 'rcpt-2' });
+    const afterPaid = store.spend(developer.id, 'NGN')[0]?.units ?? 0;
+    const failed = store.recordEvent(developer.id, order.id, { type: 'failed', actor: 'merchant' });
+    assert.equal(failed.status, 'failed');
+    // Money moved: the daily window must keep counting it.
+    assert.equal(store.spend(developer.id, 'NGN')[0]?.units, afterPaid);
+  });
+
+  it('records an event against an identity the order already holds', () => {
+    const order = store.createOrder(orderInput(), caps);
+    const event = store.recordUsage(
+      { developerId: developer.id, source: 'rest', userRefHash: order.userRefHash, type: 'approved', merchant: 'jumia', orderId: order.id },
+      salt,
+    );
+    assert.equal(event.end_user_hash, order.userRefHash);
+    assert.throws(
+      () => store.recordUsage({ developerId: developer.id, source: 'rest', type: 'approved', merchant: 'jumia' }, salt),
+      /user reference or its hash/,
+    );
   });
 
   it('refuses an agent or merchant the rail’s own step', () => {

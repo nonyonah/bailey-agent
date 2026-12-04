@@ -61,7 +61,9 @@ export interface UsageEvent {
 export interface UsageEventInput {
   readonly developerId: string;
   readonly source: Source;
-  readonly userRef: string;
+  /** Either the caller's raw reference (hashed here) or its hash from an order. */
+  readonly userRef?: string;
+  readonly userRefHash?: string;
   readonly type: EventType;
   readonly merchant: string;
   readonly orderId?: string | null;
@@ -92,6 +94,8 @@ function forbidden(value: unknown, path = ''): string | null {
  * Build one event. `userRef` is hashed here and never kept; a caller cannot
  * smuggle a personal field through because the shape is closed.
  */
+const HASH = /^u_[A-Za-z0-9_-]{22}$/;
+
 export function usageEvent(input: UsageEventInput, salt: string, now = new Date()): UsageEvent {
   if (!SOURCES.includes(input.source)) throw new RangeError('unknown source');
   if (!EVENT_TYPES.includes(input.type)) throw new RangeError('unknown event type');
@@ -104,10 +108,15 @@ export function usageEvent(input: UsageEventInput, salt: string, now = new Date(
     if (!isCurrency(input.amount.currency)) throw new RangeError('unknown currency');
     if (!Number.isSafeInteger(input.amount.units) || input.amount.units <= 0) throw new RangeError('amount must be positive units');
   }
+  if ((input.userRef === undefined) === (input.userRefHash === undefined)) {
+    throw new RangeError('pass exactly one of userRef and userRefHash');
+  }
+  const endUserHash = input.userRefHash ?? hashUserRef(input.userRef as string, salt);
+  if (!HASH.test(endUserHash)) throw new RangeError('user reference hash is malformed');
   const event: UsageEvent = {
     developer_id: input.developerId,
     source: input.source,
-    end_user_hash: hashUserRef(input.userRef, salt),
+    end_user_hash: endUserHash,
     type: input.type,
     merchant: input.merchant,
     order_id: input.orderId ?? null,

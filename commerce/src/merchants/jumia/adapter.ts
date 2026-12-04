@@ -23,10 +23,11 @@ import type {
 } from '../../core/merchant.ts';
 import { MemorySearchCache } from '../../core/merchant.ts';
 import { CommerceError } from '../../core/errors.ts';
+import type { OrderStatus } from '../../core/order.ts';
 import { addMoney, parseMoney } from '../../core/money.ts';
 import { hashTerms } from '../../core/ids.ts';
 import type { BrowserProvider, RunContext } from '../../browser/session.ts';
-import { extractCart, extractCatalog, extractProduct } from './extract.ts';
+import { extractCart, extractCatalog, extractOrders, extractProduct } from './extract.ts';
 import { jumiaProductId, parseNaira } from './price.ts';
 
 export interface JumiaOptions {
@@ -44,6 +45,17 @@ export interface JumiaOptions {
 
 const DEFAULT_ORIGIN = 'https://www.jumia.com.ng';
 const ITEM_PREFIX = 'jumia:';
+
+/** The merchant's own words, mapped to the states the machine allows. */
+export function mapMerchantStatus(text: string): OrderStatus | null {
+  const value = text.trim().toLowerCase();
+  if (!value) return null;
+  if (/cancel|refund|fail|return/.test(value)) return 'failed';
+  if (/shipped|delivered|completed/.test(value)) return 'shipped';
+  if (/processing|placed|confirmed|preparing|packed/.test(value)) return 'placed';
+  // "Awaiting payment", "pending" and anything unrecognised are not evidence.
+  return null;
+}
 
 export function jumiaItemId(url: string): string {
   return ITEM_PREFIX + Buffer.from(url, 'utf8').toString('base64url');
@@ -272,7 +284,28 @@ export class JumiaAdapter implements MerchantAdapter {
     });
   }
 
-  async getStatus(): Promise<MerchantStatus | null> {
-    return null;
+  /**
+   * Read the merchant's own order list with the person's session. Nothing is
+   * inferred: an order that is not on the page, or a page that asks us to log in
+   * again, yields null rather than a guess.
+   */
+  async getStatus(_ref: MerchantOrderRef, context: MerchantContext): Promise<MerchantStatus | null> {
+    return this.#provider.run(this.#scope(context), async (run) => {
+      await run.open(`${this.#origin}/customer/account/orders/`);
+      if (/\/customer\/account\/login/i.test(new URL(run.page.url()).pathname)) return null;
+      const rows = await run.page.evaluate(extractOrders);
+      const row = rows[0];
+      if (!row) return null;
+      const status = mapMerchantStatus(row.status);
+      if (!status) return null;
+      const observedTotal = row.total ? parseMoney(parseNaira(row.total), 'NGN') : undefined;
+      await run.audit('merchant_status_read', { status, total: observedTotal?.units ?? null });
+      return {
+        status,
+        detail: `${row.status}${row.title ? `: ${row.title}` : ''}`,
+        ...(observedTotal ? { observedTotal } : {}),
+        ...(row.reference ? { receipt: row.reference } : {}),
+      };
+    });
   }
 }

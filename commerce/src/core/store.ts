@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
 `;
 
 const ROW_ORDER =
-  'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,approval_challenge,approval_verified_at,receipt,created_at,updated_at';
+  'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at';
 
 interface OrderRow {
   id: string;
@@ -88,11 +88,13 @@ interface OrderRow {
   approval_challenge: string | null;
   approval_verified_at: number | null;
   receipt: string | null;
+  user_ref_hash: string;
   created_at: number;
   updated_at: number;
 }
 
 export interface StoredOrder extends Order {
+  readonly userRefHash: string;
   readonly title: string;
   readonly quantity: number;
   readonly total: Money;
@@ -120,6 +122,7 @@ function toOrder(row: OrderRow): StoredOrder {
     total: { currency: row.currency, units: row.total_units },
     maxSpend: { currency: row.currency, units: row.max_spend_units },
     receipt: row.receipt,
+    userRefHash: row.user_ref_hash,
   };
 }
 
@@ -235,8 +238,10 @@ export class Store {
         .prepare(`SELECT ${ROW_ORDER} FROM orders WHERE developer_id=? AND idempotency_key=?`)
         .get(input.developerId, input.idempotencyKey) as OrderRow | undefined;
       if (existing) {
-        if (existing.terms_hash !== input.termsHash) {
-          throw new CommerceError('conflict', 'this idempotency key already carries different terms');
+        if (existing.terms_hash !== input.termsHash
+            || existing.max_spend_units !== input.maxSpend.units
+            || existing.currency !== input.maxSpend.currency) {
+          throw new CommerceError('conflict', 'this idempotency key already carries a different order');
         }
         return toOrder(existing);
       }
@@ -328,7 +333,11 @@ export class Store {
           .run(next.total.units, now, id);
       }
       if (next.status === 'failed' || next.status === 'cancelled') {
-        this.#db.prepare("UPDATE reservations SET status='released', settled_at=? WHERE order_id=?").run(now, id);
+        // A settled reservation is money that already left the account. Releasing
+        // it would make the rolling spend understate what was actually spent.
+        this.#db
+          .prepare("UPDATE reservations SET status='released', settled_at=? WHERE order_id=? AND status='held'")
+          .run(now, id);
       }
       return this.order(developerId, id);
     });
@@ -337,7 +346,9 @@ export class Store {
   recordUsage(input: {
     developerId: string;
     source: Source;
-    userRef: string;
+    /** Either the raw reference (hash it) or an identity the order already holds. */
+    userRef?: string;
+    userRefHash?: string;
     type: EventType;
     merchant: string;
     orderId?: string | null;
@@ -345,7 +356,11 @@ export class Store {
     status?: OrderStatus | null;
     now?: Date;
   }, salt: string): UsageEvent {
-    const event = usageEvent(input, salt, input.now ?? new Date());
+    const { userRef, ...rest } = input;
+    const userRefHash = input.userRefHash ?? (userRef === undefined
+      ? (() => { throw new CommerceError('invalid_input', 'an event needs a user reference or its hash'); })()
+      : hashUserRef(userRef, salt));
+    const event = usageEvent({ ...rest, userRefHash }, salt, input.now ?? new Date());
     this.#db
       .prepare(
         'INSERT INTO events(developer_id,source,end_user_hash,type,merchant,order_id,amount_units,amount_currency,status,at) VALUES(?,?,?,?,?,?,?,?,?,?)',

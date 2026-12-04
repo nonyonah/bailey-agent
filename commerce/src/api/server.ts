@@ -12,6 +12,8 @@ import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '..
 import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
 import { hashTerms } from '../core/ids.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
+import type { OrderStatus } from '../core/order.ts';
+import type { MerchantQueue } from '../jobs/queue.ts';
 import type { Store, StoredOrder } from '../core/store.ts';
 import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
 
@@ -27,6 +29,8 @@ export interface ApiOptions {
   /** Caps per developer. Static in v1; the console edits limits later. */
   readonly caps: (developerId: string) => Caps;
   readonly webhooks?: WebhookSender;
+  /** Serialises slow merchant work so one store cannot starve the others. */
+  readonly queue?: MerchantQueue;
   readonly now?: () => number;
 }
 
@@ -178,6 +182,9 @@ export function createApiServer(options: ApiOptions) {
     throw new CommerceError('invalid_input', 'delivery must be coordinates or an address');
   };
 
+  const viaQueue = <T>(merchant: string, work: () => Promise<T>): Promise<T> =>
+    options.queue ? options.queue.run(merchant, work) : work();
+
   const notify = (order: StoredOrder) => {
     const developer = store.developerById(order.developerId);
     if (!developer.webhookUrl) return;
@@ -248,10 +255,10 @@ export function createApiServer(options: ApiOptions) {
       if (query.length === 0 || query.length > 200) throw new CommerceError('invalid_input', 'query is required');
       const merchant = typeof body.merchant === 'string' ? body.merchant : 'jumia';
       const ref = userRefOf(body, false);
-      const result = await options.registry.get(merchant).search(
+      const result = await viaQueue(merchant, () => options.registry.get(merchant).search(
         { query, category: typeof body.category === 'string' ? body.category : undefined, limit: typeof body.limit === 'number' ? body.limit : 10 },
         contextOf(developer.id, ref),
-      );
+      ));
       if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
       send(response, 200, {
         items: result.items.map((item) => ({
@@ -300,10 +307,10 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('merchant_unsupported', `${merchant} does not support ${mode} mode`);
       }
       const ref = userRefOf(body, false);
-      const terms = await adapter.quote(
+      const terms = await viaQueue(merchant, () => adapter.quote(
         { itemId, quantity: typeof body.quantity === 'number' ? body.quantity : 1, delivery, mode },
         contextOf(developer.id, ref, delivery.type === 'address' ? delivery.address.city : undefined),
-      );
+      ));
       const quoteId = `qte_${hashTerms({ itemId, quantity: terms.quantity, mode, total: terms.total, at }).slice(0, 24)}`;
       store.rememberQuote(developer.id, quoteId, terms, at);
       if (ref) report(developer.id, client, ref, 'quote', terms.merchant, terms.total, null);
@@ -375,6 +382,64 @@ export function createApiServer(options: ApiOptions) {
       return;
     }
 
+    const observeMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/observe$/.exec(path);
+    if (observeMatch && method === 'POST') {
+      const id = observeMatch[1] as string;
+      const body = await readBody(request);
+      const observedAt = Number(body.observed_at ?? at);
+      const signature = String(request.headers['x-worker-signature'] ?? '');
+      const assertion = JSON.stringify({ order_id: id, scope: 'observe', observed_at: observedAt });
+      if (!verify(options.approvalSecret, assertion, signature, at, APPROVAL_WINDOW_SECONDS)) {
+        throw new CommerceError('unauthorized', 'worker assertion is missing or not valid');
+      }
+      const order = store.order(developer.id, id);
+      if (!['awaiting_user', 'paid'].includes(order.status)) {
+        throw new CommerceError('conflict', `a ${order.status} order is not observed`);
+      }
+      if (order.approval === null) {
+        throw new CommerceError('approval_required', 'the person has not approved this order yet');
+      }
+      const adapter = options.registry.get(order.merchant);
+      const observed = await viaQueue(order.merchant, () => adapter.getStatus(
+        { merchantOrderId: order.id, ...(order.receipt ? { url: order.receipt } : {}) },
+        contextOf(developer.id, order.userRefHash),
+      ));
+      if (!observed) {
+        throw new CommerceError('not_found', 'the merchant shows no order yet; nothing was advanced');
+      }
+      if (observed.observedTotal && observed.observedTotal.units !== order.total.units) {
+        throw new CommerceError('approval_changed', 'the merchant order total differs from the approved total', {
+          approved: order.total,
+          observed: observed.observedTotal,
+        });
+      }
+      const steps: Array<{ from: OrderStatus[]; type: 'payment_confirmed' | 'merchant_confirmed' | 'shipment_confirmed' | 'failed'; actor: 'rail' | 'merchant'; usage?: 'paid' | 'placed' | 'failed' }> = [];
+      if (observed.status === 'failed') {
+        steps.push({ from: ['awaiting_user', 'paid'], type: 'failed', actor: 'rail', usage: 'failed' });
+      } else {
+        steps.push({ from: ['awaiting_user'], type: 'payment_confirmed', actor: 'rail', usage: 'paid' });
+        steps.push({ from: ['paid'], type: 'merchant_confirmed', actor: 'merchant', usage: 'placed' });
+        if (observed.status === 'shipped') steps.push({ from: ['placed'], type: 'shipment_confirmed', actor: 'merchant' });
+      }
+      let current = order;
+      for (const step of steps) {
+        if (!step.from.includes(current.status)) continue;
+        current = store.recordEvent(developer.id, id, { type: step.type, actor: step.actor }, {
+          now: at,
+          ...(step.type === 'merchant_confirmed' && observed.receipt ? { receipt: observed.receipt } : {}),
+        });
+        if (step.usage) {
+          store.recordUsage(
+            { developerId: developer.id, source: client, userRefHash: current.userRefHash, type: step.usage, merchant: current.merchant, orderId: id, amount: current.total },
+            options.userSalt,
+          );
+        }
+        notify(current);
+      }
+      send(response, 200, { ...orderView(current), evidence: observed.detail ?? null });
+      return;
+    }
+
     const match = /^\/v1\/orders\/(ord_[0-9a-f]{24})(\/cancel|\/approval)?$/.exec(path);
     if (match) {
       const id = match[1] as string;
@@ -390,9 +455,8 @@ export function createApiServer(options: ApiOptions) {
         if (!['quoted', 'awaiting_user'].includes(order.status)) {
           throw new CommerceError('conflict', `a ${order.status} order cannot be cancelled`);
         }
-        const ref = userRefOf((await readBody(request)) as Record<string, unknown>, false) ?? 'cancel';
+        await readBody(request);
         const cancelled = store.recordEvent(developer.id, id, { type: 'cancelled', actor: 'human' }, { now: at });
-        report(developer.id, client, ref, 'failed', cancelled.merchant, cancelled.total, id);
         notify(cancelled);
         send(response, 200, orderView(cancelled));
         return;
@@ -419,7 +483,10 @@ export function createApiServer(options: ApiOptions) {
           now: at,
           approval: { challengeId, verifiedAt, termsHash },
         });
-        report(developer.id, client, 'approved', 'approved', approved.merchant, approved.total, id);
+        store.recordUsage(
+          { developerId: developer.id, source: client, userRefHash: approved.userRefHash, type: 'approved', merchant: approved.merchant, orderId: id, amount: approved.total },
+          options.userSalt,
+        );
         notify(approved);
         send(response, 200, orderView(approved));
         return;

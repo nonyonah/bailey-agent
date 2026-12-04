@@ -7,8 +7,17 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 
+export interface FakeOrderRow {
+  readonly title: string;
+  readonly total: string;
+  readonly status: string;
+  readonly reference?: string;
+}
+
 export interface FakeStore {
   readonly origin: string;
+  /** Tests place an order on the merchant side, the way a person's payment would. */
+  placeOrder(row: FakeOrderRow): void;
   close(): Promise<void>;
 }
 
@@ -95,6 +104,19 @@ function cart(jar: Jar): string {
   );
 }
 
+function orders(rows: readonly FakeOrderRow[]): string {
+  if (rows.length === 0) return page('Your orders', '<p data-orders-empty="true">No orders yet</p>');
+  const body = rows
+    .map(
+      (row) => `<tr data-order-row data-order-id="${row.reference ?? ''}">
+        <td data-order-title>${row.title}</td>
+        <td data-order-total>${row.total}</td>
+        <td data-order-status>${row.status}</td></tr>`,
+    )
+    .join('');
+  return page('Your orders', `<table><tbody>${body}</tbody></table>`);
+}
+
 function login(): string {
   return page('Sign in', '<h1>Log in</h1><form><input type="password" name="password"><button>Log in</button></form>');
 }
@@ -125,6 +147,7 @@ function body(request: IncomingMessage): Promise<string> {
 
 export async function startStore(): Promise<FakeStore> {
   const jars = new Map<string, Jar>();
+  const placed: FakeOrderRow[] = [];
 
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
@@ -162,6 +185,7 @@ export async function startStore(): Promise<FakeStore> {
     }
 
     if (url.pathname === '/cart/') return send(200, cart(jar));
+    if (url.pathname === '/customer/account/orders/') return send(200, orders(placed));
     if (url.pathname === '/customer/account/login/') return send(200, login());
     if (url.pathname === '/checkout/summary/') {
       if (!signedIn) return send(302, '', { location: '/customer/account/login/?return=%2Fcheckout%2Fsummary%2F' });
@@ -177,6 +201,7 @@ export async function startStore(): Promise<FakeStore> {
   const address = server.address() as AddressInfo;
   return {
     origin: `http://127.0.0.1:${address.port}`,
+    placeOrder: (row) => void placed.unshift(row),
     close: () =>
       new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
   };
