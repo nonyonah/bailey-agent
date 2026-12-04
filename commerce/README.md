@@ -149,14 +149,23 @@ browser run — `payByCard(run, vault, order, domain)`, never a `POST`.
 | The merchant's session cookie | This process, encrypted under `COMMERCE_SESSION_KEY` |
 | A merchant's own rail keys | This process, sealed under `INTEGRATION_ENCRYPTION_KEY`, in `merchant_credentials` |
 
+The merchant check decides **which checkout**, not whether to pay. `supported` means the
+merchant speaks UCP, so a structured checkout exists; `unsupported` with `no_manifest`
+is the ordinary case — Netflix, a food vendor, a TV subscription — and means the
+merchant's own page is the way in, which is the path this product drives. Only `unknown`
+(`fetch_failed`, `upstream_error`, `invalid_profile`) refuses, because the vault could
+not answer and the next attempt may; it is `store_unavailable`, never a verdict on the
+merchant. v1 pays in the browser in every case, so the audit records that a structured
+checkout was available rather than implying we used it.
+
 Three refusals go with it. `assertNoCardData` walks every request body at the edge and
 answers 400 `invalid_input` naming the field it found — `card`, `card.number` — so a
-route cannot start accepting a PAN because someone pasted one. The vault refuses a
-merchant it cannot pay by card, or an amount over the approved ceiling, before anything
-is prepared. And `injectCard` refuses a checkout that requires the cardholder name when
-the vault did not issue one, before a single field is typed: the name on the card is the
-person's, so it is filled when the vault states it and never invented, and a card number
-left in a form we then abandon is worse than a form we never touched.
+route cannot start accepting a PAN because someone pasted one. An amount over the
+approved ceiling is refused before anything is prepared. And `injectCard` refuses a
+checkout that requires the cardholder name when the vault did not issue one, before a
+single field is typed: the name on the card is the person's, so it is filled when the
+vault states it and never invented, and a card number left in a form we then abandon is
+worse than a form we never touched.
 
 The default is `DisabledVault`, which fails closed: with no vault configured,
 `payByCard` throws `rail_unavailable` and the order stays on its transfer rail. The

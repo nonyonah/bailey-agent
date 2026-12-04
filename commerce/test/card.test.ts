@@ -45,7 +45,9 @@ class FakeVault implements CardVault {
   placeholders = 0;
 
   async merchantCheck(): Promise<{ kind: 'supported' | 'unsupported' | 'unknown'; reason?: string }> {
-    return { kind: this.compatibility, ...(this.compatibility === 'supported' ? {} : { reason: 'no_manifest' }) };
+    if (this.compatibility === 'unsupported') return { kind: 'unsupported', reason: 'no_manifest' };
+    if (this.compatibility === 'unknown') return { kind: 'unknown', reason: 'fetch_failed' };
+    return { kind: 'supported', reason: 'compatible_ucp_profile' };
   }
 
   async prepare(): Promise<{ transactionId: string; nextAction: string; approvalUrl?: string }> {
@@ -230,30 +232,66 @@ describe('paying by card through the vault', () => {
     }
   });
 
-  it('refuses an unapproved order, and a merchant the vault cannot pay', async () => {
-    const { run, audits, context } = await pageWith(CARD_FORM);
+  it('refuses an unapproved order', async () => {
+    const { run, context } = await pageWith(CARD_FORM);
     const vault = new FakeVault();
     try {
       await assert.rejects(
         () => payByCard({ run, vault, order: order({ approval: null }), domain: 'shop.example' }),
         (error: Error & { code?: string }) => error.code === 'approval_required',
       );
+      assert.equal(vault.placeholders, 0);
+    } finally {
+      await context.close();
+    }
+  });
 
-      vault.compatibility = 'unsupported';
-      await assert.rejects(
-        () => payByCard({ run, vault, order: order(), domain: 'shop.example' }),
-        (error: Error & { code?: string }) => error.code === 'merchant_unsupported',
-      );
+  it('pays a merchant with no manifest in the browser, because that is what no manifest means', async () => {
+    const { run, audits, context } = await pageWith(CARD_FORM);
+    const vault = new FakeVault();
+    vault.compatibility = 'unsupported';
+    try {
+      // `unsupported` is not a verdict on the merchant: it means the merchant speaks no
+      // UCP, so the checkout page is the way in. Refusing here would rule out every
+      // vendor, subscription and bill that has no manifest — which is nearly all of them.
+      const result = await payByCard({ run, vault, order: order(), domain: 'shop.example' });
+      assert.equal(result.kind, 'paid');
+      assert.equal(vault.placeholders, 1);
 
-      // The vault failing to answer is not the merchant refusing: it is retryable, and
-      // saying `merchant_unsupported` here would send the person to a transfer for good.
-      vault.compatibility = 'unknown';
+      const checked = audits.find((entry) => entry.action === 'card_merchant_checked');
+      assert.ok(checked);
+      assert.match(JSON.stringify(checked), /"structured_available":false/);
+      assert.match(JSON.stringify(checked), /no_manifest/);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('records that a structured checkout was available, without claiming to have used it', async () => {
+    const { run, audits, context } = await pageWith(CARD_FORM);
+    const vault = new FakeVault();
+    try {
+      const result = await payByCard({ run, vault, order: order(), domain: 'shop.example' });
+      assert.equal(result.kind, 'paid');
+      const checked = audits.find((entry) => entry.action === 'card_merchant_checked');
+      assert.match(JSON.stringify(checked), /"structured_available":true/);
+      assert.equal(vault.placeholders, 1, 'v1 drives the browser either way');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('refuses an unanswered check rather than guessing, because it is retryable', async () => {
+    const { run, audits, context } = await pageWith(CARD_FORM);
+    const vault = new FakeVault();
+    vault.compatibility = 'unknown';
+    try {
       await assert.rejects(
         () => payByCard({ run, vault, order: order(), domain: 'shop.example' }),
         (error: Error & { code?: string }) => error.code === 'store_unavailable',
       );
       const unknown = audits.find((entry) => entry.action === 'card_merchant_unknown');
-      assert.match(JSON.stringify(unknown), /no_manifest/);
+      assert.match(JSON.stringify(unknown), /fetch_failed/, 'the audit names the reason, not a generic refusal');
       assert.equal(vault.placeholders, 0);
     } finally {
       await context.close();
