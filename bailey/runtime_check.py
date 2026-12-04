@@ -36,7 +36,7 @@ def main():
         names = {item.get("function", {}).get("name", item.get("name")) for item in definitions}
         permitted = ALLOWED if platform != "cron" else ALLOWED - {"text_to_speech"}
         if phase == 2 and platform in {"cli", "photon", "slack"}:
-            permitted = permitted | {"bailey_tasks", "bailey_accounts", "bailey_writes", "bailey_payments"}
+            permitted = permitted | {"bailey_tasks", "bailey_accounts", "bailey_writes", "bailey_payments", "bailey_commerce"}
         if not names or not names <= permitted:
             raise RuntimeError(f"Unsafe or incompatible resolved tools for {platform}")
         if platform in {"photon", "slack", "whatsapp_cloud"} and names != permitted:

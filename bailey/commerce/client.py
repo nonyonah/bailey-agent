@@ -1,0 +1,124 @@
+"""Bounded client for the commerce v1 API. The key stays in this process only."""
+from decimal import Decimal, InvalidOperation
+import json
+import re
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+
+
+class CommerceError(ValueError):
+    """A refusal or failure, carrying the API's own error code."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class CommerceClient:
+    """Fixed origin, no redirects, bounded response, no retry that could double-buy."""
+
+    def __init__(self, base_url, api_key, opener=None, timeout=25):
+        parts = urlsplit(base_url.rstrip('/'))
+        if parts.scheme != 'https' and not (parts.scheme == 'http' and parts.hostname in ('127.0.0.1', 'localhost')):
+            raise CommerceError('invalid_input', 'commerce API must be https')
+        if not parts.netloc:
+            raise CommerceError('invalid_input', 'commerce API base URL is invalid')
+        if not isinstance(api_key, str) or len(api_key) < 20:
+            raise CommerceError('unauthorized', 'a commerce API key is required')
+        self.origin = f'{parts.scheme}://{parts.netloc}'
+        self._key = api_key
+        self.opener = opener or build_opener(NoRedirect())
+        self.timeout = timeout
+
+    def _call(self, method, path, body=None):
+        data = None if body is None else json.dumps(body, sort_keys=True).encode()
+        request = Request(self.origin + path, method=method, data=data, headers={
+            'Accept': 'application/json',
+            'Content-Type': 'application/json',
+            'X-API-Key': self._key,
+            'X-Client': 'bailey',
+            'User-Agent': 'Bailey-commerce/0.1',
+        })
+        try:
+            with self.opener.open(request, timeout=self.timeout) as response:
+                raw = response.read(1_048_577)
+        except HTTPError as exc:
+            try:
+                payload = json.loads(exc.read(65_536) or b'{}')
+            except (ValueError, UnicodeError):
+                payload = {}
+            raise CommerceError(payload.get('error', 'internal'),
+                                payload.get('message', f'commerce API returned HTTP {exc.code}')) from None
+        except (URLError, TimeoutError, OSError):
+            raise CommerceError('store_unavailable', 'commerce API unavailable; nothing was started') from None
+        if len(raw) > 1_048_576:
+            raise CommerceError('internal', 'commerce API response exceeded the size limit')
+        try:
+            return json.loads(raw, parse_float=Decimal)
+        except (ValueError, UnicodeError):
+            raise CommerceError('internal', 'commerce API returned invalid JSON') from None
+
+    def search(self, query, user_ref=None, category=None, limit=10):
+        if not isinstance(query, str) or not query.strip() or len(query) > 200:
+            raise CommerceError('invalid_input', 'search needs a query of up to 200 characters')
+        payload = {'query': query.strip(), 'limit': int(limit)}
+        if category:
+            payload['category'] = category
+        if user_ref:
+            payload['user_ref'] = user_ref
+        return self._call('POST', '/v1/search', payload)
+
+    def item(self, item_id):
+        return self._call('GET', f'/v1/items/{quote(item_id)}')
+
+    def quote(self, item_id, delivery, quantity=1, mode='handoff', user_ref=None):
+        payload = {'item_id': item_id, 'quantity': int(quantity), 'mode': mode, 'delivery': delivery}
+        if user_ref:
+            payload['user_ref'] = user_ref
+        return self._call('POST', '/v1/quote', payload)
+
+    def buy(self, quote_id, mode, idempotency_key, max_spend, user_ref):
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', idempotency_key or ''):
+            raise CommerceError('invalid_input', 'idempotency key must be 1 to 100 url-safe characters')
+        return self._call('POST', '/v1/orders', {
+            'quote_id': quote_id, 'mode': mode, 'idempotency_key': idempotency_key,
+            'max_spend': max_spend, 'user_ref': user_ref})
+
+    def order(self, order_id):
+        if not re.fullmatch(r'ord_[0-9a-f]{24}', order_id or ''):
+            raise CommerceError('invalid_input', 'order id is not a commerce order')
+        return self._call('GET', f'/v1/orders/{order_id}')
+
+    def cancel(self, order_id):
+        if not re.fullmatch(r'ord_[0-9a-f]{24}', order_id or ''):
+            raise CommerceError('invalid_input', 'order id is not a commerce order')
+        return self._call('POST', f'/v1/orders/{order_id}/cancel', {})
+
+    def summary(self):
+        return self._call('GET', '/v1/usage/summary')
+
+
+def naira(amount):
+    """Decimal text to exact kobo. Only the API's own text ever lands here."""
+    try:
+        value = Decimal(str(amount))
+    except (InvalidOperation, ValueError) as exc:
+        raise CommerceError('invalid_input', 'amount must be decimal text') from exc
+    kobo = value * 100
+    if kobo != kobo.to_integral_value() or value <= 0:
+        raise CommerceError('invalid_input', 'amount must be a positive naira value')
+    return int(kobo)
+
+
+def from_env(env):
+    base = env.get('BAILEY_COMMERCE_API_URL', '')
+    key = env.get('BAILEY_COMMERCE_API_KEY', '')
+    if not base or not key:
+        raise CommerceError('internal', 'the commerce service is not configured; ask the operator')
+    return CommerceClient(base, key)

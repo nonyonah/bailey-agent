@@ -1,5 +1,28 @@
 # Bailey
 
+## Assumptions
+
+Recorded where the brief left room; each is a decision, not a finding.
+
+- The buy tool is TypeScript in its own `commerce/` package; Bailey stays Python and
+  reaches it over the public HTTP API, exactly as an outside developer would.
+- The browser runs on local Playwright only. Browserbase is not used: the owner
+  asked for Playwright instead, so one provider sits behind a small interface and a
+  second can be added later without changing a merchant adapter.
+- A fresh browser context per run is the isolation unit. A true per-run container
+  needs a container runtime this host does not have, so isolation here is
+  process-level and the README says so.
+- The card vault is Sapiom behind a flag, off by default. Agentcard Vault relays
+  only into a fixed processor list that Jumia, Paystack and Flutterwave checkouts
+  do not use. Neither provider lists Verve, so Verve stays excluded.
+- Jumia is handoff-first. Its terms forbid automated collection, so browser mode is
+  built but gated behind written clearance and is exercised only against our own
+  fixture store.
+- No user accounts and no address book: quotes take coordinates or the address
+  itself every time. `user_ref` is stored only as a salted hash.
+- NGN only, USDC on Base, one approval site per rail, and chat text can never
+  approve anything.
+
 **Current product direction (15 November 2026):** a chat-first stablecoin payment
 agent that funds and spends through users' existing cards. Read the
 [new scope](docs/STABLECOIN_SCOPE.md) and
@@ -24,6 +47,24 @@ python3 -m bailey.payments.prototype chat
 [Prototype instructions](docs/payments/DEMO.md) include public Paycrest rate reads
 and the `bailey_payments` agent tool for owner-only chat previews/simulated proposals.
 Order completion is simulated; NGN bank payouts are not claimed as direct card top-ups.
+
+## Commerce: the buy tool
+
+Bailey can search an allowlisted Nigerian store, quote an item, start an order and
+report its status. `commerce/` holds the TypeScript SDK, the HTTP API and the MCP
+server; this branch holds only the Bailey side, which talks to the API over HTTPS:
+
+```sh
+export BAILEY_COMMERCE_API_URL=https://commerce.example.test
+export BAILEY_COMMERCE_API_KEY=bc_live_...
+python3 -m unittest tests.test_commerce_agent tests.test_commerce_webhooks -v
+```
+
+The `bailey_commerce` tool is owner-only and direct-message-only. `buy` returns an
+approval link and refuses without a `request_key`; only the person can approve, on
+the passkey review site. The tool has no approve, execute or pay action, and it
+holds no card data. Agent wallets, their limits and Paycrest payouts are described
+in [agent wallets](docs/commerce/AGENT_WALLETS.md).
 
 ## Existing Hermes personal-assistant prototype
 

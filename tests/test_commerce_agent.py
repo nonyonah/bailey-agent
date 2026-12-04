@@ -1,0 +1,165 @@
+import importlib.util
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from bailey.commerce.client import CommerceClient, CommerceError
+
+# Load the plugin package the same way the other plugin tests do, so the tool is
+# exercised through its real module boundaries.
+spec = importlib.util.spec_from_file_location(
+    'bailey_commerce_test_plugin',
+    Path(__file__).parents[1] / 'plugins/bailey_productivity/__init__.py',
+    submodule_search_locations=[str(Path(__file__).parents[1] / 'plugins/bailey_productivity')],
+)
+package = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = package
+spec.loader.exec_module(package)
+with patch.dict('os.environ', {}, clear=False):
+    try:
+        commerce = __import__('bailey_commerce_test_plugin.commerce', fromlist=['commerce'])
+    except Exception:  # pragma: no cover - the plugin needs the same env the others do
+        commerce = None
+
+IDENTITY = 'photon:+2348000000000'
+KEY = 'bc_live_' + 'k' * 30
+
+
+class FakeCommerce(BaseHTTPRequestHandler):
+    calls = []
+    responses = {}
+
+    def log_message(self, *args):
+        pass
+
+    def _handle(self, method):
+        length = int(self.headers.get('content-length', 0))
+        body = json.loads(self.rfile.read(length) or b'{}') if length else {}
+        FakeCommerce.calls.append({'method': method, 'path': self.path, 'headers': dict(self.headers), 'body': body})
+        route = f'{method} {self.path.split("?")[0]}'
+        status, payload = FakeCommerce.responses.get(route, (404, {'error': 'not_found', 'message': 'no route'}))
+        raw = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header('content-type', 'application/json')
+        self.send_header('content-length', str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        self._handle('GET')
+
+    def do_POST(self):
+        self._handle('POST')
+
+
+class CommerceToolTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(('127.0.0.1', 0), FakeCommerce)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.origin = f'http://127.0.0.1:{cls.server.server_address[1]}'
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        FakeCommerce.calls = []
+        FakeCommerce.responses = {
+            'POST /v1/search': (200, {'items': [{'id': 'jumia:abc', 'merchant': 'jumia', 'title': 'Notebook',
+                                                'price': {'amount': '5200.00', 'currency': 'NGN'},
+                                                'image': '', 'url': 'https://www.jumia.com.ng/x-418991663.html'}],
+                                     'cached': False}),
+            'POST /v1/quote': (200, {'quote_id': 'qte_' + 'a' * 24, 'merchant': 'jumia', 'title': 'Notebook',
+                                     'quantity': 1, 'unit_price': {'amount': '5200.00', 'currency': 'NGN'},
+                                     'subtotal': {'amount': '5200.00', 'currency': 'NGN'},
+                                     'fees': {'delivery': {'amount': '1500.00', 'currency': 'NGN'},
+                                              'service': {'amount': '0.00', 'currency': 'NGN'}, 'other': []},
+                                     'delivery': 'Lagos', 'total': {'amount': '6700.00', 'currency': 'NGN'},
+                                     'total_is_final': True, 'payment_method': 'merchant_checkout',
+                                     'mode': 'handoff', 'expires_at': '2026-12-04T12:00:00.000Z'}),
+            'POST /v1/orders': (201, {'order_id': 'ord_' + 'b' * 24, 'status': 'awaiting_user', 'merchant': 'jumia',
+                                      'title': 'Notebook', 'quantity': 1,
+                                      'total': {'amount': '6700.00', 'currency': 'NGN'},
+                                      'max_spend': {'amount': '7000.00', 'currency': 'NGN'},
+                                      'approval_required': True, 'approved': False, 'receipt': None,
+                                      'created_at': '2026-12-04T12:00:00.000Z',
+                                      'updated_at': '2026-12-04T12:00:00.000Z',
+                                      'approval_url': 'https://review.bailey.test/approve/#order=ord_b&terms=x'}),
+            'GET /v1/orders/ord_' + 'b' * 24: (200, {'order_id': 'ord_' + 'b' * 24, 'status': 'awaiting_user'}),
+        }
+        self.env = {'BAILEY_COMMERCE_API_URL': self.origin, 'BAILEY_COMMERCE_API_KEY': KEY}
+        self.client = CommerceClient(self.origin, KEY)
+
+    def dispatch(self, action, **fields):
+        if commerce is None:
+            self.skipTest('plugin module unavailable in this environment')
+        with patch.dict('os.environ', self.env), patch.object(commerce, 'tester_identity', return_value=IDENTITY):
+            return commerce.dispatch({'action': action, **fields}, client=self.client)
+
+    def test_schema_has_no_approval_or_execution_action(self):
+        actions = commerce.SCHEMA['parameters']['properties']['action']['enum']
+        for forbidden in ('approve', 'execute', 'pay', 'send'):
+            self.assertNotIn(forbidden, actions)
+        self.assertFalse(commerce.CAPABILITIES['live_funds_moved'])
+        self.assertFalse(commerce.CAPABILITIES['chat_approval'])
+
+    def test_search_uses_the_verified_identity_and_names_bailey(self):
+        result = self.dispatch('search', query='notebook')
+        self.assertEqual(result['items'][0]['price']['amount'], '5200.00')
+        call = FakeCommerce.calls[0]
+        self.assertEqual(call['headers']['X-Client'], 'bailey')
+        self.assertEqual(call['body']['user_ref'], IDENTITY)
+        self.assertNotIn(KEY, json.dumps(result))
+
+    def test_buy_requires_a_request_key_and_returns_a_link_for_the_person(self):
+        with self.assertRaisesRegex(CommerceError, 'request_key'):
+            self.dispatch('buy', item_id='jumia:abc', coordinates={'latitude': 6.5, 'longitude': 3.3}, max_spend='7000.00')
+        result = self.dispatch('buy', item_id='jumia:abc', coordinates={'latitude': 6.5, 'longitude': 3.3},
+                               max_spend='7000.00', request_key='buy-1')
+        self.assertTrue(result['approval_required'])
+        self.assertTrue(result['approval_url'].startswith('https://review.bailey.test/'))
+        self.assertIn('Chat cannot approve', result['instruction'])
+        order_call = [call for call in FakeCommerce.calls if call['path'] == '/v1/orders'][0]
+        self.assertEqual(order_call['body']['user_ref'], IDENTITY)
+        self.assertEqual(order_call['body']['idempotency_key'], 'buy-1')
+        self.assertEqual(order_call['body']['max_spend'], {'amount': '7000.00', 'currency': 'NGN'})
+
+    def test_refuses_a_local_ceiling_above_the_tool_limit(self):
+        with self.assertRaisesRegex(CommerceError, 'at most'):
+            self.dispatch('buy', item_id='jumia:abc', coordinates={'latitude': 6.5, 'longitude': 3.3},
+                          max_spend='60000.00', request_key='buy-2')
+
+    def test_refuses_unknown_arguments_and_unknown_actions(self):
+        with self.assertRaisesRegex(CommerceError, 'unsupported'):
+            self.dispatch('search', query='x', card_number='4242')
+        with self.assertRaisesRegex(CommerceError, 'unknown commerce action'):
+            self.dispatch('approve')
+
+    def test_quote_needs_a_delivery_and_never_guesses(self):
+        with self.assertRaisesRegex(CommerceError, 'delivery address or coordinates'):
+            self.dispatch('quote', item_id='jumia:abc')
+        quoted = self.dispatch('quote', item_id='jumia:abc', address={
+            'name': 'Ada', 'phone': '+2348000000000', 'street': '1 Marina', 'city': 'Lagos', 'state': 'Lagos'})
+        self.assertEqual(quoted['total']['amount'], '6700.00')
+
+    def test_status_passes_the_order_id_through(self):
+        result = self.dispatch('status', order_id='ord_' + 'b' * 24)
+        self.assertEqual(result['status'], 'awaiting_user')
+
+    def test_handle_reports_failure_without_claiming_money_moved(self):
+        with patch.dict('os.environ', self.env), patch.object(commerce, 'tester_identity', side_effect=ValueError('Tester tools require an authenticated iMessage session')):
+            payload = json.loads(commerce.handle({'action': 'search', 'query': 'x'}))
+        self.assertFalse(payload['success'])
+        self.assertIn('authenticated iMessage session', payload['error'])
+
+
+if __name__ == '__main__':
+    unittest.main()
