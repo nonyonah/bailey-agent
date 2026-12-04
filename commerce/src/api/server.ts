@@ -13,6 +13,7 @@ import { processorRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
 import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
 import { hashTerms } from '../core/ids.ts';
+import { assertNoCardData } from '../core/carddata.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
@@ -156,15 +157,24 @@ export function createApiServer(options: ApiOptions) {
       });
       request.on('end', () => {
         if (chunks.length === 0) return resolve({});
+        let parsed: unknown;
         try {
-          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            return reject(new CommerceError('invalid_input', 'body must be a JSON object'));
-          }
-          resolve(parsed as Record<string, unknown>);
+          parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
         } catch {
-          reject(new CommerceError('invalid_input', 'body must be valid JSON'));
+          return reject(new CommerceError('invalid_input', 'body must be valid JSON'));
         }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return reject(new CommerceError('invalid_input', 'body must be a JSON object'));
+        }
+        // Card data never travels over HTTP: the vault types it into the page.
+        // Its own catch, so the refusal reaches the caller naming the field it found
+        // rather than being reported as a malformed body.
+        try {
+          assertNoCardData(parsed);
+        } catch (error) {
+          return reject(error);
+        }
+        resolve(parsed as Record<string, unknown>);
       });
       request.on('error', reject);
     });

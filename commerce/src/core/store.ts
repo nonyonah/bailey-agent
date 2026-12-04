@@ -81,6 +81,9 @@ CREATE TABLE IF NOT EXISTS events (
   type TEXT NOT NULL, merchant TEXT NOT NULL, order_id TEXT, amount_units INTEGER, amount_currency TEXT,
   status TEXT, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS events_time ON events(developer_id, at);
+CREATE TABLE IF NOT EXISTS merchant_credentials (
+  merchant_id TEXT PRIMARY KEY, platform TEXT NOT NULL, store_url TEXT NOT NULL, ciphertext TEXT NOT NULL,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS deliveries (
   id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id), status TEXT NOT NULL, url TEXT NOT NULL,
   payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL,
@@ -540,6 +543,48 @@ export class Store {
       failed: row.failed,
       rate: row.placed + row.failed === 0 ? 0 : Number((row.placed / (row.placed + row.failed)).toFixed(4)),
     }));
+  }
+
+  /**
+   * The encrypted blob for one merchant. The store never sees the plaintext: it
+   * keeps bytes that were encrypted under a key it does not have.
+   */
+  upsertMerchantCredential(
+    row: { merchantId: string; platform: string; storeUrl: string; ciphertext: string },
+    now = Date.now(),
+  ): void {
+    this.#db
+      .prepare(
+        `INSERT INTO merchant_credentials(merchant_id,platform,store_url,ciphertext,created_at,updated_at)
+           VALUES(?,?,?,?,?,?)
+           ON CONFLICT(merchant_id) DO UPDATE SET platform=excluded.platform, store_url=excluded.store_url,
+             ciphertext=excluded.ciphertext, updated_at=excluded.updated_at`,
+      )
+      .run(row.merchantId, row.platform, row.storeUrl, row.ciphertext, now, now);
+  }
+
+  merchantCredentialRow(
+    merchantId: string,
+  ): { merchantId: string; platform: string; storeUrl: string; ciphertext: string; updatedAt: number } | null {
+    const row = this.#db
+      .prepare('SELECT merchant_id,platform,store_url,ciphertext,updated_at FROM merchant_credentials WHERE merchant_id=?')
+      .get(merchantId) as
+      | { merchant_id: string; platform: string; store_url: string; ciphertext: string; updated_at: number }
+      | undefined;
+    if (!row) return null;
+    return { merchantId: row.merchant_id, platform: row.platform, storeUrl: row.store_url, ciphertext: row.ciphertext, updatedAt: row.updated_at };
+  }
+
+  merchantCredentialRows(): Array<{ merchantId: string; platform: string; storeUrl: string; updatedAt: number }> {
+    const rows = this.#db
+      .prepare('SELECT merchant_id,platform,store_url,updated_at FROM merchant_credentials ORDER BY merchant_id')
+      .all() as Array<{ merchant_id: string; platform: string; store_url: string; updated_at: number }>;
+    return rows.map((row) => ({ merchantId: row.merchant_id, platform: row.platform, storeUrl: row.store_url, updatedAt: row.updated_at }));
+  }
+
+  deleteMerchantCredential(merchantId: string): boolean {
+    const result = this.#db.prepare('DELETE FROM merchant_credentials WHERE merchant_id=?').run(merchantId);
+    return Number(result.changes) > 0;
   }
 
   /** Null instead of a throw, for callers that are looking rather than demanding. */
