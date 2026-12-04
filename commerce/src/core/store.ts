@@ -12,6 +12,7 @@ import { hashUserRef, newId } from './ids.ts';
 import { compareMoney, parseMoney, type Currency, type Money } from './money.ts';
 import { assertCaps, breached, WINDOWS, type Caps, type WindowName } from './limits.ts';
 import { recordApproval, transition, type Approval, type Order, type OrderEvent, type OrderStatus } from './order.ts';
+import type { QuoteTerms } from './merchant.ts';
 import { SOURCES, usageEvent, type EventType, type Source, type UsageEvent } from './events.ts';
 
 export interface Developer {
@@ -401,7 +402,7 @@ export class Store {
   }
 
   /** Distinct salted consumers per source, in the current rolling week or month. */
-  consumers(source?: Source, period: 'week' | 'month' = 'week', now = Date.now()): number {
+  consumers(source: Source | undefined, period: 'week' | 'month' = 'week', now = Date.now()): number {
     const since = now - (period === 'week' ? 604_800_000 : 2_592_000_000);
     const row = source
       ? (this.#db
@@ -444,22 +445,30 @@ export class Store {
     }));
   }
 
-  /** One quote's terms, as the API persists them before an order exists. */
-  rememberQuote(developerId: string, quoteId: string, terms: unknown, expiresAt: number, now = Date.now()): void {
-    this.#db
-      .prepare('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)')
-      .run(`quote:${developerId}:${quoteId}`, JSON.stringify({ terms, expiresAt, at: now }));
+  developerById(id: string): Developer {
+    const row = this.#db
+      .prepare('SELECT id,name,webhook_url,webhook_secret_id,test_mode FROM developers WHERE id=?')
+      .get(id) as { id: string; name: string; webhook_url: string | null; webhook_secret_id: string | null; test_mode: number } | undefined;
+    if (!row) throw new CommerceError('unauthorized', 'unknown developer');
+    return { id: row.id, name: row.name, webhookUrl: row.webhook_url, webhookSecretId: row.webhook_secret_id, testMode: row.test_mode === 1 };
   }
 
-  quote(developerId: string, quoteId: string, now = Date.now()): { terms: Record<string, unknown>; expiresAt: number } {
+  /** One quote's terms, as the API persists them before an order exists. */
+  rememberQuote(developerId: string, quoteId: string, terms: QuoteTerms, now = Date.now()): void {
+    this.#db
+      .prepare('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)')
+      .run(`quote:${developerId}:${quoteId}`, JSON.stringify({ terms, expiresAt: terms.expiresAt, at: now }));
+  }
+
+  quote(developerId: string, quoteId: string, now = Date.now()): QuoteTerms {
     const row = this.#db.prepare('SELECT value FROM meta WHERE key=?').get(`quote:${developerId}:${quoteId}`) as { value: string } | undefined;
     if (!row) throw new CommerceError('not_found', 'quote not found; prepare a fresh quote');
-    const parsed = JSON.parse(row.value) as { terms: Record<string, unknown>; expiresAt: number };
+    const parsed = JSON.parse(row.value) as { terms: QuoteTerms; expiresAt: number };
     if (parsed.expiresAt <= now) {
       this.#db.prepare('DELETE FROM meta WHERE key=?').run(`quote:${developerId}:${quoteId}`);
       throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
     }
-    return parsed;
+    return parsed.terms;
   }
 
   /** Salted consumer hash, so a caller's user_ref never lands in storage. */

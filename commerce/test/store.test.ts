@@ -156,7 +156,27 @@ describe('order lifecycle', () => {
 
 describe('quotes and usage', () => {
   it('forgets an expired quote', () => {
-    store.rememberQuote(developer.id, 'qte_' + 'c'.repeat(24), { total: '5200.00' }, Date.now() + 1_000);
+    store.rememberQuote(
+      developer.id,
+      'qte_' + 'c'.repeat(24),
+      {
+        merchant: 'jumia',
+        itemId: 'jumia:' + 'a'.repeat(24),
+        title: 'Generic Notebook A5',
+        quantity: 1,
+        unitPrice: naira('5200.00'),
+        subtotal: naira('5200.00'),
+        fees: { delivery: naira('1500.00'), service: naira('0.01'), other: [] },
+        total: naira('6700.00'),
+        totalIsFinal: true,
+        paymentMethod: 'merchant_checkout',
+        mode: 'handoff',
+        delivery: { summary: 'Lagos', targetHash: 'h' },
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 1_000,
+      },
+      Date.now(),
+    );
     store.quote(developer.id, 'qte_' + 'c'.repeat(24));
     assert.throws(() => store.quote(developer.id, 'qte_' + 'c'.repeat(24), Date.now() + 5_000), /expired/);
     assert.throws(() => store.quote(developer.id, 'qte_' + 'd'.repeat(24)), /not found/);

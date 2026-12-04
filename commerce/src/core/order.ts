@@ -6,6 +6,8 @@
  * confirm payment, and only a merchant may confirm placement.
  */
 
+import { CommerceError } from './errors.ts';
+
 export const ORDER_STATUSES = ['quoted', 'awaiting_user', 'paid', 'placed', 'shipped', 'failed', 'cancelled'] as const;
 export type OrderStatus = (typeof ORDER_STATUSES)[number];
 
@@ -14,6 +16,7 @@ export const TERMINAL_STATUSES: readonly OrderStatus[] = ['shipped', 'failed', '
 export type Actor = 'human' | 'rail' | 'merchant' | 'system';
 export type OrderEventType =
   | 'approval_opened'
+  | 'approval_verified'
   | 'payment_confirmed'
   | 'merchant_confirmed'
   | 'shipment_confirmed'
@@ -94,32 +97,38 @@ export function canTransition(status: OrderStatus, event: OrderEvent): boolean {
 }
 
 /** Apply one event, or refuse it. The caller never picks the next status itself. */
-export function transition(order: Order, event: OrderEvent, now = Date.now()): Order {
+export function transition<T extends Order>(order: T, event: OrderEvent, now = Date.now()): T {
   const rule = ruleFor(order.status, event.type);
   if (!rule) {
-    throw new Error(`order ${order.id} cannot record ${event.type} while ${order.status}`);
+    throw new CommerceError('conflict', `order ${order.id} cannot record ${event.type} while ${order.status}`);
   }
   if (!rule.actors.includes(event.actor)) {
-    throw new Error(`${event.actor} may not record ${event.type} on a ${order.status} order`);
+    throw new CommerceError('forbidden', `${event.actor} may not record ${event.type} on a ${order.status} order`);
   }
   if (event.termsHash !== undefined && event.termsHash !== order.termsHash) {
-    throw new Error('event terms do not match the order');
+    throw new CommerceError('approval_changed', 'event terms do not match the order');
   }
   if (rule.requiresApproval) {
     if (!order.approval || order.approval.termsHash !== order.termsHash) {
-      throw new Error('payment cannot be confirmed before a verified approval');
+      throw new CommerceError('approval_required', 'payment cannot be confirmed before a verified approval');
     }
   }
-  return { ...order, status: rule.next, updatedAt: now };
+  return { ...order, status: rule.next, updatedAt: now } as T;
 }
 
-/** Record consent without moving the status: approval alone never pays. */
-export function recordApproval(order: Order, approval: Approval, now = Date.now()): Order {
-  if (order.approval) throw new Error('order already carries an approval');
-  if (order.status !== 'awaiting_user') throw new Error('an order only takes approval while awaiting the user');
-  if (approval.termsHash !== order.termsHash) throw new Error('approval terms do not match the order');
-  if (!Number.isFinite(approval.verifiedAt) || approval.verifiedAt <= 0) throw new Error('approval timestamp required');
-  return { ...order, approval, updatedAt: now };
+/**
+ * Record consent without moving the status: approval alone never pays. An
+ * 'approval_verified' event is not a transition, so the table above has no rule
+ * for it and `canTransition` refuses it by design.
+ */
+export function recordApproval<T extends Order>(order: T, approval: Approval, now = Date.now()): T {
+  if (order.approval) throw new CommerceError('conflict', 'order already carries an approval');
+  if (order.status !== 'awaiting_user') throw new CommerceError('conflict', 'an order only takes approval while awaiting the user');
+  if (approval.termsHash !== order.termsHash) throw new CommerceError('approval_changed', 'approval terms do not match the order');
+  if (!Number.isFinite(approval.verifiedAt) || approval.verifiedAt <= 0) {
+    throw new CommerceError('invalid_input', 'approval timestamp required');
+  }
+  return { ...order, approval, updatedAt: now } as T;
 }
 
 export const CUSTOMER_VISIBLE_STATUSES: readonly OrderStatus[] = ORDER_STATUSES;

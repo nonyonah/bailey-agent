@@ -102,7 +102,7 @@ describe('order.updated deliveries', () => {
 
   it('retries a 500 with backoff and stops for good on a 410', async () => {
     const payload = orderUpdatedPayload(store.order(developerId, orderId));
-    store.enqueueDelivery(orderId, 'pending', 'https://hooks.example.test/bailey', payload);
+    store.enqueueDelivery(orderId, 'awaiting_user', 'https://hooks.example.test/bailey', payload);
     store.enqueueDelivery(orderId, 'paid', 'https://hooks.example.test/bailey', payload);
 
     let status = 503;

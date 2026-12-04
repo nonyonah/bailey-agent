@@ -4,6 +4,7 @@
  * without touching a live merchant.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 
 export interface FakeStore {
@@ -127,13 +128,15 @@ export async function startStore(): Promise<FakeStore> {
 
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
-    const jarId = cookies(request)['jar'] ?? 'jar-one';
+    const existingJar = cookies(request)['jar'];
+    const jarId = existingJar ?? randomUUID();
     const jar = jars.get(jarId) ?? { items: [] };
     jars.set(jarId, jar);
     const signedIn = cookies(request)['sess'] === 'yes';
 
     const send = (status: number, html: string, headers: Record<string, string> = {}) => {
-      response.writeHead(status, { 'content-type': 'text/html; charset=utf-8', ...headers });
+      const jarHeader = existingJar ? {} : { 'set-cookie': `jar=${jarId}; Path=/; HttpOnly; SameSite=Lax` };
+      response.writeHead(status, { 'content-type': 'text/html; charset=utf-8', ...jarHeader, ...headers });
       response.end(html);
     };
 

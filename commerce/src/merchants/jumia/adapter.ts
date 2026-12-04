@@ -23,7 +23,7 @@ import type {
 } from '../../core/merchant.ts';
 import { MemorySearchCache } from '../../core/merchant.ts';
 import { CommerceError } from '../../core/errors.ts';
-import { parseMoney } from '../../core/money.ts';
+import { addMoney, parseMoney } from '../../core/money.ts';
 import { hashTerms } from '../../core/ids.ts';
 import type { BrowserProvider, RunContext } from '../../browser/session.ts';
 import { extractCart, extractCatalog, extractProduct } from './extract.ts';
@@ -37,6 +37,8 @@ export interface JumiaOptions {
   readonly cacheTtlSeconds?: number;
   readonly quoteTtlSeconds?: number;
   readonly screenshotsDir?: string;
+  /** How long a browser run's session is kept, when sessions are enabled. */
+  readonly sessionTtlSeconds?: number;
   readonly now?: () => number;
 }
 
@@ -70,6 +72,7 @@ export class JumiaAdapter implements MerchantAdapter {
   readonly #cacheTtl: number;
   readonly #quoteTtl: number;
   readonly #screenshotsDir: string;
+  readonly #sessionTtl: number;
   readonly #now: () => number;
 
   constructor(options: JumiaOptions) {
@@ -81,6 +84,7 @@ export class JumiaAdapter implements MerchantAdapter {
     this.#cacheTtl = options.cacheTtlSeconds ?? 900;
     this.#quoteTtl = options.quoteTtlSeconds ?? 90;
     this.#screenshotsDir = options.screenshotsDir ?? '';
+    this.#sessionTtl = options.sessionTtlSeconds ?? 1_800;
     this.#now = options.now ?? (() => Date.now());
   }
 
@@ -205,10 +209,13 @@ export class JumiaAdapter implements MerchantAdapter {
       if (!row) throw new CommerceError('store_unavailable', 'the cart does not list the item that was added');
 
       const unitPrice = parseMoney(parseNaira(page.price), 'NGN');
-      const subtotal = parseMoney(parseNaira(cart.subtotal || row.price), 'NGN');
+      // The line total for this row, read from the page, not the whole cart: another
+      // item already in the cart is the person's, not part of this purchase.
+      const subtotal = parseMoney(parseNaira(row.price), 'NGN');
       const deliveryLine = cart.delivery ? parseMoney(parseNaira(cart.delivery), 'NGN') : null;
-      const totalLine = cart.total ? parseMoney(parseNaira(cart.total), 'NGN') : null;
-      const total = totalLine ?? subtotal;
+      const soleRow = cart.rows.length === 1;
+      const totalLine = soleRow && cart.total ? parseMoney(parseNaira(cart.total), 'NGN') : null;
+      const total = totalLine ?? addMoney(subtotal, deliveryLine ?? { currency: 'NGN', units: 0 });
       const quantity = row.quantity;
       const now = this.#now();
       const terms: QuoteTerms = {
@@ -228,6 +235,9 @@ export class JumiaAdapter implements MerchantAdapter {
         expiresAt: now + this.#quoteTtl * 1000,
       };
       await run.audit('quote_read', { total: total.units, final: terms.totalIsFinal });
+      // A browser run's login and cart are worth resuming; the session is
+      // encrypted at rest and expires on its own.
+      if (request.mode === 'browser') await run.saveSession(this.#sessionTtl);
       return terms;
     });
   }

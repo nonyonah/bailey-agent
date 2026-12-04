@@ -120,9 +120,17 @@ describe('jumia adapter over a local store', () => {
     assert.match(ref.merchantOrderId, /^handoff_/);
     assert.equal(ref.url, `${store.origin}/generic-notebook-a5-123456789.html`);
 
-    const browserTerms = { ...terms, mode: 'browser' as const, paymentMethod: 'vaulted_card' };
+    // A browser quote keeps the cart and login for the next run, under its own key.
+    const browserTerms = await jumia.quote(
+      { itemId, quantity: 1, mode: 'browser', delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 3.3 } } },
+      { ...context, userId: 'user-two' },
+    );
+    assert.equal(browserTerms.mode, 'browser');
     await assert.rejects(
-      jumia.startOrder({ terms: browserTerms, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: terms.total, userRefHash: 'u_hash' }, context),
+      jumia.startOrder(
+        { terms: browserTerms, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: browserTerms.total, userRefHash: 'u_hash' },
+        { ...context, userId: 'user-two' },
+      ),
       (error: Error & { code?: string; details?: { reconnect_url?: string } }) => {
         assert.equal(error.code, 'approval_required');
         assert.match(error.details?.reconnect_url ?? '', /\/customer\/account\/login\//);
