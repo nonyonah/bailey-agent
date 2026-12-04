@@ -179,6 +179,7 @@ const PENDING_STATUSES = new Set([
   'send_otp',
   'pay_offline',
   'attention',
+  'queued',
 ]);
 
 function outcomeOf(status: string): PaymentOutcome {
@@ -201,7 +202,7 @@ export interface ProcessorRail {
   /** Ask the processor for a bank-transfer instruction for exactly this amount. */
   createTransfer(request: TransferRequest): Promise<TransferDetails>;
   /** Ask the processor what became of that instruction. Never guesses. */
-  watch(reference: string, expected: Money, options?: { timeoutMs?: number; pollMs?: number }): Promise<PaymentOutcome>;
+  watch(reference: string, expected: Money, options?: PollOptions): Promise<PaymentOutcome>;
 }
 
 export interface HttpResponse {
@@ -259,15 +260,60 @@ function digitsOnly(value: string): string {
   return value.replace(/[^\d]/g, '');
 }
 
-/** The processor must ask for exactly the quoted amount in minor units. */
-function assertSameAmount(units: number, expected: Money, processor: string): Money {
-  if (!Number.isSafeInteger(units) || units !== expected.units) {
+/** The processor must ask for exactly the quoted amount, in its own minor units. */
+function sameAmountUnits(units: unknown, expected: Money, processor: string): Money {
+  if (typeof units !== 'number' || !Number.isSafeInteger(units)) {
+    throw new CommerceError('rail_unavailable', `${processor} stated no usable amount for this instruction`, { processor });
+  }
+  if (units !== expected.units) {
     throw new CommerceError('approval_changed', `${processor} asked for a different amount than the quote; ask the person again`, {
       quote: expected,
       processor: { currency: expected.currency, units },
     });
   }
   return moneyFromUnits(units, expected.currency);
+}
+
+/** The same check for a processor that states its amount as decimal text. */
+function sameAmountText(text: unknown, expected: Money, processor: string): Money {
+  if (typeof text !== 'string' && typeof text !== 'number') {
+    throw new CommerceError('rail_unavailable', `${processor} stated no usable amount for this instruction`, { processor });
+  }
+  let amount: Money;
+  try {
+    amount = parseMoney(String(text), expected.currency);
+  } catch {
+    throw new CommerceError('rail_unavailable', `${processor} stated an amount that could not be read`, { processor, stated: String(text).slice(0, 40) });
+  }
+  if (amount.units !== expected.units) {
+    throw new CommerceError('approval_changed', `${processor} asked for a different amount than the quote; ask the person again`, {
+      quote: expected,
+      processor: amount,
+    });
+  }
+  return amount;
+}
+
+export interface PollOptions {
+  /** Milliseconds to keep asking before giving up; 0 asks once. Defaults to 0. */
+  readonly timeoutMs?: number;
+  readonly pollMs?: number;
+}
+
+/**
+ * Asks again until the processor settles the instruction or the window closes.
+ * One that is still pending at the deadline stays pending: it is never assumed paid.
+ */
+async function pollUntilSettled(verify: () => Promise<PaymentOutcome>, options: PollOptions = {}): Promise<PaymentOutcome> {
+  const timeoutMs = options.timeoutMs ?? 0;
+  const pollMs = options.pollMs ?? 3_000;
+  const deadline = Date.now() + timeoutMs;
+  let outcome = await verify();
+  while (outcome === 'pending' && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    outcome = await verify();
+  }
+  return outcome;
 }
 
 /** `2026-12-04T13:33:56.000Z`, or null for text that names no instant. */
@@ -334,7 +380,7 @@ export class PaystackRail implements ProcessorRail {
     if (!/^\d{6,12}$/.test(accountNumber)) {
       throw new CommerceError('rail_unavailable', 'paystack returned no usable account number', { processor: 'paystack' });
     }
-    const amount = assertSameAmount(Number(data.amount), request.amount, 'paystack');
+    const amount = sameAmountUnits(data.amount, request.amount, 'paystack');
     return {
       rail: 'paystack',
       bank: typeof data.bank === 'object' && data.bank !== null ? String(data.bank.name ?? '').trim() : String(data.bank ?? '').trim(),
@@ -346,7 +392,11 @@ export class PaystackRail implements ProcessorRail {
     };
   }
 
-  async watch(reference: string, expected: Money): Promise<PaymentOutcome> {
+  async watch(reference: string, expected: Money, options: PollOptions = {}): Promise<PaymentOutcome> {
+    return pollUntilSettled(() => this.#check(reference, expected), options);
+  }
+
+  async #check(reference: string, expected: Money): Promise<PaymentOutcome> {
     const key = readKey(this.#options, 'PAYSTACK_SECRET_KEY', 'sk_test_', 'sk_live_');
     const response = await this.#http()(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
       authorization: `Bearer ${key}`,
@@ -397,7 +447,7 @@ export class FlutterwaveRail implements ProcessorRail {
     }
     // transfer_account is the account number; the beneficiary name is the note.
     const note = typeof authorization.transfer_note === 'string' && authorization.transfer_note.trim() ? authorization.transfer_note.trim() : null;
-    const amount = assertSameAmount(parseMoney(String(authorization.transfer_amount ?? ''), request.amount.currency).units, request.amount, 'flutterwave');
+    const amount = sameAmountText(authorization.transfer_amount, request.amount, 'flutterwave');
     return {
       rail: 'flutterwave',
       bank: String(authorization.transfer_bank ?? '').trim(),
@@ -409,7 +459,11 @@ export class FlutterwaveRail implements ProcessorRail {
     };
   }
 
-  async watch(reference: string, expected: Money): Promise<PaymentOutcome> {
+  async watch(reference: string, expected: Money, options: PollOptions = {}): Promise<PaymentOutcome> {
+    return pollUntilSettled(() => this.#check(reference, expected), options);
+  }
+
+  async #check(reference: string, expected: Money): Promise<PaymentOutcome> {
     const key = readKey(this.#options, 'FLUTTERWAVE_SECRET_KEY', 'FLWSECK_TEST', 'FLWSECK-');
     const response = await this.#http()(
       `https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${encodeURIComponent(reference)}`,
@@ -424,8 +478,12 @@ export class FlutterwaveRail implements ProcessorRail {
     const outcome = outcomeOf(String(data.status ?? ''));
     if (outcome !== 'paid') return outcome;
     // Flutterwave states a verified amount in naira, so it is parsed, never rounded.
-    const paid = parseMoney(String(data.amount ?? ''), expected.currency);
-    return paid.units === expected.units ? 'paid' : 'failed';
+    try {
+      return parseMoney(String(data.amount ?? ''), expected.currency).units === expected.units ? 'paid' : 'failed';
+    } catch {
+      // A paid transaction whose amount cannot be read is not a payment we can confirm.
+      return 'unknown';
+    }
   }
 }
 

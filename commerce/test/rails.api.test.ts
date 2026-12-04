@@ -8,6 +8,7 @@ import {
   PAYSTACK_CHARGE,
   PAYSTACK_REFUSED,
   TEST_ENV,
+  flutterwaveCharge,
   flutterwaveVerify,
   paystackCharge,
   paystackVerify,
@@ -64,6 +65,23 @@ describe('paystack rail, through the charge API', () => {
     const rail = new PaystackRail({ env: {}, http });
     await assert.rejects(
       () => rail.createTransfer(request),
+      (error: Error & { code?: string }) => error.code === 'rail_unavailable',
+    );
+  });
+
+  it('refuses an instruction that states no amount, as a rail fault and not a re-quote', async () => {
+    const noAmount = {
+      status: 200,
+      body: { ...PAYSTACK_CHARGE.body, data: { ...PAYSTACK_CHARGE.body.data, amount: undefined } },
+    };
+    await assert.rejects(
+      () => new PaystackRail({ env: TEST_ENV, http: stubHttp([noAmount]).http }).createTransfer(request),
+      (error: Error & { code?: string }) => error.code === 'rail_unavailable',
+    );
+
+    const unreadable = flutterwaveCharge('not money');
+    await assert.rejects(
+      () => new FlutterwaveRail({ env: TEST_ENV, http: stubHttp([unreadable]).http }).createTransfer(request),
       (error: Error & { code?: string }) => error.code === 'rail_unavailable',
     );
   });
@@ -144,6 +162,26 @@ describe('flutterwave rail, through the charges API', () => {
     await assert.rejects(
       () => rail.createTransfer(request),
       (error: Error & { code?: string }) => error.code === 'rail_unavailable',
+    );
+  });
+
+  it('keeps asking until the processor settles it, and asks once by default', async () => {
+    const once = stubHttp([paystackVerify('ongoing')]);
+    assert.equal(await new PaystackRail({ env: TEST_ENV, http: once.http }).watch(request.reference, quote), 'pending');
+    assert.equal(once.calls.length, 1);
+
+    const settling = stubHttp([paystackVerify('ongoing'), paystackVerify('success')]);
+    const settled = await new PaystackRail({ env: TEST_ENV, http: settling.http }).watch(request.reference, quote, {
+      timeoutMs: 500,
+      pollMs: 5,
+    });
+    assert.equal(settled, 'paid');
+    assert.equal(settling.calls.length, 2);
+
+    const stalled = stubHttp([paystackVerify('queued')]);
+    assert.equal(
+      await new PaystackRail({ env: TEST_ENV, http: stalled.http }).watch(request.reference, quote, { timeoutMs: 60, pollMs: 10 }),
+      'pending',
     );
   });
 
