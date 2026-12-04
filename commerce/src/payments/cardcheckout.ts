@@ -44,10 +44,32 @@ export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutRes
   }
 
   const check = await vault.merchantCheck(deps.domain);
-  if (check !== 'supported') {
-    await run.audit('card_merchant_unsupported', { merchant: order.merchant, domain: deps.domain });
-    throw new CommerceError('merchant_unsupported', `${deps.domain} cannot be paid by card through the vault`, { merchant: order.merchant });
+  if (check.kind === 'unknown') {
+    // The vault could not answer, which is not a verdict on the merchant: honor the
+    // retry it states, and refuse rather than guess at a checkout type.
+    await run.audit('card_merchant_unknown', {
+      merchant: order.merchant,
+      domain: deps.domain,
+      reason: check.reason ?? null,
+    });
+    throw new CommerceError(
+      'store_unavailable',
+      `the vault could not say whether ${deps.domain} can be paid by card${check.reason ? ` (${check.reason})` : ''}; try again`,
+      { merchant: order.merchant, reason: check.reason ?? null },
+    );
   }
+
+  // `supported` means the merchant speaks UCP, and anything else — `no_manifest` most
+  // often — is not a refusal: it means the merchant's own checkout page is the way in,
+  // which is the one path this function drives. v1 pays in the browser either way, so
+  // the audit says the structured checkout was available rather than implying we used it.
+  await run.audit('card_merchant_checked', {
+    merchant: order.merchant,
+    domain: deps.domain,
+    kind: check.kind,
+    reason: check.reason ?? null,
+    structured_available: check.kind === 'supported',
+  });
 
   const prepared = await vault.prepare(
     {

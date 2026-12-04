@@ -14,7 +14,17 @@
 import { CommerceError } from '../core/errors.ts';
 import { compareMoney, type Money } from '../core/money.ts';
 
-export type MerchantCheck = 'supported' | 'unsupported';
+/**
+ * What the vault says about a merchant. `unknown` is a third state on purpose: the
+ * live API answers it when it could not answer at all — `fetch_failed`,
+ * `upstream_error`, `invalid_profile` — and calling that `unsupported` would tell a
+ * person a merchant can never be paid when the truth is that we could not ask.
+ */
+export interface MerchantCheck {
+  readonly kind: 'supported' | 'unsupported' | 'unknown';
+  /** Why, when the vault says: `no_manifest` is a fact about the merchant, `upstream_error` one about us. */
+  readonly reason?: string;
+}
 
 export interface PlaceholderCard {
   readonly number: string;
@@ -55,7 +65,7 @@ export class DisabledVault implements CardVault {
   readonly enabled = false;
 
   async merchantCheck(_domain: string): Promise<MerchantCheck> {
-    return 'unsupported';
+    return { kind: 'unsupported', reason: 'vault_disabled' };
   }
 
   async prepare(_purchase: CardVaultPurchase, _maxSpend: Money, _idempotencyKey: string): Promise<never> {
@@ -104,8 +114,13 @@ export class SapiomVault implements CardVault {
 
   async merchantCheck(domain: string): Promise<MerchantCheck> {
     if (!/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(domain)) throw new CommerceError('invalid_input', 'a merchant domain is required');
-    const data = await this.#call<{ compatibility?: string }>(`/transaction-compatibility?domain=${encodeURIComponent(domain)}`);
-    return data.compatibility === 'supported' ? 'supported' : 'unsupported';
+    const data = await this.#call<{ status?: string; reason?: string | null }>(
+      `/transaction-compatibility?domain=${encodeURIComponent(domain)}`,
+    );
+    // Live answers name the answer `status`; the field the fixture invented was never
+    // sent, so a real merchant would have read as unpayable while looking settled.
+    const kind = data.status === 'supported' ? 'supported' : data.status === 'unsupported' ? 'unsupported' : 'unknown';
+    return { kind, ...(typeof data.reason === 'string' && data.reason !== '' ? { reason: data.reason } : {}) };
   }
 
   async prepare(purchase: CardVaultPurchase, maxSpend: Money, idempotencyKey: string) {
