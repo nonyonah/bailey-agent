@@ -16,5 +16,8 @@ install -m 0644 /opt/bailey/deploy/logrotate /etc/logrotate.d/bailey
 install -d -o bailey -g bailey -m 0700 /home/bailey/.local/state/hermes
 systemctl daemon-reload
 systemctl enable --now bailey-gateway.service
+# The commerce service is its own pair: the API and the per-merchant worker boot from
+# the same runtime.env and the same SQLite file, and neither starts the other.
+systemctl enable --now bailey-commerce-api.service bailey-commerce-worker.service
 systemctl enable --now bailey-health.timer bailey-backup.timer
 echo 'Services enabled; run the live acceptance checklist before calling Phase 1 validated.'
