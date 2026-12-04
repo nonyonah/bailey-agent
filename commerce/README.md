@@ -63,6 +63,7 @@ console.log(order.approval_url, order.status);      // awaiting_user, never paid
 | `src/core/events.ts` | Usage events with a salted consumer hash and a closed field set |
 | `src/core/merchant.ts` | `MerchantAdapter`, `SearchCache`, the host allowlist |
 | `src/merchants/jumia/` | Jumia: search, item, quote (handoff then browser), start order |
+| `src/merchants/jumia/affiliate.ts` | JForce commission links: wraps the product page a person is shown |
 | `src/browser/session.ts` | `BrowserProvider`, per-run context, AES-256-GCM session vault, audit log, redaction |
 | `src/payments/rails.ts` | Transfer rails: Paystack and Flutterwave through their APIs, merchant pages through the DOM |
 | `src/payments/vault.ts` | Sapiom card vault behind the flag; placeholder cards only |
@@ -117,6 +118,25 @@ are stubs, and its live shape stays unconfirmed until a real payment. And a sett
 transaction cannot be produced honestly without paying, so the `paid` paths are
 covered by tests against the captured shape, not by a live run.
 
+## JForce commission
+
+The affiliate link the operator supplied (`jmia.io/jdOjE1p`) resolves to
+`aal4.adj.st` and then to the product page with `utm_source=JFORCE`,
+`utm_medium=JF_Affiliate` and an `adj_label`. That means the work is not a
+feed-to-link generator: the tracker token, campaign and label live in the link,
+the destination is `adjust_redirect`, and the SKU is already in the product URL
+we read. `affiliate.ts` substitutes the page and keeps the rest.
+
+Only the link a person is shown goes through the tracker. The adapter still
+opens the product URL itself, so reading a price never takes the redirect hop,
+and a card that is not a Jumia product page — a fixture store, a redirect —
+stays plain rather than being wrapped in something we cannot vouch for.
+
+What this cannot promise: that JForce counts the click and pays it. The wrapper
+reproduces the link's own parameters, and a substituted target redirects
+correctly, but attribution is JForce's side of the ledger. Click one generated
+link and check it lands in the dashboard before trusting the numbers.
+
 ## Running it
 
 ```sh
@@ -164,6 +184,9 @@ are exercised for real. The smoke script is the only thing that touches Jumia.
 - Paystack/Flutterwave: webhook signing secrets, and one real settled transaction on
   each to confirm the live shapes — test mode returns mock details on Flutterwave
   and a settled charge cannot be produced without paying.
+- JForce: `JUMIA_AFFILIATE_LINK` (paste the link a short code resolves to) or
+  `JUMIA_AFFILIATE_TRACKER` with `JUMIA_AFFILIATE_CAMPAIGN`, then one generated
+  link clicked through and confirmed in the JForce dashboard.
 - Legal and compliance: Nigerian counsel on the activity, PCI scope for the vault,
   and the data map for the salted hashes and audit logs.
 - Nothing here has moved real money. The Jumia quote, the transfer details and the
