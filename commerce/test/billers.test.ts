@@ -5,6 +5,7 @@ import { normalizeRecipient } from '../src/billers/recipients.ts';
 import { parseCatalogue } from '../src/billers/catalogue.ts';
 import { VtpassProvider, billerFromEnv } from '../src/billers/vtpass.ts';
 import { DisabledBiller } from '../src/billers/types.ts';
+import { BillerAdapter } from '../src/merchants/biller/adapter.ts';
 
 const naira = (value: string) => parseMoney(value, 'NGN');
 
@@ -213,5 +214,74 @@ describe('the biller flag', () => {
   it('refuses to pay anything while it is off', async () => {
     await assert.rejects(() => new DisabledBiller().pay(), /the biller is off/);
     assert.equal(await new DisabledBiller().status(), null);
+  });
+});
+
+describe('a biller wearing the shopping interface', () => {
+  const naira = (value: string) => parseMoney(value, 'NGN');
+  const provider = (kind: 'paid' | 'pending' | 'failed' | 'unknown') => ({
+    id: 'vtpass',
+    enabled: true,
+    calls: [] as Array<{ sku: unknown; idempotencyKey: string }>,
+    async pay(input: { sku: unknown }, idempotencyKey: string) {
+      this.calls.push({ sku: input.sku, idempotencyKey });
+      return { kind, reference: 'vt_1' };
+    },
+    async status() {
+      return { kind, reference: 'vt_1' };
+    },
+  });
+  const context = { userId: 'dev_x', city: 'Lagos', device: 'desktop' as const };
+  const address = { name: 'A', phone: '08031234567', street: '1 St', city: 'Lagos', state: 'Lagos' };
+
+  it('finds a SKU by the words a person would use, and quotes the price it states', async () => {
+    const adapter = new BillerAdapter([AIRTIME, DSTV], provider('paid'));
+    const found = await adapter.search({ query: 'mtn', limit: 10 }, context);
+    assert.deepEqual(found.items.map((item) => item.id), ['biller:mtn-airtime-500']);
+
+    const terms = await adapter.quote(
+      { itemId: 'biller:mtn-airtime-500', quantity: 1, delivery: { type: 'address', address }, mode: 'handoff', recipient: '0803 123 4567' },
+      context,
+    );
+    assert.equal(terms.total.units, 50000);
+    assert.equal(terms.totalIsFinal, true, 'the catalogue states the price, so no total can move');
+    assert.equal(terms.recipient, '08031234567');
+    assert.equal(terms.fees.delivery.units, 0);
+  });
+
+  it('refuses two top-ups as one order, and a quote with nobody to send to', async () => {
+    const adapter = new BillerAdapter([AIRTIME], provider('paid'));
+    await assert.rejects(
+      () => adapter.quote({ itemId: 'biller:mtn-airtime-500', quantity: 2, delivery: { type: 'address', address }, mode: 'handoff', recipient: '08031234567' }, context),
+      /one top-up/,
+    );
+    await assert.rejects(
+      () => adapter.quote({ itemId: 'biller:mtn-airtime-500', quantity: 1, delivery: { type: 'address', address }, mode: 'handoff' }, context),
+      (error: Error & { details?: { at?: string } }) => error.details?.at === 'recipient',
+    );
+  });
+
+  it('sends one top-up per order, with a request id derived from the quote', async () => {
+    const fake = provider('paid');
+    const adapter = new BillerAdapter([AIRTIME], fake);
+    const terms = await adapter.quote(
+      { itemId: 'biller:mtn-airtime-500', quantity: 1, delivery: { type: 'address', address }, mode: 'handoff', recipient: '08031234567' },
+      context,
+    );
+    const ref = await adapter.startOrder({ terms, approvalUrl: 'https://x', maxSpend: naira('500.00'), userRefHash: 'h' }, context);
+    assert.equal(fake.calls.length, 1);
+    assert.match(fake.calls[0]?.idempotencyKey ?? '', /^topup_/);
+    assert.match(ref.merchantOrderId, /^vt_1:topup_/, 'the request id travels with the reference so it can be requeried');
+  });
+
+  it('will not call an unresolved top-up placed', async () => {
+    for (const kind of ['pending', 'unknown'] as const) {
+      const adapter = new BillerAdapter([AIRTIME], provider(kind));
+      assert.equal(await adapter.getStatus({ merchantOrderId: 'vt_1:topup_x' }), null, kind);
+    }
+    const placed = new BillerAdapter([AIRTIME], provider('paid'));
+    assert.equal((await placed.getStatus({ merchantOrderId: 'vt_1:topup_x' }))?.status, 'placed');
+    const failed = new BillerAdapter([AIRTIME], provider('failed'));
+    assert.equal((await failed.getStatus({ merchantOrderId: 'vt_1:topup_x' }))?.status, 'failed');
   });
 });

@@ -477,8 +477,9 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('merchant_unsupported', `${merchant} does not support ${mode} mode`);
       }
       const ref = userRefOf(body, false);
+      const recipient = typeof body.recipient === 'string' ? body.recipient : undefined;
       const terms = await viaQueue(merchant, () => adapter.quote(
-        { itemId, quantity: typeof body.quantity === 'number' ? body.quantity : 1, delivery, mode },
+        { itemId, quantity: typeof body.quantity === 'number' ? body.quantity : 1, delivery, mode, ...(recipient ? { recipient } : {}) },
         contextOf(developer.id, ref, delivery.type === 'address' ? delivery.address.city : undefined),
       ));
       const quoteId = `qte_${hashTerms({ itemId, quantity: terms.quantity, mode, total: terms.total, at }).slice(0, 24)}`;

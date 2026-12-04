@@ -19,6 +19,9 @@ import { PlaywrightProvider, SessionStore, sessionKeyFromEnv } from './browser/s
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
 import { vaultFromEnv, type CardVault } from './payments/vault.ts';
+import { catalogueFromEnv } from './billers/catalogue.ts';
+import { billerFromEnv } from './billers/vtpass.ts';
+import { BillerAdapter } from './merchants/biller/adapter.ts';
 
 export interface RuntimeConfig {
   readonly store: Store;
@@ -103,6 +106,10 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
 
   const affiliate = jforceFromEnv(env);
   const registry = new AdapterRegistry();
+  // A biller with no catalogue is a biller nobody can buy from, so it is registered
+  // only when there is something to sell.
+  const billerSkus = catalogueFromEnv(env);
+  if (billerSkus.length > 0) registry.register(new BillerAdapter(billerSkus, billerFromEnv(env)));
   registry.register(
     new JumiaAdapter({
       provider,

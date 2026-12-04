@@ -83,6 +83,12 @@ export interface QuoteRequest {
   readonly quantity: number;
   readonly delivery: DeliveryTarget;
   readonly mode: OrderMode;
+  /**
+   * Where a product with no address goes: the phone number for airtime and data, the
+   * smartcard number for TV. A delivery address is the wrong place for it — a top-up
+   * has no street — and it has to survive into the order, so it is part of the terms.
+   */
+  readonly recipient?: string;
 }
 
 export interface QuoteFees {
@@ -113,6 +119,8 @@ export interface QuoteTerms {
   readonly paymentMethod: string;
   readonly mode: OrderMode;
   readonly delivery: { readonly summary: string; readonly targetHash: string };
+  /** Normalized recipient, for a product that is sent to an account rather than a place. */
+  readonly recipient?: string;
   readonly createdAt: number;
   readonly expiresAt: number;
 }
