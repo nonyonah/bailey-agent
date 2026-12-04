@@ -139,7 +139,7 @@ export interface MerchantStatus {
 }
 
 /** How a merchant can be paid: its own page, or a processor's API. */
-export type MerchantRailId = 'bank_transfer' | 'paystack' | 'flutterwave';
+export type MerchantRailId = 'bank_transfer' | 'paystack' | 'flutterwave' | 'card_vault';
 
 export interface MerchantAdapter {
   readonly id: string;

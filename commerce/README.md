@@ -67,6 +67,9 @@ console.log(order.approval_url, order.status);      // awaiting_user, never paid
 | `src/browser/session.ts` | `BrowserProvider`, per-run context, AES-256-GCM session vault, audit log, redaction |
 | `src/payments/rails.ts` | Transfer rails: Paystack and Flutterwave through their APIs, merchant pages through the DOM |
 | `src/payments/vault.ts` | Sapiom card vault behind the flag; placeholder cards only |
+| `src/payments/cardcheckout.ts` | `payByCard`: merchant check, prepare, placeholder, inject, submit, status |
+| `src/browser/card.ts` | Types a placeholder into the merchant's own fields; returns no value |
+| `src/core/carddata.ts` | The edge's refusal: card data never arrives over HTTP |
 | `src/api/` | `/v1` HTTP API, signed `order.updated` webhooks |
 | `src/jobs/reconcile.ts` | One look at a merchant, stepped through the state machine, for the route and the worker alike |
 | `src/jobs/worker.ts` | The per-merchant worker: settles transfers, advances paid orders, drains webhooks |
@@ -123,6 +126,41 @@ details (`Mock Bank`, `MockFLWRef…`), so the field names are real but the valu
 are stubs, and its live shape stays unconfirmed until a real payment. And a settled
 transaction cannot be produced honestly without paying, so the `paid` paths are
 covered by tests against the captured shape, not by a live run.
+
+## The card, and who holds it
+
+Nobody on this side holds a card number. The person's card sits with Sapiom; a run
+asks the vault for a **placeholder** — a stand-in number, expiry and CVC, good for one
+transaction and one total — types that into the merchant's own checkout fields, and
+the processor swaps it for the real credential as the payment goes through. The card
+page is the merchant's; the card material is Sapiom's; what crosses between them is a
+string that is worthless anywhere else.
+
+That is also why the vault is not an HTTP route. It needs the page the person is
+actually on, and injection happens in that page's own fields, so it runs inside a
+browser run — `payByCard(run, vault, order, domain)`, never a `POST`.
+
+| Step | Who holds the value |
+| --- | --- |
+| The card number, expiry, CVC | Sapiom. Never this process, never a log, never a model's context |
+| `COMMERCE_CARD_VAULT=sapiom`, `SAPIOM_USER_KEY` | The operator, in the environment. Off unless both are set |
+| The placeholder | This process, for one transaction, in memory only, passed straight to the page |
+| The merchant's session cookie | This process, encrypted under `COMMERCE_SESSION_KEY` |
+| Seed keys | This process, encrypted under `INTEGRATION_ENCRYPTION_KEY`, in `merchant_credentials` |
+
+Three refusals go with it. `assertNoCardData` walks every request body at the edge and
+answers 400 `invalid_input` naming the field it found — `card`, `card.number` — so a
+route cannot start accepting a PAN because someone pasted one. The vault refuses a
+merchant it cannot pay by card, or an amount over the approved ceiling, before anything
+is prepared. And `injectCard` refuses a checkout that requires the cardholder name when
+the vault did not issue one, before a single field is typed: the name on the card is the
+person's, so it is filled when the vault states it and never invented, and a card number
+left in a form we then abandon is worse than a form we never touched.
+
+The default is `DisabledVault`, which fails closed: with no vault configured,
+`payByCard` throws `rail_unavailable` and the order stays on its transfer rail. The
+Sapiom path has never been called against the live API; it is exercised against a
+recorded fixture, and the placeholder flow is the part that is actually proven.
 
 ## What moves an order
 
@@ -241,7 +279,8 @@ are exercised for real. The smoke script is the only thing that touches Jumia.
   enabled for a real merchant. Until then browser mode is exercised only against the
   fixture store.
 - Sapiom: a platform key and sandbox user key, and confirmation that Nigerian-issued
-  cards are accepted (not assumed).
+  cards are accepted (not assumed). Then one run against the live vault, because the
+  shipped path has only ever seen the fixture.
 - Paystack/Flutterwave: webhook signing secrets, and one real settled transaction on
   each to confirm the live shapes — test mode returns mock details on Flutterwave
   and a settled charge cannot be produced without paying.
