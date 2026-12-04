@@ -1,0 +1,39 @@
+[Unit]
+Description=Bailey commerce API (the /v1 buy tool and its console)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=bailey
+Group=bailey
+WorkingDirectory=/opt/bailey-commerce/commerce
+EnvironmentFile=/etc/bailey/runtime.env
+# Node 24 runs the TypeScript entry point directly; there is no build step to forget.
+ExecStart=/usr/bin/node /opt/bailey-commerce/commerce/scripts/serve.ts
+Restart=always
+RestartSec=15
+TimeoutStopSec=120
+KillMode=control-group
+UMask=0077
+StateDirectory=bailey-commerce
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+# The SQLite database, the encrypted per-merchant credentials inside it, the saved
+# browser sessions and the audit log all live here. Nothing else on disk is writable.
+ReadWritePaths=/home/bailey/data /var/lib/bailey-commerce
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

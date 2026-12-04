@@ -1,0 +1,38 @@
+[Unit]
+Description=Bailey commerce worker (per-merchant reconcile, settlement, webhook drain)
+Wants=network-online.target bailey-commerce-api.service
+After=network-online.target bailey-commerce-api.service
+# The worker may restart on its own without taking the API with it, but it is worth
+# knowing which one went first when a merchant's orders stop moving.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=bailey
+Group=bailey
+WorkingDirectory=/opt/bailey-commerce/commerce
+EnvironmentFile=/etc/bailey/runtime.env
+ExecStart=/usr/bin/node /opt/bailey-commerce/commerce/scripts/worker.ts
+Restart=always
+RestartSec=15
+TimeoutStopSec=120
+KillMode=control-group
+UMask=0077
+StateDirectory=bailey-commerce
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/bailey/data /var/lib/bailey-commerce
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
