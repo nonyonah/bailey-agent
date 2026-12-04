@@ -29,6 +29,7 @@ import { hashTerms } from '../../core/ids.ts';
 import type { BrowserProvider, RunContext } from '../../browser/session.ts';
 import { extractCart, extractCatalog, extractOrders, extractProduct } from './extract.ts';
 import { jumiaProductId, parseNaira } from './price.ts';
+import { affiliateLink, isAffiliableUrl, jforceFromEnv, type AffiliateConfig } from './affiliate.ts';
 
 export interface JumiaOptions {
   readonly provider: BrowserProvider;
@@ -40,6 +41,11 @@ export interface JumiaOptions {
   readonly screenshotsDir?: string;
   /** How long a browser run's session is kept, when sessions are enabled. */
   readonly sessionTtlSeconds?: number;
+  /**
+   * JForce tracking for the links a person is shown. Omitted, links are the plain
+   * product pages and earn nothing.
+   */
+  readonly affiliate?: AffiliateConfig | null;
   readonly now?: () => number;
 }
 
@@ -78,6 +84,7 @@ export class JumiaAdapter implements MerchantAdapter {
   readonly modes: readonly OrderMode[] = ['handoff', 'browser'];
   readonly allowlist: readonly string[];
   readonly #provider: BrowserProvider;
+  readonly #affiliate: AffiliateConfig | null;
   readonly #origin: string;
   readonly #host: string;
   readonly #cache: SearchCache;
@@ -97,6 +104,7 @@ export class JumiaAdapter implements MerchantAdapter {
     this.#quoteTtl = options.quoteTtlSeconds ?? 90;
     this.#screenshotsDir = options.screenshotsDir ?? '';
     this.#sessionTtl = options.sessionTtlSeconds ?? 1_800;
+    this.#affiliate = options.affiliate ?? jforceFromEnv();
     this.#now = options.now ?? (() => Date.now());
   }
 
@@ -126,7 +134,8 @@ export class JumiaAdapter implements MerchantAdapter {
         title: card.title,
         price: parseMoney(parseNaira(card.price), 'NGN'),
         image: card.image,
-        url: card.url,
+        // A card that is not a Jumia product page (a fixture store, a redirect) stays plain.
+        url: this.#affiliate && isAffiliableUrl(card.url) ? affiliateLink(card.url, this.#affiliate) : card.url,
       }));
     });
     if (found.length === 0) {
