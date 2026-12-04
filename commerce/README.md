@@ -70,6 +70,7 @@ console.log(order.approval_url, order.status);      // awaiting_user, never paid
 | `src/payments/cardcheckout.ts` | `payByCard`: merchant check, prepare, placeholder, inject, submit, status |
 | `src/browser/card.ts` | Types a placeholder into the merchant's own fields; returns no value |
 | `src/core/carddata.ts` | The edge's refusal: card data never arrives over HTTP |
+| `src/payments/credentials.ts` | A merchant's own rail keys, sealed under `INTEGRATION_ENCRYPTION_KEY` |
 | `src/api/` | `/v1` HTTP API, signed `order.updated` webhooks |
 | `src/jobs/reconcile.ts` | One look at a merchant, stepped through the state machine, for the route and the worker alike |
 | `src/jobs/worker.ts` | The per-merchant worker: settles transfers, advances paid orders, drains webhooks |
@@ -146,7 +147,7 @@ browser run — `payByCard(run, vault, order, domain)`, never a `POST`.
 | `COMMERCE_CARD_VAULT=sapiom`, `SAPIOM_USER_KEY` | The operator, in the environment. Off unless both are set |
 | The placeholder | This process, for one transaction, in memory only, passed straight to the page |
 | The merchant's session cookie | This process, encrypted under `COMMERCE_SESSION_KEY` |
-| Seed keys | This process, encrypted under `INTEGRATION_ENCRYPTION_KEY`, in `merchant_credentials` |
+| A merchant's own rail keys | This process, sealed under `INTEGRATION_ENCRYPTION_KEY`, in `merchant_credentials` |
 
 Three refusals go with it. `assertNoCardData` walks every request body at the edge and
 answers 400 `invalid_input` naming the field it found — `card`, `card.number` — so a
