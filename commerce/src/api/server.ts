@@ -249,6 +249,59 @@ export function createApiServer(options: ApiOptions) {
       return;
     }
 
+    // Login handoff: the person signs in at the merchant themselves, and the
+    // browser state they produce is the only thing we keep.
+    const sessionMatch = /^\/v1\/sessions\/([a-z0-9_-]+)$/.exec(path);
+    if (sessionMatch) {
+      const merchant = sessionMatch[1] as string;
+      const adapter = options.registry.list().find((entry) => entry.id === merchant);
+      if (!adapter) throw new CommerceError('not_found', `merchant ${merchant} is not supported`);
+      if (!adapter.loginHandoff || !adapter.linkSession) {
+        throw new CommerceError('merchant_unsupported', `${merchant} does not use a person's own login`);
+      }
+      if (method === 'GET') {
+        const handoff = adapter.loginHandoff();
+        const ref = url.searchParams.get('user_ref');
+        if (ref !== null && (ref.length === 0 || ref.length > 200)) {
+          throw new CommerceError('invalid_input', 'user_ref must be 1 to 200 characters');
+        }
+        send(response, 200, {
+          merchant,
+          login_url: handoff.url,
+          instructions: handoff.instructions,
+          link: {
+            method: 'POST',
+            path: `/v1/sessions/${merchant}`,
+            body: { storage_state: '<Playwright storage state object>', user_ref: ref ?? undefined, ttl_seconds: 1_800 },
+          },
+        });
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readBody(request);
+        const ref = userRefOf(body, false);
+        const ttl = typeof body.ttl_seconds === 'number' ? body.ttl_seconds : 1_800;
+        const linked = await adapter.linkSession(body.storage_state, contextOf(developer.id, ref));
+        send(response, 200, {
+          merchant,
+          linked: true,
+          saved_at: new Date(linked.savedAt).toISOString(),
+          expires_at: new Date(linked.expiresAt).toISOString(),
+        });
+        return;
+      }
+      if (method === 'DELETE') {
+        await readBody(request);
+        const ref = url.searchParams.get('user_ref');
+        if (ref !== null && (ref.length === 0 || ref.length > 200)) {
+          throw new CommerceError('invalid_input', 'user_ref must be 1 to 200 characters');
+        }
+        const removed = (await adapter.unlinkSession?.(contextOf(developer.id, ref))) ?? false;
+        send(response, 200, { merchant, linked: false, removed });
+        return;
+      }
+    }
+
     if (method === 'POST' && path === '/v1/search') {
       const body = await readBody(request);
       const query = typeof body.query === 'string' ? body.query.trim() : '';

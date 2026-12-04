@@ -14,17 +14,54 @@ export function extractCatalog(input: { limit: number }): Array<{
   const out: Array<{ title: string; price: string; url: string; image: string; sku: string }> = [];
   const cards = Array.from(document.querySelectorAll('article.prd, article._fb, [data-catalog-item]'));
   for (const card of cards) {
-    const anchor = card.querySelector('a.core, a[href]') as HTMLAnchorElement | null;
+    // A card holds several anchors: wishlist, vendor and the product itself. The
+    // product is the one whose href carries the sku, wherever it sits in the card.
+    const anchors = Array.from(card.querySelectorAll('a[href]')) as HTMLAnchorElement[];
+    const anchor = anchors.find((link) => /-\d{6,}\.html$/.test(link.getAttribute('href') ?? ''));
     if (!anchor) continue;
+    const skuMatch = /-(\d{6,})\.html$/.exec(anchor.getAttribute('href') ?? '');
     const name = (card.querySelector('.name, [data-catalog-name]')?.textContent ?? '').trim();
     const price = (card.querySelector('[data-cy="price"], .prc, .price')?.textContent ?? '').trim();
     const image = (card.querySelector('img') as HTMLImageElement | null)?.src ?? '';
-    const skuMatch = /-(\d{6,})\.html/.exec(anchor.getAttribute('href') ?? '');
     if (!name || !price || !skuMatch) continue;
     out.push({ title: name, price, url: anchor.href, image, sku: skuMatch[1] as string });
     if (out.length >= input.limit) break;
   }
   return out;
+}
+
+/**
+ * What the catalog page actually showed, for the audit log when extraction comes
+ * back empty. A selector change and a genuine no-results page look identical to
+ * the caller, so record the evidence instead of guessing.
+ */
+export interface CatalogInspection {
+  url: string;
+  title: string;
+  cardCount: number;
+  counts: Record<string, number>;
+  anchors: Array<{ href: string; className: string }>;
+  bodyStart: string;
+}
+
+export function inspectCatalog(): CatalogInspection {
+  const count = (selector: string) => document.querySelectorAll(selector).length;
+  return {
+    url: location.href,
+    title: document.title,
+    cardCount: count('article.prd, article._fb, [data-catalog-item]'),
+    counts: {
+      'article.prd': count('article.prd'),
+      'a.core': count('a.core'),
+      '.name': count('.name'),
+      '.prc': count('.prc'),
+      '[data-cy="price"]': count('[data-cy="price"]'),
+    },
+    anchors: (Array.from(document.querySelectorAll('article.prd a[href]')) as HTMLAnchorElement[])
+      .slice(0, 8)
+      .map((anchor) => ({ href: anchor.getAttribute('href') ?? '', className: anchor.className })),
+    bodyStart: (document.body?.innerText ?? '').trim().slice(0, 400),
+  };
 }
 
 export function extractProduct(): {

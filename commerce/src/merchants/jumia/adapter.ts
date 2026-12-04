@@ -8,17 +8,19 @@
  * code. Nothing here composes a price.
  */
 import type {
+  ItemDetail,
+  LinkedSession,
+  LoginHandoff,
   MerchantAdapter,
   MerchantContext,
   MerchantOrderRef,
   MerchantStatus,
+  OrderMode,
   QuoteRequest,
   QuoteTerms,
   SearchCache,
   SearchInput,
   SearchResult,
-  ItemDetail,
-  OrderMode,
   StartOrderRequest,
 } from '../../core/merchant.ts';
 import { MemorySearchCache } from '../../core/merchant.ts';
@@ -27,7 +29,7 @@ import type { OrderStatus } from '../../core/order.ts';
 import { addMoney, parseMoney } from '../../core/money.ts';
 import { hashTerms } from '../../core/ids.ts';
 import type { BrowserProvider, RunContext } from '../../browser/session.ts';
-import { extractCart, extractCatalog, extractOrders, extractProduct } from './extract.ts';
+import { extractCart, extractCatalog, extractOrders, extractProduct, inspectCatalog, type CatalogInspection } from './extract.ts';
 import { jumiaProductId, parseNaira } from './price.ts';
 import { affiliateLink, isAffiliableUrl, jforceFromEnv, type AffiliateConfig } from './affiliate.ts';
 
@@ -124,10 +126,19 @@ export class JumiaAdapter implements MerchantAdapter {
     const cached = this.#cache.get(key);
     if (cached) return cached;
     const limit = Math.min(Math.max(input.limit, 1), 20);
+    const seen: { page: CatalogInspection | null } = { page: null };
     const found = await this.#provider.run(this.#scope(context), async (run) => {
       const url = `${this.#origin}/catalog/?q=${encodeURIComponent(input.query)}`;
       await run.open(url);
       const raw = await run.page.evaluate(extractCatalog, { limit });
+      if (raw.length === 0) {
+        seen.page = await run.page.evaluate(inspectCatalog);
+        await run.audit('search_empty', { query: input.query, observed: seen.page });
+        if (this.#screenshotsDir) {
+          const name = `search-empty-${Buffer.from(input.query, 'utf8').toString('base64url').slice(0, 12)}`;
+          await run.screenshot(name, this.#screenshotsDir);
+        }
+      }
       return raw.map((card) => ({
         id: jumiaItemId(card.url),
         merchant: 'jumia',
@@ -139,7 +150,22 @@ export class JumiaAdapter implements MerchantAdapter {
       }));
     });
     if (found.length === 0) {
-      throw new CommerceError('not_found', 'the store returned no matching products', { query: input.query });
+      const inspected = seen.page;
+      const servedCards = inspected?.cardCount ?? 0;
+      const evidence = {
+        query: input.query,
+        observed_url: inspected?.url ?? null,
+        observed_title: inspected?.title ?? null,
+        product_cards: servedCards,
+        counts: inspected?.counts ?? null,
+        anchors: inspected?.anchors ?? null,
+      };
+      // Cards on the page but nothing extracted means the markup moved, which is a
+      // different failure from a search the store genuinely had no answer for.
+      if (servedCards > 0) {
+        throw new CommerceError('merchant_unsupported', "the store's catalog markup changed; the page served cards the adapter could not read", evidence);
+      }
+      throw new CommerceError('not_found', 'the store returned no matching products', evidence);
     }
     const result: SearchResult = { items: found, cached: false };
     this.#cache.set(key, result, this.#cacheTtl);
@@ -283,14 +309,42 @@ export class JumiaAdapter implements MerchantAdapter {
       const landing = new URL(run.page.url());
       if (/\/customer\/account\/login|\/login/i.test(landing.pathname)) {
         // A browser order pauses here: the person signs in, then pays on the merchant's page.
+        const handoff = this.loginHandoff();
         throw new CommerceError('approval_required', 'the store needs a signed-in session before checkout', {
-          reconnect_url: `${this.#origin}/customer/account/login/?return=${encodeURIComponent(run.page.url())}`,
+          login_required: true,
+          login_url: handoff.url,
+          reconnect_url: handoff.url,
+          link_session: { method: 'POST', path: `/v1/sessions/${this.id}`, body: { storage_state: '<Playwright storage state from the signed-in browser>' } },
           observed_url: run.page.url(),
         });
       }
       await run.audit('checkout_reached', { observed_url: run.page.url() });
       return { merchantOrderId: `browser_${hashTerms(request.terms).slice(0, 20)}`, url: run.page.url() };
     });
+  }
+
+  /**
+   * The login handoff. Jumia gates checkout behind a session we are not allowed
+   * to create for anyone, so the person signs in themselves and we keep only the
+   * browser state they produce, encrypted and expiring.
+   */
+  loginHandoff(): LoginHandoff {
+    const returnTo = `${this.#origin}/customer/account/`;
+    return {
+      url: `${this.#origin}/customer/account/login/?return=${encodeURIComponent(returnTo)}`,
+      instructions:
+        'Open the link and sign in to Jumia yourself, including any verification step. Then export the browser storage state and POST it to /v1/sessions/jumia. Never send a password, PIN or one-time code.',
+    };
+  }
+
+  async linkSession(state: unknown, context: MerchantContext): Promise<LinkedSession> {
+    if (!this.#provider.link) throw new CommerceError('merchant_unsupported', 'this browser provider cannot keep a linked login');
+    return this.#provider.link(this.#scope(context, true), state, this.#sessionTtl);
+  }
+
+  async unlinkSession(context: MerchantContext): Promise<boolean> {
+    if (!this.#provider.unlink) return false;
+    return this.#provider.unlink(this.#scope(context, true));
   }
 
   /**
