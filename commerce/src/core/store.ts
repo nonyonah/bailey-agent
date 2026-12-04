@@ -1,0 +1,547 @@
+/**
+ * Commerce state in SQLite, the same engine Bailey already runs: WAL, integer
+ * units, one transaction per decision. Orders, reservations, usage events and
+ * webhook deliveries live here; secrets do not.
+ */
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { CommerceError } from './errors.ts';
+import { hashUserRef, newId } from './ids.ts';
+import { compareMoney, parseMoney, type Currency, type Money } from './money.ts';
+import { assertCaps, breached, WINDOWS, type Caps, type WindowName } from './limits.ts';
+import { recordApproval, transition, type Approval, type Order, type OrderEvent, type OrderStatus } from './order.ts';
+import { SOURCES, usageEvent, type EventType, type Source, type UsageEvent } from './events.ts';
+
+export interface Developer {
+  readonly id: string;
+  readonly name: string;
+  readonly webhookUrl: string | null;
+  readonly webhookSecretId: string | null;
+  readonly testMode: boolean;
+}
+
+export interface CreatedDeveloper extends Developer {
+  /** Returned once, at registration. Only its hash is stored. */
+  readonly apiKey: string;
+}
+
+export interface CreateOrderInput {
+  readonly developerId: string;
+  readonly merchant: string;
+  readonly quoteId: string;
+  readonly termsHash: string;
+  readonly title: string;
+  readonly quantity: number;
+  readonly total: Money;
+  readonly maxSpend: Money;
+  readonly userRefHash: string;
+  readonly idempotencyKey: string;
+}
+
+const SCHEMA = `
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS developers (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, key_prefix TEXT NOT NULL,
+  webhook_url TEXT, webhook_secret_id TEXT, test_mode INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS orders (
+  id TEXT PRIMARY KEY, developer_id TEXT NOT NULL REFERENCES developers(id), merchant TEXT NOT NULL,
+  quote_id TEXT NOT NULL, terms_hash TEXT NOT NULL, title TEXT NOT NULL, quantity INTEGER NOT NULL,
+  total_units INTEGER NOT NULL, currency TEXT NOT NULL, max_spend_units INTEGER NOT NULL,
+  status TEXT NOT NULL, approval_challenge TEXT, approval_verified_at INTEGER, receipt TEXT,
+  user_ref_hash TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  UNIQUE(developer_id, idempotency_key));
+CREATE TABLE IF NOT EXISTS reservations (
+  order_id TEXT PRIMARY KEY REFERENCES orders(id), developer_id TEXT NOT NULL, currency TEXT NOT NULL,
+  units INTEGER NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, settled_at INTEGER);
+CREATE INDEX IF NOT EXISTS reservations_window ON reservations(developer_id, currency, status, created_at);
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY, developer_id TEXT NOT NULL, source TEXT NOT NULL, end_user_hash TEXT NOT NULL,
+  type TEXT NOT NULL, merchant TEXT NOT NULL, order_id TEXT, amount_units INTEGER, amount_currency TEXT,
+  status TEXT, at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS events_time ON events(developer_id, at);
+CREATE TABLE IF NOT EXISTS deliveries (
+  id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id), status TEXT NOT NULL, url TEXT NOT NULL,
+  payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL,
+  last_error TEXT, delivered_at INTEGER, UNIQUE(order_id, status));
+`;
+
+const ROW_ORDER =
+  'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,approval_challenge,approval_verified_at,receipt,created_at,updated_at';
+
+interface OrderRow {
+  id: string;
+  developer_id: string;
+  merchant: string;
+  quote_id: string;
+  terms_hash: string;
+  title: string;
+  quantity: number;
+  total_units: number;
+  currency: Currency;
+  max_spend_units: number;
+  status: OrderStatus;
+  approval_challenge: string | null;
+  approval_verified_at: number | null;
+  receipt: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface StoredOrder extends Order {
+  readonly title: string;
+  readonly quantity: number;
+  readonly total: Money;
+  readonly maxSpend: Money;
+  readonly receipt: string | null;
+}
+
+function toOrder(row: OrderRow): StoredOrder {
+  const approval: Approval | null =
+    row.approval_challenge && row.approval_verified_at
+      ? { challengeId: row.approval_challenge, verifiedAt: row.approval_verified_at, termsHash: row.terms_hash }
+      : null;
+  return {
+    id: row.id,
+    developerId: row.developer_id,
+    merchant: row.merchant,
+    quoteId: row.quote_id,
+    termsHash: row.terms_hash,
+    status: row.status,
+    approval,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    title: row.title,
+    quantity: row.quantity,
+    total: { currency: row.currency, units: row.total_units },
+    maxSpend: { currency: row.currency, units: row.max_spend_units },
+    receipt: row.receipt,
+  };
+}
+
+export class Store {
+  readonly #db: DatabaseSync;
+
+  constructor(file: string) {
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    this.#db = new DatabaseSync(file);
+    this.#db.exec(SCHEMA);
+  }
+
+  close(): void {
+    this.#db.close();
+  }
+
+  #tx<T>(work: () => T): T {
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const value = work();
+      this.#db.exec('COMMIT');
+      return value;
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  registerDeveloper(input: {
+    name: string;
+    webhookUrl?: string | null;
+    webhookSecretId?: string | null;
+    testMode?: boolean;
+    now?: number;
+  }): CreatedDeveloper {
+    if (typeof input.name !== 'string' || input.name.trim().length === 0) {
+      throw new CommerceError('invalid_input', 'developer name required');
+    }
+    if (input.webhookUrl && !/^https:\/\//.test(input.webhookUrl)) {
+      throw new CommerceError('invalid_input', 'webhook url must be https');
+    }
+    const apiKey = `bc_live_${randomBytes(24).toString('base64url')}`;
+    const id = newId('dev');
+    const now = input.now ?? Date.now();
+    this.#db
+      .prepare(
+        'INSERT INTO developers(id,name,key_hash,key_prefix,webhook_url,webhook_secret_id,test_mode,created_at) VALUES(?,?,?,?,?,?,?,?)',
+      )
+      .run(id, input.name.trim(), hashKey(apiKey), apiKey.slice(0, 14), input.webhookUrl ?? null, input.webhookSecretId ?? null, input.testMode === false ? 0 : 1, now);
+    return {
+      id,
+      name: input.name.trim(),
+      webhookUrl: input.webhookUrl ?? null,
+      webhookSecretId: input.webhookSecretId ?? null,
+      testMode: input.testMode !== false,
+      apiKey,
+    };
+  }
+
+  developerByKey(rawKey: string): Developer | null {
+    if (typeof rawKey !== 'string' || rawKey.length < 20) return null;
+    const row = this.#db
+      .prepare('SELECT id,name,webhook_url,webhook_secret_id,test_mode FROM developers WHERE key_hash=?')
+      .get(hashKey(rawKey)) as { id: string; name: string; webhook_url: string | null; webhook_secret_id: string | null; test_mode: number } | undefined;
+    if (!row) return null;
+    return { id: row.id, name: row.name, webhookUrl: row.webhook_url, webhookSecretId: row.webhook_secret_id, testMode: row.test_mode === 1 };
+  }
+
+  /** Units held and settled per rolling window, for one currency. */
+  spend(developerId: string, currency: Currency, now = Date.now()): Array<{ window: WindowName; units: number }> {
+    return WINDOWS.map(({ name, seconds }) => ({
+      window: name,
+      units: this.#used(developerId, currency, seconds, now),
+    }));
+  }
+
+  #used(developerId: string, currency: Currency, seconds: number, now: number): number {
+    const row = this.#db
+      .prepare(
+        "SELECT COALESCE(SUM(units),0) AS units FROM reservations WHERE developer_id=? AND currency=? AND status IN ('held','settled') AND created_at>?",
+      )
+      .get(developerId, currency, now - seconds * 1000) as { units: number };
+    return row.units;
+  }
+
+  /**
+   * Create an order and hold its ceiling in one transaction. The per-order cap,
+   * the rolling windows and the idempotency key are all decided here.
+   */
+  createOrder(input: CreateOrderInput, caps: Caps, now = Date.now()): StoredOrder {
+    assertCaps(caps);
+    if (!Number.isInteger(input.quantity) || input.quantity < 1 || input.quantity > 10) {
+      throw new CommerceError('invalid_input', 'quantity must be a whole number from 1 to 10');
+    }
+    if (input.total.currency !== input.maxSpend.currency) {
+      throw new CommerceError('invalid_input', 'max_spend currency must match the quote');
+    }
+    if (typeof input.idempotencyKey !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(input.idempotencyKey)) {
+      throw new CommerceError('invalid_input', 'idempotency key must be 1 to 100 url-safe characters');
+    }
+    if (compareMoney(input.total, input.maxSpend) > 0) {
+      throw new CommerceError('spend_cap', 'the quote total is above the max_spend ceiling', {
+        total: input.total,
+        max_spend: input.maxSpend,
+      });
+    }
+    if (compareMoney(input.maxSpend, caps.perOrder) > 0) {
+      throw new CommerceError('spend_cap', 'max_spend is above the per-order cap', { cap: caps.perOrder });
+    }
+
+    return this.#tx(() => {
+      const existing = this.#db
+        .prepare(`SELECT ${ROW_ORDER} FROM orders WHERE developer_id=? AND idempotency_key=?`)
+        .get(input.developerId, input.idempotencyKey) as OrderRow | undefined;
+      if (existing) {
+        if (existing.terms_hash !== input.termsHash) {
+          throw new CommerceError('conflict', 'this idempotency key already carries different terms');
+        }
+        return toOrder(existing);
+      }
+      const used = this.spend(input.developerId, input.maxSpend.currency, now);
+      const window = breached(used, input.maxSpend, caps);
+      if (window) {
+        throw new CommerceError('spend_cap', `the ${window} spend cap would be exceeded`, { window, used });
+      }
+      const id = newId('ord');
+      this.#db
+        .prepare(
+          `INSERT INTO orders(id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,
+             max_spend_units,status,approval_challenge,approval_verified_at,receipt,user_ref_hash,idempotency_key,
+             created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,'quoted',NULL,NULL,NULL,?,?,?,?)`,
+        )
+        .run(
+          id,
+          input.developerId,
+          input.merchant,
+          input.quoteId,
+          input.termsHash,
+          input.title,
+          input.quantity,
+          input.total.units,
+          input.total.currency,
+          input.maxSpend.units,
+          input.userRefHash,
+          input.idempotencyKey,
+          now,
+          now,
+        );
+      this.#db
+        .prepare('INSERT INTO reservations(order_id,developer_id,currency,units,status,created_at) VALUES(?,?,?,?,?,?)')
+        .run(id, input.developerId, input.maxSpend.currency, input.maxSpend.units, 'held', now);
+      const row = this.#db.prepare(`SELECT ${ROW_ORDER} FROM orders WHERE id=?`).get(id) as unknown as OrderRow;
+      return toOrder(row);
+    });
+  }
+
+  order(developerId: string, id: string): StoredOrder {
+    if (!/^ord_[0-9a-f]{24}$/.test(id)) throw new CommerceError('not_found', 'order not found');
+    const row = this.#db
+      .prepare(`SELECT ${ROW_ORDER} FROM orders WHERE id=? AND developer_id=?`)
+      .get(id, developerId) as OrderRow | undefined;
+    if (!row) throw new CommerceError('not_found', 'order not found');
+    return toOrder(row);
+  }
+
+  orders(developerId: string, status?: OrderStatus, limit = 20): StoredOrder[] {
+    const rows = status
+      ? (this.#db
+          .prepare(`SELECT ${ROW_ORDER} FROM orders WHERE developer_id=? AND status=? ORDER BY created_at DESC LIMIT ?`)
+          .all(developerId, status, limit) as unknown as OrderRow[])
+      : (this.#db
+          .prepare(`SELECT ${ROW_ORDER} FROM orders WHERE developer_id=? ORDER BY created_at DESC LIMIT ?`)
+          .all(developerId, limit) as unknown as OrderRow[]);
+    return rows.map(toOrder);
+  }
+
+  /** Apply one state-machine event and settle or release its hold atomically. */
+  recordEvent(
+    developerId: string,
+    id: string,
+    event: OrderEvent,
+    options: { now?: number; approval?: Approval; receipt?: string } = {},
+  ): StoredOrder {
+    const now = options.now ?? Date.now();
+    return this.#tx(() => {
+      const current = this.order(developerId, id);
+      const next = options.approval ? recordApproval(current, options.approval, now) : transition(current, event, now);
+
+      this.#db
+        .prepare(
+          'UPDATE orders SET status=?, approval_challenge=?, approval_verified_at=?, receipt=?, updated_at=? WHERE id=? AND developer_id=?',
+        )
+        .run(
+          next.status,
+          next.approval?.challengeId ?? null,
+          next.approval?.verifiedAt ?? null,
+          options.receipt ?? current.receipt,
+          now,
+          id,
+          developerId,
+        );
+
+      if (next.status === 'paid') {
+        this.#db
+          .prepare("UPDATE reservations SET units=?, status='settled', settled_at=? WHERE order_id=?")
+          .run(next.total.units, now, id);
+      }
+      if (next.status === 'failed' || next.status === 'cancelled') {
+        this.#db.prepare("UPDATE reservations SET status='released', settled_at=? WHERE order_id=?").run(now, id);
+      }
+      return this.order(developerId, id);
+    });
+  }
+
+  recordUsage(input: {
+    developerId: string;
+    source: Source;
+    userRef: string;
+    type: EventType;
+    merchant: string;
+    orderId?: string | null;
+    amount?: Money | null;
+    status?: OrderStatus | null;
+    now?: Date;
+  }, salt: string): UsageEvent {
+    const event = usageEvent(input, salt, input.now ?? new Date());
+    this.#db
+      .prepare(
+        'INSERT INTO events(developer_id,source,end_user_hash,type,merchant,order_id,amount_units,amount_currency,status,at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+      )
+      .run(
+        event.developer_id,
+        event.source,
+        event.end_user_hash,
+        event.type,
+        event.merchant,
+        event.order_id,
+        event.amount?.units ?? null,
+        event.amount?.currency ?? null,
+        event.status,
+        Date.parse(event.timestamp),
+      );
+    return event;
+  }
+
+  events(developerId: string, limit = 50): UsageEvent[] {
+    const rows = this.#db
+      .prepare('SELECT * FROM events WHERE developer_id=? ORDER BY at DESC LIMIT ?')
+      .all(developerId, limit) as Array<{
+      developer_id: string;
+      source: Source;
+      end_user_hash: string;
+      type: EventType;
+      merchant: string;
+      order_id: string | null;
+      amount_units: number | null;
+      amount_currency: Currency | null;
+      status: OrderStatus | null;
+      at: number;
+    }>;
+    return rows.map((row) => ({
+      developer_id: row.developer_id,
+      source: SOURCES.includes(row.source) ? row.source : 'rest',
+      end_user_hash: row.end_user_hash,
+      type: row.type,
+      merchant: row.merchant,
+      order_id: row.order_id,
+      amount: row.amount_units && row.amount_currency ? { currency: row.amount_currency, units: row.amount_units } : null,
+      status: row.status,
+      timestamp: new Date(row.at).toISOString(),
+    }));
+  }
+
+  /** Developers with at least one event in the window. */
+  activeDevelopers(days = 30, now = Date.now()): number {
+    const row = this.#db
+      .prepare('SELECT COUNT(DISTINCT developer_id) AS n FROM events WHERE at>?')
+      .get(now - days * 86_400_000) as { n: number };
+    return row.n;
+  }
+
+  /** Distinct salted consumers per source, in the current rolling week or month. */
+  consumers(source?: Source, period: 'week' | 'month' = 'week', now = Date.now()): number {
+    const since = now - (period === 'week' ? 604_800_000 : 2_592_000_000);
+    const row = source
+      ? (this.#db
+          .prepare('SELECT COUNT(DISTINCT end_user_hash) AS n FROM events WHERE source=? AND at>?')
+          .get(source, since) as { n: number })
+      : (this.#db.prepare('SELECT COUNT(DISTINCT end_user_hash) AS n FROM events WHERE at>?').get(since) as { n: number });
+    return row.n;
+  }
+
+  ordersByStatus(developerId?: string): Array<{ status: OrderStatus; count: number }> {
+    const rows = developerId
+      ? (this.#db.prepare('SELECT status, COUNT(*) AS count FROM orders WHERE developer_id=? GROUP BY status').all(developerId) as Array<{ status: OrderStatus; count: number }>)
+      : (this.#db.prepare('SELECT status, COUNT(*) AS count FROM orders GROUP BY status').all() as Array<{ status: OrderStatus; count: number }>);
+    return rows;
+  }
+
+  /** From a search event to a placed order, counted per stage. */
+  funnel(developerId?: string): Array<{ stage: EventType; count: number }> {
+    const stages: EventType[] = ['search', 'quote', 'order_created', 'approved', 'paid', 'placed'];
+    return stages.map((stage) => {
+      const row = developerId
+        ? (this.#db.prepare('SELECT COUNT(*) AS n FROM events WHERE type=? AND developer_id=?').get(stage, developerId) as { n: number })
+        : (this.#db.prepare('SELECT COUNT(*) AS n FROM events WHERE type=?').get(stage) as { n: number });
+      return { stage, count: row.n };
+    });
+  }
+
+  /** Placed orders over placed plus failed, per merchant. */
+  merchantSuccessRate(): Array<{ merchant: string; placed: number; failed: number; rate: number }> {
+    const rows = this.#db
+      .prepare(
+        "SELECT merchant, SUM(status='placed' OR status='shipped') AS placed, SUM(status='failed') AS failed FROM orders GROUP BY merchant",
+      )
+      .all() as Array<{ merchant: string; placed: number; failed: number }>;
+    return rows.map((row) => ({
+      merchant: row.merchant,
+      placed: row.placed,
+      failed: row.failed,
+      rate: row.placed + row.failed === 0 ? 0 : Number((row.placed / (row.placed + row.failed)).toFixed(4)),
+    }));
+  }
+
+  /** One quote's terms, as the API persists them before an order exists. */
+  rememberQuote(developerId: string, quoteId: string, terms: unknown, expiresAt: number, now = Date.now()): void {
+    this.#db
+      .prepare('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)')
+      .run(`quote:${developerId}:${quoteId}`, JSON.stringify({ terms, expiresAt, at: now }));
+  }
+
+  quote(developerId: string, quoteId: string, now = Date.now()): { terms: Record<string, unknown>; expiresAt: number } {
+    const row = this.#db.prepare('SELECT value FROM meta WHERE key=?').get(`quote:${developerId}:${quoteId}`) as { value: string } | undefined;
+    if (!row) throw new CommerceError('not_found', 'quote not found; prepare a fresh quote');
+    const parsed = JSON.parse(row.value) as { terms: Record<string, unknown>; expiresAt: number };
+    if (parsed.expiresAt <= now) {
+      this.#db.prepare('DELETE FROM meta WHERE key=?').run(`quote:${developerId}:${quoteId}`);
+      throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
+    }
+    return parsed;
+  }
+
+  /** Salted consumer hash, so a caller's user_ref never lands in storage. */
+  userRefHash(userRef: string, salt: string): string {
+    return hashUserRef(userRef, salt);
+  }
+
+  money(value: string, currency: Currency): Money {
+    return parseMoney(value, currency);
+  }
+
+  /**
+   * One delivery per order and status. A repeated status is a no-op, so a
+   * replayed provider webhook cannot double-post to the developer.
+   */
+  enqueueDelivery(orderId: string, status: OrderStatus, url: string, payload: string, now = Date.now()): string {
+    const existing = this.#db
+      .prepare('SELECT id FROM deliveries WHERE order_id=? AND status=?')
+      .get(orderId, status) as { id: string } | undefined;
+    if (existing) return existing.id;
+    const id = `evt_${randomUUID().replaceAll('-', '').slice(0, 24)}`;
+    this.#db
+      .prepare('INSERT INTO deliveries(id,order_id,status,url,payload,attempts,next_attempt_at) VALUES(?,?,?,?,?,0,?)')
+      .run(id, orderId, status, url, payload, now);
+    return id;
+  }
+
+  pendingDeliveries(now = Date.now(), limit = 20): Array<{
+    id: string;
+    url: string;
+    payload: string;
+    attempts: number;
+    developerId: string;
+    webhookSecretId: string | null;
+  }> {
+    const rows = this.#db
+      .prepare(
+        `SELECT d.id, d.url, d.payload, d.attempts, o.developer_id, dev.webhook_secret_id
+         FROM deliveries d JOIN orders o ON o.id=d.order_id LEFT JOIN developers dev ON dev.id=o.developer_id
+         WHERE d.delivered_at IS NULL AND d.next_attempt_at<=? ORDER BY d.next_attempt_at LIMIT ?`,
+      )
+      .all(now, limit) as Array<{
+      id: string;
+      url: string;
+      payload: string;
+      attempts: number;
+      developer_id: string;
+      webhook_secret_id: string | null;
+    }>;
+    return rows.map((row) => ({
+      id: row.id,
+      url: row.url,
+      payload: row.payload,
+      attempts: row.attempts,
+      developerId: row.developer_id,
+      webhookSecretId: row.webhook_secret_id,
+    }));
+  }
+
+  markDelivered(id: string, now = Date.now()): void {
+    this.#db.prepare('UPDATE deliveries SET delivered_at=?, last_error=NULL WHERE id=?').run(now, id);
+  }
+
+  /** Retry later, or stop for good when the developer's endpoint is gone. */
+  markUndelivered(id: string, reason: string, nextAttemptAt: number | null): void {
+    if (nextAttemptAt === null) {
+      this.#db.prepare('UPDATE deliveries SET next_attempt_at=?, last_error=? WHERE id=?').run(Number.MAX_SAFE_INTEGER, reason, id);
+      return;
+    }
+    this.#db
+      .prepare('UPDATE deliveries SET attempts=attempts+1, next_attempt_at=?, last_error=? WHERE id=?')
+      .run(nextAttemptAt, reason, id);
+  }
+
+  deliveryFor(orderId: string, status: OrderStatus): { attempts: number; deliveredAt: number | null; lastError: string | null } | null {
+    const row = this.#db
+      .prepare('SELECT attempts,delivered_at,last_error FROM deliveries WHERE order_id=? AND status=?')
+      .get(orderId, status) as { attempts: number; delivered_at: number | null; last_error: string | null } | undefined;
+    return row ? { attempts: row.attempts, deliveredAt: row.delivered_at, lastError: row.last_error } : null;
+  }
+}
+
+function hashKey(rawKey: string): string {
+  return createHash('sha256').update(rawKey).digest('base64url');
+}

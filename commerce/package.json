@@ -16,6 +16,7 @@
     "typescript": "^5.9.3"
   },
   "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
     "@types/node": "^24.19.4",
     "playwright": "^1.65.2",
     "zod": "^4.6.7"

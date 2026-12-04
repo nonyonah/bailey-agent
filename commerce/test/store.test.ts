@@ -1,0 +1,188 @@
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { Store, type Developer } from '../src/core/store.ts';
+import { parseMoney } from '../src/core/money.ts';
+import { assertCaps, type Caps } from '../src/core/limits.ts';
+
+const naira = (value: string) => parseMoney(value, 'NGN');
+const caps: Caps = {
+  perOrder: naira('50000.00'),
+  daily: naira('100000.00'),
+  weekly: naira('300000.00'),
+  monthly: naira('1000000.00'),
+};
+const salt = 's'.repeat(40);
+
+let store: Store;
+let directory: string;
+let developer: Developer;
+let counter = 0;
+
+function orderInput(overrides: Partial<Parameters<Store['createOrder']>[0]> = {}) {
+  counter += 1;
+  return {
+    developerId: developer.id,
+    merchant: 'jumia',
+    quoteId: 'qte_' + 'a'.repeat(24),
+    termsHash: 'terms-' + counter,
+    title: 'Generic Notebook A5',
+    quantity: 1,
+    total: naira('5200.00'),
+    maxSpend: naira('6000.00'),
+    userRefHash: 'u_hash_value',
+    idempotencyKey: 'key-' + counter,
+    ...overrides,
+  };
+}
+
+before(async () => {
+  directory = await mkdtemp(path.join(tmpdir(), 'commerce-store-'));
+  store = new Store(path.join(directory, 'commerce', 'test.db'));
+  const created = store.registerDeveloper({ name: 'Test developer', testMode: true });
+  developer = created;
+  (developer as { apiKey?: string }).apiKey = created.apiKey;
+});
+
+after(async () => {
+  store.close();
+  await rm(directory, { recursive: true, force: true });
+});
+
+describe('developers and keys', () => {
+  it('stores only a hash of the api key and resolves it', () => {
+    const key = (developer as { apiKey?: string }).apiKey as string;
+    const found = store.developerByKey(key);
+    assert.equal(found?.id, developer.id);
+    assert.equal(store.developerByKey('bc_live_' + 'x'.repeat(30)), null);
+    assert.equal(store.developerByKey('short'), null);
+  });
+
+  it('refuses a webhook url that is not https', () => {
+    assert.throws(() => store.registerDeveloper({ name: 'bad', webhookUrl: 'http://example.test/hook' }), /https/);
+  });
+});
+
+describe('caps and reservations', () => {
+  it('requires ordered ceilings', () => {
+    assert.throws(
+      () => assertCaps({ ...caps, perOrder: naira('200000.00') }),
+      /per-order cap cannot exceed the daily cap/,
+    );
+    assert.throws(() => assertCaps({ ...caps, daily: naira('3000000.00') }), /daily cap cannot exceed the weekly cap/);
+  });
+
+  it('refuses a quote above the per-order cap', () => {
+    assert.throws(
+      () => store.createOrder(orderInput({ total: naira('90000.00'), maxSpend: naira('90000.00') }), caps),
+      /per-order cap/,
+    );
+  });
+
+  it('refuses a max_spend below the page total', () => {
+    assert.throws(
+      () => store.createOrder(orderInput({ total: naira('5200.00'), maxSpend: naira('5000.00') }), caps),
+      /above the max_spend ceiling/,
+    );
+  });
+
+  it('holds a ceiling and refuses the next order that would pass the daily cap', () => {
+    const before = store.spend(developer.id, 'NGN')[0]?.units ?? 0;
+    const first = store.createOrder(orderInput({ maxSpend: naira('40000.00'), total: naira('5200.00') }), caps);
+    assert.equal(store.spend(developer.id, 'NGN')[0]?.units, before + 4_000_000);
+    store.createOrder(orderInput({ maxSpend: naira('40000.00'), total: naira('5200.00') }), caps);
+    assert.throws(
+      () => store.createOrder(orderInput({ maxSpend: naira('40000.00'), total: naira('5200.00') }), caps),
+      (error: Error & { code?: string }) => error.code === 'spend_cap' && /daily spend cap/.test(error.message),
+    );
+    // The refused order left no hold behind.
+    assert.equal(store.spend(developer.id, 'NGN')[0]?.units, before + 8_000_000);
+    store.recordEvent(developer.id, first.id, { type: 'cancelled', actor: 'human' }, { now: Date.now() });
+    assert.equal(store.spend(developer.id, 'NGN')[0]?.units, before + 4_000_000);
+  });
+
+  it('is idempotent on the developer key and refuses a different order under the same key', () => {
+    const input = orderInput();
+    const first = store.createOrder(input, caps);
+    const again = store.createOrder(input, caps);
+    assert.equal(again.id, first.id);
+    assert.throws(() => store.createOrder({ ...input, termsHash: 'other-terms' }, caps), /different terms/);
+  });
+});
+
+describe('order lifecycle', () => {
+  it('keeps orders inside their developer and refuses an unknown id', () => {
+    const created = store.registerDeveloper({ name: 'Someone else' });
+    const mine = store.createOrder(orderInput(), caps);
+    assert.throws(() => store.order(created.id, mine.id), /order not found/);
+    assert.throws(() => store.order(developer.id, 'ord_' + '0'.repeat(24)), /order not found/);
+  });
+
+  it('refuses payment before a verified approval and settles at the page total', () => {
+    const order = store.createOrder(orderInput(), caps);
+    const before = store.spend(developer.id, 'NGN')[0]?.units ?? 0;
+    store.recordEvent(developer.id, order.id, { type: 'approval_opened', actor: 'system' });
+    assert.throws(
+      () => store.recordEvent(developer.id, order.id, { type: 'payment_confirmed', actor: 'rail' }),
+      /verified approval/,
+    );
+    store.recordEvent(developer.id, order.id, { type: 'approval_verified', actor: 'human' }, {
+      approval: { challengeId: 'apt_' + 'b'.repeat(24), verifiedAt: Date.now(), termsHash: order.termsHash },
+    });
+    const paid = store.recordEvent(developer.id, order.id, { type: 'payment_confirmed', actor: 'rail' }, { receipt: 'rcpt-1' });
+    assert.equal(paid.status, 'paid');
+    assert.equal(paid.receipt, 'rcpt-1');
+    // The hold shrinks from the ceiling to what the page actually charged.
+    assert.equal(store.spend(developer.id, 'NGN')[0]?.units, before - 600_000 + 520_000);
+    const placed = store.recordEvent(developer.id, order.id, { type: 'merchant_confirmed', actor: 'merchant' });
+    assert.equal(placed.status, 'placed');
+  });
+
+  it('refuses an agent or merchant the rail’s own step', () => {
+    const order = store.createOrder(orderInput(), caps);
+    assert.throws(
+      () => store.recordEvent(developer.id, order.id, { type: 'payment_confirmed', actor: 'merchant' }),
+      /cannot record/,
+    );
+    // A rail event raised while the order is still quoted is refused by the machine itself.
+    assert.throws(
+      () => store.recordEvent(developer.id, order.id, { type: 'failed', actor: 'merchant' }),
+      /may not record failed on a quoted order/,
+    );
+  });
+});
+
+describe('quotes and usage', () => {
+  it('forgets an expired quote', () => {
+    store.rememberQuote(developer.id, 'qte_' + 'c'.repeat(24), { total: '5200.00' }, Date.now() + 1_000);
+    store.quote(developer.id, 'qte_' + 'c'.repeat(24));
+    assert.throws(() => store.quote(developer.id, 'qte_' + 'c'.repeat(24), Date.now() + 5_000), /expired/);
+    assert.throws(() => store.quote(developer.id, 'qte_' + 'd'.repeat(24)), /not found/);
+  });
+
+  it('stores events with a salted hash and answers the operator queries', () => {
+    for (const type of ['search', 'quote', 'order_created', 'approved', 'paid', 'placed'] as const) {
+      store.recordUsage(
+        { developerId: developer.id, source: 'bailey', userRef: 'photon:+2348000000000', type, merchant: 'jumia' },
+        salt,
+      );
+    }
+    const events = store.events(developer.id);
+    assert.ok(events.length >= 6);
+    assert.ok(events.every((event) => /^u_[A-Za-z0-9_-]{22}$/.test(event.end_user_hash)));
+    assert.ok(!JSON.stringify(events).includes('2348000000000'));
+
+    assert.equal(store.activeDevelopers(30), 1);
+    assert.equal(store.consumers('bailey', 'week'), 1);
+    const funnel = store.funnel(developer.id);
+    assert.deepEqual(funnel.map((stage) => stage.stage), ['search', 'quote', 'order_created', 'approved', 'paid', 'placed']);
+    assert.ok(funnel.every((stage) => stage.count >= 1));
+    const byStatus = store.ordersByStatus(developer.id);
+    assert.ok(byStatus.some((row) => row.status === 'quoted'));
+    const success = store.merchantSuccessRate();
+    assert.equal(success[0]?.merchant, 'jumia');
+    assert.ok((success[0]?.rate ?? 0) > 0);
+  });
+});
