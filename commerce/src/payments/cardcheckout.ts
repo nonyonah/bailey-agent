@@ -44,9 +44,26 @@ export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutRes
   }
 
   const check = await vault.merchantCheck(deps.domain);
-  if (check !== 'supported') {
-    await run.audit('card_merchant_unsupported', { merchant: order.merchant, domain: deps.domain });
-    throw new CommerceError('merchant_unsupported', `${deps.domain} cannot be paid by card through the vault`, { merchant: order.merchant });
+  if (check.kind !== 'supported') {
+    // An unmet merchant and an unanswered question are different facts, and a person
+    // acts differently on each: retry one, pay the other by transfer.
+    await run.audit(check.kind === 'unknown' ? 'card_merchant_unknown' : 'card_merchant_unsupported', {
+      merchant: order.merchant,
+      domain: deps.domain,
+      kind: check.kind,
+      reason: check.reason ?? null,
+    });
+    if (check.kind === 'unknown') {
+      throw new CommerceError(
+        'store_unavailable',
+        `the vault could not say whether ${deps.domain} can be paid by card${check.reason ? ` (${check.reason})` : ''}; try again`,
+        { merchant: order.merchant, reason: check.reason ?? null },
+      );
+    }
+    throw new CommerceError('merchant_unsupported', `${deps.domain} cannot be paid by card through the vault`, {
+      merchant: order.merchant,
+      reason: check.reason ?? null,
+    });
   }
 
   const prepared = await vault.prepare(

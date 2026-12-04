@@ -39,18 +39,32 @@ describe('the card vault flag', () => {
       () => vault.prepare(purchase, naira('7000.00'), 'order-0'),
       (error: Error & { code?: string }) => error.code === 'merchant_unsupported',
     );
-    assert.equal(await vault.merchantCheck('www.jumia.com.ng'), 'unsupported');
+    assert.deepEqual(await vault.merchantCheck('www.jumia.com.ng'), { kind: 'unsupported', reason: 'vault_disabled' });
   });
 });
 
 describe('sapiom', () => {
   it('asks the vault whether a merchant is supported before choosing a checkout type', async () => {
+    // The live body: the answer is named `status`, and a merchant without a published
+    // manifest comes back unsupported with a reason beside it.
     const { impl, calls } = fakeFetch((url) =>
-      url.includes('transaction-compatibility') ? { json: { compatibility: 'supported' } } : { json: {} },
+      url.includes('transaction-compatibility')
+        ? { json: { merchant: { domain: 'www.jumia.com.ng' }, status: 'supported', reason: null, protocol: 'sapiom.manifest.v1', capabilities: ['browser_checkout'] } }
+        : { json: {} },
     );
     const vault = new SapiomVault('sk_test_' + 'k'.repeat(24), impl);
-    assert.equal(await vault.merchantCheck('www.jumia.com.ng'), 'supported');
+    assert.deepEqual(await vault.merchantCheck('www.jumia.com.ng'), { kind: 'supported' });
     assert.match(calls[0]?.url ?? '', /transaction-compatibility\?domain=www\.jumia\.com\.ng/);
+  });
+
+  it('reads the unsupported answer the live API sends as unsupported', async () => {
+    const { impl } = fakeFetch((url) =>
+      url.includes('transaction-compatibility')
+        ? { json: { merchant: { domain: 'jumia.com.ng' }, status: 'unsupported', reason: 'no_manifest', protocol: null, capabilities: [] } }
+        : { json: {} },
+    );
+    const vault = new SapiomVault('sk_test_' + 'k'.repeat(24), impl);
+    assert.deepEqual(await vault.merchantCheck('jumia.com.ng'), { kind: 'unsupported', reason: 'no_manifest' });
   });
 
   it('sends a browser checkout with the exact page total and the idempotency key', async () => {

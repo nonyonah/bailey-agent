@@ -37,15 +37,15 @@ const CARD: PlaceholderCard = {
 class FakeVault implements CardVault {
   readonly id = 'sapiom' as const;
   enabled = true;
-  compatibility: 'supported' | 'unsupported' = 'supported';
+  compatibility: 'supported' | 'unsupported' | 'unknown' = 'supported';
   nextAction = 'payment_ready';
   approvalUrl: string | undefined = 'https://vault.test/approve/1';
   outcome: 'paid' | 'pending' | 'failed' | 'unknown' = 'paid';
   prepared = 0;
   placeholders = 0;
 
-  async merchantCheck(): Promise<'supported' | 'unsupported'> {
-    return this.compatibility;
+  async merchantCheck(): Promise<{ kind: 'supported' | 'unsupported' | 'unknown'; reason?: string }> {
+    return { kind: this.compatibility, ...(this.compatibility === 'supported' ? {} : { reason: 'no_manifest' }) };
   }
 
   async prepare(): Promise<{ transactionId: string; nextAction: string; approvalUrl?: string }> {
@@ -231,7 +231,7 @@ describe('paying by card through the vault', () => {
   });
 
   it('refuses an unapproved order, and a merchant the vault cannot pay', async () => {
-    const { run, context } = await pageWith(CARD_FORM);
+    const { run, audits, context } = await pageWith(CARD_FORM);
     const vault = new FakeVault();
     try {
       await assert.rejects(
@@ -244,6 +244,16 @@ describe('paying by card through the vault', () => {
         () => payByCard({ run, vault, order: order(), domain: 'shop.example' }),
         (error: Error & { code?: string }) => error.code === 'merchant_unsupported',
       );
+
+      // The vault failing to answer is not the merchant refusing: it is retryable, and
+      // saying `merchant_unsupported` here would send the person to a transfer for good.
+      vault.compatibility = 'unknown';
+      await assert.rejects(
+        () => payByCard({ run, vault, order: order(), domain: 'shop.example' }),
+        (error: Error & { code?: string }) => error.code === 'store_unavailable',
+      );
+      const unknown = audits.find((entry) => entry.action === 'card_merchant_unknown');
+      assert.match(JSON.stringify(unknown), /no_manifest/);
       assert.equal(vault.placeholders, 0);
     } finally {
       await context.close();
