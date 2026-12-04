@@ -9,7 +9,7 @@ import { chromium, type Browser, type BrowserContext, type Page } from 'playwrig
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { appendFile, chmod, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { isAllowlisted, type Coordinates } from '../core/merchant.ts';
+import { isAllowlisted, type Coordinates, type LinkedSession } from '../core/merchant.ts';
 import { CommerceError } from '../core/errors.ts';
 
 export type Device = 'desktop' | 'mobile';
@@ -48,6 +48,29 @@ export interface SavedState {
   readonly expiresAt: number;
   readonly city: string;
   readonly device: Device;
+}
+
+/**
+ * A Playwright storage state, as a person's own browser produced it. Bounded and
+ * shape-checked before it is encrypted, so an upload cannot smuggle in anything
+ * the browser run would not understand.
+ */
+export function validateStorageState(state: unknown): { cookies: unknown[]; origins?: unknown[] } {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) {
+    throw new CommerceError('invalid_input', 'storage_state must be a Playwright storage state object');
+  }
+  const record = state as Record<string, unknown>;
+  if (!Array.isArray(record.cookies)) {
+    throw new CommerceError('invalid_input', 'storage_state must carry a cookies array');
+  }
+  if (record.origins !== undefined && !Array.isArray(record.origins)) {
+    throw new CommerceError('invalid_input', 'storage_state origins must be an array when present');
+  }
+  if (record.origins !== undefined && record.origins.length > 500) {
+    throw new CommerceError('invalid_input', 'storage_state carries too many origins');
+  }
+  if (record.cookies.length > 500) throw new CommerceError('invalid_input', 'storage_state carries too many cookies');
+  return { cookies: record.cookies, ...(record.origins !== undefined ? { origins: record.origins } : {}) };
 }
 
 export class SessionStore {
@@ -205,6 +228,9 @@ export class Run {
 
 export interface BrowserProvider {
   run<T>(context: RunContext, work: (run: Run) => Promise<T>): Promise<T>;
+  /** Keep a session the person established in their own browser. */
+  link?(context: RunContext, state: unknown, ttlSeconds: number): Promise<LinkedSession>;
+  unlink?(context: RunContext): Promise<boolean>;
 }
 
 export interface PlaywrightProviderOptions {
@@ -222,6 +248,34 @@ export class PlaywrightProvider implements BrowserProvider {
 
   constructor(options: PlaywrightProviderOptions) {
     this.#options = options;
+  }
+
+  async link(context: RunContext, state: unknown, ttlSeconds: number): Promise<LinkedSession> {
+    const store = this.#options.store;
+    if (!store) throw new CommerceError('merchant_unsupported', 'this host keeps no session store, so a login cannot be linked');
+    const clean = validateStorageState(state);
+    const savedAt = Date.now();
+    const seconds = Number.isFinite(ttlSeconds) ? Math.floor(ttlSeconds) : 1_800;
+    const expiresAt = savedAt + Math.min(Math.max(seconds, 60), 7 * 24 * 60 * 60) * 1000;
+    await store.save(context.userId, { state: clean, expiresAt, city: context.city, device: context.device }, savedAt);
+    await mkdir(this.#options.auditDir, { recursive: true, mode: 0o700 });
+    const file = path.join(this.#options.auditDir, `${new Date(savedAt).toISOString().slice(0, 10)}.jsonl`);
+    await appendFile(
+      file,
+      `${JSON.stringify({
+        at: new Date(savedAt).toISOString(),
+        user: Buffer.from(context.userId).toString('base64url').slice(0, 12),
+        action: 'session_linked',
+        cookies: clean.cookies.length,
+        expires_at: new Date(expiresAt).toISOString(),
+      })}\n`,
+      { mode: 0o600 },
+    );
+    return { savedAt, expiresAt };
+  }
+
+  async unlink(context: RunContext): Promise<boolean> {
+    return this.#options.store ? this.#options.store.delete(context.userId) : false;
   }
 
   async run<T>(context: RunContext, work: (run: Run) => Promise<T>): Promise<T> {

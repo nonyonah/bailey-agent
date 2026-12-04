@@ -12,9 +12,11 @@ Recorded where the brief left room; each is a decision, not a finding.
 - A fresh browser context per run is the isolation unit. A true per-run container
   needs a container runtime this host does not have, so isolation here is
   process-level and the README says so.
-- The card vault is Sapiom behind a flag, off by default. Agentcard Vault relays
-  only into a fixed processor list that Jumia, Paystack and Flutterwave checkouts
-  do not use. Neither provider lists Verve, so Verve stays excluded.
+- The card vault is Sapiom behind a flag, off by default. Agentcard's newer
+  Purchase API issues one-time Visa credentials, but it is USD-denominated, needs
+  KYC and hands the card number to the caller; Nigerian-issued cards and Verve are
+  not listed. Neither provider lists Verve, so Verve stays excluded. See the
+  [comparison](docs/commerce/AGENTCARD_COMPARISON.md).
 - Jumia is handoff-first. Its terms forbid automated collection, so browser mode is
   built but gated behind written clearance and is exercised only against our own
   fixture store.

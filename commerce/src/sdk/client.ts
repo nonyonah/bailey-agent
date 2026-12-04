@@ -69,6 +69,22 @@ export interface OrderView {
   readonly approval_url?: string;
 }
 
+/** Where a person signs in at the merchant themselves. */
+export interface LoginHandoffView {
+  readonly merchant: string;
+  readonly login_url: string;
+  readonly instructions: string;
+  readonly link: Record<string, unknown>;
+}
+
+export interface LinkedSessionView {
+  readonly merchant: string;
+  readonly linked: boolean;
+  readonly saved_at?: string;
+  readonly expires_at?: string;
+  readonly removed?: boolean;
+}
+
 export type Delivery =
   | { readonly type: 'coordinates'; readonly latitude: number; readonly longitude: number }
   | {
@@ -158,6 +174,34 @@ export class CommerceClient {
 
   cancel(id: string) {
     return this.#call<OrderView>(`/v1/orders/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: '{}' });
+  }
+
+  /**
+   * The login handoff. Returns the merchant's own sign-in page: the person logs in
+   * there, and `linkSession` keeps the browser state they produce.
+   */
+  login(merchant: string, options: { userRef?: string } = {}) {
+    const query = options.userRef ? `?user_ref=${encodeURIComponent(options.userRef)}` : '';
+    return this.#call<LoginHandoffView>(`/v1/sessions/${encodeURIComponent(merchant)}${query}`);
+  }
+
+  linkSession(merchant: string, storageState: unknown, options: { userRef?: string; ttlSeconds?: number } = {}) {
+    return this.#call<LinkedSessionView>(`/v1/sessions/${encodeURIComponent(merchant)}`, {
+      method: 'POST',
+      body: JSON.stringify({
+        storage_state: storageState,
+        ...(options.userRef ? { user_ref: options.userRef } : {}),
+        ...(options.ttlSeconds ? { ttl_seconds: options.ttlSeconds } : {}),
+      }),
+    });
+  }
+
+  unlinkSession(merchant: string, options: { userRef?: string } = {}) {
+    const query = options.userRef ? `?user_ref=${encodeURIComponent(options.userRef)}` : '';
+    return this.#call<LinkedSessionView>(`/v1/sessions/${encodeURIComponent(merchant)}${query}`, {
+      method: 'DELETE',
+      body: '{}',
+    });
   }
 
   /** Operator queries: active developers, consumers, the funnel and per-merchant success. */

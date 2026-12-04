@@ -138,6 +138,18 @@ export interface MerchantStatus {
   readonly receipt?: string;
 }
 
+/** Where a person signs in themselves when browser mode needs their own session. */
+export interface LoginHandoff {
+  readonly url: string;
+  readonly instructions: string;
+}
+
+/** A merchant session the person established, kept encrypted and with a hard expiry. */
+export interface LinkedSession {
+  readonly savedAt: number;
+  readonly expiresAt: number;
+}
+
 export interface MerchantAdapter {
   readonly id: string;
   readonly modes: readonly OrderMode[];
@@ -149,6 +161,13 @@ export interface MerchantAdapter {
   startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef>;
   /** Null when the store gives no machine-readable signal, as a handoff order does. */
   getStatus(ref: MerchantOrderRef, context: MerchantContext): Promise<MerchantStatus | null>;
+  /**
+   * Optional: browser merchants need the person's own login. Hand back where they
+   * sign in, and keep the session they produce encrypted at rest.
+   */
+  loginHandoff?(): LoginHandoff;
+  linkSession?(state: unknown, context: MerchantContext): Promise<LinkedSession>;
+  unlinkSession?(context: MerchantContext): Promise<boolean>;
 }
 
 /** Short-lived search results, keyed per store, query and city. Quotes are never cached. */

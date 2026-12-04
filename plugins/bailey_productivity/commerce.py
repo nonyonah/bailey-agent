@@ -21,7 +21,7 @@ SCHEMA = {
     ),
     'parameters': {'type': 'object', 'additionalProperties': False,
         'properties': {
-            'action': {'type': 'string', 'enum': ['capabilities', 'search', 'quote', 'buy', 'status', 'cancel', 'summary']},
+            'action': {'type': 'string', 'enum': ['capabilities', 'search', 'quote', 'buy', 'status', 'cancel', 'summary', 'login']},
             'query': {'type': 'string', 'maxLength': 200},
             'item_id': {'type': 'string', 'description': 'From a previous search result; never composed by you.'},
             'quantity': {'type': 'integer', 'minimum': 1, 'maximum': 10},
@@ -46,7 +46,8 @@ CAPABILITIES = {
     'market': 'Nigeria', 'merchants': ['jumia'], 'modes': ['handoff', 'browser'],
     'live_funds_moved': False, 'chat_approval': False, 'card_vault': False,
     'approval': 'A person approves each purchase with a passkey on the review site; the link is sent in chat and chat cannot approve.',
-    'tool': 'search, quote, buy, status, cancel. Funding and merchant payouts live in a separate operator flow.',
+    'login': 'Browser checkout needs the person\'s own Jumia session: send them the login link and have them sign in themselves. Chat never carries a password or one-time code.',
+    'tool': 'search, quote, buy, status, cancel, login. Funding and merchant payouts live in a separate operator flow.',
 }
 
 ALLOWED_KEYS = {'action', 'query', 'item_id', 'quantity', 'mode', 'coordinates', 'address',
@@ -106,6 +107,11 @@ def dispatch(args, client=None):
         return api.order(args.get('order_id', ''))
     if action == 'cancel':
         return api.cancel(args.get('order_id', ''))
+    if action == 'login':
+        handoff = api.login('jumia', user_ref=identity)
+        return {**handoff, 'instruction': ('Send the login link to the person and wait. '
+                                           'They sign in themselves, including any verification step; '
+                                           'never ask for a password, PIN or code.')}
     if action == 'summary':
         return api.summary()
     raise CommerceError('invalid_input', 'unknown commerce action')

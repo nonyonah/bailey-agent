@@ -106,6 +106,60 @@ describe('jumia adapter over a local store', () => {
     );
   });
 
+  it('tells a search with no results apart from an unreadable page', async () => {
+    const jumia = adapter();
+    await assert.rejects(
+      jumia.search({ query: 'nothing-matches-this', limit: 5 }, context),
+      (error: Error & { code?: string; details?: { product_cards?: number; observed_url?: string } }) => {
+        assert.equal(error.code, 'not_found');
+        assert.equal(error.details?.product_cards, 0);
+        assert.match(error.details?.observed_url ?? '', /\/catalog\/\?q=/);
+        return true;
+      },
+    );
+  });
+
+  it('signs in from the handoff link and reaches checkout on the linked session', async () => {
+    const jumia = adapter();
+    const user = { ...context, userId: 'linked-user' };
+    const handoff = jumia.loginHandoff();
+    assert.match(handoff.url, /\/customer\/account\/login\/\?return=/);
+    assert.match(handoff.instructions, /password/i);
+
+    const linked = await jumia.linkSession(
+      {
+        cookies: [
+          {
+            name: 'sess',
+            value: 'yes',
+            domain: new URL(store.origin).hostname,
+            path: '/',
+            expires: -1,
+            httpOnly: true,
+            secure: false,
+            sameSite: 'Lax',
+          },
+        ],
+        origins: [],
+      },
+      user,
+    );
+    assert.ok(linked.expiresAt > linked.savedAt);
+
+    const itemId = jumiaItemId(`${store.origin}/generic-notebook-a5-123456789.html`);
+    const terms = await jumia.quote(
+      { itemId, quantity: 1, mode: 'browser', delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 3.3 } } },
+      user,
+    );
+    const ref = await jumia.startOrder(
+      { terms, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: terms.total, userRefHash: 'u_hash' },
+      user,
+    );
+    assert.match(ref.merchantOrderId, /^browser_/);
+    assert.match(ref.url ?? '', /\/checkout\/summary\/$/);
+    assert.equal(await jumia.unlinkSession(user), true);
+  });
+
   it('hands off with the merchant url and refuses browser checkout without a session', async () => {
     const jumia = adapter();
     const itemId = jumiaItemId(`${store.origin}/generic-notebook-a5-123456789.html`);
