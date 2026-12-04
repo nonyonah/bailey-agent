@@ -1,0 +1,138 @@
+/**
+ * One place that turns the environment into a running system.
+ *
+ * The API and the worker boot from the same function, so they cannot disagree
+ * about the database, the salt, the caps or which merchants exist. Nothing here
+ * has a default that would move money: a missing salt or approval secret stops
+ * the boot rather than guessing one, and a rail refuses a live key on its own.
+ */
+import path from 'node:path';
+import { mkdirSync } from 'node:fs';
+import { AdapterRegistry } from './core/merchant.ts';
+import { assertCaps, type Caps } from './core/limits.ts';
+import { parseMoney, type Money } from './core/money.ts';
+import { Store } from './core/store.ts';
+import { CommerceError } from './core/errors.ts';
+import { MerchantQueue } from './jobs/queue.ts';
+import { WebhookSender } from './api/webhooks.ts';
+import { PlaywrightProvider, SessionStore, sessionKeyFromEnv } from './browser/session.ts';
+import { JumiaAdapter } from './merchants/jumia/adapter.ts';
+import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
+
+export interface RuntimeConfig {
+  readonly store: Store;
+  readonly registry: AdapterRegistry;
+  readonly queue: MerchantQueue;
+  readonly webhooks: WebhookSender;
+  /** Salt for end-user references. Never logged, never in the database. */
+  readonly userSalt: string;
+  /** HMAC secret the review site signs approvals with. */
+  readonly approvalSecret: string;
+  readonly reviewBaseUrl: string;
+  readonly caps: Caps;
+  readonly host: string;
+  readonly port: number;
+  readonly affiliate: AffiliateConfig | null;
+}
+
+function required(env: NodeJS.ProcessEnv, name: string, minLength: number): string {
+  const value = env[name];
+  if (typeof value !== 'string' || value.length < minLength) {
+    throw new Error(`${name} is required and must be at least ${minLength} characters`);
+  }
+  return value;
+}
+
+function cap(env: NodeJS.ProcessEnv, name: string, fallback: string): Money {
+  return parseMoney(env[name] ?? fallback, 'NGN');
+}
+
+/** Refuses a transport that is not https: a webhook or review site over http leaks the payload. */
+function httpsUrl(env: NodeJS.ProcessEnv, name: string, fallback?: string): string {
+  const value = env[name] ?? fallback;
+  if (typeof value !== 'string' || value.length === 0) throw new Error(`${name} is required`);
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`${name} must be a valid URL`);
+  }
+  if (parsed.protocol !== 'https:') throw new Error(`${name} must be https`);
+  return value.replace(/\/$/, '');
+}
+
+export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig {
+  const dbPath = env.COMMERCE_DB;
+  if (typeof dbPath !== 'string' || !path.isAbsolute(dbPath)) {
+    throw new Error('COMMERCE_DB must be an absolute path to the SQLite file');
+  }
+  const userSalt = required(env, 'COMMERCE_USER_SALT', 32);
+  const approvalSecret = required(env, 'COMMERCE_APPROVAL_SECRET', 40);
+  const reviewBaseUrl = httpsUrl(env, 'COMMERCE_REVIEW_BASE_URL');
+
+  const caps: Caps = {
+    perOrder: cap(env, 'COMMERCE_CAP_PER_ORDER', '50000.00'),
+    daily: cap(env, 'COMMERCE_CAP_DAILY', '200000.00'),
+    weekly: cap(env, 'COMMERCE_CAP_WEEKLY', '1000000.00'),
+    monthly: cap(env, 'COMMERCE_CAP_MONTHLY', '2000000.00'),
+  };
+  // Refused at boot rather than at the first order, so a bad pair fails in front of the operator.
+  try {
+    assertCaps(caps);
+  } catch (error) {
+    throw new Error(`spend caps are unusable: ${(error as CommerceError).message}`);
+  }
+
+  const root = path.dirname(dbPath);
+  const auditDir = env.COMMERCE_AUDIT_DIR ?? path.join(root, 'audit');
+  const sessionsDir = env.COMMERCE_SESSIONS_DIR ?? path.join(root, 'sessions');
+  mkdirSync(auditDir, { recursive: true, mode: 0o700 });
+  mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
+
+  const store = new Store(dbPath);
+  const provider = new PlaywrightProvider({
+    auditDir,
+    store: new SessionStore(sessionsDir, sessionKeyFromEnv(env)),
+    headless: env.COMMERCE_HEADLESS !== 'false',
+    // A merchant fixture store is a test concern, never a production default.
+    allowLocalhttp: env.COMMERCE_ALLOW_LOCAL_HTTP === 'true',
+  });
+
+  const affiliate = jforceFromEnv(env);
+  const registry = new AdapterRegistry();
+  registry.register(
+    new JumiaAdapter({
+      provider,
+      origin: env.COMMERCE_JUMIA_ORIGIN ?? 'https://www.jumia.com.ng',
+      cacheTtlSeconds: Number(env.COMMERCE_SEARCH_CACHE_SECONDS ?? 900),
+      quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
+      screenshotsDir: path.join(root, 'screenshots'),
+      sessionTtlSeconds: Number(env.COMMERCE_SESSION_TTL_SECONDS ?? 43_200),
+      affiliate,
+    }),
+  );
+
+  const webhookSecret = env.COMMERCE_WEBHOOK_SECRET ?? '';
+  const webhooks = new WebhookSender({
+    store,
+    // One secret in v1, named per developer in the database so a second can be added later.
+    resolveSecret: async (id: string) => (id && webhookSecret.length >= 16 ? webhookSecret : null),
+  });
+
+  return {
+    store,
+    registry,
+    queue: new MerchantQueue({
+      concurrency: Number(env.COMMERCE_QUEUE_CONCURRENCY ?? 2),
+      timeoutMs: Number(env.COMMERCE_QUEUE_TIMEOUT_MS ?? 60_000),
+    }),
+    webhooks,
+    userSalt,
+    approvalSecret,
+    reviewBaseUrl,
+    caps,
+    host: env.COMMERCE_HOST ?? '127.0.0.1',
+    port: Number(env.COMMERCE_PORT ?? 8787),
+    affiliate,
+  };
+}

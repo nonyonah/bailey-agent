@@ -6,6 +6,7 @@ import { parseMoney } from '../src/core/money.ts';
 const adapter: MerchantAdapter = {
   id: 'fixture',
   modes: ['handoff'],
+  rails: ['bank_transfer'],
   allowlist: ['shop.example'],
   async search() {
     return { items: [], cached: false };

@@ -10,6 +10,7 @@
 import type {
   MerchantAdapter,
   MerchantContext,
+  MerchantRailId,
   MerchantOrderRef,
   MerchantStatus,
   QuoteRequest,
@@ -82,6 +83,8 @@ export function jumiaUrlFromItemId(id: string, host: string): string {
 export class JumiaAdapter implements MerchantAdapter {
   readonly id = 'jumia';
   readonly modes: readonly OrderMode[] = ['handoff', 'browser'];
+  /** Jumia takes the payment on its own checkout; no processor holds a charge for it. */
+  readonly rails: readonly MerchantRailId[] = ['bank_transfer'];
   readonly allowlist: readonly string[];
   readonly #provider: BrowserProvider;
   readonly #affiliate: AffiliateConfig | null;

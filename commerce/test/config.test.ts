@@ -1,0 +1,82 @@
+import { describe, it, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { loadRuntimeConfig } from '../src/config.ts';
+
+let directory: string | null = null;
+let configs: Array<{ store: { close(): void } }> = [];
+
+async function dir(): Promise<string> {
+  directory ??= await mkdtemp(path.join(tmpdir(), 'commerce-config-'));
+  return directory;
+}
+
+async function env(overrides: Record<string, string | undefined> = {}): Promise<Record<string, string>> {
+  const root = await dir();
+  return {
+    COMMERCE_DB: path.join(root, 'commerce.db'),
+    COMMERCE_USER_SALT: 'a'.repeat(32),
+    COMMERCE_APPROVAL_SECRET: 'b'.repeat(40),
+    COMMERCE_REVIEW_BASE_URL: 'https://review.example.test/approve',
+    COMMERCE_SESSION_KEY: randomBytes(32).toString('base64'),
+    ...overrides,
+  } as Record<string, string>;
+}
+
+function boot(values: Record<string, string>) {
+  const config = loadRuntimeConfig(values as NodeJS.ProcessEnv);
+  configs.push(config);
+  return config;
+}
+
+after(async () => {
+  for (const config of configs) config.store.close();
+  configs = [];
+  if (directory) await rm(directory, { recursive: true, force: true });
+});
+
+describe('runtime config', () => {
+  it('refuses to boot without the material it cannot invent', async () => {
+    const cases: Array<[string, Record<string, string | undefined>]> = [
+      ['COMMERCE_DB', { COMMERCE_DB: undefined }],
+      ['absolute', { COMMERCE_DB: 'commerce.db' }],
+      ['COMMERCE_USER_SALT', { COMMERCE_USER_SALT: 'short' }],
+      ['COMMERCE_APPROVAL_SECRET', { COMMERCE_APPROVAL_SECRET: 'short' }],
+      ['https', { COMMERCE_REVIEW_BASE_URL: 'http://review.example.test/approve' }],
+      ['COMMERCE_SESSION_KEY', { COMMERCE_SESSION_KEY: undefined }],
+    ];
+    for (const [expected, override] of cases) {
+      const values = await env(override);
+      assert.throws(() => loadRuntimeConfig(values as NodeJS.ProcessEnv), new RegExp(expected), expected);
+    }
+  });
+
+  it('refuses spend caps that are out of order, before any order exists', async () => {
+    const values = await env({ COMMERCE_CAP_PER_ORDER: '300000.00', COMMERCE_CAP_DAILY: '200000.00' });
+    assert.throws(() => loadRuntimeConfig(values as NodeJS.ProcessEnv), /spend caps are unusable/);
+  });
+
+  it('builds the same system for the api and the worker', async () => {
+    const config = boot(await env());
+    assert.deepEqual(config.registry.list().map((adapter) => adapter.id), ['jumia']);
+    assert.equal(config.caps.perOrder.units, 5_000_000);
+    assert.equal(config.host, '127.0.0.1');
+    assert.equal(config.port, 8787);
+    assert.equal(config.affiliate, null);
+    // Nothing local may be opened in a browser unless the operator asks for it.
+    assert.equal(config.registry.get('jumia').allowlist.length > 0, true);
+  });
+
+  it('reads the JForce tracker when the operator gives one', async () => {
+    const config = boot(await env({
+      JUMIA_AFFILIATE_LINK:
+        'https://aal4.adj.st/ng?adjust_t=1hao9f64_1heefw7z&adjust_campaign=JF_Affiliate_NG' +
+        '&adjust_redirect=https%3A%2F%2Fwww.jumia.com.ng%2F',
+    }));
+    assert.equal(config.affiliate?.tracker, '1hao9f64_1heefw7z');
+    assert.equal(config.affiliate?.campaign, 'JF_Affiliate_NG');
+  });
+});
