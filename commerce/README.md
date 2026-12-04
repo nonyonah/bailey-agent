@@ -68,6 +68,8 @@ console.log(order.approval_url, order.status);      // awaiting_user, never paid
 | `src/payments/rails.ts` | Transfer rails: Paystack and Flutterwave through their APIs, merchant pages through the DOM |
 | `src/payments/vault.ts` | Sapiom card vault behind the flag; placeholder cards only |
 | `src/api/` | `/v1` HTTP API, signed `order.updated` webhooks |
+| `src/jobs/reconcile.ts` | One look at a merchant, stepped through the state machine, for the route and the worker alike |
+| `src/jobs/worker.ts` | The per-merchant worker: settles transfers, advances paid orders, drains webhooks |
 | `src/sdk/`, `src/mcp/` | `buyTool` and the MCP server (`search`, `quote`, `buy`, `status`) |
 | `scripts/jumia-smoke.ts` | Step 1 diagnostic: what Jumia actually does with a headless run |
 | `scripts/rails-verify.ts` | Live check of both transfer rails against the processors' sandboxes |
@@ -118,6 +120,36 @@ details (`Mock Bank`, `MockFLWRef…`), so the field names are real but the valu
 are stubs, and its live shape stays unconfirmed until a real payment. And a settled
 transaction cannot be produced honestly without paying, so the `paid` paths are
 covered by tests against the captured shape, not by a live run.
+
+## What moves an order
+
+An order used to stand still until a human called `/observe`. Two pieces close that.
+
+**The instruction.** `POST /v1/orders/:id/transfer` asks the order's rail for a
+bank-transfer instruction and keeps it on the order: bank, account name, account
+number, exact amount, reference, expiry. It refuses an unapproved order, refuses
+a rail the merchant's adapter does not declare, refuses to invent a
+`bank_transfer` instruction (those are read off a merchant's own page during a
+browser run, never created by us), hands back the same instruction on a repeat
+call, and refuses an expired one instead of charging a stale amount.
+
+A merchant now declares the rails it can be paid through — Jumia declares only
+`bank_transfer`, because Jumia takes the payment on its own checkout. Item ids no
+longer hardcode Jumia's prefix either; the prefix names the adapter, so a second
+merchant needs no change in the API.
+
+**The worker.** Each tick, in order: ask the processor what became of the
+transfer a person was given, ask the merchant what it sees for orders already
+paid, then send the webhooks that are due. One order that throws is counted and
+retried next tick, never left half-moved. A `pending` or unrecognised status
+moves nothing: only the processor's own verdict advances a payment, and only the
+merchant's own words confirm placement. The merchant look goes through the same
+function the observe route uses, so a worker run and a caller's poll cannot
+disagree.
+
+The worker is a module, not a process: `new Worker({...}).start()` returns a stop
+function. It is not yet wired to an entry point, because the API has no run entry
+either — both need the same runtime config, and that is the next piece.
 
 ## JForce commission
 

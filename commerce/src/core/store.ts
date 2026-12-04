@@ -28,6 +28,19 @@ export interface CreatedDeveloper extends Developer {
   readonly apiKey: string;
 }
 
+/** What a rail told the person to pay, kept so a webhook or a worker can settle it. */
+export interface StoredPayment {
+  readonly rail: 'paystack' | 'flutterwave' | 'bank_transfer';
+  /** The processor's own reference for this instruction. */
+  readonly reference: string;
+  readonly bank: string | null;
+  readonly accountName: string | null;
+  readonly accountNumber: string | null;
+  readonly amount: Money;
+  readonly expiresAt: number | null;
+  readonly createdAt: number;
+}
+
 export interface CreateOrderInput {
   readonly developerId: string;
   readonly merchant: string;
@@ -39,6 +52,9 @@ export interface CreateOrderInput {
   readonly maxSpend: Money;
   readonly userRefHash: string;
   readonly idempotencyKey: string;
+  /** The city and device the person shopped from, so a later run matches their session. */
+  readonly city?: string;
+  readonly device?: 'desktop' | 'mobile';
 }
 
 const SCHEMA = `
@@ -54,6 +70,7 @@ CREATE TABLE IF NOT EXISTS orders (
   total_units INTEGER NOT NULL, currency TEXT NOT NULL, max_spend_units INTEGER NOT NULL,
   status TEXT NOT NULL, approval_challenge TEXT, approval_verified_at INTEGER, receipt TEXT,
   user_ref_hash TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  payment TEXT, city TEXT NOT NULL DEFAULT 'Lagos', device TEXT NOT NULL DEFAULT 'desktop',
   UNIQUE(developer_id, idempotency_key));
 CREATE TABLE IF NOT EXISTS reservations (
   order_id TEXT PRIMARY KEY REFERENCES orders(id), developer_id TEXT NOT NULL, currency TEXT NOT NULL,
@@ -71,7 +88,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
 `;
 
 const ROW_ORDER =
-  'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at';
+  'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,' +
+  'approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at,payment,city,device';
 
 interface OrderRow {
   id: string;
@@ -91,6 +109,9 @@ interface OrderRow {
   user_ref_hash: string;
   created_at: number;
   updated_at: number;
+  payment: string | null;
+  city: string;
+  device: 'desktop' | 'mobile';
 }
 
 export interface StoredOrder extends Order {
@@ -100,6 +121,9 @@ export interface StoredOrder extends Order {
   readonly total: Money;
   readonly maxSpend: Money;
   readonly receipt: string | null;
+  readonly payment: StoredPayment | null;
+  readonly city: string;
+  readonly device: 'desktop' | 'mobile';
 }
 
 function toOrder(row: OrderRow): StoredOrder {
@@ -123,6 +147,9 @@ function toOrder(row: OrderRow): StoredOrder {
     maxSpend: { currency: row.currency, units: row.max_spend_units },
     receipt: row.receipt,
     userRefHash: row.user_ref_hash,
+    payment: row.payment ? (JSON.parse(row.payment) as StoredPayment) : null,
+    city: row.city,
+    device: row.device,
   };
 }
 
@@ -133,6 +160,25 @@ export class Store {
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.#db = new DatabaseSync(file);
     this.#db.exec(SCHEMA);
+    this.#migrate();
+  }
+
+  /**
+   * Adds the columns a newer build needs to a database an older build made.
+   * Additive only: no column is ever dropped or rewritten in place.
+   */
+  #migrate(): void {
+    const present = new Set(
+      (this.#db.prepare('PRAGMA table_info(orders)').all() as unknown as Array<{ name: string }>).map((column) => column.name),
+    );
+    const added: Array<[string, string]> = [
+      ['payment', 'TEXT'],
+      ['city', "TEXT NOT NULL DEFAULT 'Lagos'"],
+      ['device', "TEXT NOT NULL DEFAULT 'desktop'"],
+    ];
+    for (const [name, definition] of added) {
+      if (!present.has(name)) this.#db.exec(`ALTER TABLE orders ADD COLUMN ${name} ${definition}`);
+    }
   }
 
   close(): void {
@@ -255,7 +301,7 @@ export class Store {
         .prepare(
           `INSERT INTO orders(id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,
              max_spend_units,status,approval_challenge,approval_verified_at,receipt,user_ref_hash,idempotency_key,
-             created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,'quoted',NULL,NULL,NULL,?,?,?,?)`,
+             created_at,updated_at,city,device) VALUES(?,?,?,?,?,?,?,?,?,?,'quoted',NULL,NULL,NULL,?,?,?,?,?,?)`,
         )
         .run(
           id,
@@ -272,6 +318,8 @@ export class Store {
           input.idempotencyKey,
           now,
           now,
+          input.city ?? 'Lagos',
+          input.device ?? 'desktop',
         );
       this.#db
         .prepare('INSERT INTO reservations(order_id,developer_id,currency,units,status,created_at) VALUES(?,?,?,?,?,?)')
@@ -302,6 +350,40 @@ export class Store {
   }
 
   /** Apply one state-machine event and settle or release its hold atomically. */
+  /**
+   * Keep the instruction a rail stated, once per order. A second, different
+   * instruction would be two accounts to pay for one purchase, so it is refused.
+   */
+  recordPayment(developerId: string, id: string, payment: StoredPayment, now = Date.now()): StoredOrder {
+    const order = this.order(developerId, id);
+    if (order.status !== 'awaiting_user') {
+      throw new CommerceError('conflict', `a ${order.status} order cannot take a payment instruction`);
+    }
+    if (order.payment) {
+      if (order.payment.rail === payment.rail && order.payment.reference === payment.reference) return order;
+      throw new CommerceError('conflict', 'this order already has a payment instruction');
+    }
+    this.#db
+      .prepare('UPDATE orders SET payment=?, updated_at=? WHERE developer_id=? AND id=?')
+      .run(JSON.stringify(payment), now, developerId, id);
+    return this.order(developerId, id);
+  }
+
+  /**
+   * Orders a worker may look at: approved, and waiting on the person to pay or on
+   * the merchant to confirm. Oldest first, so nothing starves.
+   */
+  ordersToReconcile(limit = 20, statuses: readonly OrderStatus[] = ['awaiting_user', 'paid']): StoredOrder[] {
+    const marks = statuses.map(() => '?').join(',');
+    const rows = this.#db
+      .prepare(
+        `SELECT ${ROW_ORDER} FROM orders WHERE status IN (${marks}) AND approval_verified_at IS NOT NULL
+           ORDER BY updated_at ASC LIMIT ?`,
+      )
+      .all(...statuses, limit) as unknown as OrderRow[];
+    return rows.map(toOrder);
+  }
+
   recordEvent(
     developerId: string,
     id: string,

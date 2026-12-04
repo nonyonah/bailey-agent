@@ -9,12 +9,14 @@
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { CommerceError, asCommerceError } from '../core/errors.ts';
 import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '../core/merchant.ts';
+import { processorRail, type ProcessorRail } from '../payments/rails.ts';
+import { reconcileOrder } from '../jobs/reconcile.ts';
 import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
 import { hashTerms } from '../core/ids.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
-import type { Store, StoredOrder } from '../core/store.ts';
+import type { Store, StoredOrder, StoredPayment } from '../core/store.ts';
 import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
 
 export interface ApiOptions {
@@ -31,6 +33,8 @@ export interface ApiOptions {
   readonly webhooks?: WebhookSender;
   /** Serialises slow merchant work so one store cannot starve the others. */
   readonly queue?: MerchantQueue;
+  /** Which processor settles an order. Defaults to the processors themselves. */
+  readonly rail?: (id: 'paystack' | 'flutterwave') => ProcessorRail | null;
   readonly now?: () => number;
 }
 
@@ -130,15 +134,38 @@ export function createApiServer(options: ApiOptions) {
   };
 
   const merchantOf = (itemId: string) => {
-    if (!itemId.startsWith('jumia:')) throw new CommerceError('not_found', 'unknown item id');
-    return 'jumia';
+    // The prefix names the adapter, so a second store needs no change here.
+    const colon = itemId.indexOf(':');
+    const merchant = colon > 0 ? itemId.slice(0, colon) : '';
+    if (!merchant || !options.registry.list().some((adapter) => adapter.id === merchant)) {
+      throw new CommerceError('not_found', 'unknown item id');
+    }
+    return merchant;
   };
 
-  const contextOf = (developerId: string, ref: string | null, city?: string): MerchantContext => ({
+  const contextOf = (
+    developerId: string,
+    ref: string | null,
+    city?: string,
+    device: 'desktop' | 'mobile' = 'desktop',
+  ): MerchantContext => ({
     userId: store.userRefHash(ref ?? developerId, options.userSalt),
     city: city ?? 'Lagos',
-    device: 'desktop',
+    device,
   });
+
+  const transferView = (payment: StoredPayment) => ({
+    rail: payment.rail,
+    bank: payment.bank,
+    account_name: payment.accountName,
+    account_number: payment.accountNumber,
+    amount: asAmount(payment.amount),
+    reference: payment.reference,
+    expires_at: payment.expiresAt === null ? null : new Date(payment.expiresAt).toISOString(),
+  });
+
+  const expired = (payment: StoredPayment, at: number): boolean =>
+    payment.expiresAt !== null && payment.expiresAt <= at;
 
   const deliveryOf = (body: Record<string, unknown>) => {
     const raw = body.delivery as Record<string, unknown> | undefined;
@@ -353,6 +380,12 @@ export function createApiServer(options: ApiOptions) {
       }
       const ref = userRefOf(body, true) as string;
       const termsHash = hashTerms(terms);
+      const placeContext = contextOf(
+        developer.id,
+        ref,
+        terms.delivery.summary,
+        body.device === 'mobile' ? 'mobile' : 'desktop',
+      );
       const created = store.createOrder(
         {
           developerId: developer.id,
@@ -365,6 +398,8 @@ export function createApiServer(options: ApiOptions) {
           maxSpend,
           userRefHash: store.userRefHash(ref, options.userSalt),
           idempotencyKey,
+          city: placeContext.city,
+          device: placeContext.device,
         },
         caps,
         at,
@@ -399,54 +434,105 @@ export function createApiServer(options: ApiOptions) {
       if (order.approval === null) {
         throw new CommerceError('approval_required', 'the person has not approved this order yet');
       }
-      const adapter = options.registry.get(order.merchant);
-      const observed = await viaQueue(order.merchant, () => adapter.getStatus(
-        { merchantOrderId: order.id, ...(order.receipt ? { url: order.receipt } : {}) },
-        contextOf(developer.id, order.userRefHash),
-      ));
-      if (!observed) {
+      const result = await reconcileOrder(
+        {
+          store,
+          registry: options.registry,
+          userSalt: options.userSalt,
+          ...(options.queue ? { queue: options.queue } : {}),
+          now: () => at,
+          onUpdate: (next) => notify(next),
+        },
+        developer.id,
+        id,
+        contextOf(developer.id, order.userRefHash, order.city, order.device),
+        client,
+      );
+      if (result.kind === 'nothing') {
         throw new CommerceError('not_found', 'the merchant shows no order yet; nothing was advanced');
       }
-      if (observed.observedTotal && observed.observedTotal.units !== order.total.units) {
+      if (result.kind === 'mismatch') {
         throw new CommerceError('approval_changed', 'the merchant order total differs from the approved total', {
           approved: order.total,
-          observed: observed.observedTotal,
+          observed: result.observed,
         });
       }
-      const steps: Array<{ from: OrderStatus[]; type: 'payment_confirmed' | 'merchant_confirmed' | 'shipment_confirmed' | 'failed'; actor: 'rail' | 'merchant'; usage?: 'paid' | 'placed' | 'failed' }> = [];
-      if (observed.status === 'failed') {
-        steps.push({ from: ['awaiting_user', 'paid'], type: 'failed', actor: 'rail', usage: 'failed' });
-      } else {
-        steps.push({ from: ['awaiting_user'], type: 'payment_confirmed', actor: 'rail', usage: 'paid' });
-        steps.push({ from: ['paid'], type: 'merchant_confirmed', actor: 'merchant', usage: 'placed' });
-        if (observed.status === 'shipped') steps.push({ from: ['placed'], type: 'shipment_confirmed', actor: 'merchant' });
-      }
-      let current = order;
-      for (const step of steps) {
-        if (!step.from.includes(current.status)) continue;
-        current = store.recordEvent(developer.id, id, { type: step.type, actor: step.actor }, {
-          now: at,
-          ...(step.type === 'merchant_confirmed' && observed.receipt ? { receipt: observed.receipt } : {}),
-        });
-        if (step.usage) {
-          store.recordUsage(
-            { developerId: developer.id, source: client, userRefHash: current.userRefHash, type: step.usage, merchant: current.merchant, orderId: id, amount: current.total },
-            options.userSalt,
-          );
-        }
-        notify(current);
-      }
-      send(response, 200, { ...orderView(current), evidence: observed.detail ?? null });
+      send(response, 200, {
+        ...orderView(result.order),
+        evidence: result.kind === 'advanced' ? result.evidence : null,
+      });
       return;
     }
 
-    const match = /^\/v1\/orders\/(ord_[0-9a-f]{24})(\/cancel|\/approval)?$/.exec(path);
+    const match = /^\/v1\/orders\/(ord_[0-9a-f]{24})(\/cancel|\/approval|\/transfer)?$/.exec(path);
     if (match) {
       const id = match[1] as string;
       const action = match[2] ?? '';
 
       if (method === 'GET' && action === '') {
         send(response, 200, orderView(store.order(developer.id, id)));
+        return;
+      }
+
+      if (method === 'POST' && action === '/transfer') {
+        const body = await readBody(request);
+        const order = store.order(developer.id, id);
+        if (!['awaiting_user', 'paid'].includes(order.status)) {
+          throw new CommerceError('conflict', `a ${order.status} order cannot take a payment instruction`);
+        }
+        if (order.approval === null) {
+          throw new CommerceError('approval_required', 'the person has not approved this order yet');
+        }
+        if (order.status === 'paid') {
+          throw new CommerceError('conflict', 'this order is already paid; there is nothing to instruct');
+        }
+        if (order.payment) {
+          if (expired(order.payment, at)) {
+            throw new CommerceError('quote_expired', 'the transfer this order was given has expired; prepare a fresh order', {
+              reference: order.payment.reference,
+            });
+          }
+          send(response, 200, { ...orderView(order), transfer: transferView(order.payment) });
+          return;
+        }
+
+        const railId = typeof body.rail === 'string' ? body.rail : '';
+        const adapter = options.registry.get(order.merchant);
+        if (!(adapter.rails as readonly string[]).includes(railId)) {
+          throw new CommerceError('merchant_unsupported', `${order.merchant} cannot be paid through ${railId || 'nothing'}`, {
+            rails: adapter.rails,
+          });
+        }
+        const rail = (options.rail ?? processorRail)(railId as 'paystack' | 'flutterwave');
+        if (!rail) {
+          throw new CommerceError('conflict', `${railId} instructions are read from the merchant's own page during a browser run, never created here`);
+        }
+
+        const customer = (body.customer ?? {}) as Record<string, unknown>;
+        const email = typeof customer.email === 'string' ? customer.email.trim() : '';
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+          throw new CommerceError('invalid_input', 'customer.email is required for a processor transfer');
+        }
+        const details = await rail.createTransfer({
+          reference: order.id,
+          amount: order.total,
+          customer: {
+            email,
+            ...(typeof customer.name === 'string' && customer.name.trim() ? { name: customer.name.trim() } : {}),
+            ...(typeof customer.phone === 'string' && customer.phone.trim() ? { phone: customer.phone.trim() } : {}),
+          },
+        });
+        const stored = store.recordPayment(developer.id, id, {
+          rail: details.rail as StoredPayment['rail'],
+          reference: details.reference,
+          bank: details.bank,
+          accountName: details.accountName,
+          accountNumber: details.accountNumber,
+          amount: details.amount,
+          expiresAt: details.expiresAt,
+          createdAt: at,
+        });
+        send(response, 201, { ...orderView(stored), transfer: transferView(stored.payment as StoredPayment) });
         return;
       }
 

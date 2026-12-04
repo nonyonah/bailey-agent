@@ -138,9 +138,14 @@ export interface MerchantStatus {
   readonly receipt?: string;
 }
 
+/** How a merchant can be paid: its own page, or a processor's API. */
+export type MerchantRailId = 'bank_transfer' | 'paystack' | 'flutterwave';
+
 export interface MerchantAdapter {
   readonly id: string;
   readonly modes: readonly OrderMode[];
+  /** The rails this merchant can be paid through. Anything else is refused. */
+  readonly rails: readonly MerchantRailId[];
   /** Domains this adapter may open in a browser. Anything else is refused. */
   readonly allowlist: readonly string[];
   search(input: SearchInput, context: MerchantContext): Promise<SearchResult>;
