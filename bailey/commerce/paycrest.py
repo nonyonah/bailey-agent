@@ -137,7 +137,9 @@ class PaycrestPayoutRail:
         """Freeze the terms and ask the person. Shows the verified name and amount."""
         if quote.expires_at <= int(self._now()):
             raise PayoutError('this quote expired; prepare a fresh one')
-        units = kobo(Decimal(quote.amount_usdc))
+        # The wallet's ceilings are naira, so the amount checked against them is the
+        # payout at the provider's own rate, not the stablecoin quantity.
+        units = kobo(Decimal(quote.payout_ngn))
         self.wallets.check_digest(user_id, units, quote.account_hash)
         terms = {'user_id': user_id, 'direction': quote.direction, 'amount_usdc': quote.amount_usdc,
                  'institution': quote.institution, 'account_hash': quote.account_hash,
@@ -187,7 +189,7 @@ class PaycrestPayoutRail:
             if self.account_hash(account_identifier) != json.loads(row['quote'])['account_hash']:
                 raise PayoutError('the recipient differs from the approved quote; ask the person again')
             terms = json.loads(row['quote'])
-            self.wallets.spend_digest(row['user_id'], kobo(Decimal(terms['amount_usdc'])), terms['account_hash'], payout_id)
+            self.wallets.spend_digest(row['user_id'], kobo(Decimal(terms['payout_ngn'])), terms['account_hash'], payout_id)
             order = self.http.post('/sender/orders', {
                 'amount': terms['amount_usdc'],
                 'source': {'type': 'crypto', 'currency': 'USDC', 'network': 'base', 'refundAddress': refund_address},

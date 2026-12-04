@@ -109,9 +109,23 @@ class PayoutTests(unittest.TestCase):
         self.assertEqual(body['destination']['recipient']['accountName'], 'ADA OKAFOR')
         self.assertEqual(body['source']['network'], 'base')
 
-    def test_wallet_limits_apply_before_a_payout_is_prepared(self):
+    def test_wallet_limits_are_checked_in_naira_at_the_provider_rate(self):
+        # 10 USDC at 1500.50 is ₦15,005.00, inside a ₦50,000 ceiling.
+        self.rail.prepare('photon:owner', self.quote(), 'photon:owner')
+        # 100 USDC is ₦150,050.00, above it, and must be refused before approval.
         with self.assertRaisesRegex(Exception, 'per-payment'):
-            self.rail.prepare('photon:owner', self.quote(amount='60000'), 'photon:owner')
+            self.rail.prepare('photon:owner', self.quote(amount='100'), 'photon:owner')
+
+    def test_a_tighter_naira_ceiling_refuses_a_stablecoin_amount_that_looked_small(self):
+        from bailey.commerce.wallets import Limits
+        self.wallets.set_limits('photon:owner', Limits(per_payment=kobo('15000'), daily=kobo('50000')))
+        # ₦15,005.00 of payout is above a ₦15,000.00 per-payment ceiling.
+        with self.assertRaisesRegex(Exception, 'per-payment'):
+            self.rail.prepare('photon:owner', self.quote(), 'photon:owner')
+        # A lower rate puts the same 10 USDC under the ceiling.
+        self.http.rate = '1499.00'
+        prepared = self.rail.prepare('photon:owner', self.quote(), 'photon:owner')
+        self.assertEqual(prepared['display']['payout'], '₦14990.00')
 
     def test_merchant_checkout_account_is_a_direction_not_a_second_code_path(self):
         quote = self.quote(direction='merchant')
