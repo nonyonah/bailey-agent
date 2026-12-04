@@ -1,0 +1,26 @@
+{
+  "name": "bailey-commerce",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Buy tool for AI agents in Nigeria: search, quote, approve, track.",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 \"test/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "smoke:jumia": "node scripts/jumia-smoke.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@types/node": "^24.19.4",
+    "playwright": "^1.65.2",
+    "zod": "^4.6.7"
+  },
+  "files": [
+    "src"
+  ]
+}
