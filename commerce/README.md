@@ -64,11 +64,12 @@ console.log(order.approval_url, order.status);      // awaiting_user, never paid
 | `src/core/merchant.ts` | `MerchantAdapter`, `SearchCache`, the host allowlist |
 | `src/merchants/jumia/` | Jumia: search, item, quote (handoff then browser), start order |
 | `src/browser/session.ts` | `BrowserProvider`, per-run context, AES-256-GCM session vault, audit log, redaction |
-| `src/payments/rails.ts` | Transfer rails for Paystack and Flutterwave checkout pages |
+| `src/payments/rails.ts` | Transfer rails: Paystack and Flutterwave through their APIs, merchant pages through the DOM |
 | `src/payments/vault.ts` | Sapiom card vault behind the flag; placeholder cards only |
 | `src/api/` | `/v1` HTTP API, signed `order.updated` webhooks |
 | `src/sdk/`, `src/mcp/` | `buyTool` and the MCP server (`search`, `quote`, `buy`, `status`) |
 | `scripts/jumia-smoke.ts` | Step 1 diagnostic: what Jumia actually does with a headless run |
+| `scripts/rails-verify.ts` | Live check of both transfer rails against the processors' sandboxes |
 | `test/` | `node --test` suite, hermetic, against a local fixture store |
 
 ## What the smoke run found
@@ -84,13 +85,47 @@ That is why handoff is the first mode and why browser mode needs the person's ow
 session. Saved sessions are encrypted with AES-256-GCM under a key that is never in
 the database, expire on their own, and can be deleted per user.
 
+## What the rails found
+
+`node scripts/rails-verify.ts` writes `local/rails-verify/result.json`. On 4
+December 2026, against test-mode keys, it changed two things.
+
+**The hosted checkout pages cannot be read, so we stopped trying.** Paystack's
+`checkout.paystack.com` answers a headless browser with Cloudflare's "Just a
+moment…" bot check and no transfer details; Flutterwave's page loads but renders
+no account details into the DOM at all. Reading them would mean defeating bot
+protection, which this tool does not do. Both rails now ask the processor's API
+instead, and `--page` keeps the page attempt reproducible as the evidence.
+
+**The APIs state the transfer outright, and each in its own shape.** Paystack's
+`POST /charge` requires `account_expires_at` *inside* the `bank_transfer` object —
+beside it, the sandbox refuses with `missing_params` — and answers with `bank` as
+an object (`{slug, name, id}`), an `amount` in kobo, `account_name`,
+`account_number` and an ISO expiry. Flutterwave's `POST /v3/charges?type=bank_transfer`
+answers under `meta.authorization` with `transfer_account` (the number),
+`transfer_bank`, `transfer_note`, `transfer_amount` as decimal text and
+`account_expiration` in Lagos wall-clock time. Both rails compare the amount the
+processor adopted against the quoted amount in integer units before handing anyone
+an account to pay, and refuse if they differ.
+
+A real ₦5,000 charge on each came back correct-shaped: Paystack returned `Test
+Bank`, an account name and number, `500000` kobo and a 30-minute expiry; both
+watches read `pending` and never `paid`, which is what an unpaid instruction must
+read. Two limits worth stating plainly. Flutterwave's test mode answers with mock
+details (`Mock Bank`, `MockFLWRef…`), so the field names are real but the values
+are stubs, and its live shape stays unconfirmed until a real payment. And a settled
+transaction cannot be produced honestly without paying, so the `paid` paths are
+covered by tests against the captured shape, not by a live run.
+
 ## Running it
 
 ```sh
 cd commerce
-npm test          # node --test, 77 tests
+npm test          # node --test, 105 tests
 npm run typecheck # tsc --noEmit
 node scripts/jumia-smoke.ts --out ./local/jumia-smoke
+node scripts/rails-verify.ts             # both rails against the sandboxes
+node scripts/rails-verify.ts --page      # plus why the hosted pages cannot be read
 ```
 
 The suite needs no network: the merchant is a local fixture store that speaks the
@@ -99,8 +134,10 @@ are exercised for real. The smoke script is the only thing that touches Jumia.
 
 ## The rules, and where they live
 
-- **Non-custodial.** No route holds or forwards money; `PaymentRail` only reads a
-  page and watches it. Payouts from a user's wallet live on the Bailey branch.
+- **Non-custodial.** No route holds or forwards money; a processor rail asks the
+  processor for an instruction and asks it again for the verdict, a page rail reads
+  a merchant's own page and watches it. Payouts from a user's wallet live on the
+  Bailey branch.
 - **No accounts, no KYC.** One API key; customer references are salted hashes.
 - **Human approval.** `POST /v1/orders/:id/approval` needs an HMAC assertion the
   review site mints after WebAuthn; a forged or replayed one gets 401/409.
@@ -124,8 +161,9 @@ are exercised for real. The smoke script is the only thing that touches Jumia.
   fixture store.
 - Sapiom: a platform key and sandbox user key, and confirmation that Nigerian-issued
   cards are accepted (not assumed).
-- Paystack/Flutterwave: a sandbox store to exercise the transfer-page reader against
-  the processor's real markup, and webhook signing secrets.
+- Paystack/Flutterwave: webhook signing secrets, and one real settled transaction on
+  each to confirm the live shapes — test mode returns mock details on Flutterwave
+  and a settled charge cannot be produced without paying.
 - Legal and compliance: Nigerian counsel on the activity, PCI scope for the vault,
   and the data map for the salted hashes and audit logs.
 - Nothing here has moved real money. The Jumia quote, the transfer details and the
