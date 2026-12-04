@@ -1,0 +1,176 @@
+/**
+ * The merchant adapter contract. One small module per store; the platform never
+ * learns a store's markup. Adapters are the only code that talks to a merchant.
+ */
+import type { Money } from './money.ts';
+import type { OrderStatus } from './order.ts';
+
+export type OrderMode = 'handoff' | 'browser';
+
+export interface Address {
+  readonly name: string;
+  readonly phone: string;
+  readonly street: string;
+  readonly city: string;
+  readonly state: string;
+  readonly landmark?: string;
+}
+
+export interface Coordinates {
+  readonly latitude: number;
+  readonly longitude: number;
+}
+
+export type DeliveryTarget =
+  | { readonly type: 'address'; readonly address: Address }
+  | { readonly type: 'coordinates'; readonly coordinates: Coordinates };
+
+export interface SearchInput {
+  readonly query: string;
+  readonly category?: string;
+  readonly limit: number;
+  readonly city: string;
+}
+
+export interface SearchItem {
+  readonly id: string;
+  readonly merchant: string;
+  readonly title: string;
+  readonly price: Money;
+  readonly image: string;
+  readonly url: string;
+}
+
+export interface SearchResult {
+  readonly items: readonly SearchItem[];
+  /** True only when the adapter served a cached result inside its window. */
+  readonly cached: boolean;
+}
+
+export interface Variant {
+  readonly id: string;
+  readonly title: string;
+  readonly price: Money;
+  readonly available: boolean;
+}
+
+export interface AddOn {
+  readonly id: string;
+  readonly title: string;
+  readonly price: Money;
+}
+
+export interface ItemDetail {
+  readonly id: string;
+  readonly merchant: string;
+  readonly title: string;
+  readonly price: Money;
+  readonly image: string;
+  readonly url: string;
+  readonly variants: readonly Variant[];
+  readonly addOns: readonly AddOn[];
+}
+
+export interface QuoteRequest {
+  readonly itemId: string;
+  readonly quantity: number;
+  readonly delivery: DeliveryTarget;
+  readonly mode: OrderMode;
+}
+
+export interface QuoteFees {
+  readonly delivery: Money;
+  readonly service: Money;
+  readonly other: readonly Money[];
+}
+
+/**
+ * Everything a person decides on. Built by code from the page, never composed
+ * by a model, and hashed into the approval the human signs.
+ */
+export interface QuoteTerms {
+  readonly merchant: string;
+  readonly itemId: string;
+  readonly title: string;
+  readonly quantity: number;
+  readonly unitPrice: Money;
+  readonly subtotal: Money;
+  readonly fees: QuoteFees;
+  readonly total: Money;
+  readonly paymentMethod: string;
+  readonly mode: OrderMode;
+  readonly delivery: { readonly summary: string; readonly targetHash: string };
+  readonly createdAt: number;
+  readonly expiresAt: number;
+}
+
+export interface StartOrderRequest {
+  readonly terms: QuoteTerms;
+  readonly approvalUrl: string;
+  readonly maxSpend: Money;
+  /** Salted hash only. The store never receives the caller's user reference. */
+  readonly userRefHash: string;
+}
+
+export interface MerchantOrderRef {
+  readonly merchantOrderId: string;
+  readonly url?: string;
+}
+
+export interface MerchantStatus {
+  readonly status: OrderStatus;
+  readonly detail?: string;
+  /** Read off the page or the store's own record by code, never written by a model. */
+  readonly observedTotal?: Money;
+  readonly receipt?: string;
+}
+
+export interface MerchantAdapter {
+  readonly id: string;
+  readonly modes: readonly OrderMode[];
+  /** Domains this adapter may open in a browser. Anything else is refused. */
+  readonly allowlist: readonly string[];
+  search(input: SearchInput): Promise<SearchResult>;
+  item(id: string): Promise<ItemDetail>;
+  quote(request: QuoteRequest): Promise<QuoteTerms>;
+  startOrder(request: StartOrderRequest): Promise<MerchantOrderRef>;
+  getStatus(ref: MerchantOrderRef): Promise<MerchantStatus>;
+}
+
+export class AdapterRegistry {
+  readonly #adapters = new Map<string, MerchantAdapter>();
+
+  register(adapter: MerchantAdapter): void {
+    if (this.#adapters.has(adapter.id)) throw new Error(`adapter ${adapter.id} already registered`);
+    this.#adapters.set(adapter.id, adapter);
+  }
+
+  get(id: string): MerchantAdapter {
+    const adapter = this.#adapters.get(id);
+    if (!adapter) throw new Error(`merchant ${id} is not supported`);
+    return adapter;
+  }
+
+  list(): readonly MerchantAdapter[] {
+    return [...this.#adapters.values()];
+  }
+}
+
+const HOST = /^(?:[a-z0-9]|[a-z0-9-]{0,61}[a-z0-9])(?:\.(?:[a-z0-9]|[a-z0-9-]{0,61}[a-z0-9]))+$/i;
+
+/** A URL is openable only when its host is exactly allowlisted or a subdomain of one. */
+export function isAllowlisted(raw: string, allowlist: readonly string[]): boolean {
+  let host: string;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:') return false;
+    host = url.hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (!HOST.test(host)) return false;
+  return allowlist.some((allowed) => {
+    const entry = allowed.toLowerCase();
+    return host === entry || host.endsWith(`.${entry}`);
+  });
+}
