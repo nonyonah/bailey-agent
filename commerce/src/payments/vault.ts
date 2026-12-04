@@ -21,6 +21,12 @@ export interface PlaceholderCard {
   readonly expMonth: string;
   readonly expYear: string;
   readonly cvc: string;
+  /**
+   * The name on the card, when the processor states one. Optional on purpose: not
+   * every rail issues it, and a checkout that demands a name we do not have is one
+   * we refuse rather than fill with something invented.
+   */
+  readonly name?: string;
   /** Opaque reference Sapiom's browser relay needs. Not card data. */
   readonly injectionRef: string;
 }
@@ -152,6 +158,8 @@ export class SapiomVault implements CardVault {
       expMonth: String(placeholder.expMonth ?? ''),
       expYear: String(placeholder.expYear ?? ''),
       cvc: String(placeholder.cvc ?? ''),
+      // Carried through only when stated: an absent name stays absent.
+      ...(typeof placeholder.name === 'string' && placeholder.name.trim() !== '' ? { name: placeholder.name } : {}),
       injectionRef: String(placeholder.injectionRef ?? ''),
     };
   }

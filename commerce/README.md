@@ -148,11 +148,14 @@ browser run — `payByCard(run, vault, order, domain)`, never a `POST`.
 | The merchant's session cookie | This process, encrypted under `COMMERCE_SESSION_KEY` |
 | Seed keys | This process, encrypted under `INTEGRATION_ENCRYPTION_KEY`, in `merchant_credentials` |
 
-Two refusals go with it. `assertNoCardData` walks every request body at the edge and
+Three refusals go with it. `assertNoCardData` walks every request body at the edge and
 answers 400 `invalid_input` naming the field it found — `card`, `card.number` — so a
-route cannot start accepting a PAN because someone pasted one. And the vault itself
-refuses a merchant it cannot pay by card, or an amount over the approved ceiling,
-before anything is prepared.
+route cannot start accepting a PAN because someone pasted one. The vault refuses a
+merchant it cannot pay by card, or an amount over the approved ceiling, before anything
+is prepared. And `injectCard` refuses a checkout that requires the cardholder name when
+the vault did not issue one, before a single field is typed: the name on the card is the
+person's, so it is filled when the vault states it and never invented, and a card number
+left in a form we then abandon is worse than a form we never touched.
 
 The default is `DisabledVault`, which fails closed: with no vault configured,
 `payByCard` throws `rail_unavailable` and the order stays on its transfer rail. The

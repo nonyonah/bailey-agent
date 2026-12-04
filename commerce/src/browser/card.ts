@@ -55,6 +55,15 @@ async function firstVisible(run: Run, selectors: readonly string[]): Promise<str
   return null;
 }
 
+/** True when the checkout itself says the field cannot be left empty. */
+async function isRequired(run: Run, selector: string): Promise<boolean> {
+  return run.page
+    .locator(selector)
+    .first()
+    .evaluate((node) => (node as HTMLInputElement).required === true || node.getAttribute('aria-required') === 'true')
+    .catch(() => false);
+}
+
 async function type(run: Run, selector: string, value: string): Promise<void> {
   const locator = run.page.locator(selector).first();
   const tag = await locator.evaluate((node) => node.tagName.toLowerCase());
@@ -78,15 +87,30 @@ export async function injectCard(
   const combined = await firstVisible(run, selectors.expiry);
   const month = combined ? null : await firstVisible(run, selectors.expiryMonth);
   const year = combined ? null : await firstVisible(run, selectors.expiryYear);
+  const holder = await firstVisible(run, selectors.name);
+  // A required name we cannot supply is settled before anything is typed, not after:
+  // a card number left in a form we then abandon is worse than a form we never touched.
+  const nameMissing = holder !== null && !card.name && (await isRequired(run, holder));
 
-  if (!number || !cvc || (!combined && (!month || !year))) {
+  if (!number || !cvc || (!combined && (!month || !year)) || nameMissing) {
     await run.audit('card_injection_refused', {
       rail: 'card_vault',
-      missing: [!number ? 'number' : '', !cvc ? 'cvc' : '', !combined && !month ? 'expiry_month' : '', !combined && !year ? 'expiry_year' : '']
+      missing: [
+        !number ? 'number' : '',
+        !cvc ? 'cvc' : '',
+        !combined && !month ? 'expiry_month' : '',
+        !combined && !year ? 'expiry_year' : '',
+        nameMissing ? 'name' : '',
+      ]
         .filter(Boolean)
         .join(','),
     });
-    throw new CommerceError('merchant_unsupported', 'this checkout has no card fields we can fill; pay it by transfer or hand it to the person');
+    throw new CommerceError(
+      'merchant_unsupported',
+      nameMissing
+        ? 'this checkout requires the cardholder name and the vault did not issue one; pay it by transfer or hand it to the person'
+        : 'this checkout has no card fields we can fill; pay it by transfer or hand it to the person',
+    );
   }
 
   const filled: string[] = [];
@@ -105,13 +129,18 @@ export async function injectCard(
   await type(run, cvc, card.cvc);
   filled.push('cvc');
 
-  const holder = await firstVisible(run, selectors.name);
-  if (holder) {
-    // The name on the card is the person's, and the vault states it; we never invent one.
-    filled.push('name_present');
+  // The name on the card is the person's; the vault states it or nobody does, and we
+  // never invent one. What happened to the field is recorded as what happened.
+  if (holder !== null && card.name) {
+    await type(run, holder, card.name);
+    filled.push('name');
   }
 
   // Field names only. The values are in the page and nowhere else.
-  await run.audit('card_injected', { rail: 'card_vault', fields: filled.join(','), name_field: holder ? 'present' : 'absent' });
+  await run.audit('card_injected', {
+    rail: 'card_vault',
+    fields: filled.join(','),
+    name_field: holder === null ? 'absent' : card.name ? 'filled' : 'unfilled_optional',
+  });
   return { filled, expiryCombined: Boolean(combined) };
 }

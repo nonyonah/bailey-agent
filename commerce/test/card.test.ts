@@ -78,6 +78,16 @@ const NO_CARD_FORM = `<!doctype html><form onsubmit="return false">
   <input name="email"><button type="submit">Pay</button>
 </form>`;
 
+const CARD_FORM_WITH_REQUIRED_NAME = `<!doctype html><form onsubmit="return false">
+  <input autocomplete="cc-number" name="cardnumber">
+  <input autocomplete="cc-exp">
+  <input autocomplete="cc-csc">
+  <input autocomplete="cc-name" required>
+  <button type="submit">Pay</button>
+</form>`;
+
+const CARD_FORM_WITH_OPTIONAL_NAME = CARD_FORM_WITH_REQUIRED_NAME.replace(' required', '');
+
 function order(overrides: Partial<StoredOrder> = {}): StoredOrder {
   return {
     id: `ord_${'a'.repeat(24)}`,
@@ -142,6 +152,47 @@ describe('typing a placeholder into a checkout', () => {
       for (const value of [CARD.number, CARD.cvc, '12/2030']) {
         assert.equal(logged.includes(value), false, `${value} must not be in the audit log`);
       }
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('refuses a required name it does not have, before typing anything', async () => {
+    const { run, audits, page, context } = await pageWith(CARD_FORM_WITH_REQUIRED_NAME);
+    try {
+      await assert.rejects(
+        () => injectCard(run, CARD),
+        (error: Error & { code?: string }) => error.code === 'merchant_unsupported' && /cardholder name/.test(error.message),
+      );
+      const refused = audits.find((entry) => entry.action === 'card_injection_refused');
+      assert.match(JSON.stringify(refused), /name/);
+      assert.equal(await page.inputValue(CARD_SELECTORS.number[0] as string), '', 'nothing is typed into a form we refuse');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('fills the name when the vault states one', async () => {
+    const { run, audits, page, context } = await pageWith(CARD_FORM_WITH_REQUIRED_NAME);
+    try {
+      const report = await injectCard(run, { ...CARD, name: 'NONSO ONAH' });
+      assert.deepEqual(report.filled, ['number', 'expiry', 'cvc', 'name']);
+      assert.equal(await page.inputValue('input[autocomplete="cc-name"]'), 'NONSO ONAH');
+      const injected = audits.find((entry) => entry.action === 'card_injected');
+      assert.match(JSON.stringify(injected), /"name_field":"filled"/);
+      assert.equal(JSON.stringify(audits).includes('NONSO ONAH'), false, 'the name is not logged');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('leaves an optional name field alone and says so', async () => {
+    const { run, audits, context } = await pageWith(CARD_FORM_WITH_OPTIONAL_NAME);
+    try {
+      const report = await injectCard(run, CARD);
+      assert.deepEqual(report.filled, ['number', 'expiry', 'cvc']);
+      const injected = audits.find((entry) => entry.action === 'card_injected');
+      assert.match(JSON.stringify(injected), /unfilled_optional/);
     } finally {
       await context.close();
     }
