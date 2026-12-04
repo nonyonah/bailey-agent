@@ -71,6 +71,7 @@ console.log(order.approval_url, order.status);      // awaiting_user, never paid
 | `src/sdk/`, `src/mcp/` | `buyTool` and the MCP server (`search`, `quote`, `buy`, `status`) |
 | `scripts/jumia-smoke.ts` | Step 1 diagnostic: what Jumia actually does with a headless run |
 | `scripts/rails-verify.ts` | Live check of both transfer rails against the processors' sandboxes |
+| `scripts/jforce-link.ts` | Prints the JForce link for one product page, for one click that proves attribution |
 | `test/` | `node --test` suite, hermetic, against a local fixture store |
 
 ## What the smoke run found
@@ -125,7 +126,8 @@ The affiliate link the operator supplied (`jmia.io/jdOjE1p`) resolves to
 `utm_medium=JF_Affiliate` and an `adj_label`. That means the work is not a
 feed-to-link generator: the tracker token, campaign and label live in the link,
 the destination is `adjust_redirect`, and the SKU is already in the product URL
-we read. `affiliate.ts` substitutes the page and keeps the rest.
+we read. `affiliate.ts` substitutes the page and keeps the rest, and `scripts/jforce-link.ts`
+prints one such link so it can be clicked.
 
 Only the link a person is shown goes through the tracker. The adapter still
 opens the product URL itself, so reading a price never takes the redirect hop,
@@ -146,6 +148,7 @@ npm run typecheck # tsc --noEmit
 node scripts/jumia-smoke.ts --out ./local/jumia-smoke
 node scripts/rails-verify.ts             # both rails against the sandboxes
 node scripts/rails-verify.ts --page      # plus why the hosted pages cannot be read
+node scripts/jforce-link.ts <product-url> --from <resolved jforce link>   # one link to click
 ```
 
 The suite needs no network: the merchant is a local fixture store that speaks the
