@@ -1,0 +1,268 @@
+/**
+ * Jumia, first merchant. Handoff is the default: the person pays on Jumia's own
+ * page, so the money never passes through us. Browser mode drives the same cart
+ * but stops at checkout for the person to pay, because the card rail is a later
+ * step.
+ *
+ * Every amount, title and delivery line below is read from Jumia's own page by
+ * code. Nothing here composes a price.
+ */
+import type {
+  MerchantAdapter,
+  MerchantContext,
+  MerchantOrderRef,
+  MerchantStatus,
+  QuoteRequest,
+  QuoteTerms,
+  SearchCache,
+  SearchInput,
+  SearchResult,
+  ItemDetail,
+  OrderMode,
+  StartOrderRequest,
+} from '../../core/merchant.ts';
+import { MemorySearchCache } from '../../core/merchant.ts';
+import { CommerceError } from '../../core/errors.ts';
+import { parseMoney } from '../../core/money.ts';
+import { hashTerms } from '../../core/ids.ts';
+import type { BrowserProvider, RunContext } from '../../browser/session.ts';
+import { extractCart, extractCatalog, extractProduct } from './extract.ts';
+import { jumiaProductId, parseNaira } from './price.ts';
+
+export interface JumiaOptions {
+  readonly provider: BrowserProvider;
+  /** Store origin. Tests point this at a local fixture store. */
+  readonly origin?: string;
+  readonly cache?: SearchCache;
+  readonly cacheTtlSeconds?: number;
+  readonly quoteTtlSeconds?: number;
+  readonly screenshotsDir?: string;
+  readonly now?: () => number;
+}
+
+const DEFAULT_ORIGIN = 'https://www.jumia.com.ng';
+const ITEM_PREFIX = 'jumia:';
+
+export function jumiaItemId(url: string): string {
+  return ITEM_PREFIX + Buffer.from(url, 'utf8').toString('base64url');
+}
+
+export function jumiaUrlFromItemId(id: string, host: string): string {
+  if (!id.startsWith(ITEM_PREFIX)) throw new CommerceError('not_found', 'unknown item id');
+  let url: string;
+  try {
+    url = Buffer.from(id.slice(ITEM_PREFIX.length), 'base64url').toString('utf8');
+  } catch {
+    throw new CommerceError('not_found', 'unknown item id');
+  }
+  jumiaProductId(url, host);
+  return url;
+}
+
+export class JumiaAdapter implements MerchantAdapter {
+  readonly id = 'jumia';
+  readonly modes: readonly OrderMode[] = ['handoff', 'browser'];
+  readonly allowlist: readonly string[];
+  readonly #provider: BrowserProvider;
+  readonly #origin: string;
+  readonly #host: string;
+  readonly #cache: SearchCache;
+  readonly #cacheTtl: number;
+  readonly #quoteTtl: number;
+  readonly #screenshotsDir: string;
+  readonly #now: () => number;
+
+  constructor(options: JumiaOptions) {
+    this.#provider = options.provider;
+    this.#origin = (options.origin ?? DEFAULT_ORIGIN).replace(/\/$/, '');
+    this.#host = new URL(this.#origin).hostname;
+    this.allowlist = [this.#host];
+    this.#cache = options.cache ?? new MemorySearchCache();
+    this.#cacheTtl = options.cacheTtlSeconds ?? 900;
+    this.#quoteTtl = options.quoteTtlSeconds ?? 90;
+    this.#screenshotsDir = options.screenshotsDir ?? '';
+    this.#now = options.now ?? (() => Date.now());
+  }
+
+  #scope(context: MerchantContext, saveSession = false): RunContext {
+    return {
+      userId: context.userId,
+      city: context.city,
+      device: context.device,
+      coordinates: context.coordinates,
+      allowlist: this.allowlist,
+      saveSession,
+    };
+  }
+
+  async search(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
+    const key = `jumia|${input.query.trim().toLowerCase()}|${input.category ?? ''}|${input.limit}|${context.city}`;
+    const cached = this.#cache.get(key);
+    if (cached) return cached;
+    const limit = Math.min(Math.max(input.limit, 1), 20);
+    const found = await this.#provider.run(this.#scope(context), async (run) => {
+      const url = `${this.#origin}/catalog/?q=${encodeURIComponent(input.query)}`;
+      await run.open(url);
+      const raw = await run.page.evaluate(extractCatalog, { limit });
+      return raw.map((card) => ({
+        id: jumiaItemId(card.url),
+        merchant: 'jumia',
+        title: card.title,
+        price: parseMoney(parseNaira(card.price), 'NGN'),
+        image: card.image,
+        url: card.url,
+      }));
+    });
+    if (found.length === 0) {
+      throw new CommerceError('not_found', 'the store returned no matching products', { query: input.query });
+    }
+    const result: SearchResult = { items: found, cached: false };
+    this.#cache.set(key, result, this.#cacheTtl);
+    return result;
+  }
+
+  async item(id: string, context: MerchantContext): Promise<ItemDetail> {
+    const url = jumiaUrlFromItemId(id, this.#host);
+    return this.#provider.run(this.#scope(context), async (run) => {
+      await run.open(url);
+      const page = await run.page.evaluate(extractProduct);
+      if (!page.title || !page.price) {
+        throw new CommerceError('store_unavailable', 'the product page did not state a title and price');
+      }
+      return {
+        id,
+        merchant: 'jumia',
+        title: page.title,
+        price: parseMoney(parseNaira(page.price), 'NGN'),
+        image: page.image,
+        url,
+        variants: page.variants.map((variant) => ({
+          id: variant.id,
+          title: variant.title,
+          price: parseMoney(parseNaira(variant.price), 'NGN'),
+          available: variant.available,
+        })),
+        addOns: page.addOns.map((addOn) => ({
+          id: addOn.id,
+          title: addOn.title,
+          price: parseMoney(parseNaira(addOn.price), 'NGN'),
+        })),
+      };
+    });
+  }
+
+  async quote(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms> {
+    if (!Number.isInteger(request.quantity) || request.quantity < 1 || request.quantity > 10) {
+      throw new CommerceError('invalid_input', 'quantity must be a whole number from 1 to 10');
+    }
+    const url = jumiaUrlFromItemId(request.itemId, this.#host);
+    const target =
+      request.delivery.type === 'address'
+        ? {
+            summary: `${request.delivery.address.city}, ${request.delivery.address.state}`,
+            targetHash: hashTerms(request.delivery.address),
+          }
+        : {
+            summary: `${request.delivery.coordinates.latitude.toFixed(4)}, ${request.delivery.coordinates.longitude.toFixed(4)}`,
+            targetHash: hashTerms(request.delivery.coordinates),
+          };
+
+    return this.#provider.run(this.#scope(context, request.mode === 'browser'), async (run) => {
+      await run.open(url);
+      const page = await run.page.evaluate(extractProduct);
+      if (!page.title || !page.price) {
+        throw new CommerceError('store_unavailable', 'the product page did not state a title and price');
+      }
+      const addToCart = run.page
+        .locator('button[data-cy="add-to-cart"], a[data-cy="add-to-cart"], button:has-text("Add to cart"), button:has-text("Buy Now")')
+        .first();
+      if ((await addToCart.count()) === 0) {
+        throw new CommerceError('merchant_unsupported', 'this product has no add-to-cart control');
+      }
+      await addToCart.click();
+      await run.audit('cart_item_added', { sku: jumiaProductId(url, this.#host), quantity: request.quantity });
+      run.blockHeavyAssets(true);
+      await run.open(`${this.#origin}/cart/`);
+
+      if (request.quantity > 1) {
+        const field = run.page.locator('[data-cy="qty-input"], input[name="quantity"]').first();
+        const plus = run.page.locator('[data-cy="qty-plus"], button[aria-label="Increase quantity"]').first();
+        if ((await field.count()) > 0) {
+          await field.fill(String(request.quantity));
+          await field.press('Enter');
+          await run.page.waitForLoadState('domcontentloaded');
+        } else if ((await plus.count()) > 0) {
+          for (let step = 1; step < request.quantity; step += 1) await plus.click();
+          await run.page.waitForLoadState('domcontentloaded');
+        } else {
+          throw new CommerceError('merchant_unsupported', 'the store does not expose a quantity control in the cart');
+        }
+      }
+
+      const cart = await run.page.evaluate(extractCart);
+      if (cart.empty) throw new CommerceError('store_unavailable', 'the cart is empty after adding the item');
+      const row = cart.rows.find((entry) => entry.title.trim() === page.title.trim()) ?? cart.rows[0];
+      if (!row) throw new CommerceError('store_unavailable', 'the cart does not list the item that was added');
+
+      const unitPrice = parseMoney(parseNaira(page.price), 'NGN');
+      const subtotal = parseMoney(parseNaira(cart.subtotal || row.price), 'NGN');
+      const deliveryLine = cart.delivery ? parseMoney(parseNaira(cart.delivery), 'NGN') : null;
+      const totalLine = cart.total ? parseMoney(parseNaira(cart.total), 'NGN') : null;
+      const total = totalLine ?? subtotal;
+      const quantity = row.quantity;
+      const now = this.#now();
+      const terms: QuoteTerms = {
+        merchant: 'jumia',
+        itemId: request.itemId,
+        title: page.title,
+        quantity,
+        unitPrice,
+        subtotal,
+        fees: { delivery: deliveryLine ?? { currency: 'NGN', units: 0 }, service: { currency: 'NGN', units: 0 }, other: [] },
+        total,
+        totalIsFinal: Boolean(deliveryLine && totalLine),
+        paymentMethod: request.mode === 'handoff' ? 'merchant_checkout' : 'vaulted_card',
+        mode: request.mode,
+        delivery: target,
+        createdAt: now,
+        expiresAt: now + this.#quoteTtl * 1000,
+      };
+      await run.audit('quote_read', { total: total.units, final: terms.totalIsFinal });
+      return terms;
+    });
+  }
+
+  async startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
+    const url = jumiaUrlFromItemId(request.terms.itemId, this.#host);
+    if (request.terms.mode === 'handoff') {
+      // The person completes on Jumia's own page: we open the item, they pay.
+      return { merchantOrderId: `handoff_${hashTerms(request.terms).slice(0, 20)}`, url };
+    }
+    return this.#provider.run(this.#scope(context, true), async (run) => {
+      await run.open(`${this.#origin}/cart/`);
+      const cart = await run.page.evaluate(extractCart);
+      if (cart.empty) throw new CommerceError('store_unavailable', 'the saved cart is empty');
+      const checkout = run.page
+        .locator('button[data-cy="checkout"], a[data-cy="checkout"], button:has-text("Checkout"), a:has-text("Checkout")')
+        .first();
+      if ((await checkout.count()) === 0) throw new CommerceError('merchant_unsupported', 'the cart has no checkout control');
+      await checkout.click();
+      await run.page.waitForLoadState('domcontentloaded');
+      await run.page.waitForTimeout(2_000);
+      const landing = new URL(run.page.url());
+      if (/\/customer\/account\/login|\/login/i.test(landing.pathname)) {
+        // A browser order pauses here: the person signs in, then pays on the merchant's page.
+        throw new CommerceError('approval_required', 'the store needs a signed-in session before checkout', {
+          reconnect_url: `${this.#origin}/customer/account/login/?return=${encodeURIComponent(run.page.url())}`,
+          observed_url: run.page.url(),
+        });
+      }
+      await run.audit('checkout_reached', { observed_url: run.page.url() });
+      return { merchantOrderId: `browser_${hashTerms(request.terms).slice(0, 20)}`, url: run.page.url() };
+    });
+  }
+
+  async getStatus(): Promise<MerchantStatus | null> {
+    return null;
+  }
+}

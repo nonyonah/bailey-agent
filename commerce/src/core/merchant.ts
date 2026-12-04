@@ -25,11 +25,18 @@ export type DeliveryTarget =
   | { readonly type: 'address'; readonly address: Address }
   | { readonly type: 'coordinates'; readonly coordinates: Coordinates };
 
+/** Who a run is for. A browser-backed adapter needs this; a feed-backed one may ignore it. */
+export interface MerchantContext {
+  readonly userId: string;
+  readonly city: string;
+  readonly device: 'desktop' | 'mobile';
+  readonly coordinates?: Coordinates;
+}
+
 export interface SearchInput {
   readonly query: string;
   readonly category?: string;
   readonly limit: number;
-  readonly city: string;
 }
 
 export interface SearchItem {
@@ -85,8 +92,8 @@ export interface QuoteFees {
 }
 
 /**
- * Everything a person decides on. Built by code from the page, never composed
- * by a model, and hashed into the approval the human signs.
+ * Everything a person decides on. Built by code from the merchant's own page,
+ * never composed by a model, and hashed into the approval the human signs.
  */
 export interface QuoteTerms {
   readonly merchant: string;
@@ -97,6 +104,12 @@ export interface QuoteTerms {
   readonly subtotal: Money;
   readonly fees: QuoteFees;
   readonly total: Money;
+  /**
+   * True only when the merchant's page stated this exact total. A handoff quote
+   * is usually not final: the person sees the merchant's own total before paying,
+   * and the amount they approve is a ceiling.
+   */
+  readonly totalIsFinal: boolean;
   readonly paymentMethod: string;
   readonly mode: OrderMode;
   readonly delivery: { readonly summary: string; readonly targetHash: string };
@@ -130,11 +143,36 @@ export interface MerchantAdapter {
   readonly modes: readonly OrderMode[];
   /** Domains this adapter may open in a browser. Anything else is refused. */
   readonly allowlist: readonly string[];
-  search(input: SearchInput): Promise<SearchResult>;
-  item(id: string): Promise<ItemDetail>;
-  quote(request: QuoteRequest): Promise<QuoteTerms>;
-  startOrder(request: StartOrderRequest): Promise<MerchantOrderRef>;
-  getStatus(ref: MerchantOrderRef): Promise<MerchantStatus>;
+  search(input: SearchInput, context: MerchantContext): Promise<SearchResult>;
+  item(id: string, context: MerchantContext): Promise<ItemDetail>;
+  quote(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms>;
+  startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef>;
+  /** Null when the store gives no machine-readable signal, as a handoff order does. */
+  getStatus(ref: MerchantOrderRef, context: MerchantContext): Promise<MerchantStatus | null>;
+}
+
+/** Short-lived search results, keyed per store, query and city. Quotes are never cached. */
+export interface SearchCache {
+  get(key: string): SearchResult | undefined;
+  set(key: string, value: SearchResult, ttlSeconds: number): void;
+}
+
+export class MemorySearchCache implements SearchCache {
+  readonly #entries = new Map<string, { value: SearchResult; expiresAt: number }>();
+
+  get(key: string): SearchResult | undefined {
+    const entry = this.#entries.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      this.#entries.delete(key);
+      return undefined;
+    }
+    return { ...entry.value, cached: true };
+  }
+
+  set(key: string, value: SearchResult, ttlSeconds: number): void {
+    this.#entries.set(key, { value: { ...value, cached: false }, expiresAt: Date.now() + ttlSeconds * 1000 });
+  }
 }
 
 export class AdapterRegistry {

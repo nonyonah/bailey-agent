@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { AdapterRegistry, isAllowlisted, type MerchantAdapter, type QuoteRequest } from '../src/core/merchant.ts';
+import { AdapterRegistry, isAllowlisted, type MerchantAdapter } from '../src/core/merchant.ts';
 import { parseMoney } from '../src/core/money.ts';
 
 const adapter: MerchantAdapter = {
@@ -13,7 +13,7 @@ const adapter: MerchantAdapter = {
   async item(id) {
     return { id, merchant: 'fixture', title: 'Thing', price: parseMoney('10.00', 'NGN'), image: '', url: 'https://shop.example/p/1', variants: [], addOns: [] };
   },
-  async quote(request: QuoteRequest) {
+  async quote(request: { itemId: string; quantity: number; mode: 'handoff' | 'browser' }) {
     const price = parseMoney('10.00', 'NGN');
     return {
       merchant: 'fixture',
@@ -26,6 +26,7 @@ const adapter: MerchantAdapter = {
       total: parseMoney('11.10', 'NGN'),
       paymentMethod: 'handoff',
       mode: request.mode,
+      totalIsFinal: false,
       delivery: { summary: 'Lagos', targetHash: 'h' },
       createdAt: 1,
       expiresAt: 2,
@@ -35,7 +36,7 @@ const adapter: MerchantAdapter = {
     return { merchantOrderId: 'fixture-1' };
   },
   async getStatus() {
-    return { status: 'quoted' };
+    return null;
   },
 };
 

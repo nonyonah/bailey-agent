@@ -1,0 +1,279 @@
+/**
+ * Browser runs, one fresh context per run, behind a provider interface.
+ *
+ * Every navigation is allowlist-checked, every saved session is encrypted with
+ * AES-256-GCM under a key that is not in the database, and every step lands in
+ * an audit log. Screenshots mask credential fields by default.
+ */
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { appendFile, chmod, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { isAllowlisted, type Coordinates } from '../core/merchant.ts';
+import { CommerceError } from '../core/errors.ts';
+
+export type Device = 'desktop' | 'mobile';
+
+export interface RunContext {
+  readonly userId: string;
+  readonly city: string;
+  readonly device: Device;
+  readonly coordinates?: Coordinates;
+  /** Merchant domains this run may reach. Anything else is aborted. */
+  readonly allowlist: readonly string[];
+  /** Domain whose saved session is loaded and refreshed, when the caller holds one. */
+  readonly saveSession?: boolean;
+}
+
+const DEVICE = {
+  desktop: { viewport: { width: 1366, height: 900 }, userAgent: undefined },
+  mobile: { viewport: { width: 390, height: 844 }, userAgent: undefined },
+} as const;
+
+/** Fields whose value must never reach a screenshot or a log line. */
+export const SECRET_FIELDS = [
+  'input[type="password"]',
+  'input[autocomplete*="cc-"]',
+  'input[name*="card" i]',
+  'input[name*="cvv" i]',
+  'input[name*="cvc" i]',
+  'input[name*="pin" i]',
+  'input[name*="otp" i]',
+];
+
+/** A saved session: enough to resume a login, never a password. */
+export interface SavedState {
+  readonly state: unknown;
+  readonly savedAt: number;
+  readonly expiresAt: number;
+  readonly city: string;
+  readonly device: Device;
+}
+
+export class SessionStore {
+  readonly #dir: string;
+  readonly #key: Buffer;
+
+  constructor(directory: string, key: Buffer) {
+    if (!Buffer.isBuffer(key) || key.length !== 32) throw new Error('session key must be 32 bytes');
+    this.#dir = directory;
+    this.#key = key;
+  }
+
+  #file(userId: string): string {
+    const safe = Buffer.from(userId).toString('base64url');
+    return path.join(this.#dir, `${safe}.enc`);
+  }
+
+  async save(userId: string, saved: Omit<SavedState, 'savedAt'>, now = Date.now()): Promise<void> {
+    if (saved.expiresAt <= now) throw new Error('a session that has already expired is not saved');
+    await mkdir(this.#dir, { recursive: true, mode: 0o700 });
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.#key, iv);
+    const plaintext = Buffer.from(JSON.stringify({ ...saved, savedAt: now }), 'utf8');
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const envelope = JSON.stringify({
+      v: 1,
+      iv: iv.toString('base64'),
+      tag: cipher.getAuthTag().toString('base64'),
+      data: ciphertext.toString('base64'),
+    });
+    const file = this.#file(userId);
+    await writeFile(file, envelope, { mode: 0o600 });
+    await chmod(file, 0o600);
+  }
+
+  async load(userId: string, now = Date.now()): Promise<SavedState | null> {
+    let envelope: string;
+    try {
+      envelope = await readFile(this.#file(userId), 'utf8');
+    } catch {
+      return null;
+    }
+    let parsed: { iv: string; tag: string; data: string };
+    try {
+      parsed = JSON.parse(envelope) as { iv: string; tag: string; data: string };
+    } catch {
+      throw new CommerceError('internal', 'saved session is unreadable');
+    }
+    const decipher = createDecipheriv('aes-256-gcm', this.#key, Buffer.from(parsed.iv, 'base64'));
+    decipher.setAuthTag(Buffer.from(parsed.tag, 'base64'));
+    let saved: SavedState;
+    try {
+      saved = JSON.parse(Buffer.concat([decipher.update(Buffer.from(parsed.data, 'base64')), decipher.final()]).toString('utf8')) as SavedState;
+    } catch {
+      throw new CommerceError('internal', 'saved session failed its integrity check');
+    }
+    if (saved.expiresAt <= now) {
+      await this.delete(userId);
+      return null;
+    }
+    return saved;
+  }
+
+  async delete(userId: string): Promise<boolean> {
+    try {
+      await unlink(this.#file(userId));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async purgeExpired(now = Date.now()): Promise<number> {
+    let removed = 0;
+    for (const name of await readdir(this.#dir).catch(() => [] as string[])) {
+      if (!name.endsWith('.enc')) continue;
+      const userId = Buffer.from(name.slice(0, -4), 'base64url').toString('utf8');
+      if ((await this.load(userId, now)) === null) removed += 1;
+    }
+    return removed;
+  }
+}
+
+export class Run {
+  readonly page: Page;
+  readonly context: BrowserContext;
+  readonly contextInfo: RunContext;
+  readonly #store: SessionStore | null;
+  readonly #auditFile: string;
+  readonly #allowLocalhttp: boolean;
+  #heavyBlocked = false;
+
+  constructor(page: Page, context: BrowserContext, info: RunContext, store: SessionStore | null, auditFile: string, allowLocalhttp = false) {
+    this.#allowLocalhttp = allowLocalhttp;
+    this.page = page;
+    this.context = context;
+    this.contextInfo = info;
+    this.#store = store;
+    this.#auditFile = auditFile;
+  }
+
+  async audit(action: string, detail: Record<string, unknown> = {}): Promise<void> {
+    const line = JSON.stringify({
+      at: new Date().toISOString(),
+      user: Buffer.from(this.contextInfo.userId).toString('base64url').slice(0, 12),
+      action,
+      url: this.page.url(),
+      ...detail,
+    });
+    await appendFile(this.#auditFile, `${line}\n`, { mode: 0o600 });
+  }
+
+  /** Load a URL only when its host is allowlisted, before the request leaves the browser. */
+  async open(url: string): Promise<void> {
+    const fixture = this.#allowLocalhttp && /^http:\/\/127\.0\.0\.1(:|\/)/.test(url);
+    if (!fixture && !isAllowlisted(url, this.contextInfo.allowlist)) {
+      await this.audit('navigation_refused', { target: url });
+      throw new CommerceError('merchant_blocked', `refusing to open ${new URL(url).hostname}, which is not allowlisted`);
+    }
+    await this.audit('open', { target: url });
+    await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+  }
+
+  /** Cart and payment steps do not need images, fonts or trackers. */
+  blockHeavyAssets(blocked: boolean): void {
+    this.#heavyBlocked = blocked;
+  }
+
+  async screenshot(name: string, directory: string, mask: readonly string[] = SECRET_FIELDS): Promise<string> {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const file = path.join(directory, `${name}.png`);
+    await this.page.screenshot({ path: file, mask: mask.map((selector) => this.page.locator(selector)), fullPage: false });
+    await this.audit('screenshot', { name, masked: mask.length });
+    return file;
+  }
+
+  /** Persist the login for this user, encrypted and with a hard expiry. */
+  async saveSession(ttlSeconds: number): Promise<boolean> {
+    if (!this.#store || !this.contextInfo.saveSession) return false;
+    const state = await this.context.storageState();
+    await this.#store.save(this.contextInfo.userId, {
+      state,
+      expiresAt: Date.now() + ttlSeconds * 1000,
+      city: this.contextInfo.city,
+      device: this.contextInfo.device,
+    });
+    await this.audit('session_saved', { ttl_seconds: ttlSeconds });
+    return true;
+  }
+
+  get heavyBlocked(): boolean {
+    return this.#heavyBlocked;
+  }
+}
+
+export interface BrowserProvider {
+  run<T>(context: RunContext, work: (run: Run) => Promise<T>): Promise<T>;
+}
+
+export interface PlaywrightProviderOptions {
+  readonly auditDir: string;
+  readonly store?: SessionStore;
+  readonly headless?: boolean;
+  /** Tests only: permit plain http to 127.0.0.1 so a local fixture store can serve. */
+  readonly allowLocalhttp?: boolean;
+  /** Tests only: reuse one browser across runs, which the caller closes itself. */
+  readonly launch?: () => Promise<Browser>;
+}
+
+export class PlaywrightProvider implements BrowserProvider {
+  readonly #options: PlaywrightProviderOptions;
+
+  constructor(options: PlaywrightProviderOptions) {
+    this.#options = options;
+  }
+
+  async run<T>(context: RunContext, work: (run: Run) => Promise<T>): Promise<T> {
+    const shared = this.#options.launch;
+    const browser = shared ? await shared() : await chromium.launch({ headless: this.#options.headless ?? true });
+    let browserContext: BrowserContext | undefined;
+    try {
+      const saved = this.#options.store && context.saveSession ? await this.#options.store.load(context.userId) : null;
+      if (saved && (saved.city !== context.city || saved.device !== context.device)) {
+        await this.#options.store?.delete(context.userId);
+      }
+      const usable = saved && saved.city === context.city && saved.device === context.device ? saved : null;
+      browserContext = await browser.newContext({
+        ...DEVICE[context.device],
+        locale: 'en-NG',
+        timezoneId: 'Africa/Lagos',
+        ...(context.coordinates
+          ? { geolocation: { latitude: context.coordinates.latitude, longitude: context.coordinates.longitude }, permissions: ['geolocation'] }
+          : {}),
+        ...(usable ? { storageState: usable.state as never } : {}),
+      });
+      const page = await browserContext.newPage();
+      let blocked = false;
+      await browserContext.route('**/*', async (route) => {
+        const request = route.request();
+        const url = request.url();
+        if (!/^https?:/i.test(url)) return route.continue();
+        const isFixture = this.#options.allowLocalhttp === true && /^http:\/\/127\.0\.0\.1(:|\/)/.test(url);
+        if (!isFixture && !isAllowlisted(url, context.allowlist)) {
+          blocked = true;
+          return route.abort('blockedbyclient');
+        }
+        if (blocked && ['image', 'font', 'media'].includes(request.resourceType())) return route.abort('blockedbyclient');
+        return route.continue();
+      });
+      await mkdir(this.#options.auditDir, { recursive: true, mode: 0o700 });
+      const auditFile = path.join(this.#options.auditDir, `${new Date().toISOString().slice(0, 10)}.jsonl`);
+      const run = new Run(page, browserContext, context, this.#options.store ?? null, auditFile, this.#options.allowLocalhttp === true);
+      await run.audit('run_started', { city: context.city, device: context.device, resumed: Boolean(usable) });
+      return await work(run);
+    } finally {
+      await browserContext?.close().catch(() => undefined);
+      if (!shared) await browser.close().catch(() => undefined);
+    }
+  }
+}
+
+/** Key material for saved sessions. Fixed length, no default: refuse to run without it. */
+export function sessionKeyFromEnv(env: NodeJS.ProcessEnv = process.env): Buffer {
+  const raw = env.COMMERCE_SESSION_KEY;
+  if (!raw) throw new Error('COMMERCE_SESSION_KEY is not configured');
+  const key = Buffer.from(raw, 'base64');
+  if (key.length !== 32) throw new Error('COMMERCE_SESSION_KEY must decode to 32 bytes');
+  return key;
+}
