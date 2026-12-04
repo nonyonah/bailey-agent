@@ -1,0 +1,508 @@
+/**
+ * The v1 HTTP API. Small and deliberately boring: an API key, exact amounts as
+ * decimal text, and a state machine that refuses what it should.
+ *
+ * No route here moves money. The passkey review site is the only caller of the
+ * approval route, and it signs the exact order and terms it verified; chat text
+ * can never approve a purchase.
+ */
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { CommerceError, asCommerceError } from '../core/errors.ts';
+import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '../core/merchant.ts';
+import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
+import { hashTerms } from '../core/ids.ts';
+import { assertCaps, type Caps } from '../core/limits.ts';
+import type { OrderStatus } from '../core/order.ts';
+import type { MerchantQueue } from '../jobs/queue.ts';
+import type { Store, StoredOrder } from '../core/store.ts';
+import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
+
+export interface ApiOptions {
+  readonly store: Store;
+  readonly registry: AdapterRegistry;
+  /** Salt for hashing user_ref values. Never logged, never stored. */
+  readonly userSalt: string;
+  /** HMAC secret the passkey review site uses to mint an approval assertion. */
+  readonly approvalSecret: string;
+  /** Where an approval link points: the passkey review site. */
+  readonly reviewBaseUrl: string;
+  /** Caps per developer. Static in v1; the console edits limits later. */
+  readonly caps: (developerId: string) => Caps;
+  readonly webhooks?: WebhookSender;
+  /** Serialises slow merchant work so one store cannot starve the others. */
+  readonly queue?: MerchantQueue;
+  readonly now?: () => number;
+}
+
+const MAX_BODY = 64 * 1024;
+const CLIENT_SOURCES = new Set(['bailey', 'mcp', 'sdk', 'rest']);
+const APPROVAL_WINDOW_SECONDS = 120;
+
+function asAmount(money: Money): { amount: string; currency: Currency } {
+  return { amount: formatMoney(money), currency: money.currency };
+}
+
+function orderView(order: StoredOrder) {
+  return {
+    order_id: order.id,
+    status: order.status,
+    merchant: order.merchant,
+    title: order.title,
+    quantity: order.quantity,
+    total: asAmount(order.total),
+    max_spend: asAmount(order.maxSpend),
+    approval_required: order.status === 'awaiting_user' && order.approval === null,
+    approved: order.approval !== null,
+    receipt: order.receipt,
+    created_at: new Date(order.createdAt).toISOString(),
+    updated_at: new Date(order.updatedAt).toISOString(),
+  };
+}
+
+export function createApiServer(options: ApiOptions) {
+  const { store } = options;
+  const now = () => options.now?.() ?? Date.now();
+
+  const send = (response: ServerResponse, status: number, body: unknown) => {
+    const raw = JSON.stringify(body);
+    response.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(raw),
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+    });
+    response.end(raw);
+  };
+
+  const readBody = (request: IncomingMessage) =>
+    new Promise<Record<string, unknown>>((resolve, reject) => {
+      let size = 0;
+      const chunks: Buffer[] = [];
+      request.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > MAX_BODY) {
+          reject(new CommerceError('invalid_input', 'request body is too large'));
+          request.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      request.on('end', () => {
+        if (chunks.length === 0) return resolve({});
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return reject(new CommerceError('invalid_input', 'body must be a JSON object'));
+          }
+          resolve(parsed as Record<string, unknown>);
+        } catch {
+          reject(new CommerceError('invalid_input', 'body must be valid JSON'));
+        }
+      });
+      request.on('error', reject);
+    });
+
+  const authenticate = (request: IncomingMessage) => {
+    const header = String(request.headers.authorization ?? '');
+    const bearer = header.startsWith('Bearer ') ? header.slice(7) : header;
+    const key = (request.headers['x-api-key'] as string | undefined) ?? bearer;
+    const developer = key ? store.developerByKey(key) : null;
+    if (!developer) throw new CommerceError('unauthorized', 'a valid API key is required');
+    return developer;
+  };
+
+  const clientOf = (request: IncomingMessage) => {
+    const header = String(request.headers['x-client'] ?? 'rest').toLowerCase();
+    return (CLIENT_SOURCES.has(header) ? header : 'rest') as 'bailey' | 'mcp' | 'sdk' | 'rest';
+  };
+
+  const userRefOf = (body: Record<string, unknown>, required: boolean): string | null => {
+    const value = body.user_ref;
+    if (value === undefined || value === null) {
+      if (required) throw new CommerceError('invalid_input', 'user_ref is required on this endpoint');
+      return null;
+    }
+    if (typeof value !== 'string' || value.length === 0 || value.length > 200) {
+      throw new CommerceError('invalid_input', 'user_ref must be 1 to 200 characters');
+    }
+    return value;
+  };
+
+  const merchantOf = (itemId: string) => {
+    if (!itemId.startsWith('jumia:')) throw new CommerceError('not_found', 'unknown item id');
+    return 'jumia';
+  };
+
+  const contextOf = (developerId: string, ref: string | null, city?: string): MerchantContext => ({
+    userId: store.userRefHash(ref ?? developerId, options.userSalt),
+    city: city ?? 'Lagos',
+    device: 'desktop',
+  });
+
+  const deliveryOf = (body: Record<string, unknown>) => {
+    const raw = body.delivery as Record<string, unknown> | undefined;
+    if (!raw || typeof raw !== 'object') {
+      throw new CommerceError('invalid_input', 'delivery coordinates or address are required; a quote is never cached');
+    }
+    if ('address_id' in raw) {
+      throw new CommerceError(
+        'invalid_input',
+        'v1 keeps no address book: pass the address itself on every quote, because we store no customer records',
+      );
+    }
+    if (raw.type === 'address') {
+      const address = (raw.address ?? {}) as Record<string, unknown>;
+      for (const field of ['name', 'phone', 'street', 'city', 'state']) {
+        if (typeof address[field] !== 'string' || String(address[field]).trim().length === 0) {
+          throw new CommerceError('invalid_input', 'address needs name, phone, street, city and state');
+        }
+      }
+      const phone = String(address.phone).replaceAll(' ', '');
+      if (!/^\+234\d{10}$/.test(phone)) throw new CommerceError('invalid_input', 'phone must be +234 and ten digits');
+      return {
+        type: 'address' as const,
+        address: {
+          name: String(address.name).trim(),
+          phone,
+          street: String(address.street).trim(),
+          city: String(address.city).trim(),
+          state: String(address.state).trim(),
+        },
+      };
+    }
+    if (raw.type === 'coordinates') {
+      const latitude = raw.latitude;
+      const longitude = raw.longitude;
+      if (typeof latitude !== 'number' || typeof longitude !== 'number' || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) {
+        throw new CommerceError('invalid_input', 'coordinates must be numeric latitude and longitude');
+      }
+      return { type: 'coordinates' as const, coordinates: { latitude, longitude } };
+    }
+    throw new CommerceError('invalid_input', 'delivery must be coordinates or an address');
+  };
+
+  const viaQueue = <T>(merchant: string, work: () => Promise<T>): Promise<T> =>
+    options.queue ? options.queue.run(merchant, work) : work();
+
+  const notify = (order: StoredOrder) => {
+    const developer = store.developerById(order.developerId);
+    if (!developer.webhookUrl) return;
+    store.enqueueDelivery(order.id, order.status, developer.webhookUrl, orderUpdatedPayload(order), now());
+  };
+
+  const report = (
+    developerId: string,
+    client: 'bailey' | 'mcp' | 'sdk' | 'rest',
+    ref: string,
+    type: 'search' | 'quote' | 'order_created' | 'approval_opened' | 'approved' | 'paid' | 'placed' | 'failed',
+    merchant: string,
+    amount: Money | null,
+    orderId: string | null,
+  ) => {
+    store.recordUsage(
+      { developerId, source: client, userRef: ref, type, merchant, orderId, amount, status: null },
+      options.userSalt,
+    );
+  };
+
+  const route = async (request: IncomingMessage, response: ServerResponse) => {
+    const at = now();
+    const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const method = request.method ?? 'GET';
+
+    if (method === 'GET' && path === '/healthz') {
+      send(response, 200, { ok: true, at: new Date(at).toISOString() });
+      return;
+    }
+
+    const developer = authenticate(request);
+    const client = clientOf(request);
+    const caps = options.caps(developer.id);
+    assertCaps(caps);
+
+    if (method === 'GET' && path === '/v1/usage/summary') {
+      send(response, 200, {
+        active_developers: store.activeDevelopers(30, at),
+        consumers: {
+          week: {
+            all: store.consumers(undefined, 'week', at),
+            bailey: store.consumers('bailey', 'week', at),
+            mcp: store.consumers('mcp', 'week', at),
+          },
+          month: {
+            all: store.consumers(undefined, 'month', at),
+            bailey: store.consumers('bailey', 'month', at),
+            mcp: store.consumers('mcp', 'month', at),
+          },
+        },
+        orders_by_status: store.ordersByStatus(developer.id),
+        funnel: store.funnel(developer.id),
+        merchant_success: store.merchantSuccessRate(),
+      });
+      return;
+    }
+
+    if (method === 'GET' && path === '/v1/usage/events') {
+      send(response, 200, { events: store.events(developer.id, 50) });
+      return;
+    }
+
+    if (method === 'POST' && path === '/v1/search') {
+      const body = await readBody(request);
+      const query = typeof body.query === 'string' ? body.query.trim() : '';
+      if (query.length === 0 || query.length > 200) throw new CommerceError('invalid_input', 'query is required');
+      const merchant = typeof body.merchant === 'string' ? body.merchant : 'jumia';
+      const ref = userRefOf(body, false);
+      const result = await viaQueue(merchant, () => options.registry.get(merchant).search(
+        { query, category: typeof body.category === 'string' ? body.category : undefined, limit: typeof body.limit === 'number' ? body.limit : 10 },
+        contextOf(developer.id, ref),
+      ));
+      if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
+      send(response, 200, {
+        items: result.items.map((item) => ({
+          id: item.id,
+          merchant: item.merchant,
+          title: item.title,
+          price: asAmount(item.price),
+          image: item.image,
+          url: item.url,
+        })),
+        cached: result.cached,
+      });
+      return;
+    }
+
+    if (method === 'GET' && path.startsWith('/v1/items/')) {
+      const id = decodeURIComponent(path.slice('/v1/items/'.length));
+      const detail = await options.registry.get(merchantOf(id)).item(id, contextOf(developer.id, null));
+      send(response, 200, {
+        id: detail.id,
+        merchant: detail.merchant,
+        title: detail.title,
+        price: asAmount(detail.price),
+        image: detail.image,
+        url: detail.url,
+        variants: detail.variants.map((variant) => ({
+          id: variant.id,
+          title: variant.title,
+          price: asAmount(variant.price),
+          available: variant.available,
+        })),
+        add_ons: detail.addOns.map((addOn) => ({ id: addOn.id, title: addOn.title, price: asAmount(addOn.price) })),
+      });
+      return;
+    }
+
+    if (method === 'POST' && path === '/v1/quote') {
+      const body = await readBody(request);
+      const itemId = typeof body.item_id === 'string' ? body.item_id : '';
+      if (!itemId) throw new CommerceError('invalid_input', 'item_id is required');
+      const merchant = merchantOf(itemId);
+      const mode: OrderMode = body.mode === 'browser' ? 'browser' : 'handoff';
+      const delivery = deliveryOf(body);
+      const adapter = options.registry.get(merchant);
+      if (!adapter.modes.includes(mode)) {
+        throw new CommerceError('merchant_unsupported', `${merchant} does not support ${mode} mode`);
+      }
+      const ref = userRefOf(body, false);
+      const terms = await viaQueue(merchant, () => adapter.quote(
+        { itemId, quantity: typeof body.quantity === 'number' ? body.quantity : 1, delivery, mode },
+        contextOf(developer.id, ref, delivery.type === 'address' ? delivery.address.city : undefined),
+      ));
+      const quoteId = `qte_${hashTerms({ itemId, quantity: terms.quantity, mode, total: terms.total, at }).slice(0, 24)}`;
+      store.rememberQuote(developer.id, quoteId, terms, at);
+      if (ref) report(developer.id, client, ref, 'quote', terms.merchant, terms.total, null);
+      send(response, 200, {
+        quote_id: quoteId,
+        merchant: terms.merchant,
+        title: terms.title,
+        quantity: terms.quantity,
+        unit_price: asAmount(terms.unitPrice),
+        subtotal: asAmount(terms.subtotal),
+        fees: {
+          delivery: asAmount(terms.fees.delivery),
+          service: asAmount(terms.fees.service),
+          other: terms.fees.other.map((fee) => asAmount(fee)),
+        },
+        delivery: terms.delivery.summary,
+        total: asAmount(terms.total),
+        total_is_final: terms.totalIsFinal,
+        payment_method: terms.paymentMethod,
+        mode: terms.mode,
+        expires_at: new Date(terms.expiresAt).toISOString(),
+      });
+      return;
+    }
+
+    if (method === 'POST' && path === '/v1/orders') {
+      const body = await readBody(request);
+      const quoteId = typeof body.quote_id === 'string' ? body.quote_id : '';
+      if (!quoteId) throw new CommerceError('invalid_input', 'quote_id is required');
+      const idempotencyKey = String(body.idempotency_key ?? request.headers['idempotency-key'] ?? '');
+      const maxSpendRaw = body.max_spend as Record<string, unknown> | undefined;
+      if (!maxSpendRaw || typeof maxSpendRaw.amount !== 'string' || typeof maxSpendRaw.currency !== 'string') {
+        throw new CommerceError('invalid_input', 'max_spend { amount, currency } is required');
+      }
+      const maxSpend = parseMoney(maxSpendRaw.amount, maxSpendRaw.currency as Currency);
+      const terms: QuoteTerms = store.quote(developer.id, quoteId, at);
+      const mode: OrderMode = body.mode === 'browser' ? 'browser' : 'handoff';
+      if (mode !== terms.mode) {
+        throw new CommerceError('approval_changed', 'the mode no longer matches the quote; prepare a fresh quote');
+      }
+      const ref = userRefOf(body, true) as string;
+      const termsHash = hashTerms(terms);
+      const created = store.createOrder(
+        {
+          developerId: developer.id,
+          merchant: terms.merchant,
+          quoteId,
+          termsHash,
+          title: terms.title,
+          quantity: terms.quantity,
+          total: terms.total,
+          maxSpend,
+          userRefHash: store.userRefHash(ref, options.userSalt),
+          idempotencyKey,
+        },
+        caps,
+        at,
+      );
+      const stored = created.status === 'quoted'
+        ? store.recordEvent(developer.id, created.id, { type: 'approval_opened', actor: 'system' }, { now: at })
+        : created;
+      report(developer.id, client, ref, 'order_created', stored.merchant, stored.total, stored.id);
+      report(developer.id, client, ref, 'approval_opened', stored.merchant, stored.total, stored.id);
+      notify(stored);
+      send(response, 201, {
+        ...orderView(stored),
+        approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/#order=${stored.id}&terms=${encodeURIComponent(termsHash)}`,
+      });
+      return;
+    }
+
+    const observeMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/observe$/.exec(path);
+    if (observeMatch && method === 'POST') {
+      const id = observeMatch[1] as string;
+      const body = await readBody(request);
+      const observedAt = Number(body.observed_at ?? at);
+      const signature = String(request.headers['x-worker-signature'] ?? '');
+      const assertion = JSON.stringify({ order_id: id, scope: 'observe', observed_at: observedAt });
+      if (!verify(options.approvalSecret, assertion, signature, at, APPROVAL_WINDOW_SECONDS)) {
+        throw new CommerceError('unauthorized', 'worker assertion is missing or not valid');
+      }
+      const order = store.order(developer.id, id);
+      if (!['awaiting_user', 'paid'].includes(order.status)) {
+        throw new CommerceError('conflict', `a ${order.status} order is not observed`);
+      }
+      if (order.approval === null) {
+        throw new CommerceError('approval_required', 'the person has not approved this order yet');
+      }
+      const adapter = options.registry.get(order.merchant);
+      const observed = await viaQueue(order.merchant, () => adapter.getStatus(
+        { merchantOrderId: order.id, ...(order.receipt ? { url: order.receipt } : {}) },
+        contextOf(developer.id, order.userRefHash),
+      ));
+      if (!observed) {
+        throw new CommerceError('not_found', 'the merchant shows no order yet; nothing was advanced');
+      }
+      if (observed.observedTotal && observed.observedTotal.units !== order.total.units) {
+        throw new CommerceError('approval_changed', 'the merchant order total differs from the approved total', {
+          approved: order.total,
+          observed: observed.observedTotal,
+        });
+      }
+      const steps: Array<{ from: OrderStatus[]; type: 'payment_confirmed' | 'merchant_confirmed' | 'shipment_confirmed' | 'failed'; actor: 'rail' | 'merchant'; usage?: 'paid' | 'placed' | 'failed' }> = [];
+      if (observed.status === 'failed') {
+        steps.push({ from: ['awaiting_user', 'paid'], type: 'failed', actor: 'rail', usage: 'failed' });
+      } else {
+        steps.push({ from: ['awaiting_user'], type: 'payment_confirmed', actor: 'rail', usage: 'paid' });
+        steps.push({ from: ['paid'], type: 'merchant_confirmed', actor: 'merchant', usage: 'placed' });
+        if (observed.status === 'shipped') steps.push({ from: ['placed'], type: 'shipment_confirmed', actor: 'merchant' });
+      }
+      let current = order;
+      for (const step of steps) {
+        if (!step.from.includes(current.status)) continue;
+        current = store.recordEvent(developer.id, id, { type: step.type, actor: step.actor }, {
+          now: at,
+          ...(step.type === 'merchant_confirmed' && observed.receipt ? { receipt: observed.receipt } : {}),
+        });
+        if (step.usage) {
+          store.recordUsage(
+            { developerId: developer.id, source: client, userRefHash: current.userRefHash, type: step.usage, merchant: current.merchant, orderId: id, amount: current.total },
+            options.userSalt,
+          );
+        }
+        notify(current);
+      }
+      send(response, 200, { ...orderView(current), evidence: observed.detail ?? null });
+      return;
+    }
+
+    const match = /^\/v1\/orders\/(ord_[0-9a-f]{24})(\/cancel|\/approval)?$/.exec(path);
+    if (match) {
+      const id = match[1] as string;
+      const action = match[2] ?? '';
+
+      if (method === 'GET' && action === '') {
+        send(response, 200, orderView(store.order(developer.id, id)));
+        return;
+      }
+
+      if (method === 'POST' && action === '/cancel') {
+        const order = store.order(developer.id, id);
+        if (!['quoted', 'awaiting_user'].includes(order.status)) {
+          throw new CommerceError('conflict', `a ${order.status} order cannot be cancelled`);
+        }
+        await readBody(request);
+        const cancelled = store.recordEvent(developer.id, id, { type: 'cancelled', actor: 'human' }, { now: at });
+        notify(cancelled);
+        send(response, 200, orderView(cancelled));
+        return;
+      }
+
+      if (method === 'POST' && action === '/approval') {
+        const body = await readBody(request);
+        const signature = String(request.headers['x-approval-signature'] ?? '');
+        const challengeId = String(body.challenge_id ?? '');
+        const termsHash = String(body.terms_hash ?? '');
+        const verifiedAt = Number(body.verified_at ?? 0);
+        const assertion = JSON.stringify({ order_id: id, terms_hash: termsHash, challenge_id: challengeId, verified_at: verifiedAt });
+        if (!verify(options.approvalSecret, assertion, signature, at, APPROVAL_WINDOW_SECONDS)) {
+          throw new CommerceError('unauthorized', 'approval assertion is missing or not valid');
+        }
+        if (!Number.isSafeInteger(verifiedAt) || Math.abs(at - verifiedAt) > APPROVAL_WINDOW_SECONDS * 1000) {
+          throw new CommerceError('approval_changed', 'the approval is stale; open a fresh link');
+        }
+        const order = store.order(developer.id, id);
+        if (order.termsHash !== termsHash) {
+          throw new CommerceError('approval_changed', 'the terms changed since the link was sent; approve again');
+        }
+        const approved = store.recordEvent(developer.id, id, { type: 'approval_verified', actor: 'human' }, {
+          now: at,
+          approval: { challengeId, verifiedAt, termsHash },
+        });
+        store.recordUsage(
+          { developerId: developer.id, source: client, userRefHash: approved.userRefHash, type: 'approved', merchant: approved.merchant, orderId: id, amount: approved.total },
+          options.userSalt,
+        );
+        notify(approved);
+        send(response, 200, orderView(approved));
+        return;
+      }
+    }
+
+    throw new CommerceError('not_found', 'no such route');
+  };
+
+  return createHttpServer((request, response) => {
+    route(request, response).catch((error: unknown) => {
+      const failure = asCommerceError(error);
+      if (!response.headersSent) send(response, failure.status, failure.toJSON());
+      else response.destroy();
+    });
+  });
+}
+
+export type { Caps, MerchantContext, OrderMode, QuoteTerms, Store, WebhookSender };

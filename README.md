@@ -93,6 +93,22 @@ See [architecture](docs/ARCHITECTURE.md), [security](docs/SECURITY.md),
 [operations/recovery](docs/OPERATIONS.md), [acceptance](docs/ACCEPTANCE.md), and
 [the roadmap](docs/ROADMAP.md).
 
+## Commerce platform (sdk branch)
+
+The buy tool lives in `commerce/`: a TypeScript SDK, a `/v1` HTTP API and an MCP
+server, with Jumia as the first merchant, transfer rails for Paystack and
+Flutterwave checkout pages, and a Sapiom card vault behind a flag that is off by
+default. Read [commerce/README.md](commerce/README.md) for the assumptions, the
+step-1 Jumia smoke evidence, the interface map and the operator checklist.
+
+```sh
+cd commerce && npm test && npm run typecheck
+node commerce/scripts/jumia-smoke.ts --out ./commerce/local/jumia-smoke
+```
+
+Bailey consumes it over HTTP in the separate `feat/bailey-agent` branch, the way an
+outside developer would.
+
 ## What Bailey reuses
 
 Hermes owns the agent loop, native memory, SQLite conversations, skills, cron,

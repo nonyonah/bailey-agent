@@ -1,0 +1,171 @@
+/** A typed client for the v1 API. No state, no retries that could double-buy. */
+
+export interface Money {
+  readonly amount: string;
+  readonly currency: string;
+}
+
+export interface ApiErrorBody {
+  readonly error: string;
+  readonly message: string;
+  readonly status: number;
+}
+
+export class ApiError extends Error {
+  readonly code: string;
+  readonly status: number;
+  constructor(body: ApiErrorBody) {
+    super(body.message);
+    this.name = 'ApiError';
+    this.code = body.error;
+    this.status = body.status;
+  }
+}
+
+export interface ClientOptions {
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly fetchImpl?: typeof fetch;
+  /** Sets X-Client. The SDK sets `sdk`, the MCP server sets `mcp`, Bailey sets `bailey`. */
+  readonly client?: 'sdk' | 'mcp' | 'bailey';
+}
+
+export interface SearchItem {
+  readonly id: string;
+  readonly merchant: string;
+  readonly title: string;
+  readonly price: Money;
+  readonly image: string;
+  readonly url: string;
+}
+
+export interface QuoteView {
+  readonly quote_id: string;
+  readonly merchant: string;
+  readonly title: string;
+  readonly quantity: number;
+  readonly unit_price: Money;
+  readonly subtotal: Money;
+  readonly fees: { readonly delivery: Money; readonly service: Money; readonly other: readonly Money[] };
+  readonly delivery: string;
+  readonly total: Money;
+  readonly total_is_final: boolean;
+  readonly payment_method: string;
+  readonly mode: 'handoff' | 'browser';
+  readonly expires_at: string;
+}
+
+export interface OrderView {
+  readonly order_id: string;
+  readonly status: string;
+  readonly merchant: string;
+  readonly title: string;
+  readonly quantity: number;
+  readonly total: Money;
+  readonly approval_required: boolean;
+  readonly approved: boolean;
+  readonly receipt: string | null;
+  readonly updated_at: string;
+  readonly approval_url?: string;
+}
+
+export type Delivery =
+  | { readonly type: 'coordinates'; readonly latitude: number; readonly longitude: number }
+  | {
+      readonly type: 'address';
+      readonly address: { readonly name: string; readonly phone: string; readonly street: string; readonly city: string; readonly state: string };
+    };
+
+export class CommerceClient {
+  readonly #options: ClientOptions;
+
+  constructor(options: ClientOptions) {
+    if (!/^https?:\/\//.test(options.baseUrl)) throw new Error('baseUrl must be http or https');
+    if (typeof options.apiKey !== 'string' || options.apiKey.length < 20) throw new Error('apiKey is required');
+    this.#options = options;
+  }
+
+  async #call<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const send = this.#options.fetchImpl ?? fetch;
+    const response = await send(`${this.#options.baseUrl.replace(/\/$/, '')}${path}`, {
+      ...init,
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': this.#options.apiKey,
+        'x-client': this.#options.client ?? 'sdk',
+        ...(init.headers ?? {}),
+      },
+    });
+    const text = await response.text();
+    const parsed = text ? (JSON.parse(text) as unknown) : {};
+    if (!response.ok) {
+      const body = parsed as Partial<ApiErrorBody>;
+      throw new ApiError({
+        error: body.error ?? 'internal',
+        message: body.message ?? `request failed with ${response.status}`,
+        status: response.status,
+      });
+    }
+    return parsed as T;
+  }
+
+  search(query: string, options: { category?: string; limit?: number; userRef?: string } = {}) {
+    return this.#call<{ items: SearchItem[]; cached: boolean }>('/v1/search', {
+      method: 'POST',
+      body: JSON.stringify({ query, ...options, user_ref: options.userRef }),
+    });
+  }
+
+  item(id: string) {
+    return this.#call<{
+      id: string;
+      title: string;
+      price: Money;
+      variants: Array<{ id: string; title: string; price: Money; available: boolean }>;
+      add_ons: Array<{ id: string; title: string; price: Money }>;
+    }>(`/v1/items/${encodeURIComponent(id)}`);
+  }
+
+  quote(itemId: string, delivery: Delivery, options: { quantity?: number; mode?: 'handoff' | 'browser'; userRef?: string } = {}) {
+    return this.#call<QuoteView>('/v1/quote', {
+      method: 'POST',
+      body: JSON.stringify({ item_id: itemId, delivery, ...options, user_ref: options.userRef }),
+    });
+  }
+
+  createOrder(input: {
+    quoteId: string;
+    mode: 'handoff' | 'browser';
+    idempotencyKey: string;
+    maxSpend: Money;
+    userRef: string;
+  }) {
+    return this.#call<OrderView>('/v1/orders', {
+      method: 'POST',
+      body: JSON.stringify({
+        quote_id: input.quoteId,
+        mode: input.mode,
+        idempotency_key: input.idempotencyKey,
+        max_spend: input.maxSpend,
+        user_ref: input.userRef,
+      }),
+    });
+  }
+
+  order(id: string) {
+    return this.#call<OrderView>(`/v1/orders/${encodeURIComponent(id)}`);
+  }
+
+  cancel(id: string) {
+    return this.#call<OrderView>(`/v1/orders/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: '{}' });
+  }
+
+  /** Operator queries: active developers, consumers, the funnel and per-merchant success. */
+  summary() {
+    return this.#call<Record<string, unknown>>('/v1/usage/summary');
+  }
+
+  events() {
+    return this.#call<{ events: Array<Record<string, unknown>> }>('/v1/usage/events');
+  }
+}
