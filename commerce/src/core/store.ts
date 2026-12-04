@@ -542,6 +542,38 @@ export class Store {
     }));
   }
 
+  /** Null instead of a throw, for callers that are looking rather than demanding. */
+  tryDeveloperById(id: string): Developer | null {
+    if (typeof id !== 'string' || id.length === 0) return null;
+    const row = this.#db
+      .prepare('SELECT id,name,webhook_url,webhook_secret_id,test_mode FROM developers WHERE id=?')
+      .get(id) as { id: string; name: string; webhook_url: string | null; webhook_secret_id: string | null; test_mode: number } | undefined;
+    if (!row) return null;
+    return { id: row.id, name: row.name, webhookUrl: row.webhook_url, webhookSecretId: row.webhook_secret_id, testMode: row.test_mode === 1 };
+  }
+
+  /** Where this developer's order.updated is delivered; empty text clears it. */
+  setWebhookUrl(developerId: string, url: string | null): Developer {
+    const trimmed = typeof url === 'string' ? url.trim() : '';
+    if (trimmed !== '') {
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        throw new CommerceError('invalid_input', 'the webhook URL must be a valid https URL');
+      }
+      if (parsed.protocol !== 'https:') throw new CommerceError('invalid_input', 'the webhook URL must be https');
+    }
+    this.#db.prepare('UPDATE developers SET webhook_url=? WHERE id=?').run(trimmed === '' ? null : trimmed, developerId);
+    return this.developerById(developerId);
+  }
+
+  /** Test mode is a developer-level switch: a rail still refuses a live key outright. */
+  setTestMode(developerId: string, testMode: boolean): Developer {
+    this.#db.prepare('UPDATE developers SET test_mode=? WHERE id=?').run(testMode ? 1 : 0, developerId);
+    return this.developerById(developerId);
+  }
+
   developerById(id: string): Developer {
     const row = this.#db
       .prepare('SELECT id,name,webhook_url,webhook_secret_id,test_mode FROM developers WHERE id=?')

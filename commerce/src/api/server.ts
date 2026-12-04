@@ -18,6 +18,15 @@ import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
 import type { Store, StoredOrder, StoredPayment } from '../core/store.ts';
 import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
+import {
+  CONSOLE_COOKIE,
+  CONSOLE_TTL_SECONDS,
+  consoleCookie,
+  consoleData,
+  consolePage,
+  loginPage,
+  readConsoleCookie,
+} from './console.ts';
 
 export interface ApiOptions {
   readonly store: Store;
@@ -39,6 +48,12 @@ export interface ApiOptions {
 }
 
 const MAX_BODY = 64 * 1024;
+const CONSOLE_NOTICES: Record<string, string> = {
+  saved: 'Webhook URL saved.',
+  'bad-url': 'That webhook URL was refused: it must be https.',
+  'test-on': 'Test mode is on.',
+  'test-off': 'Test mode is off.',
+};
 const CLIENT_SOURCES = new Set(['bailey', 'mcp', 'sdk', 'rest']);
 const APPROVAL_WINDOW_SECONDS = 120;
 
@@ -78,6 +93,53 @@ export function createApiServer(options: ApiOptions) {
     });
     response.end(raw);
   };
+
+  const sendHtml = (response: ServerResponse, status: number, html: string) => {
+    response.writeHead(status, {
+      'content-type': 'text/html; charset=utf-8',
+      'content-length': Buffer.byteLength(html),
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+      'x-frame-options': 'DENY',
+      // No script at all on the console, and forms may only post back here.
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    });
+    response.end(html);
+  };
+
+  const cookiesOf = (request: IncomingMessage): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const part of String(request.headers.cookie ?? '').split(';')) {
+      const at = part.indexOf('=');
+      if (at <= 0) continue;
+      out[part.slice(0, at).trim()] = decodeURIComponent(part.slice(at + 1).trim());
+    }
+    return out;
+  };
+
+  /** A form body. Small, url-encoded, and refused past the same ceiling as JSON. */
+  const readForm = (request: IncomingMessage) =>
+    new Promise<Record<string, string>>((resolve, reject) => {
+      let size = 0;
+      const chunks: Buffer[] = [];
+      request.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > MAX_BODY) {
+          reject(new CommerceError('invalid_input', 'form body is too large'));
+          request.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      request.on('end', () => {
+        const parsed = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+        const out: Record<string, string> = {};
+        for (const [key, value] of parsed) out[key] = value;
+        resolve(out);
+      });
+      request.on('error', reject);
+    });
 
   const readBody = (request: IncomingMessage) =>
     new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -242,6 +304,77 @@ export function createApiServer(options: ApiOptions) {
     if (method === 'GET' && path === '/healthz') {
       send(response, 200, { ok: true, at: new Date(at).toISOString() });
       return;
+    }
+
+    if (path === '/console' || path.startsWith('/console/')) {
+      const cookies = cookiesOf(request);
+      const sessionDeveloper = (() => {
+        const id = readConsoleCookie(options.approvalSecret, cookies[CONSOLE_COOKIE], at);
+        return id === null ? null : store.tryDeveloperById(id);
+      })();
+      const secure = request.headers['x-forwarded-proto'] === 'https' || Boolean((request.socket as { encrypted?: boolean }).encrypted);
+      const cookieFor = (developerId: string) =>
+        `${CONSOLE_COOKIE}=${consoleCookie(options.approvalSecret, developerId, at)}; HttpOnly; SameSite=Strict; Path=/console; Max-Age=${CONSOLE_TTL_SECONDS}${secure ? '; Secure' : ''}`;
+
+      if (path === '/console' && method === 'GET') {
+        if (!sessionDeveloper) return sendHtml(response, 200, loginPage());
+        const noticeKey = url.searchParams.get('notice') ?? '';
+        const notice = CONSOLE_NOTICES[noticeKey] ?? '';
+        return sendHtml(response, 200, consolePage({
+          ...consoleData(store, sessionDeveloper, at),
+          ...(notice ? { notice } : {}),
+        }));
+      }
+
+      if (path === '/console/login' && method === 'POST') {
+        const form = await readForm(request);
+        const found = store.developerByKey(String(form.api_key ?? ''));
+        if (!found) return sendHtml(response, 401, loginPage('That key was not recognised.'));
+        response.writeHead(303, {
+          location: '/console',
+          'set-cookie': cookieFor(found.id),
+          'cache-control': 'no-store',
+        });
+        response.end();
+        return;
+      }
+
+      if (path === '/console/logout' && method === 'POST') {
+        await readForm(request);
+        response.writeHead(303, {
+          location: '/console',
+          'set-cookie': `${CONSOLE_COOKIE}=; HttpOnly; SameSite=Strict; Path=/console; Max-Age=0`,
+          'cache-control': 'no-store',
+        });
+        response.end();
+        return;
+      }
+
+      if (path === '/console/webhook' && method === 'POST') {
+        if (!sessionDeveloper) return sendHtml(response, 401, loginPage('Sign in again to change the webhook URL.'));
+        const form = await readForm(request);
+        let notice = 'saved';
+        try {
+          store.setWebhookUrl(sessionDeveloper.id, String(form.webhook_url ?? ''));
+        } catch {
+          notice = 'bad-url';
+        }
+        response.writeHead(303, { location: `/console?notice=${notice}`, 'cache-control': 'no-store' });
+        response.end();
+        return;
+      }
+
+      if (path === '/console/test-mode' && method === 'POST') {
+        if (!sessionDeveloper) return sendHtml(response, 401, loginPage('Sign in again to change test mode.'));
+        const form = await readForm(request);
+        const on = form.test_mode === 'on';
+        store.setTestMode(sessionDeveloper.id, on);
+        response.writeHead(303, { location: `/console?notice=${on ? 'test-on' : 'test-off'}`, 'cache-control': 'no-store' });
+        response.end();
+        return;
+      }
+
+      return sendHtml(response, 404, loginPage('No such console page.'));
     }
 
     const developer = authenticate(request);

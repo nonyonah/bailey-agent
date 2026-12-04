@@ -7,7 +7,9 @@
   "scripts": {
     "test": "node --test --test-concurrency=1 \"test/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "smoke:jumia": "node scripts/jumia-smoke.ts"
+    "smoke:jumia": "node scripts/jumia-smoke.ts",
+    "serve": "node scripts/serve.ts",
+    "worker": "node scripts/worker.ts"
   },
   "engines": {
     "node": ">=24"

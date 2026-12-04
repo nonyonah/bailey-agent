@@ -70,6 +70,9 @@ console.log(order.approval_url, order.status);      // awaiting_user, never paid
 | `src/api/` | `/v1` HTTP API, signed `order.updated` webhooks |
 | `src/jobs/reconcile.ts` | One look at a merchant, stepped through the state machine, for the route and the worker alike |
 | `src/jobs/worker.ts` | The per-merchant worker: settles transfers, advances paid orders, drains webhooks |
+| `src/config.ts` | One boot from the environment, for the API and the worker alike |
+| `src/api/console.ts` | The console: a signed cookie, no key stored, every value escaped |
+| `scripts/serve.ts`, `scripts/worker.ts` | The two processes |
 | `src/sdk/`, `src/mcp/` | `buyTool` and the MCP server (`search`, `quote`, `buy`, `status`) |
 | `scripts/jumia-smoke.ts` | Step 1 diagnostic: what Jumia actually does with a headless run |
 | `scripts/rails-verify.ts` | Live check of both transfer rails against the processors' sandboxes |
@@ -175,13 +178,36 @@ link and check it lands in the dashboard before trusting the numbers.
 
 ```sh
 cd commerce
-npm test          # node --test, 105 tests
+npm test          # node --test, 139 tests
 npm run typecheck # tsc --noEmit
+
+export COMMERCE_DB=/absolute/path/commerce.db
+export COMMERCE_USER_SALT=$(openssl rand -base64 32)
+export COMMERCE_APPROVAL_SECRET=$(openssl rand -base64 48)
+export COMMERCE_REVIEW_BASE_URL=https://review.example.test/approve
+export COMMERCE_SESSION_KEY=$(openssl rand -base64 32)
+export COMMERCE_WEBHOOK_SECRET=$(openssl rand -base64 32)
+
+npm run serve     # the API, and the console at /console
+npm run worker    # the process that moves orders
+
 node scripts/jumia-smoke.ts --out ./local/jumia-smoke
 node scripts/rails-verify.ts             # both rails against the sandboxes
 node scripts/rails-verify.ts --page      # plus why the hosted pages cannot be read
 node scripts/jforce-link.ts <product-url> --from <resolved jforce link>   # one link to click
 ```
+
+Both processes boot from `src/config.ts`, so they cannot disagree about the
+database, the salt, the caps or which merchants exist. A missing salt, a short
+approval secret, a non-https review URL or caps out of order stops the boot in
+front of the operator rather than at the first order.
+
+The console takes over where the API key does not belong: sign in with the key,
+and the browser keeps a short-lived signed cookie naming the developer — never
+the key. It shows spend against caps, the funnel, orders by status, recent orders
+and the event log, and it sets the webhook URL and test mode. There is no script
+on the page at all, and every value from the database is escaped, because a
+merchant's product title is untrusted text.
 
 The suite needs no network: the merchant is a local fixture store that speaks the
 same markup the adapter reads, so search, cart, quote, approval and webhook paths
@@ -222,6 +248,10 @@ are exercised for real. The smoke script is the only thing that touches Jumia.
 - JForce: `JUMIA_AFFILIATE_LINK` (paste the link a short code resolves to) or
   `JUMIA_AFFILIATE_TRACKER` with `JUMIA_AFFILIATE_CAMPAIGN`, then one generated
   link clicked through and confirmed in the JForce dashboard.
+- Runtime: `COMMERCE_DB`, `COMMERCE_USER_SALT`, `COMMERCE_APPROVAL_SECRET`,
+  `COMMERCE_REVIEW_BASE_URL`, `COMMERCE_SESSION_KEY` and `COMMERCE_WEBHOOK_SECRET`,
+  then `npm run serve` and `npm run worker` under a supervisor. Without a webhook
+  secret, deliveries stop rather than post unsigned.
 - Legal and compliance: Nigerian counsel on the activity, PCI scope for the vault,
   and the data map for the salted hashes and audit logs.
 - Nothing here has moved real money. The Jumia quote, the transfer details and the

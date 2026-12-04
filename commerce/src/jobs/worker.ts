@@ -29,6 +29,8 @@ export interface WorkerOptions {
   readonly batch?: number;
   readonly intervalMs?: number;
   readonly now?: () => number;
+  /** Called after each tick, for an operator log. */
+  readonly onTick?: (report: TickReport) => void;
 }
 
 export interface TickReport {
@@ -130,7 +132,9 @@ export class Worker {
     }
 
     const attempts = this.#options.webhooks ? await this.#options.webhooks.deliverDue(batch) : [];
-    return { settled, advanced, delivered: attempts.length, failed };
+    const report: TickReport = { settled, advanced, delivered: attempts.length, failed };
+    this.#options.onTick?.(report);
+    return report;
   }
 
   /**
