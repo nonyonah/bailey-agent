@@ -1,141 +1,147 @@
 {
-  "model": {
-    "provider": "nous",
-    "default": "upstage/solar-mini4:free"
+ "model": {
+  "provider": "nous",
+  "default": "upstage/solar-mini4:free"
+ },
+ "auxiliary": {
+  "free_only": true
+ },
+ "timezone": "Africa/Lagos",
+ "platforms": {
+  "photon": {
+   "enabled": true
   },
-  "auxiliary": {
-    "free_only": true
+  "telegram": {
+   "enabled": false
   },
-  "timezone": "Africa/Lagos",
-  "platforms": {
-    "photon": {
-      "enabled": true
-    },
-    "telegram": {
-      "enabled": false
-    },
-    "whatsapp": {
-      "enabled": false
-    },
-    "whatsapp_cloud": {
-      "enabled": false
-    },
-    "slack": {
-      "enabled": false
-    }
+  "whatsapp": {
+   "enabled": false
   },
-  "platform_toolsets": {
-    "cli": [
-      "memory",
-      "session_search",
-      "tts",
-      "bailey_tasks",
-      "bailey_accounts",
-      "bailey_writes",
-      "bailey_payments"
-    ],
-    "cron": [
-      "memory",
-      "session_search"
-    ],
-    "photon": [
-      "memory",
-      "session_search",
-      "tts",
-      "bailey_tasks",
-      "bailey_accounts",
-      "bailey_writes",
-      "bailey_payments"
-    ],
-    "whatsapp_cloud": [
-      "memory",
-      "session_search",
-      "tts"
-    ],
-    "slack": [
-      "memory",
-      "session_search",
-      "tts",
-      "bailey_tasks",
-      "bailey_accounts",
-      "bailey_writes",
-      "bailey_payments"
-    ]
+  "whatsapp_cloud": {
+   "enabled": false
   },
-  "memory": {
-    "memory_enabled": true
-  },
-  "stt": {
-    "provider": "groq",
-    "language": "en"
-  },
-  "tts": {
-    "provider": "edge",
-    "edge": {
-      "voice": "en-NG-AbeoNeural"
-    }
-  },
-  "cron": {
-    "wrap_response": false
-  },
-  "sessions": {
-    "retention_days": 90
-  },
-  "agent": {
-    "disabled_toolsets": [
-      "terminal",
-      "file",
-      "browser",
-      "web",
-      "search",
-      "code_execution",
-      "delegation",
-      "connections",
-      "skills",
-      "cronjob",
-      "computer_use"
-    ]
-  },
-  "tools": {
-    "tool_search": {
-      "enabled": "off"
-    }
-  },
-  "plugins": {
-    "enabled": [
-      "bailey-productivity"
-    ]
-  },
-  "known_plugin_toolsets": {
-    "cli": [
-      "bailey_tasks",
-      "bailey_accounts",
-      "bailey_writes",
-      "bailey_payments"
-    ],
-    "cron": [
-      "bailey_tasks",
-      "bailey_accounts",
-      "bailey_writes",
-      "bailey_payments"
-    ],
-    "photon": [
-      "bailey_tasks",
-      "bailey_accounts",
-      "bailey_writes",
-      "bailey_payments"
-    ],
-    "whatsapp_cloud": [
-      "bailey_tasks",
-      "bailey_accounts",
-      "bailey_writes",
-      "bailey_payments"
-    ],
-    "slack": [
-      "bailey_tasks",
-      "bailey_accounts",
-      "bailey_writes",
-      "bailey_payments"
-    ]
+  "slack": {
+   "enabled": false
   }
+ },
+ "platform_toolsets": {
+  "cli": [
+   "memory",
+   "session_search",
+   "tts",
+   "bailey_tasks",
+   "bailey_accounts",
+   "bailey_writes",
+   "bailey_payments",
+   "bailey_commerce"
+  ],
+  "cron": [
+   "memory",
+   "session_search"
+  ],
+  "photon": [
+   "memory",
+   "session_search",
+   "tts",
+   "bailey_tasks",
+   "bailey_accounts",
+   "bailey_writes",
+   "bailey_payments",
+   "bailey_commerce"
+  ],
+  "whatsapp_cloud": [
+   "memory",
+   "session_search",
+   "tts"
+  ],
+  "slack": [
+   "memory",
+   "session_search",
+   "tts",
+   "bailey_tasks",
+   "bailey_accounts",
+   "bailey_writes",
+   "bailey_payments",
+   "bailey_commerce"
+  ]
+ },
+ "memory": {
+  "memory_enabled": true
+ },
+ "stt": {
+  "provider": "groq",
+  "language": "en"
+ },
+ "tts": {
+  "provider": "edge",
+  "edge": {
+   "voice": "en-NG-AbeoNeural"
+  }
+ },
+ "cron": {
+  "wrap_response": false
+ },
+ "sessions": {
+  "retention_days": 90
+ },
+ "agent": {
+  "disabled_toolsets": [
+   "terminal",
+   "file",
+   "browser",
+   "web",
+   "search",
+   "code_execution",
+   "delegation",
+   "connections",
+   "skills",
+   "cronjob",
+   "computer_use"
+  ]
+ },
+ "tools": {
+  "tool_search": {
+   "enabled": "off"
+  }
+ },
+ "plugins": {
+  "enabled": [
+   "bailey-productivity"
+  ]
+ },
+ "known_plugin_toolsets": {
+  "cli": [
+   "bailey_tasks",
+   "bailey_accounts",
+   "bailey_writes",
+   "bailey_payments",
+   "bailey_commerce"
+  ],
+  "cron": [
+   "bailey_tasks",
+   "bailey_accounts",
+   "bailey_writes",
+   "bailey_payments"
+  ],
+  "photon": [
+   "bailey_tasks",
+   "bailey_accounts",
+   "bailey_writes",
+   "bailey_payments",
+   "bailey_commerce"
+  ],
+  "whatsapp_cloud": [
+   "bailey_tasks",
+   "bailey_accounts",
+   "bailey_writes",
+   "bailey_payments"
+  ],
+  "slack": [
+   "bailey_tasks",
+   "bailey_accounts",
+   "bailey_writes",
+   "bailey_payments",
+   "bailey_commerce"
+  ]
+ }
 }

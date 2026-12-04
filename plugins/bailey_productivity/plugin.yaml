@@ -7,3 +7,4 @@ provides_tools:
   - bailey_accounts
   - bailey_writes
   - bailey_payments
+  - bailey_commerce
