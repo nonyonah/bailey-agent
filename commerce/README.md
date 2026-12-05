@@ -102,13 +102,14 @@ the database, expire on their own, and can be deleted per user.
 A catalog page that serves cards but yields none is now a distinct failure: the
 adapter records a `search_empty` audit line and a screenshot, and answers
 `merchant_unsupported` with the observed URL, card count and first anchors. A page
-with no cards stays `not_found`. That distinction is what made the 4 December
-selector change look like an empty search. On the live page that morning, the
-adapter's browser saw 40 `article.prd` cards, 40 `a.core`, 40 `.name` and 40
-`.prc`, but every card's first `a[href]` was the wishlist/login link
-(`/customer/account/login/?tkWl=…`) rather than the product link ending in the
-SKU. The adapter now selects the anchor by href shape, wherever it sits in the
-card.
+with no cards stays `not_found`, and a bot challenge is `merchant_blocked` with the
+marker that matched, so an egress block cannot read as "no matching products". That
+distinction is what made the 4 December selector change look like an empty search.
+On the live page that morning, the adapter's browser saw 40 `article.prd` cards, 40
+`a.core`, 40 `.name` and 40 `.prc`, but every card's first `a[href]` was the
+wishlist/login link (`/customer/account/login/?tkWl=…`) rather than the product
+link ending in the SKU. The adapter now selects the anchor by href shape, wherever
+it sits in the card.
 
 ## Linking a person's Jumia login
 

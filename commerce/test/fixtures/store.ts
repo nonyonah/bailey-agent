@@ -46,6 +46,12 @@ function home(): string {
 }
 
 function catalog(query: string): string {
+  if (query === 'challenge') {
+    return page(
+      'Just a moment...',
+      '<p>Performing security verification</p><p>This website uses a security service to protect against malicious bots.</p>',
+    );
+  }
   const cards = CATALOG.filter((item) => item.title.toLowerCase().includes(query.toLowerCase()) || query === '')
     .map(
       (item) => `<article class="prd _fb col c-prd">
