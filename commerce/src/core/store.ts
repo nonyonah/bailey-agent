@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS orders (
   status TEXT NOT NULL, approval_challenge TEXT, approval_verified_at INTEGER, receipt TEXT,
   user_ref_hash TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
   payment TEXT, city TEXT NOT NULL DEFAULT 'Lagos', device TEXT NOT NULL DEFAULT 'desktop',
+  checkout_url TEXT,
   UNIQUE(developer_id, idempotency_key));
 CREATE TABLE IF NOT EXISTS reservations (
   order_id TEXT PRIMARY KEY REFERENCES orders(id), developer_id TEXT NOT NULL, currency TEXT NOT NULL,
@@ -92,9 +93,10 @@ CREATE TABLE IF NOT EXISTS deliveries (
 
 const ROW_ORDER =
   'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,' +
-  'approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at,payment,city,device';
+  'approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at,payment,city,device,checkout_url';
 
 interface OrderRow {
+  checkout_url: string | null;
   id: string;
   developer_id: string;
   merchant: string;
@@ -127,6 +129,8 @@ export interface StoredOrder extends Order {
   readonly payment: StoredPayment | null;
   readonly city: string;
   readonly device: 'desktop' | 'mobile';
+  /** Where the browser order stopped: the merchant's own checkout page. */
+  readonly checkoutUrl: string | null;
 }
 
 function toOrder(row: OrderRow): StoredOrder {
@@ -153,6 +157,7 @@ function toOrder(row: OrderRow): StoredOrder {
     payment: row.payment ? (JSON.parse(row.payment) as StoredPayment) : null,
     city: row.city,
     device: row.device,
+    checkoutUrl: row.checkout_url ?? null,
   };
 }
 
@@ -178,6 +183,7 @@ export class Store {
       ['payment', 'TEXT'],
       ['city', "TEXT NOT NULL DEFAULT 'Lagos'"],
       ['device', "TEXT NOT NULL DEFAULT 'desktop'"],
+      ['checkout_url', 'TEXT'],
     ];
     for (const [name, definition] of added) {
       if (!present.has(name)) this.#db.exec(`ALTER TABLE orders ADD COLUMN ${name} ${definition}`);
@@ -261,6 +267,11 @@ export class Store {
    * Create an order and hold its ceiling in one transaction. The per-order cap,
    * the rolling windows and the idempotency key are all decided here.
    */
+  /** Remember where a browser order stopped, so a later card step can reopen it. */
+  setCheckoutUrl(orderId: string, url: string): void {
+    this.#db.prepare('UPDATE orders SET checkout_url=?, updated_at=? WHERE id=?').run(url, Date.now(), orderId);
+  }
+
   createOrder(input: CreateOrderInput, caps: Caps, now = Date.now()): StoredOrder {
     assertCaps(caps);
     if (!Number.isInteger(input.quantity) || input.quantity < 1 || input.quantity > 10) {

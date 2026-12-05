@@ -20,6 +20,7 @@ const server = createApiServer({
   caps: () => config.caps,
   webhooks: config.webhooks,
   queue: config.queue,
+  vault: config.vault,
 });
 
 server.listen(config.port, config.host, () => {
