@@ -90,6 +90,13 @@ async function placedOrder(approved: boolean): Promise<string> {
   return created.id;
 }
 
+async function startFresh(options: { adapter: MerchantAdapter; vault?: CardVault }) {
+  if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
+  server = startServer(options);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+}
+
 async function payCard(orderId: string) {
   const response = await fetch(`${base}/v1/orders/${orderId}/pay-card`, {
     method: 'POST',
@@ -115,9 +122,7 @@ after(async () => {
 
 describe('paying an approved order with the card vault', () => {
   it('refuses when no card rail is configured', async () => {
-    server = startServer({ adapter: paidAdapter() });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    await startFresh({ adapter: paidAdapter() });
     const orderId = await placedOrder(true);
     const result = await payCard(orderId);
     assert.equal(result.status, 503);
@@ -125,31 +130,22 @@ describe('paying an approved order with the card vault', () => {
   });
 
   it('refuses an order nobody approved, and one whose merchant has no card step', async () => {
-    server.close();
-    server = startServer({ adapter: paidAdapter(), vault: vault(true) });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    await startFresh({ adapter: paidAdapter(), vault: vault(true) });
 
     const unapproved = await placedOrder(false);
     const refused = await payCard(unapproved);
     assert.equal(refused.status, 409);
     assert.equal(refused.body.error, 'approval_required');
 
-    server.close();
     const { payByCard: _drop, ...withoutCard } = paidAdapter();
-    server = startServer({ adapter: withoutCard as MerchantAdapter, vault: vault(true) });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    await startFresh({ adapter: withoutCard as MerchantAdapter, vault: vault(true) });
     const unsupported = await payCard(await placedOrder(true));
     assert.equal(unsupported.status, 422);
     assert.equal(unsupported.body.error, 'merchant_unsupported');
   });
 
   it('marks the order paid only after the rail says the card was charged', async () => {
-    server.close();
-    server = startServer({ adapter: paidAdapter(), vault: vault(true) });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    await startFresh({ adapter: paidAdapter(), vault: vault(true) });
 
     const orderId = await placedOrder(true);
     const result = await payCard(orderId);

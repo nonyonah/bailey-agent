@@ -636,12 +636,20 @@ export function createApiServer(options: ApiOptions) {
       // The cart an earlier browser run filled may be gone by now (a guest cart is a
       // cookie, and a fresh context starts without it), so hand the item back for a
       // re-add rather than failing on an empty cart.
-      const terms = store.quote(developer.id, order.quoteId);
+      // The quote may have been pruned since the order was placed; a missing one only
+      // costs us the item id, which the cart re-add uses, so the payment still runs.
+      let item: { id: string; quantity: number } | undefined;
+      try {
+        const terms = store.quote(developer.id, order.quoteId);
+        item = { id: terms.itemId, quantity: order.quantity };
+      } catch {
+        item = undefined;
+      }
       const result = await adapter.payByCard(
         order,
         { userId: order.userRefHash, city: order.city, device: order.device },
         vault,
-        { id: terms.itemId, quantity: order.quantity },
+        item,
       );
       if (result.kind === 'paid') {
         const next = store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {

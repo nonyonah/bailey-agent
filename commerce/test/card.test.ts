@@ -143,13 +143,14 @@ describe('typing a placeholder into a checkout', () => {
       assert.deepEqual(report.filled, ['number', 'expiry', 'cvc']);
       assert.equal(report.expiryCombined, true);
       assert.equal(await page.inputValue(CARD_SELECTORS.number[0] as string), CARD.number);
-      assert.equal(await page.inputValue(CARD_SELECTORS.expiry[0] as string), '12/2030');
+      // One expiry field takes MM/YY: a four-digit year is read as a malformed date.
+      assert.equal(await page.inputValue(CARD_SELECTORS.expiry[0] as string), '12/30');
       assert.equal(await page.inputValue(CARD_SELECTORS.cvc[0] as string), CARD.cvc);
 
       const injected = audits.find((entry) => entry.action === 'card_injected');
       assert.ok(injected);
       const logged = JSON.stringify(audits);
-      for (const value of [CARD.number, CARD.cvc, '12/2030']) {
+      for (const value of [CARD.number, CARD.cvc, '12/30']) {
         assert.equal(logged.includes(value), false, `${value} must not be in the audit log`);
       }
     } finally {
