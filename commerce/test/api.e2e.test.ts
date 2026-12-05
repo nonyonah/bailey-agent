@@ -1,6 +1,6 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -327,5 +327,57 @@ describe('the quickstart, end to end', () => {
     assert.match(order.next_step, /Do not approve/);
     const status = await tools.status({ order_id: order.order_id });
     assert.equal((JSON.parse(status.content[0]?.text ?? '{}') as { status: string }).status, 'awaiting_user');
+  });
+});
+
+describe('login handoff', () => {
+  it('names the merchant login page and keeps a linked session encrypted', async () => {
+    const client = new CommerceClient({ baseUrl, apiKey });
+    const handoff = await client.login('jumia');
+    assert.equal(handoff.merchant, 'jumia');
+    assert.match(handoff.login_url, /\/customer\/account\/login\/\?return=/);
+    assert.match(handoff.instructions, /password/i);
+
+    const state = {
+      cookies: [
+        {
+          name: 'sess',
+          value: 'secret-cookie-value',
+          domain: '127.0.0.1',
+          path: '/',
+          expires: -1,
+          httpOnly: true,
+          secure: false,
+          sameSite: 'Lax',
+        },
+      ],
+      origins: [],
+    };
+    const linked = await client.linkSession('jumia', state, { userRef: 'linked-api-user' });
+    assert.equal(linked.linked, true);
+    assert.ok(new Date(linked.expires_at ?? 0).getTime() > Date.now());
+
+    const files = await readdir(path.join(directory, 'sessions'));
+    assert.ok(files.length >= 1);
+    for (const file of files) {
+      const sealed = await readFile(path.join(directory, 'sessions', file), 'utf8');
+      assert.ok(!sealed.includes('secret-cookie-value'));
+    }
+
+    const removed = await client.unlinkSession('jumia', { userRef: 'linked-api-user' });
+    assert.equal(removed.removed, true);
+  });
+
+  it('refuses a session that is not a Playwright storage state', async () => {
+    const client = new CommerceClient({ baseUrl, apiKey });
+    await assert.rejects(
+      () => client.linkSession('jumia', { cookies: 'not-an-array' }, { userRef: 'bad-state' }),
+      (error: Error) => error instanceof ApiError && error.code === 'invalid_input',
+    );
+    await assert.rejects(
+      () => client.linkSession('jumia', null, { userRef: 'bad-state' }),
+      (error: Error) => error instanceof ApiError && error.code === 'invalid_input',
+    );
+    assert.equal((await client.unlinkSession('jumia', { userRef: 'bad-state' })).removed, false);
   });
 });

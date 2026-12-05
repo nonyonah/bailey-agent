@@ -9,7 +9,8 @@
     "typecheck": "tsc --noEmit",
     "smoke:jumia": "node scripts/jumia-smoke.ts",
     "serve": "node scripts/serve.ts",
-    "worker": "node scripts/worker.ts"
+    "worker": "node scripts/worker.ts",
+    "jumia:login": "node scripts/jumia-login.ts"
   },
   "engines": {
     "node": ">=24"

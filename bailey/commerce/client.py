@@ -23,7 +23,7 @@ class NoRedirect(HTTPRedirectHandler):
 class CommerceClient:
     """Fixed origin, no redirects, bounded response, no retry that could double-buy."""
 
-    def __init__(self, base_url, api_key, opener=None, timeout=25):
+    def __init__(self, base_url, api_key, opener=None, timeout=45):
         parts = urlsplit(base_url.rstrip('/'))
         if parts.scheme != 'https' and not (parts.scheme == 'http' and parts.hostname in ('127.0.0.1', 'localhost')):
             raise CommerceError('invalid_input', 'commerce API must be https')
@@ -44,6 +44,8 @@ class CommerceClient:
             'X-API-Key': self._key,
             'X-Client': 'bailey',
             'User-Agent': 'Bailey-commerce/0.1',
+            # A tunnel (ngrok) may serve a browser-warning page without this.
+            'ngrok-skip-browser-warning': 'true',
         })
         try:
             with self.opener.open(request, timeout=self.timeout) as response:
@@ -99,6 +101,27 @@ class CommerceClient:
         if not re.fullmatch(r'ord_[0-9a-f]{24}', order_id or ''):
             raise CommerceError('invalid_input', 'order id is not a commerce order')
         return self._call('POST', f'/v1/orders/{order_id}/cancel', {})
+
+    def login(self, merchant='jumia', user_ref=None):
+        """Where the person signs in themselves; we never take a password or code."""
+        if not re.fullmatch(r'[a-z0-9_-]{1,40}', merchant or ''):
+            raise CommerceError('invalid_input', 'merchant name is not recognized')
+        query = f'?user_ref={quote(user_ref)}' if user_ref else ''
+        return self._call('GET', f'/v1/sessions/{merchant}{query}')
+
+    def link_session(self, storage_state, merchant='jumia', user_ref=None, ttl_seconds=None):
+        if not isinstance(storage_state, dict):
+            raise CommerceError('invalid_input', 'storage_state must be a Playwright storage state object')
+        payload = {'storage_state': storage_state}
+        if user_ref:
+            payload['user_ref'] = user_ref
+        if ttl_seconds:
+            payload['ttl_seconds'] = int(ttl_seconds)
+        return self._call('POST', f'/v1/sessions/{merchant}', payload)
+
+    def unlink_session(self, merchant='jumia', user_ref=None):
+        query = f'?user_ref={quote(user_ref)}' if user_ref else ''
+        return self._call('DELETE', f'/v1/sessions/{merchant}{query}')
 
     def summary(self):
         return self._call('GET', '/v1/usage/summary')

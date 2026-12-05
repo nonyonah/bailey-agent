@@ -48,10 +48,11 @@ function home(): string {
 function catalog(query: string): string {
   const cards = CATALOG.filter((item) => item.title.toLowerCase().includes(query.toLowerCase()) || query === '')
     .map(
-      (item) => `<article class="prd">
+      (item) => `<article class="prd _fb col c-prd">
+        <a class="btn _i _rnd" href="/customer/account/login/?tkWl=${item.sku}&amp;return=%2Fcatalog%2F" rel="nofollow"><svg aria-label="Add to wishlist"></svg></a>
         <a class="core" href="${item.url}"><img src="/i/${item.sku}.jpg" alt=""></a>
         <div class="name">${item.title}</div>
-        <div data-cy="price">${naira(item.price)}</div>
+        <div class="prc">${naira(item.price)}</div>
       </article>`,
     )
     .join('');

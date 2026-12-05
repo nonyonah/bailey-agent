@@ -18,10 +18,13 @@ Recorded where the brief left room. Each is a decision, not a finding.
 - **A fresh browser context per run is the isolation unit.** A true per-run container
   needs a container runtime this host does not have. Process-level isolation is
   narrower than the brief, and this is the one place the plan is thinner than asked.
-- **Sapiom for the card vault, behind a flag, off by default.** Agentcard Vault
-  relays only into Stripe, Shopify, Square, Recurly, Razorpay, Adyen and Tranzila;
-  none of those is Jumia, Paystack or Flutterwave. Sapiom's browser checkout is
-  processor-agnostic. Neither provider lists Verve, so Verve stays excluded.
+- **Sapiom for the card vault, behind a flag, off by default.** Agentcard's newer
+  Purchase API issues a one-time Visa credential for a checkout, but it is USD
+  denominated, needs KYC and hands the PAN/CVV to the caller; no Nigerian-issued
+  card or Verve support is stated. Sapiom's browser checkout keeps the number out
+  of the agent and is processor-agnostic. Neither provider lists Verve, so Verve
+  stays excluded. The full comparison is in
+  [Agentcard's Purchase API, against our merchant plugin](../docs/commerce/AGENTCARD_COMPARISON.md).
 - **Handoff first on Jumia.** Jumia forbids automated collection in its terms, so
   browser mode exists but is gated behind written clearance and is exercised only
   against our own fixture store.
@@ -78,6 +81,7 @@ console.log(order.approval_url, order.status);      // awaiting_user, never paid
 | `scripts/serve.ts`, `scripts/worker.ts` | The two processes |
 | `src/sdk/`, `src/mcp/` | `buyTool` and the MCP server (`search`, `quote`, `buy`, `status`) |
 | `scripts/jumia-smoke.ts` | Step 1 diagnostic: what Jumia actually does with a headless run |
+| `scripts/jumia-login.ts` | The person's half of the login handoff: visible sign-in, then a private storage state |
 | `scripts/rails-verify.ts` | Live check of both transfer rails against the processors' sandboxes |
 | `scripts/jforce-link.ts` | Prints the JForce link for one product page, for one click that proves attribution |
 | `test/` | `node --test` suite, hermetic, against a local fixture store |
@@ -94,6 +98,39 @@ merchant's login, and the login form itself carries Cloudflare Turnstile.
 That is why handoff is the first mode and why browser mode needs the person's own
 session. Saved sessions are encrypted with AES-256-GCM under a key that is never in
 the database, expire on their own, and can be deleted per user.
+
+A catalog page that serves cards but yields none is now a distinct failure: the
+adapter records a `search_empty` audit line and a screenshot, and answers
+`merchant_unsupported` with the observed URL, card count and first anchors. A page
+with no cards stays `not_found`. That distinction is what made the 4 December
+selector change look like an empty search. On the live page that morning, the
+adapter's browser saw 40 `article.prd` cards, 40 `a.core`, 40 `.name` and 40
+`.prc`, but every card's first `a[href]` was the wishlist/login link
+(`/customer/account/login/?tkWl=…`) rather than the product link ending in the
+SKU. The adapter now selects the anchor by href shape, wherever it sits in the
+card.
+
+## Linking a person's Jumia login
+
+Browser mode needs a session we are not allowed to create. The handoff has two
+halves and neither one handles a password:
+
+1. `GET /v1/sessions/jumia` (or the Bailey plugin's `login` action) returns Jumia's
+   own login URL and instructions. The person signs in there, including Turnstile
+   and any OTP, in a browser on their own machine.
+2. That browser's Playwright storage state is linked with
+   `POST /v1/sessions/jumia` (`{ storage_state, ttl_seconds? }`). The state is
+   shape-checked, encrypted with AES-256-GCM and expires; `DELETE /v1/sessions/jumia`
+   forgets it.
+
+`node scripts/jumia-login.ts --upload` does both on the machine the person is
+sitting at: it opens a visible Chromium at the login page, waits until the page
+leaves the login path, writes the state to `local/jumia-state.json` with mode 0600,
+and posts it when `BAILEY_COMMERCE_API_URL` and `BAILEY_COMMERCE_API_KEY` are set.
+The adapter resumes the session on the next browser quote or order, and
+`startOrder` names the same login URL in its `approval_required` details when the
+session has expired. The SDK mirrors this as `login()`, `linkSession()` and
+`unlinkSession()`.
 
 ## What the rails found
 

@@ -14,17 +14,58 @@ export function extractCatalog(input: { limit: number }): Array<{
   const out: Array<{ title: string; price: string; url: string; image: string; sku: string }> = [];
   const cards = Array.from(document.querySelectorAll('article.prd, article._fb, [data-catalog-item]'));
   for (const card of cards) {
-    const anchor = card.querySelector('a.core, a[href]') as HTMLAnchorElement | null;
+    // A card holds several anchors: wishlist, vendor and the product itself. The
+    // product is the one whose href carries the sku, wherever it sits in the card.
+    const anchors = Array.from(card.querySelectorAll('a[href]')) as HTMLAnchorElement[];
+    const anchor = anchors.find((link) => /-\d{6,}\.html$/.test(link.getAttribute('href') ?? ''));
     if (!anchor) continue;
+    const skuMatch = /-(\d{6,})\.html$/.exec(anchor.getAttribute('href') ?? '');
     const name = (card.querySelector('.name, [data-catalog-name]')?.textContent ?? '').trim();
     const price = (card.querySelector('[data-cy="price"], .prc, .price')?.textContent ?? '').trim();
-    const image = (card.querySelector('img') as HTMLImageElement | null)?.src ?? '';
-    const skuMatch = /-(\d{6,})\.html/.exec(anchor.getAttribute('href') ?? '');
+    // Jumia serves card art lazily: src holds a 1x1 SVG placeholder until data-src
+    // (or a srcset entry) carries the real thumbnail.
+    const img = card.querySelector('img') as HTMLImageElement | null;
+    const image = img ? (img.getAttribute('data-src') || img.srcset.split(',')[0]?.trim().split(' ')[0]
+      || img.src) : '';
     if (!name || !price || !skuMatch) continue;
     out.push({ title: name, price, url: anchor.href, image, sku: skuMatch[1] as string });
     if (out.length >= input.limit) break;
   }
   return out;
+}
+
+/**
+ * What the catalog page actually showed, for the audit log when extraction comes
+ * back empty. A selector change and a genuine no-results page look identical to
+ * the caller, so record the evidence instead of guessing.
+ */
+export interface CatalogInspection {
+  url: string;
+  title: string;
+  cardCount: number;
+  counts: Record<string, number>;
+  anchors: Array<{ href: string; className: string }>;
+  bodyStart: string;
+}
+
+export function inspectCatalog(): CatalogInspection {
+  const count = (selector: string) => document.querySelectorAll(selector).length;
+  return {
+    url: location.href,
+    title: document.title,
+    cardCount: count('article.prd, article._fb, [data-catalog-item]'),
+    counts: {
+      'article.prd': count('article.prd'),
+      'a.core': count('a.core'),
+      '.name': count('.name'),
+      '.prc': count('.prc'),
+      '[data-cy="price"]': count('[data-cy="price"]'),
+    },
+    anchors: (Array.from(document.querySelectorAll('article.prd a[href]')) as HTMLAnchorElement[])
+      .slice(0, 8)
+      .map((anchor) => ({ href: anchor.getAttribute('href') ?? '', className: anchor.className })),
+    bodyStart: (document.body?.innerText ?? '').trim().slice(0, 400),
+  };
 }
 
 export function extractProduct(): {
@@ -86,7 +127,10 @@ export function extractProduct(): {
   return {
     title: (document.querySelector('h1')?.textContent ?? '').trim(),
     price,
-    image: (document.querySelector('img[data-main-image], .img img') as HTMLImageElement | null)?.src ?? '',
+    image: (() => {
+      const img = document.querySelector('img[data-main-image], .img img') as HTMLImageElement | null;
+      return img ? (img.getAttribute('data-src') || img.srcset.split(',')[0]?.trim().split(' ')[0] || img.src) : '';
+    })(),
     variants,
     addOns,
     signedIn: document.body.getAttribute('data-signed-in') === 'true',
@@ -101,18 +145,46 @@ export function extractCart(): {
   empty: boolean;
   signedIn: boolean;
 } {
+  const naira = /₦\s*[\d,]+(?:\.\d{1,2})?/;
   const text = (selector: string): string => (document.querySelector(selector)?.textContent ?? '').trim();
-  const rows = Array.from(document.querySelectorAll('[data-cart-row]')).map((row) => ({
-    title: (row.querySelector('[data-cart-title]')?.textContent ?? '').trim(),
-    quantity: Number((row.querySelector('[data-cart-quantity]')?.textContent ?? '1').replace(/\D/g, '')) || 1,
-    price: (row.querySelector('[data-cart-price]')?.textContent ?? '').trim(),
-  }));
+  const leafWith = (label: RegExp): string => {
+    const leaf = Array.from(document.querySelectorAll('*')).find(
+      (node) => node.children.length === 0 && label.test((node.textContent ?? '').trim()),
+    );
+    return leaf ? ((leaf.parentElement?.textContent ?? '').match(naira)?.[0] ?? '') : '';
+  };
+
+  const rows: Array<{ title: string; quantity: number; price: string }> = [];
+  for (const card of Array.from(document.querySelectorAll('article, [data-cart-row]'))) {
+    const anchor = (Array.from(card.querySelectorAll('a[href]')) as HTMLAnchorElement[]).find((link) =>
+      /-\d{6,}\.html$/.test(link.getAttribute('href') ?? ''),
+    );
+    if (!anchor && !card.hasAttribute('data-cart-row')) continue;
+    const title = (card.querySelector('.name, [data-cart-title], h3')?.textContent ?? '').trim();
+    const price = (card.querySelector('.prc, [data-cart-price]')?.textContent ?? '').trim();
+    const quantityText =
+      (card.querySelector('input[name="quantity"], [data-cy="qty-input"]') as HTMLInputElement | null)?.value ??
+      (card.querySelector('[data-cart-quantity]')?.textContent ?? '');
+    const quantity = Number(quantityText.replace(/\D/g, '')) || 1;
+    if (!title || !price) continue;
+    rows.push({ title, quantity, price });
+  }
+
+  const checkout = Array.from(document.querySelectorAll('button, a'))
+    .map((node) => (node.textContent ?? '').trim())
+    .find((label) => /^checkout\s*\(/i.test(label));
+  const computedTotal = checkout ? (checkout.match(naira)?.[0] ?? '') : '';
+  const computedSubtotal = leafWith(/^subtotal$/i);
+
   return {
     rows,
-    subtotal: text('[data-cart-subtotal]'),
-    delivery: text('[data-cart-delivery]'),
-    total: text('[data-cart-total]'),
-    empty: document.body.getAttribute('data-cart-empty') === 'true' || rows.length === 0,
+    subtotal: text('[data-cart-subtotal]') || computedSubtotal,
+    delivery: text('[data-cart-delivery]') || leafWith(/^delivery$/i),
+    total: text('[data-cart-total]') || computedTotal || computedSubtotal,
+    empty:
+      document.body.getAttribute('data-cart-empty') === 'true' ||
+      /your cart is empty|cart is empty/i.test(document.body?.innerText ?? '') ||
+      rows.length === 0,
     signedIn: document.body.getAttribute('data-signed-in') === 'true',
   };
 }
