@@ -23,7 +23,7 @@ class NoRedirect(HTTPRedirectHandler):
 class CommerceClient:
     """Fixed origin, no redirects, bounded response, no retry that could double-buy."""
 
-    def __init__(self, base_url, api_key, opener=None, timeout=25):
+    def __init__(self, base_url, api_key, opener=None, timeout=45):
         parts = urlsplit(base_url.rstrip('/'))
         if parts.scheme != 'https' and not (parts.scheme == 'http' and parts.hostname in ('127.0.0.1', 'localhost')):
             raise CommerceError('invalid_input', 'commerce API must be https')
@@ -44,6 +44,8 @@ class CommerceClient:
             'X-API-Key': self._key,
             'X-Client': 'bailey',
             'User-Agent': 'Bailey-commerce/0.1',
+            # A tunnel (ngrok) may serve a browser-warning page without this.
+            'ngrok-skip-browser-warning': 'true',
         })
         try:
             with self.opener.open(request, timeout=self.timeout) as response:
