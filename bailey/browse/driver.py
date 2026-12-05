@@ -362,3 +362,62 @@ def list_tabs():
                 for i, t in enumerate(t for t in result.get('targetInfos', []) if t.get('type') == 'page')]
         return {'tabs': tabs, 'current': await _evaluate_async(client, session_id, 'location.href')}
     return _run(work)
+
+
+_LOGIN_JS = """
+(() => {
+  const spec = %s;
+  const pw = document.querySelector('input[type=password]');
+  const form = pw ? (pw.form || pw.closest('form')) : document.querySelector('form');
+  const user = form ? form.querySelector('input[type=email],input[name*=user i],input[id*=user i],input[autocomplete*=email i],input[type=text]') : null;
+  const submit = form ? form.querySelector('input[type=submit],button[type=submit],button') : null;
+  const label = el => el ? (el.innerText || el.value || el.getAttribute('aria-label') || el.name || el.id || '').trim().slice(0, 60) : '';
+  if (spec.action === 'probe') {
+    return {found: !!pw, username: label(user), submit: label(submit), url: location.href,
+            origin: location.origin, title: document.title};
+  }
+  if (spec.action === 'fill') {
+    if (!pw) return {filled: false};
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+    if (setter && setter.set) setter.set.call(pw, spec.secret); else pw.value = spec.secret;
+    pw.dispatchEvent(new Event('input', {bubbles: true}));
+    pw.dispatchEvent(new Event('change', {bubbles: true}));
+    return {filled: true};
+  }
+  if (spec.action === 'submit') {
+    if (!submit) return {submitted: false};
+    submit.focus();
+    submit.click();
+    return {submitted: true, label: label(submit)};
+  }
+  return {};
+})()
+"""
+
+
+def _login(action, secret=None):
+    spec = json.dumps({'action': action, 'secret': secret})
+    return _LOGIN_JS % spec
+
+
+def login_probe():
+    async def work(client, session_id):
+        return await _evaluate_async(client, session_id, _login('probe')) or {'found': False}
+    return _run(work)
+
+
+def login_finish(secret):
+    """Fill the password field this form is asking for, submit it, and report the page after."""
+    if not secret:
+        raise BrowseError('invalid_input', 'a password from the person is required')
+
+    async def work(client, session_id):
+        filled = await _evaluate_async(client, session_id, _login('fill', secret))
+        if not (filled or {}).get('filled'):
+            raise BrowseError('no_login_form', 'this page is no longer asking for a password')
+        submitted = await _evaluate_async(client, session_id, _login('submit'))
+        await _settle(client, session_id, SETTLE_MS)
+        page = await _snapshot(client, session_id)
+        still_asking = await _evaluate_async(client, session_id, "!!document.querySelector('input[type=password]')")
+        return {**page, 'submitted': bool((submitted or {}).get('submitted')), 'signed_in': not still_asking}
+    return _run(work)

@@ -10,8 +10,10 @@ SCHEMA = {
         'A real browser for pages a search snippet cannot handle: open a page, read it, screenshot it, '
         'and act on it — click, type, choose from a dropdown, press a key, scroll, go back, list tabs. '
         'open returns the title, readable text, links and a screenshot the chat delivers as a photo. '
-        'SIGNING IN: type into the username or email field yourself, then ask the person for the password step; '
-        'this tool refuses password, PIN, one-time-code and card fields, so never ask for one to type yourself. '
+        'SIGNING IN: type the username or email yourself, then call signin. It returns a one-time link the person '
+        'opens to type their own password; send it as its own message. When they say they entered it, call '
+        'signin_finish with that token and the password is typed for you without ever passing through the chat. '
+        'This tool refuses password, PIN, one-time-code and card fields, so never ask anyone to type one to you. '
         'CONSEQUENTIAL ACTIONS: a click that submits, pays, orders, sends, books or deletes needs the person\'s '
         'explicit go-ahead. The tool answers needs_confirmation with a short token and the exact label it would '
         'press; show that to the person, and only when they say yes repeat the call with confirm set to the token. '
@@ -21,7 +23,7 @@ SCHEMA = {
     'parameters': {'type': 'object', 'additionalProperties': False,
         'properties': {
             'action': {'type': 'string', 'enum': ['open', 'read', 'links', 'screenshot', 'state', 'click', 'type',
-                                                 'press', 'select', 'scroll', 'back', 'tabs']},
+                                                 'press', 'select', 'scroll', 'back', 'tabs', 'signin', 'signin_finish']},
             'url': {'type': 'string', 'maxLength': 2000, 'description': 'Page to open; add https:// if it was left out.'},
             'selector': {'type': 'string', 'maxLength': 200, 'description': 'CSS selector for the element or field.'},
             'target_text': {'type': 'string', 'maxLength': 120, 'description': 'Visible text of the control to click, when a selector is not known.'},
@@ -31,11 +33,12 @@ SCHEMA = {
             'direction': {'type': 'string', 'enum': ['up', 'down']},
             'amount': {'type': 'integer', 'minimum': 100, 'maximum': 5000},
             'confirm': {'type': 'string', 'maxLength': 40, 'description': 'Token from a needs_confirmation reply, only after the person said yes.'},
+            'token': {'type': 'string', 'maxLength': 40, 'description': 'Sign-in token from a previous signin call.'},
             'settle_ms': {'type': 'integer', 'minimum': 0, 'maximum': 15000}},
         'required': ['action']}}
 
 ALLOWED_KEYS = {'action', 'url', 'selector', 'target_text', 'value', 'submit', 'key', 'direction', 'amount',
-                'confirm', 'settle_ms'}
+                'confirm', 'settle_ms', 'token'}
 FREE_ACTIONS = {'open', 'read', 'links', 'screenshot', 'state', 'scroll', 'tabs', 'select'}
 
 
@@ -120,11 +123,55 @@ def _press(args):
     return driver.act_press(key)
 
 
+def _client():
+    from bailey.commerce.client import from_env
+    import os
+    return from_env(os.environ)
+
+
+def _signin(args):
+    """Hand the password step to the person: one link, typed once, never through the chat."""
+    from bailey.browse import driver
+    probe = driver.login_probe()
+    if not probe.get('found'):
+        raise BrowseError('no_login_form', 'this page is not asking for a password yet; open the login page first')
+    origin = probe.get('origin') or ''
+    label = probe.get('title') or origin
+    handoff = _client().signin_handoff(origin, label)
+    return {
+        'signin_url': handoff.get('url'),
+        'token': handoff.get('token'),
+        'page': {'title': probe.get('title'), 'url': probe.get('url')},
+        'username_field': probe.get('username'),
+        'submit_control': probe.get('submit'),
+        'instruction': ('Send signin_url to the person as a message of its own and tell them to type the password '
+                        'there. When they say it is entered, call signin_finish with the token.'),
+    }
+
+
+def _signin_finish(args):
+    from bailey.browse import driver
+    from bailey.commerce.client import CommerceError
+    token = args.get('token')
+    if not token:
+        raise BrowseError('invalid_input', 'the sign-in token from the signin call is required')
+    try:
+        claimed = _client().signin_claim(token)
+    except CommerceError as exc:
+        if exc.code == 'not_found':
+            raise BrowseError('password_not_arrived',
+                              'the password has not arrived yet, or that link is spent; ask them to use the link again') from None
+        raise
+    page = driver.login_finish(claimed.get('password'))
+    return {**page, 'origin': claimed.get('origin'), 'signed_in': page.get('signed_in'),
+            'presentation': _presentation(page)}
+
+
 def dispatch(args):
     if not isinstance(args, dict) or set(args) - ALLOWED_KEYS:
         raise BrowseError('invalid_input', 'unsupported browser tool arguments')
     action = args.get('action')
-    if action not in FREE_ACTIONS and action not in {'click', 'type', 'press', 'back'}:
+    if action not in FREE_ACTIONS and action not in {'click', 'type', 'press', 'back', 'signin', 'signin_finish'}:
         raise BrowseError('invalid_input', 'unknown browser action')
     from bailey.browse import driver
     if action == 'open':
@@ -150,6 +197,10 @@ def dispatch(args):
     if action == 'back':
         page = driver.act_back()
         return {**page, 'presentation': _presentation(page)}
+    if action == 'signin':
+        return _signin(args)
+    if action == 'signin_finish':
+        return _signin_finish(args)
     if action == 'click':
         return _click(args)
     if action == 'type':

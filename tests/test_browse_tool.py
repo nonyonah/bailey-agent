@@ -123,3 +123,24 @@ class BrowseConfirmationTests(unittest.TestCase):
         items[token['confirm']]['expires_at'] = time.time() - 1
         confirm._save(items)
         self.assertFalse(confirm.consume(token['confirm'], 'click', 't', 'https://a.example/'))
+
+
+class BrowseSigninTests(unittest.TestCase):
+    def test_signin_needs_a_password_form(self):
+        with patch('bailey.browse.driver.login_probe', return_value={'found': False}):
+            result = json.loads(browse.handle({'action': 'signin'}))
+        self.assertFalse(result['success'])
+        self.assertEqual(result['code'], 'no_login_form')
+
+    def test_signin_finish_needs_the_token(self):
+        result = json.loads(browse.handle({'action': 'signin_finish'}))
+        self.assertFalse(result['success'])
+        self.assertEqual(result['code'], 'invalid_input')
+
+    def test_unclaimed_password_is_not_reported_as_a_login(self):
+        from bailey.commerce.client import CommerceError
+        with patch.object(browse, '_client') as client:
+            client.return_value.signin_claim.side_effect = CommerceError('not_found', 'gone')
+            result = json.loads(browse.handle({'action': 'signin_finish', 'token': 'a' * 32}))
+        self.assertFalse(result['success'])
+        self.assertEqual(result['code'], 'password_not_arrived')
