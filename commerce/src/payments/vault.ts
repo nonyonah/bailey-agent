@@ -47,6 +47,11 @@ export interface CardVault {
   prepare(purchase: CardVaultPurchase, maxSpend: Money, idempotencyKey: string): Promise<{ transactionId: string; nextAction: string; approvalUrl?: string }>;
   placeholder(transactionId: string, expected: Money): Promise<PlaceholderCard>;
   status(transactionId: string): Promise<'paid' | 'pending' | 'failed' | 'unknown'>;
+  /**
+   * A short-lived page where the person sees the card themselves. The number goes
+   * to their browser, never through this process or the chat.
+   */
+  reveal?(transactionId: string): Promise<{ url: string; expiresAt: string | null }>;
 }
 
 /** Off is the default, and off means the brand checkout is a handoff, not a card charge. */
@@ -315,6 +320,15 @@ export class AgentcardVault implements CardVault {
         : {}),
       injectionRef: cardId,
     };
+  }
+
+  async reveal(cardId: string): Promise<{ url: string; expiresAt: string | null }> {
+    const data = await this.#call<{ url?: string; expires_at?: string }>(
+      `/cards/${encodeURIComponent(cardId)}/reveal_sessions`,
+      { method: 'POST', body: '{}' },
+    );
+    if (!data.url) throw new CommerceError('merchant_unsupported', 'Agentcard did not return a reveal link', { vault: 'agentcard' });
+    return { url: data.url, expiresAt: data.expires_at ?? null };
   }
 
   async status(cardId: string): Promise<'paid' | 'pending' | 'failed' | 'unknown'> {

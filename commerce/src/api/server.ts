@@ -662,6 +662,23 @@ export function createApiServer(options: ApiOptions) {
       return;
     }
 
+    const cardLinkMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/card-link$/.exec(path);
+    if (cardLinkMatch && method === 'POST') {
+      const id = cardLinkMatch[1] as string;
+      const order = store.order(developer.id, id);
+      const vault = options.vault;
+      if (!vault || !vault.enabled || !vault.reveal) {
+        throw new CommerceError('rail_unavailable', 'the card vault is off, so there is no card to show');
+      }
+      const cardId = (order.receipt ?? '').startsWith('card:') ? (order.receipt as string).slice('card:'.length) : '';
+      if (!cardId) {
+        throw new CommerceError('not_found', 'this order has no issued card yet');
+      }
+      const link = await vault.reveal(cardId);
+      send(response, 200, { order_id: id, card_id: cardId, reveal_url: link.url, expires_at: link.expiresAt });
+      return;
+    }
+
     const payCardMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/pay-card$/.exec(path);
     if (payCardMatch && method === 'POST') {
       const id = payCardMatch[1] as string;
