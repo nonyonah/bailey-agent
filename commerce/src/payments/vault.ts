@@ -194,15 +194,31 @@ export class AgentcardVault implements CardVault {
   readonly #clientSecret: string;
   readonly #userId: string;
   readonly #fetch: typeof fetch;
+  /** Card limits are in US cents; the merchant charges naira, so the limit is converted. */
+  readonly #ngnPerUsd: number;
   #token: { value: string; expiresAt: number } | null = null;
 
-  constructor(clientId: string, clientSecret: string, userId: string, fetchImpl: typeof fetch = fetch) {
+  constructor(clientId: string, clientSecret: string, userId: string, fetchImpl: typeof fetch = fetch,
+              ngnPerUsd = Number(process.env.COMMERCE_NGN_PER_USD ?? 1_600)) {
     if (!clientId || !clientSecret) throw new Error('Agentcard client credentials are required');
     if (!/^usr_[A-Za-z0-9]{8,}$/.test(userId)) throw new Error('an Agentcard connected user id is required');
+    if (!Number.isFinite(ngnPerUsd) || ngnPerUsd <= 0) throw new Error('a positive naira-per-dollar rate is required');
     this.#clientId = clientId;
     this.#clientSecret = clientSecret;
     this.#userId = userId;
     this.#fetch = fetchImpl;
+    this.#ngnPerUsd = ngnPerUsd;
+  }
+
+  /**
+   * The card's limit in US cents. Ten percent over the converted total absorbs the
+   * issuer's FX spread; the card still cannot exceed the approved ceiling, because
+   * prepare refuses a total above max_spend before this is called.
+   */
+  #limitCents(total: Money): number {
+    if (total.currency === 'USD') return total.units;
+    const naira = total.units / 100;
+    return Math.ceil((naira / this.#ngnPerUsd) * 100 * 1.1);
   }
 
   async #accessToken(): Promise<string> {
@@ -264,7 +280,7 @@ export class AgentcardVault implements CardVault {
       headers: { 'idempotency-key': idempotencyKey },
       body: JSON.stringify({
         user_id: this.#userId,
-        amount_cents: purchase.total.units,
+        amount_cents: this.#limitCents(purchase.total),
         type: 'single_use',
       }),
     });

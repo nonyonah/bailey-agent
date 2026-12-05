@@ -135,7 +135,8 @@ describe('the Agentcard vault', () => {
 
   it('issues a single-use card sized to the approved total, reusing one platform token', async () => {
     const { impl, calls } = tokenFetch(() => ({ json: { id: 'card_1', status: 'open', spend_limit_cents: 670000 } }));
-    const vault = new AgentcardVault('cid', 'secret', userId, impl);
+    // ₦6,700 at ₦1,600/$ is $4.19; ten percent of headroom makes it 461 cents.
+    const vault = new AgentcardVault('cid', 'secret', userId, impl, 1_600);
     const prepared = await vault.prepare(purchase, naira('7000.00'), 'order-9');
     await vault.prepare(purchase, naira('7000.00'), 'order-9');
     assert.equal(prepared.transactionId, 'card_1');
@@ -146,9 +147,19 @@ describe('the Agentcard vault', () => {
     assert.equal(creates.length, 2);
     const [first] = creates;
     assert.ok(first, 'a card was created');
-    assert.deepEqual(first.body, { user_id: userId, amount_cents: 670000, type: 'single_use' });
+    assert.deepEqual(first.body, { user_id: userId, amount_cents: 461, type: 'single_use' });
     assert.equal(first.headers['idempotency-key'], 'order-9');
     assert.equal(first.headers.authorization, 'Bearer tok_live_1');
+  });
+
+  it('sizes the card in dollars, with headroom for the issuer’s rate', async () => {
+    const { impl, calls } = tokenFetch(() => ({ json: { id: 'card_1' } }));
+    const vault = new AgentcardVault('cid', 'secret', userId, impl, 1_000);
+    await vault.prepare({ ...purchase, total: naira('50000.00') }, naira('50000.00'), 'order-11');
+    const create = calls.find((call) => call.url.endsWith('/api/v2/cards'));
+    assert.ok(create, 'a card was created');
+    // ₦50,000 at ₦1,000/$ is $50; ten percent headroom is 5,500 cents.
+    assert.equal((create.body as { amount_cents: number }).amount_cents, 5500);
   });
 
   it('refuses to issue above the approved ceiling', async () => {

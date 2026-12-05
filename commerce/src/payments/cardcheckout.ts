@@ -27,6 +27,8 @@ export interface CardCheckoutDeps {
   readonly submit?: () => Promise<void>;
   /** The order's ceiling. Defaults to the max_spend the person approved. */
   readonly maxSpend?: Money;
+  /** Sleep between status reads; tests pass a no-op so no real time passes. */
+  readonly wait?: (ms: number) => Promise<void>;
 }
 
 export type CardCheckoutResult =
@@ -73,7 +75,14 @@ export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutRes
   const injection = await injectCard(run, card);
   if (deps.submit) await deps.submit();
 
-  const outcome = await vault.status(prepared.transactionId);
+  // A charge lands at the network a moment after submit: read, then re-read for a
+  // few seconds rather than calling a successful payment "pending" on the first look.
+  const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let outcome = await vault.status(prepared.transactionId);
+  for (let attempt = 0; attempt < 5 && outcome === 'pending'; attempt += 1) {
+    await wait(2_000);
+    outcome = await vault.status(prepared.transactionId);
+  }
   await run.audit('card_checkout', { transaction: prepared.transactionId, outcome });
   if (outcome === 'paid') return { kind: 'paid', transactionId: prepared.transactionId, injection };
   if (outcome === 'failed') return { kind: 'failed', transactionId: prepared.transactionId };
