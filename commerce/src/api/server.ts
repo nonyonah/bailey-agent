@@ -14,6 +14,7 @@ import { reconcileOrder } from '../jobs/reconcile.ts';
 import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
 import { hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
+import type { CardVault } from '../payments/vault.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
@@ -43,6 +44,8 @@ export interface ApiOptions {
   readonly webhooks?: WebhookSender;
   /** Serialises slow merchant work so one store cannot starve the others. */
   readonly queue?: MerchantQueue;
+  /** The card rail, when the operator turned one on. */
+  readonly vault?: CardVault;
   /** Which processor settles an order. Defaults to the processors themselves. */
   readonly rail?: (id: 'paystack' | 'flutterwave') => ProcessorRail | null;
   readonly now?: () => number;
@@ -609,6 +612,49 @@ export function createApiServer(options: ApiOptions) {
       send(response, 201, {
         ...orderView(stored),
         approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/#order=${stored.id}&terms=${encodeURIComponent(termsHash)}`,
+      });
+      return;
+    }
+
+    const payCardMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/pay-card$/.exec(path);
+    if (payCardMatch && method === 'POST') {
+      const id = payCardMatch[1] as string;
+      const order = store.order(developer.id, id);
+      const vault = options.vault;
+      if (!vault || !vault.enabled) {
+        throw new CommerceError('rail_unavailable', 'the card vault is off; hand the page to the person instead');
+      }
+      if (order.approval === null) {
+        throw new CommerceError('approval_required', 'the person has not approved this order yet');
+      }
+      const adapter = options.registry.get(order.merchant);
+      if (!adapter.payByCard) {
+        throw new CommerceError('merchant_unsupported', `${order.merchant} cannot be paid by card`);
+      }
+      const result = await adapter.payByCard(
+        order,
+        contextOf(developer.id, null, order.city, order.device),
+        vault,
+      );
+      if (result.kind === 'paid') {
+        const next = store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
+          now: at,
+          receipt: `card:${result.transactionId}`,
+        });
+        notify(next);
+      }
+      if (result.kind === 'failed') {
+        const next = store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
+        notify(next);
+      }
+      send(response, 200, {
+        order_id: id,
+        status: result.kind,
+        card_transaction: result.transactionId,
+        ...(result.kind === 'pending' && result.approvalUrl ? { approval_url: result.approvalUrl } : {}),
+        ...(result.kind !== 'failed' && 'injection' in result
+          ? { filled: result.injection.filled }
+          : {}),
       });
       return;
     }

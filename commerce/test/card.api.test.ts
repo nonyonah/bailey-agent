@@ -1,0 +1,162 @@
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createApiServer } from '../src/api/server.ts';
+import { Store } from '../src/core/store.ts';
+import { parseMoney } from '../src/core/money.ts';
+import type { AdapterRegistry } from '../src/core/merchant.ts';
+import type { MerchantAdapter } from '../src/core/merchant.ts';
+import type { CardVault } from '../src/payments/vault.ts';
+
+const userSalt = 's'.repeat(32);
+const approvalSecret = 'a'.repeat(40);
+
+let db: Store;
+let directory: string;
+let base: string;
+let apiKey: string;
+let developerId: string;
+let server: ReturnType<typeof createApiServer>;
+
+const paidAdapter = (): MerchantAdapter => ({
+  id: 'jumia',
+  modes: ['handoff', 'browser'],
+  rails: ['card_vault'],
+  allowlist: ['www.jumia.com.ng'],
+  search: async () => ({ items: [], cached: false }) as never,
+  item: async () => ({}) as never,
+  quote: async () => ({}) as never,
+  startOrder: async () => ({ merchantOrderId: 'x', url: 'https://www.jumia.com.ng/checkout/' }),
+  getStatus: async () => null,
+  payByCard: async () => ({ kind: 'paid', transactionId: 'card_1', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } }),
+});
+
+const caps = {
+  perOrder: parseMoney('50000.00', 'NGN'),
+  daily: parseMoney('200000.00', 'NGN'),
+  weekly: parseMoney('500000.00', 'NGN'),
+  monthly: parseMoney('2000000.00', 'NGN'),
+};
+
+const vault = (enabled: boolean): CardVault => ({
+  id: enabled ? 'agentcard' : 'none',
+  enabled,
+  merchantCheck: async () => 'supported',
+  prepare: async () => ({ transactionId: 'card_1', nextAction: 'payment_ready' }),
+  placeholder: async () => ({ number: '4242424242424242', expMonth: '12', expYear: '2028', cvc: '123', injectionRef: 'card_1' }),
+  status: async () => 'paid',
+});
+
+function startServer(options: { adapter: MerchantAdapter; vault?: CardVault }) {
+  const registry = { get: () => options.adapter } as unknown as AdapterRegistry;
+  const server = createApiServer({
+    store: db,
+    registry,
+    userSalt,
+    approvalSecret,
+    reviewBaseUrl: 'https://review.bailey.test/approve',
+    caps: () => caps,
+    ...(options.vault ? { vault: options.vault } : {}),
+  });
+  return server;
+}
+
+async function placedOrder(approved: boolean): Promise<string> {
+  const created = db.createOrder(
+    {
+      developerId,
+      merchant: 'jumia',
+      quoteId: 'qte_' + 'a'.repeat(24),
+      termsHash: 't'.repeat(32),
+      title: 'Generic Notebook A5',
+      quantity: 1,
+      total: parseMoney('6700.00', 'NGN'),
+      maxSpend: parseMoney('7000.00', 'NGN'),
+      userRefHash: db.userRefHash('photon:+2348000000000', userSalt),
+      idempotencyKey: `order-${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
+      city: 'Lagos',
+      device: 'desktop',
+    },
+    caps,
+  );
+  db.recordEvent(developerId, created.id, { type: 'approval_opened', actor: 'system' });
+  if (approved) {
+    db.recordEvent(developerId, created.id, { type: 'approval_verified', actor: 'human' }, {
+      approval: { challengeId: 'chl_1', verifiedAt: Date.now(), termsHash: 't'.repeat(32) },
+    });
+  }
+  return created.id;
+}
+
+async function payCard(orderId: string) {
+  const response = await fetch(`${base}/v1/orders/${orderId}/pay-card`, {
+    method: 'POST',
+    headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+    body: '{}',
+  });
+  return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+}
+
+before(async () => {
+  directory = await mkdtemp(path.join(tmpdir(), 'commerce-card-'));
+  db = new Store(path.join(directory, 'card.db'));
+  const developer = db.registerDeveloper({ name: 'Card', testMode: true });
+  developerId = developer.id;
+  apiKey = developer.apiKey;
+});
+
+after(async () => {
+  await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+  db.close();
+  await rm(directory, { recursive: true, force: true });
+});
+
+describe('paying an approved order with the card vault', () => {
+  it('refuses when no card rail is configured', async () => {
+    server = startServer({ adapter: paidAdapter() });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const orderId = await placedOrder(true);
+    const result = await payCard(orderId);
+    assert.equal(result.status, 503);
+    assert.equal(result.body.error, 'rail_unavailable');
+  });
+
+  it('refuses an order nobody approved, and one whose merchant has no card step', async () => {
+    server.close();
+    server = startServer({ adapter: paidAdapter(), vault: vault(true) });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const unapproved = await placedOrder(false);
+    const refused = await payCard(unapproved);
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.error, 'approval_required');
+
+    server.close();
+    const { payByCard: _drop, ...withoutCard } = paidAdapter();
+    server = startServer({ adapter: withoutCard as MerchantAdapter, vault: vault(true) });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const unsupported = await payCard(await placedOrder(true));
+    assert.equal(unsupported.status, 422);
+    assert.equal(unsupported.body.error, 'merchant_unsupported');
+  });
+
+  it('marks the order paid only after the rail says the card was charged', async () => {
+    server.close();
+    server = startServer({ adapter: paidAdapter(), vault: vault(true) });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const orderId = await placedOrder(true);
+    const result = await payCard(orderId);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.status, 'paid');
+    assert.equal(result.body.card_transaction, 'card_1');
+    assert.deepEqual(result.body.filled, ['number', 'expiry', 'cvc']);
+    assert.equal(db.order(developerId, orderId).status, 'paid');
+  });
+});

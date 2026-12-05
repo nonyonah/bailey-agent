@@ -171,6 +171,13 @@ export interface MerchantAdapter {
    * sign in, and keep the session they produce encrypted at rest.
    */
   loginHandoff?(): LoginHandoff;
+  /**
+   * Optional: pay an approved order on the merchant's own checkout with a vaulted
+   * card. Only a merchant that declares the card rail may be asked.
+   */
+  payByCard?(order: import('./store.ts').StoredOrder, context: MerchantContext,
+              vault: import('../payments/vault.ts').CardVault):
+    Promise<import('../payments/cardcheckout.ts').CardCheckoutResult>;
   linkSession?(state: unknown, context: MerchantContext): Promise<LinkedSession>;
   unlinkSession?(context: MerchantContext): Promise<boolean>;
 }
