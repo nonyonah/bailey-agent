@@ -47,12 +47,14 @@
    "bailey_accounts",
    "bailey_writes",
    "bailey_payments",
-   "bailey_commerce"
+   "bailey_commerce",
+   "web"
   ],
   "whatsapp_cloud": [
    "memory",
    "session_search",
-   "tts"
+   "tts",
+   "web"
   ],
   "slack": [
    "memory",
@@ -62,7 +64,8 @@
    "bailey_accounts",
    "bailey_writes",
    "bailey_payments",
-   "bailey_commerce"
+   "bailey_commerce",
+   "web"
   ]
  },
  "memory": {
@@ -89,8 +92,6 @@
    "terminal",
    "file",
    "browser",
-   "web",
-   "search",
    "code_execution",
    "delegation",
    "connections",
