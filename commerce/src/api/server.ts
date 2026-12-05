@@ -9,13 +9,26 @@
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { CommerceError, asCommerceError } from '../core/errors.ts';
 import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '../core/merchant.ts';
+import { processorRail, type ProcessorRail } from '../payments/rails.ts';
+import { reconcileOrder } from '../jobs/reconcile.ts';
 import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
 import { hashTerms } from '../core/ids.ts';
+import { assertNoCardData } from '../core/carddata.ts';
+import type { CardVault } from '../payments/vault.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
-import type { Store, StoredOrder } from '../core/store.ts';
+import type { Store, StoredOrder, StoredPayment } from '../core/store.ts';
 import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
+import {
+  CONSOLE_COOKIE,
+  CONSOLE_TTL_SECONDS,
+  consoleCookie,
+  consoleData,
+  consolePage,
+  loginPage,
+  readConsoleCookie,
+} from './console.ts';
 
 export interface ApiOptions {
   readonly store: Store;
@@ -31,10 +44,20 @@ export interface ApiOptions {
   readonly webhooks?: WebhookSender;
   /** Serialises slow merchant work so one store cannot starve the others. */
   readonly queue?: MerchantQueue;
+  /** The card rail, when the operator turned one on. */
+  readonly vault?: CardVault;
+  /** Which processor settles an order. Defaults to the processors themselves. */
+  readonly rail?: (id: 'paystack' | 'flutterwave') => ProcessorRail | null;
   readonly now?: () => number;
 }
 
 const MAX_BODY = 64 * 1024;
+const CONSOLE_NOTICES: Record<string, string> = {
+  saved: 'Webhook URL saved.',
+  'bad-url': 'That webhook URL was refused: it must be https.',
+  'test-on': 'Test mode is on.',
+  'test-off': 'Test mode is off.',
+};
 const CLIENT_SOURCES = new Set(['bailey', 'mcp', 'sdk', 'rest']);
 const APPROVAL_WINDOW_SECONDS = 120;
 
@@ -75,6 +98,53 @@ export function createApiServer(options: ApiOptions) {
     response.end(raw);
   };
 
+  const sendHtml = (response: ServerResponse, status: number, html: string) => {
+    response.writeHead(status, {
+      'content-type': 'text/html; charset=utf-8',
+      'content-length': Buffer.byteLength(html),
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+      'x-frame-options': 'DENY',
+      // No script at all on the console, and forms may only post back here.
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    });
+    response.end(html);
+  };
+
+  const cookiesOf = (request: IncomingMessage): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const part of String(request.headers.cookie ?? '').split(';')) {
+      const at = part.indexOf('=');
+      if (at <= 0) continue;
+      out[part.slice(0, at).trim()] = decodeURIComponent(part.slice(at + 1).trim());
+    }
+    return out;
+  };
+
+  /** A form body. Small, url-encoded, and refused past the same ceiling as JSON. */
+  const readForm = (request: IncomingMessage) =>
+    new Promise<Record<string, string>>((resolve, reject) => {
+      let size = 0;
+      const chunks: Buffer[] = [];
+      request.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > MAX_BODY) {
+          reject(new CommerceError('invalid_input', 'form body is too large'));
+          request.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      request.on('end', () => {
+        const parsed = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+        const out: Record<string, string> = {};
+        for (const [key, value] of parsed) out[key] = value;
+        resolve(out);
+      });
+      request.on('error', reject);
+    });
+
   const readBody = (request: IncomingMessage) =>
     new Promise<Record<string, unknown>>((resolve, reject) => {
       let size = 0;
@@ -90,15 +160,24 @@ export function createApiServer(options: ApiOptions) {
       });
       request.on('end', () => {
         if (chunks.length === 0) return resolve({});
+        let parsed: unknown;
         try {
-          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            return reject(new CommerceError('invalid_input', 'body must be a JSON object'));
-          }
-          resolve(parsed as Record<string, unknown>);
+          parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
         } catch {
-          reject(new CommerceError('invalid_input', 'body must be valid JSON'));
+          return reject(new CommerceError('invalid_input', 'body must be valid JSON'));
         }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return reject(new CommerceError('invalid_input', 'body must be a JSON object'));
+        }
+        // Card data never travels over HTTP: the vault types it into the page.
+        // Its own catch, so the refusal reaches the caller naming the field it found
+        // rather than being reported as a malformed body.
+        try {
+          assertNoCardData(parsed);
+        } catch (error) {
+          return reject(error);
+        }
+        resolve(parsed as Record<string, unknown>);
       });
       request.on('error', reject);
     });
@@ -130,15 +209,38 @@ export function createApiServer(options: ApiOptions) {
   };
 
   const merchantOf = (itemId: string) => {
-    if (!itemId.startsWith('jumia:')) throw new CommerceError('not_found', 'unknown item id');
-    return 'jumia';
+    // The prefix names the adapter, so a second store needs no change here.
+    const colon = itemId.indexOf(':');
+    const merchant = colon > 0 ? itemId.slice(0, colon) : '';
+    if (!merchant || !options.registry.list().some((adapter) => adapter.id === merchant)) {
+      throw new CommerceError('not_found', 'unknown item id');
+    }
+    return merchant;
   };
 
-  const contextOf = (developerId: string, ref: string | null, city?: string): MerchantContext => ({
+  const contextOf = (
+    developerId: string,
+    ref: string | null,
+    city?: string,
+    device: 'desktop' | 'mobile' = 'desktop',
+  ): MerchantContext => ({
     userId: store.userRefHash(ref ?? developerId, options.userSalt),
     city: city ?? 'Lagos',
-    device: 'desktop',
+    device,
   });
+
+  const transferView = (payment: StoredPayment) => ({
+    rail: payment.rail,
+    bank: payment.bank,
+    account_name: payment.accountName,
+    account_number: payment.accountNumber,
+    amount: asAmount(payment.amount),
+    reference: payment.reference,
+    expires_at: payment.expiresAt === null ? null : new Date(payment.expiresAt).toISOString(),
+  });
+
+  const expired = (payment: StoredPayment, at: number): boolean =>
+    payment.expiresAt !== null && payment.expiresAt <= at;
 
   const deliveryOf = (body: Record<string, unknown>) => {
     const raw = body.delivery as Record<string, unknown> | undefined;
@@ -215,6 +317,77 @@ export function createApiServer(options: ApiOptions) {
     if (method === 'GET' && path === '/healthz') {
       send(response, 200, { ok: true, at: new Date(at).toISOString() });
       return;
+    }
+
+    if (path === '/console' || path.startsWith('/console/')) {
+      const cookies = cookiesOf(request);
+      const sessionDeveloper = (() => {
+        const id = readConsoleCookie(options.approvalSecret, cookies[CONSOLE_COOKIE], at);
+        return id === null ? null : store.tryDeveloperById(id);
+      })();
+      const secure = request.headers['x-forwarded-proto'] === 'https' || Boolean((request.socket as { encrypted?: boolean }).encrypted);
+      const cookieFor = (developerId: string) =>
+        `${CONSOLE_COOKIE}=${consoleCookie(options.approvalSecret, developerId, at)}; HttpOnly; SameSite=Strict; Path=/console; Max-Age=${CONSOLE_TTL_SECONDS}${secure ? '; Secure' : ''}`;
+
+      if (path === '/console' && method === 'GET') {
+        if (!sessionDeveloper) return sendHtml(response, 200, loginPage());
+        const noticeKey = url.searchParams.get('notice') ?? '';
+        const notice = CONSOLE_NOTICES[noticeKey] ?? '';
+        return sendHtml(response, 200, consolePage({
+          ...consoleData(store, sessionDeveloper, at),
+          ...(notice ? { notice } : {}),
+        }));
+      }
+
+      if (path === '/console/login' && method === 'POST') {
+        const form = await readForm(request);
+        const found = store.developerByKey(String(form.api_key ?? ''));
+        if (!found) return sendHtml(response, 401, loginPage('That key was not recognised.'));
+        response.writeHead(303, {
+          location: '/console',
+          'set-cookie': cookieFor(found.id),
+          'cache-control': 'no-store',
+        });
+        response.end();
+        return;
+      }
+
+      if (path === '/console/logout' && method === 'POST') {
+        await readForm(request);
+        response.writeHead(303, {
+          location: '/console',
+          'set-cookie': `${CONSOLE_COOKIE}=; HttpOnly; SameSite=Strict; Path=/console; Max-Age=0`,
+          'cache-control': 'no-store',
+        });
+        response.end();
+        return;
+      }
+
+      if (path === '/console/webhook' && method === 'POST') {
+        if (!sessionDeveloper) return sendHtml(response, 401, loginPage('Sign in again to change the webhook URL.'));
+        const form = await readForm(request);
+        let notice = 'saved';
+        try {
+          store.setWebhookUrl(sessionDeveloper.id, String(form.webhook_url ?? ''));
+        } catch {
+          notice = 'bad-url';
+        }
+        response.writeHead(303, { location: `/console?notice=${notice}`, 'cache-control': 'no-store' });
+        response.end();
+        return;
+      }
+
+      if (path === '/console/test-mode' && method === 'POST') {
+        if (!sessionDeveloper) return sendHtml(response, 401, loginPage('Sign in again to change test mode.'));
+        const form = await readForm(request);
+        const on = form.test_mode === 'on';
+        store.setTestMode(sessionDeveloper.id, on);
+        response.writeHead(303, { location: `/console?notice=${on ? 'test-on' : 'test-off'}`, 'cache-control': 'no-store' });
+        response.end();
+        return;
+      }
+
+      return sendHtml(response, 404, loginPage('No such console page.'));
     }
 
     const developer = authenticate(request);
@@ -406,6 +579,12 @@ export function createApiServer(options: ApiOptions) {
       }
       const ref = userRefOf(body, true) as string;
       const termsHash = hashTerms(terms);
+      const placeContext = contextOf(
+        developer.id,
+        ref,
+        terms.delivery.summary,
+        body.device === 'mobile' ? 'mobile' : 'desktop',
+      );
       const created = store.createOrder(
         {
           developerId: developer.id,
@@ -418,6 +597,8 @@ export function createApiServer(options: ApiOptions) {
           maxSpend,
           userRefHash: store.userRefHash(ref, options.userSalt),
           idempotencyKey,
+          city: placeContext.city,
+          device: placeContext.device,
         },
         caps,
         at,
@@ -431,6 +612,64 @@ export function createApiServer(options: ApiOptions) {
       send(response, 201, {
         ...orderView(stored),
         approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/#order=${stored.id}&terms=${encodeURIComponent(termsHash)}`,
+      });
+      return;
+    }
+
+    const payCardMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/pay-card$/.exec(path);
+    if (payCardMatch && method === 'POST') {
+      const id = payCardMatch[1] as string;
+      const order = store.order(developer.id, id);
+      const vault = options.vault;
+      if (!vault || !vault.enabled) {
+        throw new CommerceError('rail_unavailable', 'the card vault is off; hand the page to the person instead');
+      }
+      if (order.approval === null) {
+        throw new CommerceError('approval_required', 'the person has not approved this order yet');
+      }
+      const adapter = options.registry.get(order.merchant);
+      if (!adapter.payByCard) {
+        throw new CommerceError('merchant_unsupported', `${order.merchant} cannot be paid by card`);
+      }
+      // The run must reuse the session the person linked, and a session is keyed by
+      // the order's own user-ref hash — not by the developer, which would find nothing.
+      // The cart an earlier browser run filled may be gone by now (a guest cart is a
+      // cookie, and a fresh context starts without it), so hand the item back for a
+      // re-add rather than failing on an empty cart.
+      // The quote may have been pruned since the order was placed; a missing one only
+      // costs us the item id, which the cart re-add uses, so the payment still runs.
+      let item: { id: string; quantity: number } | undefined;
+      try {
+        const terms = store.quote(developer.id, order.quoteId);
+        item = { id: terms.itemId, quantity: order.quantity };
+      } catch {
+        item = undefined;
+      }
+      const result = await adapter.payByCard(
+        order,
+        { userId: order.userRefHash, city: order.city, device: order.device },
+        vault,
+        item,
+      );
+      if (result.kind === 'paid') {
+        const next = store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
+          now: at,
+          receipt: `card:${result.transactionId}`,
+        });
+        notify(next);
+      }
+      if (result.kind === 'failed') {
+        const next = store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
+        notify(next);
+      }
+      send(response, 200, {
+        order_id: id,
+        status: result.kind,
+        card_transaction: result.transactionId,
+        ...(result.kind === 'pending' && result.approvalUrl ? { approval_url: result.approvalUrl } : {}),
+        ...(result.kind !== 'failed' && 'injection' in result
+          ? { filled: result.injection.filled }
+          : {}),
       });
       return;
     }
@@ -452,54 +691,105 @@ export function createApiServer(options: ApiOptions) {
       if (order.approval === null) {
         throw new CommerceError('approval_required', 'the person has not approved this order yet');
       }
-      const adapter = options.registry.get(order.merchant);
-      const observed = await viaQueue(order.merchant, () => adapter.getStatus(
-        { merchantOrderId: order.id, ...(order.receipt ? { url: order.receipt } : {}) },
-        contextOf(developer.id, order.userRefHash),
-      ));
-      if (!observed) {
+      const result = await reconcileOrder(
+        {
+          store,
+          registry: options.registry,
+          userSalt: options.userSalt,
+          ...(options.queue ? { queue: options.queue } : {}),
+          now: () => at,
+          onUpdate: (next) => notify(next),
+        },
+        developer.id,
+        id,
+        contextOf(developer.id, order.userRefHash, order.city, order.device),
+        client,
+      );
+      if (result.kind === 'nothing') {
         throw new CommerceError('not_found', 'the merchant shows no order yet; nothing was advanced');
       }
-      if (observed.observedTotal && observed.observedTotal.units !== order.total.units) {
+      if (result.kind === 'mismatch') {
         throw new CommerceError('approval_changed', 'the merchant order total differs from the approved total', {
           approved: order.total,
-          observed: observed.observedTotal,
+          observed: result.observed,
         });
       }
-      const steps: Array<{ from: OrderStatus[]; type: 'payment_confirmed' | 'merchant_confirmed' | 'shipment_confirmed' | 'failed'; actor: 'rail' | 'merchant'; usage?: 'paid' | 'placed' | 'failed' }> = [];
-      if (observed.status === 'failed') {
-        steps.push({ from: ['awaiting_user', 'paid'], type: 'failed', actor: 'rail', usage: 'failed' });
-      } else {
-        steps.push({ from: ['awaiting_user'], type: 'payment_confirmed', actor: 'rail', usage: 'paid' });
-        steps.push({ from: ['paid'], type: 'merchant_confirmed', actor: 'merchant', usage: 'placed' });
-        if (observed.status === 'shipped') steps.push({ from: ['placed'], type: 'shipment_confirmed', actor: 'merchant' });
-      }
-      let current = order;
-      for (const step of steps) {
-        if (!step.from.includes(current.status)) continue;
-        current = store.recordEvent(developer.id, id, { type: step.type, actor: step.actor }, {
-          now: at,
-          ...(step.type === 'merchant_confirmed' && observed.receipt ? { receipt: observed.receipt } : {}),
-        });
-        if (step.usage) {
-          store.recordUsage(
-            { developerId: developer.id, source: client, userRefHash: current.userRefHash, type: step.usage, merchant: current.merchant, orderId: id, amount: current.total },
-            options.userSalt,
-          );
-        }
-        notify(current);
-      }
-      send(response, 200, { ...orderView(current), evidence: observed.detail ?? null });
+      send(response, 200, {
+        ...orderView(result.order),
+        evidence: result.kind === 'advanced' ? result.evidence : null,
+      });
       return;
     }
 
-    const match = /^\/v1\/orders\/(ord_[0-9a-f]{24})(\/cancel|\/approval)?$/.exec(path);
+    const match = /^\/v1\/orders\/(ord_[0-9a-f]{24})(\/cancel|\/approval|\/transfer)?$/.exec(path);
     if (match) {
       const id = match[1] as string;
       const action = match[2] ?? '';
 
       if (method === 'GET' && action === '') {
         send(response, 200, orderView(store.order(developer.id, id)));
+        return;
+      }
+
+      if (method === 'POST' && action === '/transfer') {
+        const body = await readBody(request);
+        const order = store.order(developer.id, id);
+        if (!['awaiting_user', 'paid'].includes(order.status)) {
+          throw new CommerceError('conflict', `a ${order.status} order cannot take a payment instruction`);
+        }
+        if (order.approval === null) {
+          throw new CommerceError('approval_required', 'the person has not approved this order yet');
+        }
+        if (order.status === 'paid') {
+          throw new CommerceError('conflict', 'this order is already paid; there is nothing to instruct');
+        }
+        if (order.payment) {
+          if (expired(order.payment, at)) {
+            throw new CommerceError('quote_expired', 'the transfer this order was given has expired; prepare a fresh order', {
+              reference: order.payment.reference,
+            });
+          }
+          send(response, 200, { ...orderView(order), transfer: transferView(order.payment) });
+          return;
+        }
+
+        const railId = typeof body.rail === 'string' ? body.rail : '';
+        const adapter = options.registry.get(order.merchant);
+        if (!(adapter.rails as readonly string[]).includes(railId)) {
+          throw new CommerceError('merchant_unsupported', `${order.merchant} cannot be paid through ${railId || 'nothing'}`, {
+            rails: adapter.rails,
+          });
+        }
+        const rail = (options.rail ?? processorRail)(railId as 'paystack' | 'flutterwave');
+        if (!rail) {
+          throw new CommerceError('conflict', `${railId} instructions are read from the merchant's own page during a browser run, never created here`);
+        }
+
+        const customer = (body.customer ?? {}) as Record<string, unknown>;
+        const email = typeof customer.email === 'string' ? customer.email.trim() : '';
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+          throw new CommerceError('invalid_input', 'customer.email is required for a processor transfer');
+        }
+        const details = await rail.createTransfer({
+          reference: order.id,
+          amount: order.total,
+          customer: {
+            email,
+            ...(typeof customer.name === 'string' && customer.name.trim() ? { name: customer.name.trim() } : {}),
+            ...(typeof customer.phone === 'string' && customer.phone.trim() ? { phone: customer.phone.trim() } : {}),
+          },
+        });
+        const stored = store.recordPayment(developer.id, id, {
+          rail: details.rail as StoredPayment['rail'],
+          reference: details.reference,
+          bank: details.bank,
+          accountName: details.accountName,
+          accountNumber: details.accountNumber,
+          amount: details.amount,
+          expiresAt: details.expiresAt,
+          createdAt: at,
+        });
+        send(response, 201, { ...orderView(stored), transfer: transferView(stored.payment as StoredPayment) });
         return;
       }
 

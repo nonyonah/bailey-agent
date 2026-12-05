@@ -138,6 +138,9 @@ export interface MerchantStatus {
   readonly receipt?: string;
 }
 
+/** How a merchant can be paid: its own page, or a processor's API. */
+export type MerchantRailId = 'bank_transfer' | 'paystack' | 'flutterwave' | 'card_vault';
+
 /** Where a person signs in themselves when browser mode needs their own session. */
 export interface LoginHandoff {
   readonly url: string;
@@ -153,6 +156,8 @@ export interface LinkedSession {
 export interface MerchantAdapter {
   readonly id: string;
   readonly modes: readonly OrderMode[];
+  /** The rails this merchant can be paid through. Anything else is refused. */
+  readonly rails: readonly MerchantRailId[];
   /** Domains this adapter may open in a browser. Anything else is refused. */
   readonly allowlist: readonly string[];
   search(input: SearchInput, context: MerchantContext): Promise<SearchResult>;
@@ -166,6 +171,14 @@ export interface MerchantAdapter {
    * sign in, and keep the session they produce encrypted at rest.
    */
   loginHandoff?(): LoginHandoff;
+  /**
+   * Optional: pay an approved order on the merchant's own checkout with a vaulted
+   * card. Only a merchant that declares the card rail may be asked.
+   */
+  payByCard?(order: import('./store.ts').StoredOrder, context: MerchantContext,
+              vault: import('../payments/vault.ts').CardVault,
+              item?: { id: string; quantity: number }):
+    Promise<import('../payments/cardcheckout.ts').CardCheckoutResult>;
   linkSession?(state: unknown, context: MerchantContext): Promise<LinkedSession>;
   unlinkSession?(context: MerchantContext): Promise<boolean>;
 }

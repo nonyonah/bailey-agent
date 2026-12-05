@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseMoney } from '../src/core/money.ts';
-import { DisabledVault, SapiomVault, vaultFromEnv } from '../src/payments/vault.ts';
+import { AgentcardVault, DisabledVault, SapiomVault, vaultFromEnv } from '../src/payments/vault.ts';
 
 const naira = (value: string) => parseMoney(value, 'NGN');
 const purchase = {
@@ -18,7 +18,8 @@ type Call = { url: string; body: unknown; headers: Record<string, string> };
 function fakeFetch(handler: (url: string, body: unknown) => { status?: number; json: unknown }) {
   const calls: Call[] = [];
   const impl = (async (url: string, init: RequestInit = {}) => {
-    const body = init.body ? JSON.parse(String(init.body)) : null;
+    const raw = init.body === undefined ? '' : String(init.body);
+    const body = raw && raw.trimStart().startsWith('{') ? JSON.parse(raw) : raw || null;
     calls.push({ url: String(url), body, headers: (init.headers ?? {}) as Record<string, string> });
     const result = handler(String(url), body);
     return new Response(JSON.stringify(result.json), { status: result.status ?? 200 });
@@ -115,5 +116,86 @@ describe('sapiom', () => {
       (error: Error & { code?: string; details?: Record<string, unknown> }) =>
         error.code === 'merchant_unsupported' && /over budget/.test(error.message) && !JSON.stringify(error.details).includes('sk_test_'),
     );
+  });
+});
+
+describe('the Agentcard vault', () => {
+  const userId = 'usr_3305e8868868f3665f6cb0ed';
+  const tokenFetch = (route: (url: string) => { status?: number; json: unknown }) => fakeFetch((url) => {
+    if (url.endsWith('/oauth/token')) return { json: { access_token: 'tok_live_1', expires_in: 3600 } };
+    return route(url);
+  });
+
+  it('is selected only when the flag, the credentials and a connected user are all present', () => {
+    const base = { COMMERCE_CARD_VAULT: 'agentcard', AGENTCARD_CLIENT_ID: 'cid', AGENTCARD_CLIENT_SECRET: 'secret' };
+    assert.equal(vaultFromEnv(base).id, 'none');
+    assert.equal(vaultFromEnv({ ...base, AGENTCARD_USER_ID: userId }).id, 'agentcard');
+    assert.equal(vaultFromEnv({ ...base, AGENTCARD_USER_ID: 'nobody' }).id, 'none');
+  });
+
+  it('issues a single-use card sized to the approved total, reusing one platform token', async () => {
+    const { impl, calls } = tokenFetch(() => ({ json: { id: 'card_1', status: 'open', spend_limit_cents: 670000 } }));
+    // ₦6,700 at ₦1,600/$ is $4.19; ten percent of headroom makes it 461 cents.
+    const vault = new AgentcardVault('cid', 'secret', userId, impl, 1_600);
+    const prepared = await vault.prepare(purchase, naira('7000.00'), 'order-9');
+    await vault.prepare(purchase, naira('7000.00'), 'order-9');
+    assert.equal(prepared.transactionId, 'card_1');
+    assert.equal(prepared.nextAction, 'payment_ready');
+    const tokenCalls = calls.filter((call) => call.url.endsWith('/oauth/token'));
+    assert.equal(tokenCalls.length, 1, 'the token is cached across calls');
+    const creates = calls.filter((call) => call.url.endsWith('/api/v2/cards'));
+    assert.equal(creates.length, 2);
+    const [first] = creates;
+    assert.ok(first, 'a card was created');
+    assert.deepEqual(first.body, { user_id: userId, amount_cents: 461, type: 'single_use' });
+    assert.equal(first.headers['idempotency-key'], 'order-9');
+    assert.equal(first.headers.authorization, 'Bearer tok_live_1');
+  });
+
+  it('sizes the card in dollars, with headroom for the issuer’s rate', async () => {
+    const { impl, calls } = tokenFetch(() => ({ json: { id: 'card_1' } }));
+    const vault = new AgentcardVault('cid', 'secret', userId, impl, 1_000);
+    await vault.prepare({ ...purchase, total: naira('50000.00') }, naira('50000.00'), 'order-11');
+    const create = calls.find((call) => call.url.endsWith('/api/v2/cards'));
+    assert.ok(create, 'a card was created');
+    // ₦50,000 at ₦1,000/$ is $50; ten percent headroom is 5,500 cents.
+    assert.equal((create.body as { amount_cents: number }).amount_cents, 5500);
+  });
+
+  it('refuses to issue above the approved ceiling', async () => {
+    const { impl, calls } = tokenFetch(() => ({ json: { id: 'card_1' } }));
+    const vault = new AgentcardVault('cid', 'secret', userId, impl);
+    await assert.rejects(
+      () => vault.prepare(purchase, naira('6000.00'), 'order-10'),
+      (error: Error & { code?: string }) => error.code === 'spend_cap',
+    );
+    assert.equal(calls.filter((call) => call.url.endsWith('/api/v2/cards')).length, 0);
+  });
+
+  it('reads credentials at the form and never invents a name', async () => {
+    const { impl, calls } = tokenFetch(() => ({
+      json: { number: '4242424242424242', exp_month: '11', exp_year: '2028', cvc: '123' },
+    }));
+    const vault = new AgentcardVault('cid', 'secret', userId, impl);
+    const card = await vault.placeholder('card_1');
+    assert.equal(card.number, '4242424242424242');
+    assert.equal(card.expYear, '2028');
+    assert.equal(card.injectionRef, 'card_1');
+    assert.equal('name' in card, false);
+    assert.ok(calls.some((call) => call.url.endsWith('/api/v2/cards/card_1/credentials')));
+  });
+
+  it('reads a closed card as charged only when the network used it', async () => {
+    const paid = tokenFetch(() => ({ json: { status: 'closed', closed_reason: 'used' } }));
+    assert.equal(await new AgentcardVault('cid', 'secret', userId, paid.impl).status('card_1'), 'paid');
+    const declined = tokenFetch(() => ({ json: { status: 'closed', closed_reason: 'declined' } }));
+    assert.equal(await new AgentcardVault('cid', 'secret', userId, declined.impl).status('card_1'), 'failed');
+    const open = tokenFetch(() => ({ json: { status: 'open' } }));
+    assert.equal(await new AgentcardVault('cid', 'secret', userId, open.impl).status('card_1'), 'pending');
+  });
+
+  it('treats a merchant that takes cards as supported', async () => {
+    const { impl } = tokenFetch(() => ({ json: {} }));
+    assert.equal(await new AgentcardVault('cid', 'secret', userId, impl).merchantCheck('www.jumia.com.ng'), 'supported');
   });
 });

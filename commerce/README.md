@@ -70,7 +70,15 @@ console.log(order.approval_url, order.status);      // awaiting_user, never paid
 | `src/browser/session.ts` | `BrowserProvider`, per-run context, AES-256-GCM session vault, audit log, redaction |
 | `src/payments/rails.ts` | Transfer rails: Paystack and Flutterwave through their APIs, merchant pages through the DOM |
 | `src/payments/vault.ts` | Sapiom card vault behind the flag; placeholder cards only |
+| `src/payments/cardcheckout.ts` | `payByCard`: merchant check, prepare, placeholder, inject, submit, status |
+| `src/browser/card.ts` | Types a placeholder into the merchant's own fields; returns no value |
+| `src/core/carddata.ts` | The edge's refusal: card data never arrives over HTTP |
 | `src/api/` | `/v1` HTTP API, signed `order.updated` webhooks |
+| `src/jobs/reconcile.ts` | One look at a merchant, stepped through the state machine, for the route and the worker alike |
+| `src/jobs/worker.ts` | The per-merchant worker: settles transfers, advances paid orders, drains webhooks |
+| `src/config.ts` | One boot from the environment, for the API and the worker alike |
+| `src/api/console.ts` | The console: a signed cookie, no key stored, every value escaped |
+| `scripts/serve.ts`, `scripts/worker.ts` | The two processes |
 | `src/sdk/`, `src/mcp/` | `buyTool` and the MCP server (`search`, `quote`, `buy`, `status`) |
 | `scripts/jumia-smoke.ts` | Step 1 diagnostic: what Jumia actually does with a headless run |
 | `scripts/jumia-login.ts` | The person's half of the login handoff: visible sign-in, then a private storage state |
@@ -157,6 +165,71 @@ are stubs, and its live shape stays unconfirmed until a real payment. And a sett
 transaction cannot be produced honestly without paying, so the `paid` paths are
 covered by tests against the captured shape, not by a live run.
 
+## The card, and who holds it
+
+Nobody on this side holds a card number. The person's card sits with Sapiom; a run
+asks the vault for a **placeholder** — a stand-in number, expiry and CVC, good for one
+transaction and one total — types that into the merchant's own checkout fields, and
+the processor swaps it for the real credential as the payment goes through. The card
+page is the merchant's; the card material is Sapiom's; what crosses between them is a
+string that is worthless anywhere else.
+
+That is also why the vault is not an HTTP route. It needs the page the person is
+actually on, and injection happens in that page's own fields, so it runs inside a
+browser run — `payByCard(run, vault, order, domain)`, never a `POST`.
+
+| Step | Who holds the value |
+| --- | --- |
+| The card number, expiry, CVC | Sapiom. Never this process, never a log, never a model's context |
+| `COMMERCE_CARD_VAULT=sapiom`, `SAPIOM_USER_KEY` | The operator, in the environment. Off unless both are set |
+| The placeholder | This process, for one transaction, in memory only, passed straight to the page |
+| The merchant's session cookie | This process, encrypted under `COMMERCE_SESSION_KEY` |
+| Seed keys | This process, encrypted under `INTEGRATION_ENCRYPTION_KEY`, in `merchant_credentials` |
+
+Three refusals go with it. `assertNoCardData` walks every request body at the edge and
+answers 400 `invalid_input` naming the field it found — `card`, `card.number` — so a
+route cannot start accepting a PAN because someone pasted one. The vault refuses a
+merchant it cannot pay by card, or an amount over the approved ceiling, before anything
+is prepared. And `injectCard` refuses a checkout that requires the cardholder name when
+the vault did not issue one, before a single field is typed: the name on the card is the
+person's, so it is filled when the vault states it and never invented, and a card number
+left in a form we then abandon is worse than a form we never touched.
+
+The default is `DisabledVault`, which fails closed: with no vault configured,
+`payByCard` throws `rail_unavailable` and the order stays on its transfer rail. The
+Sapiom path has never been called against the live API; it is exercised against a
+recorded fixture, and the placeholder flow is the part that is actually proven.
+
+## What moves an order
+
+An order used to stand still until a human called `/observe`. Two pieces close that.
+
+**The instruction.** `POST /v1/orders/:id/transfer` asks the order's rail for a
+bank-transfer instruction and keeps it on the order: bank, account name, account
+number, exact amount, reference, expiry. It refuses an unapproved order, refuses
+a rail the merchant's adapter does not declare, refuses to invent a
+`bank_transfer` instruction (those are read off a merchant's own page during a
+browser run, never created by us), hands back the same instruction on a repeat
+call, and refuses an expired one instead of charging a stale amount.
+
+A merchant now declares the rails it can be paid through — Jumia declares only
+`bank_transfer`, because Jumia takes the payment on its own checkout. Item ids no
+longer hardcode Jumia's prefix either; the prefix names the adapter, so a second
+merchant needs no change in the API.
+
+**The worker.** Each tick, in order: ask the processor what became of the
+transfer a person was given, ask the merchant what it sees for orders already
+paid, then send the webhooks that are due. One order that throws is counted and
+retried next tick, never left half-moved. A `pending` or unrecognised status
+moves nothing: only the processor's own verdict advances a payment, and only the
+merchant's own words confirm placement. The merchant look goes through the same
+function the observe route uses, so a worker run and a caller's poll cannot
+disagree.
+
+The worker is a module, not a process: `new Worker({...}).start()` returns a stop
+function. It is not yet wired to an entry point, because the API has no run entry
+either — both need the same runtime config, and that is the next piece.
+
 ## JForce commission
 
 The affiliate link the operator supplied (`jmia.io/jdOjE1p`) resolves to
@@ -181,13 +254,36 @@ link and check it lands in the dashboard before trusting the numbers.
 
 ```sh
 cd commerce
-npm test          # node --test, 105 tests
+npm test          # node --test, 139 tests
 npm run typecheck # tsc --noEmit
+
+export COMMERCE_DB=/absolute/path/commerce.db
+export COMMERCE_USER_SALT=$(openssl rand -base64 32)
+export COMMERCE_APPROVAL_SECRET=$(openssl rand -base64 48)
+export COMMERCE_REVIEW_BASE_URL=https://review.example.test/approve
+export COMMERCE_SESSION_KEY=$(openssl rand -base64 32)
+export COMMERCE_WEBHOOK_SECRET=$(openssl rand -base64 32)
+
+npm run serve     # the API, and the console at /console
+npm run worker    # the process that moves orders
+
 node scripts/jumia-smoke.ts --out ./local/jumia-smoke
 node scripts/rails-verify.ts             # both rails against the sandboxes
 node scripts/rails-verify.ts --page      # plus why the hosted pages cannot be read
 node scripts/jforce-link.ts <product-url> --from <resolved jforce link>   # one link to click
 ```
+
+Both processes boot from `src/config.ts`, so they cannot disagree about the
+database, the salt, the caps or which merchants exist. A missing salt, a short
+approval secret, a non-https review URL or caps out of order stops the boot in
+front of the operator rather than at the first order.
+
+The console takes over where the API key does not belong: sign in with the key,
+and the browser keeps a short-lived signed cookie naming the developer — never
+the key. It shows spend against caps, the funnel, orders by status, recent orders
+and the event log, and it sets the webhook URL and test mode. There is no script
+on the page at all, and every value from the database is escaped, because a
+merchant's product title is untrusted text.
 
 The suite needs no network: the merchant is a local fixture store that speaks the
 same markup the adapter reads, so search, cart, quote, approval and webhook paths
@@ -221,13 +317,18 @@ are exercised for real. The smoke script is the only thing that touches Jumia.
   enabled for a real merchant. Until then browser mode is exercised only against the
   fixture store.
 - Sapiom: a platform key and sandbox user key, and confirmation that Nigerian-issued
-  cards are accepted (not assumed).
+  cards are accepted (not assumed). Then one run against the live vault, because the
+  shipped path has only ever seen the fixture.
 - Paystack/Flutterwave: webhook signing secrets, and one real settled transaction on
   each to confirm the live shapes — test mode returns mock details on Flutterwave
   and a settled charge cannot be produced without paying.
 - JForce: `JUMIA_AFFILIATE_LINK` (paste the link a short code resolves to) or
   `JUMIA_AFFILIATE_TRACKER` with `JUMIA_AFFILIATE_CAMPAIGN`, then one generated
   link clicked through and confirmed in the JForce dashboard.
+- Runtime: `COMMERCE_DB`, `COMMERCE_USER_SALT`, `COMMERCE_APPROVAL_SECRET`,
+  `COMMERCE_REVIEW_BASE_URL`, `COMMERCE_SESSION_KEY` and `COMMERCE_WEBHOOK_SECRET`,
+  then `npm run serve` and `npm run worker` under a supervisor. Without a webhook
+  secret, deliveries stop rather than post unsigned.
 - Legal and compliance: Nigerian counsel on the activity, PCI scope for the vault,
   and the data map for the salted hashes and audit logs.
 - Nothing here has moved real money. The Jumia quote, the transfer details and the

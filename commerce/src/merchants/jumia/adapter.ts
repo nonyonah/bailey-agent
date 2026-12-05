@@ -13,6 +13,7 @@ import type {
   LoginHandoff,
   MerchantAdapter,
   MerchantContext,
+  MerchantRailId,
   MerchantOrderRef,
   MerchantStatus,
   OrderMode,
@@ -32,6 +33,9 @@ import type { BrowserProvider, Run, RunContext } from '../../browser/session.ts'
 import { extractCart, extractCatalog, extractOrders, extractProduct, inspectCatalog, type CatalogInspection } from './extract.ts';
 import { jumiaProductId, parseNaira } from './price.ts';
 import { affiliateLink, isAffiliableUrl, jforceFromEnv, type AffiliateConfig } from './affiliate.ts';
+import { payByCard, type CardCheckoutResult } from '../../payments/cardcheckout.ts';
+import type { CardVault } from '../../payments/vault.ts';
+import type { StoredOrder } from '../../core/store.ts';
 
 export interface JumiaOptions {
   readonly provider: BrowserProvider;
@@ -100,6 +104,8 @@ export function jumiaUrlFromItemId(id: string, host: string): string {
 export class JumiaAdapter implements MerchantAdapter {
   readonly id = 'jumia';
   readonly modes: readonly OrderMode[] = ['handoff', 'browser'];
+  /** Jumia takes the payment on its own checkout; no processor holds a charge for it. */
+  readonly rails: readonly MerchantRailId[] = ['bank_transfer'];
   readonly allowlist: readonly string[];
   readonly #provider: BrowserProvider;
   readonly #affiliate: AffiliateConfig | null;
@@ -339,30 +345,97 @@ export class JumiaAdapter implements MerchantAdapter {
       return { merchantOrderId: `handoff_${hashTerms(request.terms).slice(0, 20)}`, url };
     }
     return this.#provider.run(this.#scope(context, true), async (run) => {
-      await run.open(`${this.#origin}/cart/`);
-      const cart = await run.page.evaluate(extractCart);
-      if (cart.empty) throw new CommerceError('store_unavailable', 'the saved cart is empty');
-      const checkout = run.page
-        .locator('button[data-cy="checkout"], a[data-cy="checkout"], button:has-text("Checkout"), a:has-text("Checkout")')
+      const url = await this.#reachCheckout(run);
+      return { merchantOrderId: `browser_${hashTerms(request.terms).slice(0, 20)}`, url };
+    });
+  }
+
+  /**
+   * Cart to the checkout page, with the person's own session. A login redirect here
+   * is the handoff, not a failure: chat never signs anyone in.
+   */
+  async #reachCheckout(run: Run, item?: { id: string; quantity: number }): Promise<string> {
+    await run.open(`${this.#origin}/cart/`);
+    let cart = await run.page.evaluate(extractCart);
+    if (cart.empty && item) {
+      // A guest cart lives in a cookie, so a later run may start without it: put the
+      // ordered item back rather than refusing to pay for a cart we can see is empty.
+      const url = jumiaUrlFromItemId(item.id, this.#host);
+      await run.open(url);
+      await dismissConsent(run);
+      await run.page.waitForLoadState('load').catch(() => undefined);
+      await run.page.waitForTimeout(800);
+      const addToCart = run.page
+        .locator('button[data-cy="add-to-cart"], a[data-cy="add-to-cart"], button:has-text("Add to cart"), button:has-text("Buy Now")')
         .first();
-      if ((await checkout.count()) === 0) throw new CommerceError('merchant_unsupported', 'the cart has no checkout control');
-      await checkout.click();
-      await run.page.waitForLoadState('domcontentloaded');
-      await run.page.waitForTimeout(2_000);
-      const landing = new URL(run.page.url());
-      if (/\/customer\/account\/login|\/login/i.test(landing.pathname)) {
-        // A browser order pauses here: the person signs in, then pays on the merchant's page.
-        const handoff = this.loginHandoff();
-        throw new CommerceError('approval_required', 'the store needs a signed-in session before checkout', {
-          login_required: true,
-          login_url: handoff.url,
-          reconnect_url: handoff.url,
-          link_session: { method: 'POST', path: `/v1/sessions/${this.id}`, body: { storage_state: '<Playwright storage state from the signed-in browser>' } },
-          observed_url: run.page.url(),
-        });
+      if ((await addToCart.count()) === 0) {
+        throw new CommerceError('merchant_unsupported', 'this product has no add-to-cart control');
       }
-      await run.audit('checkout_reached', { observed_url: run.page.url() });
-      return { merchantOrderId: `browser_${hashTerms(request.terms).slice(0, 20)}`, url: run.page.url() };
+      await addToCart.click();
+      await run.page.waitForTimeout(2_500);
+      await run.audit('cart_item_readded', { sku: jumiaProductId(url, this.#host), quantity: item.quantity });
+      run.blockHeavyAssets(true);
+      await run.open(`${this.#origin}/cart/`);
+      await dismissConsent(run);
+      await run.page.waitForTimeout(800);
+      cart = await run.page.evaluate(extractCart);
+    }
+    if (cart.empty) throw new CommerceError('store_unavailable', 'the saved cart is empty');
+    const checkout = run.page
+      .locator('button[data-cy="checkout"], a[data-cy="checkout"], button:has-text("Checkout"), a:has-text("Checkout")')
+      .first();
+    if ((await checkout.count()) === 0) throw new CommerceError('merchant_unsupported', 'the cart has no checkout control');
+    await checkout.click();
+    await run.page.waitForLoadState('domcontentloaded');
+    await run.page.waitForTimeout(2_000);
+    const landing = new URL(run.page.url());
+    if (/\/customer\/account\/login|\/login/i.test(landing.pathname)) {
+      const handoff = this.loginHandoff();
+      throw new CommerceError('approval_required', 'the store needs a signed-in session before checkout', {
+        login_required: true,
+        login_url: handoff.url,
+        reconnect_url: handoff.url,
+        link_session: { method: 'POST', path: `/v1/sessions/${this.id}`, body: { storage_state: '<Playwright storage state from the signed-in browser>' } },
+        observed_url: run.page.url(),
+      });
+    }
+    await run.audit('checkout_reached', { observed_url: run.page.url() });
+    return run.page.url();
+  }
+
+  /**
+   * The card step. Jumia's checkout is reached with the person's own session and
+   * then paid by the vaulted card: the card form is the processor's iframe, so the
+   * injection searches frames, and only the merchant's own pay control is clicked.
+   */
+  async payByCard(order: StoredOrder, context: MerchantContext, vault: CardVault,
+                  item?: { id: string; quantity: number }): Promise<CardCheckoutResult> {
+    return this.#provider.run(this.#scope(context, true), async (run) => {
+      const url = order.checkoutUrl ?? (await this.#reachCheckout(run, item));
+      if (order.checkoutUrl) await run.open(url);
+      const domain = new URL(url).hostname;
+      // The payment section may sit behind a "pay with card" control; choosing it is
+      // what renders the card form.
+      const cardOption = run.page
+        .getByRole('button', { name: /pay with card|card payment|debit.{0,3}credit card/i })
+        .first();
+      if ((await cardOption.count().catch(() => 0)) > 0) {
+        await cardOption.click({ timeout: 5_000 }).catch(() => undefined);
+        await run.page.waitForTimeout(1_500);
+      }
+      return payByCard({
+        run,
+        vault,
+        order,
+        domain,
+        submit: async () => {
+          const pay = run.page
+            .getByRole('button', { name: /pay now|place order|complete order|make payment|confirm order/i })
+            .first();
+          if ((await pay.count().catch(() => 0)) > 0) await pay.click({ timeout: 10_000 }).catch(() => undefined);
+          await run.page.waitForTimeout(4_000);
+        },
+      });
     });
   }
 

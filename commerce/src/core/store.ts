@@ -28,6 +28,19 @@ export interface CreatedDeveloper extends Developer {
   readonly apiKey: string;
 }
 
+/** What a rail told the person to pay, kept so a webhook or a worker can settle it. */
+export interface StoredPayment {
+  readonly rail: 'paystack' | 'flutterwave' | 'bank_transfer';
+  /** The processor's own reference for this instruction. */
+  readonly reference: string;
+  readonly bank: string | null;
+  readonly accountName: string | null;
+  readonly accountNumber: string | null;
+  readonly amount: Money;
+  readonly expiresAt: number | null;
+  readonly createdAt: number;
+}
+
 export interface CreateOrderInput {
   readonly developerId: string;
   readonly merchant: string;
@@ -39,6 +52,9 @@ export interface CreateOrderInput {
   readonly maxSpend: Money;
   readonly userRefHash: string;
   readonly idempotencyKey: string;
+  /** The city and device the person shopped from, so a later run matches their session. */
+  readonly city?: string;
+  readonly device?: 'desktop' | 'mobile';
 }
 
 const SCHEMA = `
@@ -54,6 +70,8 @@ CREATE TABLE IF NOT EXISTS orders (
   total_units INTEGER NOT NULL, currency TEXT NOT NULL, max_spend_units INTEGER NOT NULL,
   status TEXT NOT NULL, approval_challenge TEXT, approval_verified_at INTEGER, receipt TEXT,
   user_ref_hash TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  payment TEXT, city TEXT NOT NULL DEFAULT 'Lagos', device TEXT NOT NULL DEFAULT 'desktop',
+  checkout_url TEXT,
   UNIQUE(developer_id, idempotency_key));
 CREATE TABLE IF NOT EXISTS reservations (
   order_id TEXT PRIMARY KEY REFERENCES orders(id), developer_id TEXT NOT NULL, currency TEXT NOT NULL,
@@ -64,6 +82,9 @@ CREATE TABLE IF NOT EXISTS events (
   type TEXT NOT NULL, merchant TEXT NOT NULL, order_id TEXT, amount_units INTEGER, amount_currency TEXT,
   status TEXT, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS events_time ON events(developer_id, at);
+CREATE TABLE IF NOT EXISTS merchant_credentials (
+  merchant_id TEXT PRIMARY KEY, platform TEXT NOT NULL, store_url TEXT NOT NULL, ciphertext TEXT NOT NULL,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS deliveries (
   id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id), status TEXT NOT NULL, url TEXT NOT NULL,
   payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL,
@@ -71,9 +92,11 @@ CREATE TABLE IF NOT EXISTS deliveries (
 `;
 
 const ROW_ORDER =
-  'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at';
+  'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,' +
+  'approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at,payment,city,device,checkout_url';
 
 interface OrderRow {
+  checkout_url: string | null;
   id: string;
   developer_id: string;
   merchant: string;
@@ -91,6 +114,9 @@ interface OrderRow {
   user_ref_hash: string;
   created_at: number;
   updated_at: number;
+  payment: string | null;
+  city: string;
+  device: 'desktop' | 'mobile';
 }
 
 export interface StoredOrder extends Order {
@@ -100,6 +126,11 @@ export interface StoredOrder extends Order {
   readonly total: Money;
   readonly maxSpend: Money;
   readonly receipt: string | null;
+  readonly payment: StoredPayment | null;
+  readonly city: string;
+  readonly device: 'desktop' | 'mobile';
+  /** Where the browser order stopped: the merchant's own checkout page. */
+  readonly checkoutUrl: string | null;
 }
 
 function toOrder(row: OrderRow): StoredOrder {
@@ -123,6 +154,10 @@ function toOrder(row: OrderRow): StoredOrder {
     maxSpend: { currency: row.currency, units: row.max_spend_units },
     receipt: row.receipt,
     userRefHash: row.user_ref_hash,
+    payment: row.payment ? (JSON.parse(row.payment) as StoredPayment) : null,
+    city: row.city,
+    device: row.device,
+    checkoutUrl: row.checkout_url ?? null,
   };
 }
 
@@ -133,6 +168,26 @@ export class Store {
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.#db = new DatabaseSync(file);
     this.#db.exec(SCHEMA);
+    this.#migrate();
+  }
+
+  /**
+   * Adds the columns a newer build needs to a database an older build made.
+   * Additive only: no column is ever dropped or rewritten in place.
+   */
+  #migrate(): void {
+    const present = new Set(
+      (this.#db.prepare('PRAGMA table_info(orders)').all() as unknown as Array<{ name: string }>).map((column) => column.name),
+    );
+    const added: Array<[string, string]> = [
+      ['payment', 'TEXT'],
+      ['city', "TEXT NOT NULL DEFAULT 'Lagos'"],
+      ['device', "TEXT NOT NULL DEFAULT 'desktop'"],
+      ['checkout_url', 'TEXT'],
+    ];
+    for (const [name, definition] of added) {
+      if (!present.has(name)) this.#db.exec(`ALTER TABLE orders ADD COLUMN ${name} ${definition}`);
+    }
   }
 
   close(): void {
@@ -212,6 +267,11 @@ export class Store {
    * Create an order and hold its ceiling in one transaction. The per-order cap,
    * the rolling windows and the idempotency key are all decided here.
    */
+  /** Remember where a browser order stopped, so a later card step can reopen it. */
+  setCheckoutUrl(orderId: string, url: string): void {
+    this.#db.prepare('UPDATE orders SET checkout_url=?, updated_at=? WHERE id=?').run(url, Date.now(), orderId);
+  }
+
   createOrder(input: CreateOrderInput, caps: Caps, now = Date.now()): StoredOrder {
     assertCaps(caps);
     if (!Number.isInteger(input.quantity) || input.quantity < 1 || input.quantity > 10) {
@@ -255,7 +315,7 @@ export class Store {
         .prepare(
           `INSERT INTO orders(id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,
              max_spend_units,status,approval_challenge,approval_verified_at,receipt,user_ref_hash,idempotency_key,
-             created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,'quoted',NULL,NULL,NULL,?,?,?,?)`,
+             created_at,updated_at,city,device) VALUES(?,?,?,?,?,?,?,?,?,?,'quoted',NULL,NULL,NULL,?,?,?,?,?,?)`,
         )
         .run(
           id,
@@ -272,6 +332,8 @@ export class Store {
           input.idempotencyKey,
           now,
           now,
+          input.city ?? 'Lagos',
+          input.device ?? 'desktop',
         );
       this.#db
         .prepare('INSERT INTO reservations(order_id,developer_id,currency,units,status,created_at) VALUES(?,?,?,?,?,?)')
@@ -302,6 +364,40 @@ export class Store {
   }
 
   /** Apply one state-machine event and settle or release its hold atomically. */
+  /**
+   * Keep the instruction a rail stated, once per order. A second, different
+   * instruction would be two accounts to pay for one purchase, so it is refused.
+   */
+  recordPayment(developerId: string, id: string, payment: StoredPayment, now = Date.now()): StoredOrder {
+    const order = this.order(developerId, id);
+    if (order.status !== 'awaiting_user') {
+      throw new CommerceError('conflict', `a ${order.status} order cannot take a payment instruction`);
+    }
+    if (order.payment) {
+      if (order.payment.rail === payment.rail && order.payment.reference === payment.reference) return order;
+      throw new CommerceError('conflict', 'this order already has a payment instruction');
+    }
+    this.#db
+      .prepare('UPDATE orders SET payment=?, updated_at=? WHERE developer_id=? AND id=?')
+      .run(JSON.stringify(payment), now, developerId, id);
+    return this.order(developerId, id);
+  }
+
+  /**
+   * Orders a worker may look at: approved, and waiting on the person to pay or on
+   * the merchant to confirm. Oldest first, so nothing starves.
+   */
+  ordersToReconcile(limit = 20, statuses: readonly OrderStatus[] = ['awaiting_user', 'paid']): StoredOrder[] {
+    const marks = statuses.map(() => '?').join(',');
+    const rows = this.#db
+      .prepare(
+        `SELECT ${ROW_ORDER} FROM orders WHERE status IN (${marks}) AND approval_verified_at IS NOT NULL
+           ORDER BY updated_at ASC LIMIT ?`,
+      )
+      .all(...statuses, limit) as unknown as OrderRow[];
+    return rows.map(toOrder);
+  }
+
   recordEvent(
     developerId: string,
     id: string,
@@ -458,6 +554,80 @@ export class Store {
       failed: row.failed,
       rate: row.placed + row.failed === 0 ? 0 : Number((row.placed / (row.placed + row.failed)).toFixed(4)),
     }));
+  }
+
+  /**
+   * The encrypted blob for one merchant. The store never sees the plaintext: it
+   * keeps bytes that were encrypted under a key it does not have.
+   */
+  upsertMerchantCredential(
+    row: { merchantId: string; platform: string; storeUrl: string; ciphertext: string },
+    now = Date.now(),
+  ): void {
+    this.#db
+      .prepare(
+        `INSERT INTO merchant_credentials(merchant_id,platform,store_url,ciphertext,created_at,updated_at)
+           VALUES(?,?,?,?,?,?)
+           ON CONFLICT(merchant_id) DO UPDATE SET platform=excluded.platform, store_url=excluded.store_url,
+             ciphertext=excluded.ciphertext, updated_at=excluded.updated_at`,
+      )
+      .run(row.merchantId, row.platform, row.storeUrl, row.ciphertext, now, now);
+  }
+
+  merchantCredentialRow(
+    merchantId: string,
+  ): { merchantId: string; platform: string; storeUrl: string; ciphertext: string; updatedAt: number } | null {
+    const row = this.#db
+      .prepare('SELECT merchant_id,platform,store_url,ciphertext,updated_at FROM merchant_credentials WHERE merchant_id=?')
+      .get(merchantId) as
+      | { merchant_id: string; platform: string; store_url: string; ciphertext: string; updated_at: number }
+      | undefined;
+    if (!row) return null;
+    return { merchantId: row.merchant_id, platform: row.platform, storeUrl: row.store_url, ciphertext: row.ciphertext, updatedAt: row.updated_at };
+  }
+
+  merchantCredentialRows(): Array<{ merchantId: string; platform: string; storeUrl: string; updatedAt: number }> {
+    const rows = this.#db
+      .prepare('SELECT merchant_id,platform,store_url,updated_at FROM merchant_credentials ORDER BY merchant_id')
+      .all() as Array<{ merchant_id: string; platform: string; store_url: string; updated_at: number }>;
+    return rows.map((row) => ({ merchantId: row.merchant_id, platform: row.platform, storeUrl: row.store_url, updatedAt: row.updated_at }));
+  }
+
+  deleteMerchantCredential(merchantId: string): boolean {
+    const result = this.#db.prepare('DELETE FROM merchant_credentials WHERE merchant_id=?').run(merchantId);
+    return Number(result.changes) > 0;
+  }
+
+  /** Null instead of a throw, for callers that are looking rather than demanding. */
+  tryDeveloperById(id: string): Developer | null {
+    if (typeof id !== 'string' || id.length === 0) return null;
+    const row = this.#db
+      .prepare('SELECT id,name,webhook_url,webhook_secret_id,test_mode FROM developers WHERE id=?')
+      .get(id) as { id: string; name: string; webhook_url: string | null; webhook_secret_id: string | null; test_mode: number } | undefined;
+    if (!row) return null;
+    return { id: row.id, name: row.name, webhookUrl: row.webhook_url, webhookSecretId: row.webhook_secret_id, testMode: row.test_mode === 1 };
+  }
+
+  /** Where this developer's order.updated is delivered; empty text clears it. */
+  setWebhookUrl(developerId: string, url: string | null): Developer {
+    const trimmed = typeof url === 'string' ? url.trim() : '';
+    if (trimmed !== '') {
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        throw new CommerceError('invalid_input', 'the webhook URL must be a valid https URL');
+      }
+      if (parsed.protocol !== 'https:') throw new CommerceError('invalid_input', 'the webhook URL must be https');
+    }
+    this.#db.prepare('UPDATE developers SET webhook_url=? WHERE id=?').run(trimmed === '' ? null : trimmed, developerId);
+    return this.developerById(developerId);
+  }
+
+  /** Test mode is a developer-level switch: a rail still refuses a live key outright. */
+  setTestMode(developerId: string, testMode: boolean): Developer {
+    this.#db.prepare('UPDATE developers SET test_mode=? WHERE id=?').run(testMode ? 1 : 0, developerId);
+    return this.developerById(developerId);
   }
 
   developerById(id: string): Developer {

@@ -8,6 +8,8 @@
     "test": "node --test --test-concurrency=1 \"test/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "smoke:jumia": "node scripts/jumia-smoke.ts",
+    "serve": "node scripts/serve.ts",
+    "worker": "node scripts/worker.ts",
     "jumia:login": "node scripts/jumia-login.ts"
   },
   "engines": {

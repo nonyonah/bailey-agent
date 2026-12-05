@@ -1,0 +1,159 @@
+/**
+ * The worker that makes orders move without anyone poking them.
+ *
+ * Each tick does three things, in this order: ask the processor what became of the
+ * transfer a person was given, ask the merchant what it sees for orders already paid,
+ * and send the webhooks that are due. One order that throws never stops the tick —
+ * its failure is counted and the next tick tries again.
+ *
+ * The merchant look goes through the same function the API's observe route uses, so a
+ * worker run and a caller's poll can never disagree about what an order became.
+ */
+import type { AdapterRegistry, MerchantContext } from '../core/merchant.ts';
+import type { Store, StoredOrder } from '../core/store.ts';
+import { orderUpdatedPayload, type WebhookSender } from '../api/webhooks.ts';
+import type { ProcessorRail } from '../payments/rails.ts';
+import { processorRail } from '../payments/rails.ts';
+import type { MerchantQueue } from './queue.ts';
+import { reconcileOrder } from './reconcile.ts';
+
+export interface WorkerOptions {
+  readonly store: Store;
+  readonly registry: AdapterRegistry;
+  /** Salt for hashing user_ref values into events. */
+  readonly userSalt: string;
+  readonly queue?: MerchantQueue;
+  readonly webhooks?: WebhookSender;
+  /** Which rail settles an order, by rail id. Defaults to the processors. */
+  readonly rail?: (id: 'paystack' | 'flutterwave') => ProcessorRail | null;
+  readonly batch?: number;
+  readonly intervalMs?: number;
+  readonly now?: () => number;
+  /** Called after each tick, for an operator log. */
+  readonly onTick?: (report: TickReport) => void;
+}
+
+export interface TickReport {
+  /** Payments the rail confirmed or refused. */
+  readonly settled: number;
+  /** Steps a merchant's own words supported. */
+  readonly advanced: number;
+  /** Webhook deliveries attempted. */
+  readonly delivered: number;
+  /** Orders whose look threw; nothing moved for them. */
+  readonly failed: number;
+}
+
+export class Worker {
+  readonly #options: WorkerOptions;
+
+  constructor(options: WorkerOptions) {
+    this.#options = options;
+  }
+
+  #now(): number {
+    return this.#options.now?.() ?? Date.now();
+  }
+
+  #notify(order: StoredOrder): void {
+    const developer = this.#options.store.developerById(order.developerId);
+    if (!developer.webhookUrl) return;
+    this.#options.store.enqueueDelivery(order.id, order.status, developer.webhookUrl, orderUpdatedPayload(order), this.#now());
+  }
+
+  /** The context a run needs to look at a merchant on this order's behalf. */
+  #context(order: StoredOrder): MerchantContext {
+    return { userId: order.userRefHash, city: order.city, device: order.device };
+  }
+
+  #record(order: StoredOrder, type: 'payment_confirmed' | 'failed', usage: 'paid' | 'failed'): StoredOrder {
+    const at = this.#now();
+    const next = this.#options.store.recordEvent(order.developerId, order.id, { type, actor: 'rail' }, { now: at });
+    this.#options.store.recordUsage(
+      {
+        developerId: order.developerId,
+        // The worker acts for the developer, not on the person's surface.
+        source: 'rest',
+        userRefHash: next.userRefHash,
+        type: usage,
+        merchant: next.merchant,
+        orderId: next.id,
+        amount: next.total,
+      },
+      this.#options.userSalt,
+    );
+    this.#notify(next);
+    return next;
+  }
+
+  async tick(): Promise<TickReport> {
+    const batch = Math.max(1, this.#options.batch ?? 20);
+    let settled = 0;
+    let advanced = 0;
+    let failed = 0;
+
+    for (const order of this.#options.store.ordersToReconcile(batch)) {
+      try {
+        if (order.status === 'awaiting_user' && order.payment && order.payment.rail !== 'bank_transfer') {
+          const rail = (this.#options.rail ?? processorRail)(order.payment.rail);
+          if (!rail) continue;
+          const outcome = await rail.watch(order.payment.reference, order.payment.amount);
+          // Pending and unknown both mean nothing moved: only the processor's own
+          // verdicts advance an order, and a stranger's status is not a verdict.
+          if (outcome === 'paid') {
+            this.#record(order, 'payment_confirmed', 'paid');
+            settled += 1;
+          } else if (outcome === 'failed') {
+            this.#record(order, 'failed', 'failed');
+            settled += 1;
+          }
+          continue;
+        }
+
+        const result = await reconcileOrder(
+          {
+            store: this.#options.store,
+            registry: this.#options.registry,
+            userSalt: this.#options.userSalt,
+            ...(this.#options.queue ? { queue: this.#options.queue } : {}),
+            now: () => this.#now(),
+            onUpdate: (next) => this.#notify(next),
+          },
+          order.developerId,
+          order.id,
+          this.#context(order),
+          'rest',
+        );
+        if (result.kind === 'advanced') advanced += 1;
+      } catch {
+        // A store that is slow, down or confusing is retried next tick, untouched.
+        failed += 1;
+      }
+    }
+
+    const attempts = this.#options.webhooks ? await this.#options.webhooks.deliverDue(batch) : [];
+    const report: TickReport = { settled, advanced, delivered: attempts.length, failed };
+    this.#options.onTick?.(report);
+    return report;
+  }
+
+  /**
+   * Runs a tick now and then every `intervalMs`. A tick that is still running is
+   * skipped rather than queued, so a slow store cannot pile work up.
+   */
+  start(): () => void {
+    let busy = false;
+    const run = () => {
+      if (busy) return;
+      busy = true;
+      void this.tick().finally(() => {
+        busy = false;
+      });
+    };
+    run();
+    const timer = setInterval(run, Math.max(1_000, this.#options.intervalMs ?? 30_000));
+    // The worker never holds the process open on its own.
+    timer.unref?.();
+    return () => clearInterval(timer);
+  }
+}
