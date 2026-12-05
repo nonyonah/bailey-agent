@@ -61,3 +61,9 @@ def register(ctx):
 
     from .payments import SCHEMA as payment_schema, handle as payment_handler
     ctx.register_tool(name="bailey_payments", toolset="bailey_payments", schema=payment_schema, handler=payment_handler)
+
+    from .commerce import SCHEMA as commerce_schema, bind_context, handle as commerce_handler
+    # Search posts each product link as its own message: a link only renders as a
+    # preview card when the whole message is the URL.
+    bind_context(ctx)
+    ctx.register_tool(name="bailey_commerce", toolset="bailey_commerce", schema=commerce_schema, handler=commerce_handler)
