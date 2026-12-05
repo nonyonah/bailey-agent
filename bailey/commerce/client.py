@@ -102,8 +102,10 @@ class CommerceClient:
             raise CommerceError('invalid_input', 'order id is not a commerce order')
         return self._call('POST', f'/v1/orders/{order_id}/cancel', {})
 
-    def card_link(self, order_id):
+    def card_link(self, order_id=None):
         """A short-lived page where the person sees the card their order was paid with."""
+        if not order_id:
+            return self._call('POST', '/v1/cards/link', {})
         if not re.fullmatch(r'ord_[0-9a-f]{24}', order_id or ''):
             raise CommerceError('invalid_input', 'order id is not a commerce order')
         return self._call('POST', f'/v1/orders/{order_id}/card-link', {})

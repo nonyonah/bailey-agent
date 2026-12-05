@@ -52,6 +52,8 @@ export interface CardVault {
    * to their browser, never through this process or the chat.
    */
   reveal?(transactionId: string): Promise<{ url: string; expiresAt: string | null }>;
+  /** The newest card still open for this user, when an order has not been paid by one. */
+  latest?(): Promise<string | null>;
 }
 
 /** Off is the default, and off means the brand checkout is a handoff, not a card charge. */
@@ -320,6 +322,13 @@ export class AgentcardVault implements CardVault {
         : {}),
       injectionRef: cardId,
     };
+  }
+
+  async latest(): Promise<string | null> {
+    const data = await this.#call<{ data?: Array<{ id?: string }> }>(
+      `/cards?user_id=${encodeURIComponent(this.#userId)}&status=open`,
+    );
+    return data.data?.[0]?.id ?? null;
   }
 
   async reveal(cardId: string): Promise<{ url: string; expiresAt: string | null }> {
