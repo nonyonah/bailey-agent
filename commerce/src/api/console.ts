@@ -223,3 +223,54 @@ export function consoleData(store: Store, developer: Developer, now = Date.now()
     })),
   };
 }
+
+/** Signed, long-lived link the person taps to approve one order at its exact total. */
+export function approvalSignature(secret: string, orderId: string, termsHash: string): string {
+  return createHmac('sha256', secret).update(`${orderId}.${termsHash}`).digest('hex').slice(0, 40);
+}
+
+export function approvalPage(input: {
+  orderId: string;
+  termsHash: string;
+  signature: string;
+  title: string;
+  merchant: string;
+  total: string;
+  done?: boolean;
+  problem?: string;
+}): string {
+  if (input.done) {
+    return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Approved</title><style>${REVIEW_CSS}</style>
+<main><h1>Approved</h1><p class="big">${input.total} at ${input.merchant}</p>
+<p>Go back to the chat and tell Bailey it is approved.</p></main>`;
+  }
+  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Approve purchase</title><style>${REVIEW_CSS}</style>
+<main>
+<h1>Approve this purchase</h1>
+${input.problem ? `<p class="problem">${input.problem}</p>` : ''}
+<p class="big">${input.total}</p>
+<p>${input.title}</p>
+<p class="muted">${input.merchant} · sandbox credentials, no real money moves</p>
+<form method="post" action="/approve">
+<input type="hidden" name="order" value="${input.orderId}">
+<input type="hidden" name="terms" value="${input.termsHash}">
+<input type="hidden" name="sig" value="${input.signature}">
+<button type="submit">Approve ${input.total}</button>
+</form>
+<p class="muted small">A production deployment approves with a passkey on the review site; this page exists so a sandbox order can be approved without one.</p>
+</main>`;
+}
+
+const REVIEW_CSS = `
+  :root { color-scheme: light dark; }
+  body { margin:0; font:16px/1.5 -apple-system, system-ui, sans-serif; display:grid; place-items:center; min-height:100vh; background:#f6f6f8; color:#111118; }
+  main { width:min(420px, 92vw); background:#fff; padding:28px; border-radius:18px; box-shadow:0 8px 30px rgba(0,0,0,.08); }
+  h1 { font-size:20px; margin:0 0 12px; }
+  .big { font-size:32px; font-weight:700; margin:8px 0; }
+  .muted { color:#6b6b76; font-size:14px; }
+  .small { font-size:12px; margin-top:18px; }
+  .problem { color:#a11414; font-weight:600; }
+  button { width:100%; margin-top:16px; padding:14px; font-size:16px; font-weight:600; border:0; border-radius:12px; background:#111118; color:#fff; }
+`;
