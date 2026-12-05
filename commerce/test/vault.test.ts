@@ -144,9 +144,11 @@ describe('the Agentcard vault', () => {
     assert.equal(tokenCalls.length, 1, 'the token is cached across calls');
     const creates = calls.filter((call) => call.url.endsWith('/api/v2/cards'));
     assert.equal(creates.length, 2);
-    assert.deepEqual(creates[0].body, { user_id: userId, amount_cents: 670000, type: 'single_use' });
-    assert.equal(creates[0].headers['idempotency-key'], 'order-9');
-    assert.equal(creates[0].headers.authorization, 'Bearer tok_live_1');
+    const [first] = creates;
+    assert.ok(first, 'a card was created');
+    assert.deepEqual(first.body, { user_id: userId, amount_cents: 670000, type: 'single_use' });
+    assert.equal(first.headers['idempotency-key'], 'order-9');
+    assert.equal(first.headers.authorization, 'Bearer tok_live_1');
   });
 
   it('refuses to issue above the approved ceiling', async () => {
