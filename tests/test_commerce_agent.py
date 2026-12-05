@@ -75,7 +75,8 @@ class CommerceToolTests(unittest.TestCase):
         FakeCommerce.responses = {
             'POST /v1/search': (200, {'items': [{'id': 'jumia:abc', 'merchant': 'jumia', 'title': 'Notebook',
                                                 'price': {'amount': '5200.00', 'currency': 'NGN'},
-                                                'image': '', 'url': 'https://www.jumia.com.ng/x-418991663.html'}],
+                                                'image': 'https://ng.jumia.is/unsafe/product/36/6199814/1.jpg',
+                                                'url': 'https://www.jumia.com.ng/x-418991663.html'}],
                                      'cached': False}),
             'POST /v1/quote': (200, {'quote_id': 'qte_' + 'a' * 24, 'merchant': 'jumia', 'title': 'Notebook',
                                      'quantity': 1, 'unit_price': {'amount': '5200.00', 'currency': 'NGN'},
@@ -118,6 +119,19 @@ class CommerceToolTests(unittest.TestCase):
         self.assertEqual(call['headers']['X-Client'], 'bailey')
         self.assertEqual(call['body']['user_ref'], IDENTITY)
         self.assertNotIn(KEY, json.dumps(result))
+
+    def test_search_answers_with_a_photo_card_per_product(self):
+        result = self.dispatch('search', query='notebook')
+        card = result['cards'][0]
+        self.assertEqual(card['number'], 1)
+        self.assertEqual(card['price'], '₦5,200')
+        presentation = result['presentation']
+        self.assertIn('![1. Notebook — ₦5,200](https://ng.jumia.is/unsafe/product/36/6199814/1.jpg)',
+                      presentation)
+        self.assertIn('1. Notebook — ₦5,200 · Jumia', presentation)
+        self.assertIn('https://www.jumia.com.ng/x-418991663.html', presentation)
+        self.assertIn('reply with a number', presentation.lower())
+        self.assertIn('presentation', result['instruction'].lower())
 
     def test_buy_requires_a_request_key_and_returns_a_link_for_the_person(self):
         with self.assertRaisesRegex(CommerceError, 'request_key'):

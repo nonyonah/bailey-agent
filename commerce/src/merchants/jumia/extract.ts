@@ -22,7 +22,11 @@ export function extractCatalog(input: { limit: number }): Array<{
     const skuMatch = /-(\d{6,})\.html$/.exec(anchor.getAttribute('href') ?? '');
     const name = (card.querySelector('.name, [data-catalog-name]')?.textContent ?? '').trim();
     const price = (card.querySelector('[data-cy="price"], .prc, .price')?.textContent ?? '').trim();
-    const image = (card.querySelector('img') as HTMLImageElement | null)?.src ?? '';
+    // Jumia serves card art lazily: src holds a 1x1 SVG placeholder until data-src
+    // (or a srcset entry) carries the real thumbnail.
+    const img = card.querySelector('img') as HTMLImageElement | null;
+    const image = img ? (img.getAttribute('data-src') || img.srcset.split(',')[0]?.trim().split(' ')[0]
+      || img.src) : '';
     if (!name || !price || !skuMatch) continue;
     out.push({ title: name, price, url: anchor.href, image, sku: skuMatch[1] as string });
     if (out.length >= input.limit) break;
@@ -123,7 +127,10 @@ export function extractProduct(): {
   return {
     title: (document.querySelector('h1')?.textContent ?? '').trim(),
     price,
-    image: (document.querySelector('img[data-main-image], .img img') as HTMLImageElement | null)?.src ?? '',
+    image: (() => {
+      const img = document.querySelector('img[data-main-image], .img img') as HTMLImageElement | null;
+      return img ? (img.getAttribute('data-src') || img.srcset.split(',')[0]?.trim().split(' ')[0] || img.src) : '';
+    })(),
     variants,
     addOns,
     signedIn: document.body.getAttribute('data-signed-in') === 'true',
