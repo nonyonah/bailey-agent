@@ -23,6 +23,8 @@ import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
 import {
   CONSOLE_COOKIE,
   CONSOLE_TTL_SECONDS,
+  approvalPage,
+  approvalSignature,
   consoleCookie,
   consoleData,
   consolePage,
@@ -319,6 +321,50 @@ export function createApiServer(options: ApiOptions) {
       return;
     }
 
+    if (path === '/approve') {
+      const orderId = url.searchParams.get('order') ?? '';
+      const termsHash = url.searchParams.get('terms') ?? '';
+      const signature = url.searchParams.get('sig') ?? '';
+      const expected = approvalSignature(options.approvalSecret, orderId, termsHash);
+      if (!orderId || !termsHash || signature !== expected) {
+        return sendHtml(response, 403, approvalPage({
+          orderId, termsHash, signature, title: '', merchant: '', total: '',
+          problem: 'This approval link is not valid. Ask for a fresh one.',
+        }));
+      }
+      const order = (() => {
+        try {
+          return store.orderByAnyDeveloper(orderId);
+        } catch {
+          return null;
+        }
+      })();
+      const developer = order ? store.tryDeveloperById(order.developerId) : null;
+      if (!order || !developer || !developer.testMode) {
+        return sendHtml(response, 404, approvalPage({
+          orderId, termsHash, signature, title: '', merchant: '', total: '',
+          problem: 'This order is not open for approval here.',
+        }));
+      }
+      const amount = formatMoney(order.total);
+      if (method === 'POST') {
+        const form = await readForm(request);
+        if (String(form.sig ?? '') !== expected || String(form.order ?? '') !== orderId) {
+          return sendHtml(response, 403, approvalPage({ orderId, termsHash, signature, title: order.title, merchant: order.merchant, total: amount, problem: 'That approval did not match this order.' }));
+        }
+        if (order.approval === null) {
+          store.recordEvent(developer.id, order.id, { type: 'approval_verified', actor: 'human' }, {
+            now: at,
+            approval: { challengeId: `link_${signature.slice(0, 12)}`, verifiedAt: at, termsHash: order.termsHash },
+          });
+        }
+        return sendHtml(response, 200, approvalPage({ orderId, termsHash, signature, title: order.title, merchant: order.merchant, total: amount, done: true }));
+      }
+      return sendHtml(response, 200, approvalPage({
+        orderId, termsHash, signature, title: order.title, merchant: order.merchant, total: amount,
+      }));
+    }
+
     if (path === '/console' || path.startsWith('/console/')) {
       const cookies = cookiesOf(request);
       const sessionDeveloper = (() => {
@@ -611,7 +657,7 @@ export function createApiServer(options: ApiOptions) {
       notify(stored);
       send(response, 201, {
         ...orderView(stored),
-        approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/#order=${stored.id}&terms=${encodeURIComponent(termsHash)}`,
+        approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${stored.id}&terms=${encodeURIComponent(termsHash)}&sig=${approvalSignature(options.approvalSecret, stored.id, termsHash)}`,
       });
       return;
     }

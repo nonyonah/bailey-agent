@@ -599,6 +599,12 @@ export class Store {
   }
 
   /** Null instead of a throw, for callers that are looking rather than demanding. */
+  /** One order by id, without the caller's developer scope: an approval link is signed, not keyed. */
+  orderByAnyDeveloper(id: string): StoredOrder | null {
+    const row = this.#db.prepare(`SELECT ${ROW_ORDER} FROM orders WHERE id=?`).get(id) as unknown as OrderRow | undefined;
+    return row ? toOrder(row) : null;
+  }
+
   tryDeveloperById(id: string): Developer | null {
     if (typeof id !== 'string' || id.length === 0) return null;
     const row = this.#db
