@@ -631,9 +631,11 @@ export function createApiServer(options: ApiOptions) {
       if (!adapter.payByCard) {
         throw new CommerceError('merchant_unsupported', `${order.merchant} cannot be paid by card`);
       }
+      // The run must reuse the session the person linked, and a session is keyed by
+      // the order's own user-ref hash — not by the developer, which would find nothing.
       const result = await adapter.payByCard(
         order,
-        contextOf(developer.id, null, order.city, order.device),
+        { userId: order.userRefHash, city: order.city, device: order.device },
         vault,
       );
       if (result.kind === 'paid') {
