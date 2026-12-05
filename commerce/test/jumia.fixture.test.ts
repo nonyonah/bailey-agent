@@ -119,6 +119,18 @@ describe('jumia adapter over a local store', () => {
     );
   });
 
+  it('names a bot challenge instead of calling it an empty search', async () => {
+    const jumia = adapter();
+    await assert.rejects(
+      jumia.search({ query: 'challenge', limit: 5 }, context),
+      (error: Error & { code?: string; details?: { challenge?: string } }) => {
+        assert.equal(error.code, 'merchant_blocked');
+        assert.equal(error.details?.challenge, 'just a moment');
+        return true;
+      },
+    );
+  });
+
   it('signs in from the handoff link and reaches checkout on the linked session', async () => {
     const jumia = adapter();
     const user = { ...context, userId: 'linked-user' };

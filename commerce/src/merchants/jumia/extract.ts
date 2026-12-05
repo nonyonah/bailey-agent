@@ -46,10 +46,24 @@ export interface CatalogInspection {
   counts: Record<string, number>;
   anchors: Array<{ href: string; className: string }>;
   bodyStart: string;
+  challenge: string | null;
 }
 
 export function inspectCatalog(): CatalogInspection {
   const count = (selector: string) => document.querySelectorAll(selector).length;
+  const body = (document.body?.innerText ?? '').trim();
+  const markers = [
+    'just a moment',
+    'attention required',
+    'access denied',
+    'request rejected',
+    'verify you are human',
+    'enable javascript and cookies to continue',
+    'unusual traffic',
+    'captcha',
+    'performing security verification',
+  ];
+  const haystack = `${document.title}\n${body}`.toLowerCase().slice(0, 20_000);
   return {
     url: location.href,
     title: document.title,
@@ -64,7 +78,8 @@ export function inspectCatalog(): CatalogInspection {
     anchors: (Array.from(document.querySelectorAll('article.prd a[href]')) as HTMLAnchorElement[])
       .slice(0, 8)
       .map((anchor) => ({ href: anchor.getAttribute('href') ?? '', className: anchor.className })),
-    bodyStart: (document.body?.innerText ?? '').trim().slice(0, 400),
+    bodyStart: body.slice(0, 400),
+    challenge: markers.find((marker) => haystack.includes(marker)) ?? null,
   };
 }
 
