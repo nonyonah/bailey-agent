@@ -160,6 +160,14 @@ export class JumiaAdapter implements MerchantAdapter {
         counts: inspected?.counts ?? null,
         anchors: inspected?.anchors ?? null,
       };
+      // A bot challenge is the store refusing us, not an empty shelf. Naming it
+      // keeps an egress block from reading as "no matching products".
+      if (inspected?.challenge) {
+        throw new CommerceError('merchant_blocked', 'the store answered with a bot challenge instead of a catalog', {
+          ...evidence,
+          challenge: inspected.challenge,
+        });
+      }
       // Cards on the page but nothing extracted means the markup moved, which is a
       // different failure from a search the store genuinely had no answer for.
       if (servedCards > 0) {
