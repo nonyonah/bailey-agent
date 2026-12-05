@@ -11,6 +11,13 @@ from bailey.commerce.client import CommerceClient, CommerceError, from_env
 # Defence in depth: the API enforces the developer's caps, and the tool refuses
 # anything above this local ceiling before the request leaves the process.
 MAX_ORDER_NAIRA = Decimal('50000')
+# Set at registration: the plugin context, used to post one link per message.
+_CONTEXT = None
+
+
+def bind_context(ctx):
+    global _CONTEXT
+    _CONTEXT = ctx
 # A chat picker shows a handful of choices, not a catalogue page.
 CARD_LIMIT = 3
 # Where rendered cards land; the gateway delivers these as native chat photos.
@@ -201,10 +208,19 @@ def _presentation(query, cards):
         if card['card_path']:
             block.append(f"MEDIA:{card['card_path']}")
         block.append(f"{card['number']}. {card['label']} — {card['price']} · {card['merchant'].title()}")
-        if card['url']:
-            block.append(card['url'])
         blocks.append('\n'.join(block))
     return '\n\n'.join(blocks) + '\n\nReply with a number to pick one.'
+
+
+def _post_link(url):
+    """One message per link: the channel only renders a preview card for a URL alone."""
+    if not url or _CONTEXT is None:
+        return False
+    try:
+        result = _CONTEXT.post_message(url)
+    except Exception:
+        return False
+    return bool(isinstance(result, dict) and result.get('ok'))
 
 
 def _search(api, query, identity):
@@ -215,9 +231,13 @@ def _search(api, query, identity):
             card['card_path'] = str(_card_image(card))
         except Exception:
             card['card_path'] = ''
+        # Each product link goes out as a message of its own so the channel renders
+        # a preview card; a link buried in prose never previews.
+        card['link_sent'] = _post_link(card['url'])
     return {**result, 'cards': cards, 'presentation': _presentation(query, cards),
             'instruction': ('Send presentation to the person exactly as given: every MEDIA: line is a rendered product card and '
-                            'must stay in the reply, or the person sees no photos. Then ask which one they want. '
+                            'must stay in the reply, or the person sees no photos. The product links have already been sent as '
+                            'their own messages, so do not repeat them. Then ask which one they want. '
                             'A number in their reply means that card; quote its item_id.')}
 
 

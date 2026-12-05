@@ -121,6 +121,15 @@ class CommerceToolTests(unittest.TestCase):
         self.assertNotIn(KEY, json.dumps(result))
 
     def test_search_answers_with_a_photo_card_per_product(self):
+        posted = []
+
+        class Chat:
+            def post_message(self, text):
+                posted.append(text)
+                return {'ok': True}
+
+        commerce.bind_context(Chat())
+        self.addCleanup(commerce.bind_context, None)
         with patch.object(commerce, '_card_image', return_value='/home/bailey/data/media/products/card-1.jpg'):
             result = self.dispatch('search', query='notebook')
         card = result['cards'][0]
@@ -130,7 +139,9 @@ class CommerceToolTests(unittest.TestCase):
         self.assertIn('MEDIA:/home/bailey/data/media/products/card-1.jpg', presentation)
         self.assertNotIn('![', presentation)
         self.assertIn('1. Notebook — ₦5,200 · Jumia', presentation)
-        self.assertIn('https://www.jumia.com.ng/x-418991663.html', presentation)
+        # A link only previews when it is the whole message, so it is posted alone.
+        self.assertEqual(posted, ['https://www.jumia.com.ng/x-418991663.html'])
+        self.assertNotIn('https://www.jumia.com.ng/x-418991663.html', presentation)
         self.assertIn('reply with a number', presentation.lower())
         self.assertIn('presentation', result['instruction'].lower())
 
