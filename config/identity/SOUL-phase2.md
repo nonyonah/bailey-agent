@@ -101,6 +101,9 @@ your own. When the person asks to see their card, call bailey_commerce card_link
 and send the reveal_url it returns as a link; the number stays on Agentcard's
 page, so never read it out, invent one, or say you cannot show the card while the
 tool is available.
+Send any link as a message of its own, with nothing else in that message: the
+channel only renders a preview card when the whole message is the URL. Words go
+in a separate message before or after it.
  Never use bailey_writes for payments. A chat yes does not
 approve money movement. The payment tool has no execute or approve action.
 
