@@ -103,7 +103,7 @@ describe('the quickstart, end to end', () => {
     assert.equal(links.length, 1);
     assert.ok(order.approval_url);
     assert.equal(links[0]?.url, order.approval_url);
-    assert.match(order.approval_url, /#order=ord_[0-9a-f]{24}&terms=/);
+    assert.match(order.approval_url, /\/approve\?order=ord_[0-9a-f]{24}&terms=[^&]+&sig=[0-9a-f]{40}$/);
   });
 
   it('records an approval only when the review site signs the exact terms', async () => {
@@ -119,7 +119,7 @@ describe('the quickstart, end to end', () => {
       maxSpend: { amount: '7000.00', currency: 'NGN' },
       userRef: 'buyer-1',
     });
-    const termsHash = new URL(`https://x.test/${order.approval_url ?? ''}`).hash.split('terms=')[1] ?? '';
+    const termsHash = new URL(order.approval_url ?? '').searchParams.get('terms') ?? '';
     assert.ok(termsHash.length > 0);
 
     const body = {
@@ -238,7 +238,7 @@ describe('the quickstart, end to end', () => {
     let at = Date.now();
     assert.equal((await observe(sign(approvalSecret, JSON.stringify({ order_id: order.order_id, scope: 'observe', observed_at: at }), at), at)).status, 409);
 
-    const termsHash = decodeURIComponent((new URL(`https://x.test/${order.approval_url ?? ''}`).hash.split('terms=')[1] ?? ''));
+    const termsHash = new URL(order.approval_url ?? '').searchParams.get('terms') ?? '';
     const approvalBody = { order_id: order.order_id, terms_hash: termsHash, challenge_id: 'apt_' + 'c'.repeat(24), verified_at: Date.now() };
     await fetch(`${baseUrl}/v1/orders/${order.order_id}/approval`, {
       method: 'POST',
@@ -283,7 +283,7 @@ describe('the quickstart, end to end', () => {
       maxSpend: { amount: '7000.00', currency: 'NGN' },
       userRef: 'buyer-mismatch',
     });
-    const termsHash = decodeURIComponent((new URL(`https://x.test/${order.approval_url ?? ''}`).hash.split('terms=')[1] ?? ''));
+    const termsHash = new URL(order.approval_url ?? '').searchParams.get('terms') ?? '';
     const approvalBody = { order_id: order.order_id, terms_hash: termsHash, challenge_id: 'apt_' + 'd'.repeat(24), verified_at: Date.now() };
     await fetch(`${baseUrl}/v1/orders/${order.order_id}/approval`, {
       method: 'POST',
@@ -323,7 +323,7 @@ describe('the quickstart, end to end', () => {
       idempotency_key: 'mcp-1',
     });
     const order = JSON.parse(buy.content[0]?.text ?? '{}') as { order_id: string; approval_url: string; next_step: string };
-    assert.match(order.approval_url, /#order=/);
+    assert.match(order.approval_url, /\/approve\?order=ord_[0-9a-f]{24}&terms=/);
     assert.match(order.next_step, /Do not approve/);
     const status = await tools.status({ order_id: order.order_id });
     assert.equal((JSON.parse(status.content[0]?.text ?? '{}') as { status: string }).status, 'awaiting_user');
