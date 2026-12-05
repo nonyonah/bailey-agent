@@ -6,10 +6,13 @@
  * memory: nothing is written to disk, nothing reaches the model, and the token
  * dies after a few minutes or on the first claim.
  */
+export type SigninKind = 'password' | 'code';
+
 export type SigninEntry = {
   token: string;
   origin: string;
   label: string;
+  kind: SigninKind;
   createdAt: number;
   expiresAt: number;
   secret: string | null;
@@ -37,12 +40,13 @@ export class SigninRelay {
     }
   }
 
-  create(input: { origin: string; label: string; token: string; at: number }): SigninEntry {
+  create(input: { origin: string; label: string; kind?: SigninKind; token: string; at: number }): SigninEntry {
     this.prune(input.at);
     const entry: SigninEntry = {
       token: input.token,
       origin: input.origin,
       label: input.label,
+      kind: input.kind === 'code' ? 'code' : 'password',
       createdAt: input.at,
       expiresAt: input.at + this.ttlMs,
       secret: null,
@@ -96,9 +100,11 @@ export function signinPage(input: {
   token: string;
   origin: string;
   label: string;
+  kind?: SigninKind;
   problem?: string;
   done?: boolean;
 }): string {
+  const kind = input.kind === 'code' ? 'code' : 'password';
   if (input.done) {
     return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Password sent</title><style>${SIGNIN_CSS}</style>
@@ -106,15 +112,23 @@ export function signinPage(input: {
 <p>Bailey has it now and is finishing the sign-in at ${escapeHtml(input.label || input.origin)}.</p>
 <p class="muted">Go back to the chat and say done. This link is spent.</p></main>`;
   }
+  const heading = kind === 'code' ? 'Enter the code' : 'Enter your password';
+  const hint = kind === 'code'
+    ? 'The code you were just sent. It goes straight to the browser session — not to the chat, not to any log.'
+    : 'It goes straight to the browser session — not to the chat, not to any log.';
+  const field = kind === 'code'
+    ? `<label for="password">One-time code</label>
+<input id="password" name="password" type="text" inputmode="numeric" autocomplete="one-time-code" required maxlength="12" autofocus>`
+    : `<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required maxlength="200" autofocus>`;
   return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Sign in</title><style>${SIGNIN_CSS}</style>
+<title>${kind === 'code' ? 'One-time code' : 'Sign in'}</title><style>${SIGNIN_CSS}</style>
 <main>
-<h1>Enter your password</h1>
-<p class="muted">For ${escapeHtml(input.label || input.origin)}. It goes straight to the browser session — not to the chat, not to any log.</p>
+<h1>${heading}</h1>
+<p class="muted">For ${escapeHtml(input.label || input.origin)}. ${hint}</p>
 ${input.problem ? `<p class="problem">${escapeHtml(input.problem)}</p>` : ''}
 <form method="post" action="/signin/${escapeHtml(input.token)}">
-<label for="password">Password</label>
-<input id="password" name="password" type="password" autocomplete="current-password" required maxlength="200" autofocus>
+${field}
 <button type="submit">Send to Bailey</button>
 </form>
 <p class="muted small">Expires in five minutes and can be used once.</p>

@@ -129,11 +129,13 @@ class CommerceClient:
         query = f'?user_ref={quote(user_ref)}' if user_ref else ''
         return self._call('DELETE', f'/v1/sessions/{merchant}{query}')
 
-    def signin_handoff(self, origin, label=None):
-        """One-time link where the person types a password this process never sees."""
+    def signin_handoff(self, origin, label=None, kind='password'):
+        """One-time link where the person types a secret this process never sees."""
         if not isinstance(origin, str) or not re.fullmatch(r'https?://[^\s/]{1,200}', origin):
             raise CommerceError('invalid_input', 'a page origin is required')
-        payload = {'origin': origin}
+        if kind not in ('password', 'code'):
+            raise CommerceError('invalid_input', 'kind must be password or code')
+        payload = {'origin': origin, 'kind': kind}
         if label:
             payload['label'] = str(label)[:120]
         return self._call('POST', '/v1/signin', payload)

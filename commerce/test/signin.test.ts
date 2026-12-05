@@ -41,6 +41,13 @@ describe('the sign-in relay', () => {
     assert.equal(relay.open('b'.repeat(32), at + 1001), null);
   });
 
+  it('asks for a code when the site wants a code', () => {
+    const page = signinPage({ token: 'd'.repeat(32), origin: 'https://example.com', label: 'Example', kind: 'code' });
+    assert.ok(page.includes('Enter the code'));
+    assert.ok(page.includes('autocomplete="one-time-code"'));
+    assert.equal(page.includes('type="password"'), false);
+  });
+
   it('escapes the merchant label so it cannot become markup', () => {
     const page = signinPage({ token: 'c'.repeat(32), origin: 'https://example.com', label: '<img src=x onerror=alert(1)>' });
     assert.equal(page.includes('<img src=x'), false);
@@ -125,6 +132,19 @@ describe('the sign-in relay over HTTP', () => {
     const form = await fetch(`${baseUrl}/signin/${token}`);
     assert.equal(form.status, 200);
     assert.ok((await form.text()).includes('Enter your password'));
+
+    const codeLink = await fetch(`${baseUrl}/v1/signin`, {
+      method: 'POST',
+      headers: { 'x-api-key': key, 'content-type': 'application/json' },
+      body: JSON.stringify({ origin: 'https://quotes.toscrape.com/login', label: 'Quotes', kind: 'code' }),
+    });
+    const codeBody = (await codeLink.json()) as { token: string; kind: string };
+    assert.equal(codeBody.kind, 'code');
+    const codePage = await fetch(`${baseUrl}/signin/${codeBody.token}`);
+    assert.ok((await codePage.text()).includes('Enter the code'));
+    await fetch(`${baseUrl}/signin/${codeBody.token}`, page({ password: '123456' }));
+    const codeClaim = await fetch(`${baseUrl}/v1/signin/${codeBody.token}/claim`, { method: 'POST', headers: { 'x-api-key': key }, body: '{}' });
+    assert.equal(((await codeClaim.json()) as { password: string }).password, '123456');
 
     const empty = await fetch(`${baseUrl}/v1/signin/${token}/claim`, { method: 'POST', headers: { 'x-api-key': key }, body: '{}' });
     assert.equal(empty.status, 404, 'nothing to claim until the person submits');

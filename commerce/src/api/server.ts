@@ -337,24 +337,24 @@ export function createApiServer(options: ApiOptions) {
         }));
       }
       if (method === 'GET') {
-        return sendHtml(response, 200, signinPage({ token, origin: entry.origin, label: entry.label }));
+        return sendHtml(response, 200, signinPage({ token, origin: entry.origin, label: entry.label, kind: entry.kind }));
       }
       if (method === 'POST') {
         const form = await readForm(request);
         const secret = String(form.password ?? '');
         if (secret.length === 0 || secret.length > 200) {
           return sendHtml(response, 400, signinPage({
-            token, origin: entry.origin, label: entry.label, problem: 'Enter the password again.',
+            token, origin: entry.origin, label: entry.label, kind: entry.kind, problem: 'Enter it again.',
           }));
         }
         if (!signin.submit(token, secret, at)) {
           return sendHtml(response, 410, signinPage({
-            token, origin: entry.origin, label: entry.label, problem: 'This link was already used. Ask Bailey for a new one.',
+            token, origin: entry.origin, label: entry.label, kind: entry.kind, problem: 'This link was already used. Ask Bailey for a new one.',
           }));
         }
-        return sendHtml(response, 200, signinPage({ token, origin: entry.origin, label: entry.label, done: true }));
+        return sendHtml(response, 200, signinPage({ token, origin: entry.origin, label: entry.label, kind: entry.kind, done: true }));
       }
-      return sendHtml(response, 405, signinPage({ token, origin: entry.origin, label: entry.label }));
+      return sendHtml(response, 405, signinPage({ token, origin: entry.origin, label: entry.label, kind: entry.kind }));
     }
 
     if (path === '/approve') {
@@ -565,12 +565,14 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('invalid_input', 'origin must be an http(s) origin');
       }
       const label = typeof body.label === 'string' ? body.label.trim().slice(0, 120) : origin;
-      const entry = signin.create({ origin, label, token: randomBytes(16).toString('hex'), at });
+      const kind = body.kind === 'code' ? 'code' : 'password';
+      const entry = signin.create({ origin, label, kind, token: randomBytes(16).toString('hex'), at });
       send(response, 200, {
         token: entry.token,
+        kind: entry.kind,
         url: `${options.reviewBaseUrl.replace(/\/$/, '')}/signin/${entry.token}`,
         expires_at: new Date(entry.expiresAt).toISOString(),
-        instruction: 'Send this link as its own message, then wait for the person to say they entered the password.',
+        instruction: `Send this link as its own message, then wait for the person to say they entered the ${kind === 'code' ? 'code' : 'password'}.`,
       });
       return;
     }
@@ -582,7 +584,7 @@ export function createApiServer(options: ApiOptions) {
       if (!claimed) {
         throw new CommerceError('not_found', 'the password has not arrived yet, or this link is spent');
       }
-      send(response, 200, { origin: claimed.origin, label: claimed.label, password: claimed.secret });
+      send(response, 200, { origin: claimed.origin, label: claimed.label, kind: claimed.kind, password: claimed.secret });
       return;
     }
 
@@ -724,6 +726,36 @@ export function createApiServer(options: ApiOptions) {
         ...orderView(stored),
         approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${stored.id}&terms=${encodeURIComponent(termsHash)}&sig=${approvalSignature(options.approvalSecret, stored.id, termsHash)}`,
       });
+      return;
+    }
+
+    if (path === '/v1/cards/link' && method === 'POST') {
+      const vault = options.vault;
+      if (!vault || !vault.enabled || !vault.reveal) {
+        throw new CommerceError('rail_unavailable', 'the card vault is off, so there is no card to show');
+      }
+      const cardId = vault.latest ? await vault.latest() : null;
+      if (!cardId) throw new CommerceError('not_found', 'no issued card to show yet');
+      const link = await vault.reveal(cardId);
+      send(response, 200, { card_id: cardId, reveal_url: link.url, expires_at: link.expiresAt });
+      return;
+    }
+
+    const cardLinkMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/card-link$/.exec(path);
+    if (cardLinkMatch && method === 'POST') {
+      const id = cardLinkMatch[1] as string;
+      const order = store.order(developer.id, id);
+      const vault = options.vault;
+      if (!vault || !vault.enabled || !vault.reveal) {
+        throw new CommerceError('rail_unavailable', 'the card vault is off, so there is no card to show');
+      }
+      const paidWith = (order.receipt ?? '').startsWith('card:') ? (order.receipt as string).slice('card:'.length) : '';
+      const cardId = paidWith || (vault.latest ? await vault.latest() : null);
+      if (!cardId) {
+        throw new CommerceError('not_found', 'no issued card to show yet');
+      }
+      const link = await vault.reveal(cardId);
+      send(response, 200, { order_id: id, card_id: cardId, reveal_url: link.url, expires_at: link.expiresAt });
       return;
     }
 

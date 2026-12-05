@@ -127,7 +127,8 @@ class BrowseConfirmationTests(unittest.TestCase):
 
 class BrowseSigninTests(unittest.TestCase):
     def test_signin_needs_a_password_form(self):
-        with patch('bailey.browse.driver.login_probe', return_value={'found': False}):
+        with patch('bailey.browse.driver.login_probe', return_value={'found': False}), \
+             patch('bailey.browse.driver.code_probe', return_value={'found': False}):
             result = json.loads(browse.handle({'action': 'signin'}))
         self.assertFalse(result['success'])
         self.assertEqual(result['code'], 'no_login_form')
@@ -144,3 +145,37 @@ class BrowseSigninTests(unittest.TestCase):
             result = json.loads(browse.handle({'action': 'signin_finish', 'token': 'a' * 32}))
         self.assertFalse(result['success'])
         self.assertEqual(result['code'], 'password_not_arrived')
+
+
+class BrowseCodeStepTests(unittest.TestCase):
+    def test_a_code_page_gets_a_code_link(self):
+        with patch('bailey.browse.driver.login_probe', return_value={'found': False}), \
+             patch('bailey.browse.driver.code_probe', return_value={'found': True, 'origin': 'https://a.example',
+                                                                   'title': 'Verify', 'url': 'https://a.example/verify'}), \
+             patch.object(browse, '_client') as client:
+            client.return_value.signin_handoff.return_value = {'url': 'https://r.example/signin/x', 'token': 'b' * 32}
+            result = json.loads(browse.handle({'action': 'signin'}))
+        self.assertTrue(result['success'])
+        self.assertEqual(result['result']['kind'], 'code')
+        client.return_value.signin_handoff.assert_called_once_with('https://a.example', 'Verify', kind='code')
+
+    def test_finishing_a_password_step_reports_a_following_code_step(self):
+        with patch('bailey.browse.driver.login_finish', return_value={'signed_in': False, 'url': 'https://a.example/verify',
+                                                                      'title': 'Verify', 'text': 'Enter code'}), \
+             patch('bailey.browse.driver.code_probe', return_value={'found': True}), \
+             patch('bailey.browse.driver.login_probe', return_value={'found': False}), \
+             patch.object(browse, '_client') as client:
+            client.return_value.signin_claim.return_value = {'password': 'pw', 'kind': 'password', 'origin': 'https://a.example'}
+            result = json.loads(browse.handle({'action': 'signin_finish', 'token': 'c' * 32}))
+        self.assertTrue(result['result']['needs_code'])
+        self.assertFalse(result['result']['signed_in'])
+
+    def test_a_claimed_code_is_typed_into_the_code_field(self):
+        with patch('bailey.browse.driver.code_finish', return_value={'signed_in': True, 'url': 'https://a.example/home',
+                                                                     'title': 'Home', 'text': 'Welcome'}) as code_finish, \
+             patch.object(browse, '_client') as client:
+            client.return_value.signin_claim.return_value = {'password': '123456', 'kind': 'code', 'origin': 'https://a.example'}
+            result = json.loads(browse.handle({'action': 'signin_finish', 'token': 'd' * 32}))
+        code_finish.assert_called_once_with('123456')
+        self.assertTrue(result['result']['signed_in'])
+        self.assertFalse(result['result']['needs_code'])
