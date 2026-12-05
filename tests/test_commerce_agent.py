@@ -121,13 +121,14 @@ class CommerceToolTests(unittest.TestCase):
         self.assertNotIn(KEY, json.dumps(result))
 
     def test_search_answers_with_a_photo_card_per_product(self):
-        result = self.dispatch('search', query='notebook')
+        with patch.object(commerce, '_card_image', return_value='/home/bailey/data/media/products/card-1.jpg'):
+            result = self.dispatch('search', query='notebook')
         card = result['cards'][0]
         self.assertEqual(card['number'], 1)
         self.assertEqual(card['price'], '₦5,200')
         presentation = result['presentation']
-        self.assertIn('![1. Notebook — ₦5,200](https://ng.jumia.is/unsafe/product/36/6199814/1.jpg)',
-                      presentation)
+        self.assertIn('MEDIA:/home/bailey/data/media/products/card-1.jpg', presentation)
+        self.assertNotIn('![', presentation)
         self.assertIn('1. Notebook — ₦5,200 · Jumia', presentation)
         self.assertIn('https://www.jumia.com.ng/x-418991663.html', presentation)
         self.assertIn('reply with a number', presentation.lower())

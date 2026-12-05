@@ -1,7 +1,10 @@
 """Agent-facing buy tool. Owner-only, direct-message-only, and read/refuse: no execution."""
+import hashlib
 import json
 import os
+import urllib.request
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from .payments import tester_identity
 from bailey.commerce.client import CommerceClient, CommerceError, from_env
 
@@ -10,6 +13,11 @@ from bailey.commerce.client import CommerceClient, CommerceError, from_env
 MAX_ORDER_NAIRA = Decimal('50000')
 # A chat picker shows a handful of choices, not a catalogue page.
 CARD_LIMIT = 3
+# Where rendered cards land; the gateway delivers these as native chat photos.
+MEDIA_DIR = Path(os.environ.get('BAILEY_MEDIA_DIR', '/home/bailey/data/media/products'))
+CARD_SIZE = (640, 340)
+_PHOTO_BOX = 292
+_FONT_DIR = Path('/usr/share/fonts/truetype/dejavu')
 _CURRENCY_SYMBOLS = {'NGN': '₦', 'USD': '$', 'GBP': '£', 'EUR': '€'}
 
 SCHEMA = {
@@ -83,6 +91,86 @@ def _short(text, limit=64):
     return flat if len(flat) <= limit else flat[: limit - 1].rstrip(' ,.;-') + '…'
 
 
+def _font(size, bold=False):
+    from PIL import ImageFont
+    name = 'DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf'
+    try:
+        return ImageFont.truetype(str(_FONT_DIR / name), size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+def _wrapped(text, font, width):
+    from PIL import Image, ImageDraw
+    measure = ImageDraw.Draw(Image.new('RGB', (1, 1))).textlength
+    words, lines, line = str(text).split(), [], ''
+    for word in words:
+        candidate = f'{line} {word}'.strip()
+        if measure(candidate, font=font) <= width or not line:
+            line = candidate
+        else:
+            lines.append(line)
+            line = word
+    if line:
+        lines.append(line)
+    return lines
+
+
+def _photo(url):
+    from io import BytesIO
+    from PIL import Image
+    try:
+        with urllib.request.urlopen(url, timeout=15) as response:  # noqa: S310 - merchant CDN from a search result
+            raw = response.read(4 * 1024 * 1024)
+        return Image.open(BytesIO(raw)).convert('RGB')
+    except Exception:
+        return None
+
+
+def _card_image(card):
+    """One product as a shareable card: photo, number, title, price, merchant."""
+    from PIL import Image, ImageDraw
+    canvas = Image.new('RGB', CARD_SIZE, '#ffffff')
+    draw = ImageDraw.Draw(canvas)
+    photo = _photo(card['image']) if card['image'].startswith('http') else None
+    box = (24, 24, 24 + _PHOTO_BOX, 24 + _PHOTO_BOX)
+    if photo is not None:
+        width, height = photo.size
+        scale = max(_PHOTO_BOX / width, _PHOTO_BOX / height)
+        photo = photo.resize((max(1, int(width * scale)), max(1, int(height * scale))), Image.LANCZOS)
+        left = (photo.width - _PHOTO_BOX) // 2
+        top = (photo.height - _PHOTO_BOX) // 2
+        canvas.paste(photo.crop((left, top, left + _PHOTO_BOX, top + _PHOTO_BOX)), box[:2])
+    else:
+        draw.rectangle(box, fill='#f1f1f4')
+        draw.text((box[0] + 16, box[1] + 16), 'No photo', font=_font(22), fill='#8a8a94')
+    draw.rectangle(box, outline='#e6e6ea', width=1)
+
+    x = box[2] + 26
+    width = CARD_SIZE[0] - x - 26
+    badge = 40
+    draw.ellipse((x, 30, x + badge, 30 + badge), fill='#111118')
+    number_font = _font(24, bold=True)
+    number = str(card['number'])
+    offset = draw.textlength(number, font=number_font)
+    draw.text((x + badge / 2 - offset / 2, 36), number, font=number_font, fill='#ffffff')
+
+    title_font = _font(26, bold=True)
+    y = 88
+    for line in _wrapped(card['title'], title_font, width)[:3]:
+        draw.text((x, y), line, font=title_font, fill='#111118')
+        y += 32
+    price_font = _font(34, bold=True)
+    draw.text((x, y + 14), card['price'], font=price_font, fill='#0a7d3a')
+    draw.text((x, y + 64), card['merchant'].title(), font=_font(22), fill='#6b6b76')
+    draw.text((x, CARD_SIZE[1] - 34), f'Reply {card["number"]} to pick this', font=_font(18), fill='#8a8a94')
+
+    MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    target = MEDIA_DIR / f"card-{hashlib.sha256(card['item_id'].encode()).hexdigest()[:16]}.jpg"
+    canvas.save(target, 'JPEG', quality=86)
+    return target
+
+
 def _cards(result):
     """Search hits as numbered chat cards: what a person sees, not the API payload."""
     cards = []
@@ -93,6 +181,7 @@ def _cards(result):
             'item_id': item.get('id', ''),
             'title': title,
             'label': _short(title),
+            'card_path': '',
             'price': _money(item.get('price')),
             'merchant': (item.get('merchant') or 'jumia').strip(),
             'url': item.get('url', ''),
@@ -108,9 +197,8 @@ def _presentation(query, cards):
     blocks = []
     for card in cards:
         block = []
-        image = card['image']
-        if image.startswith('http'):
-            block.append(f"![{card['number']}. {card['label']} — {card['price']}]({image})")
+        if card['card_path']:
+            block.append(f"MEDIA:{card['card_path']}")
         block.append(f"{card['number']}. {card['label']} — {card['price']} · {card['merchant'].title()}")
         if card['url']:
             block.append(card['url'])
@@ -121,8 +209,14 @@ def _presentation(query, cards):
 def _search(api, query, identity):
     result = api.search(query, user_ref=identity)
     cards = _cards(result)
+    for card in cards:
+        try:
+            card['card_path'] = str(_card_image(card))
+        except Exception:
+            card['card_path'] = ''
     return {**result, 'cards': cards, 'presentation': _presentation(query, cards),
-            'instruction': ('Send presentation to the person as-is, image lines included, then ask which one they want. '
+            'instruction': ('Send presentation to the person exactly as given: every MEDIA: line is a rendered product card and '
+                            'must stay in the reply, or the person sees no photos. Then ask which one they want. '
                             'A number in their reply means that card; quote its item_id.')}
 
 
