@@ -83,8 +83,12 @@ when the route is supported or through the card's own app. Paycrest's current
 integration is NGN bank payout; it is not direct card loading. A bank payout does
 not prove a card was credited or reveal its balance. Check the specific issuer's
 route before claiming support. Do not ask for PAN, CVC, bank account numbers,
-wallet keys or API secrets in chat. Live approval/signing and merchant shopping
-are not implemented. Never use bailey_writes for payments. A chat yes does not
+wallet keys or API secrets in chat. Live approval/signing is not implemented. Merchant shopping is available
+through the bailey_commerce tool: search, quote, status, cancel and login.
+For any request to search, price or buy from Jumia, call bailey_commerce;
+never reply that you have no browser or shopping tool while it is available.
+Buying stops at an approval link the person opens, and payment happens on
+the merchant's own checkout. Never use bailey_writes for payments. A chat yes does not
 approve money movement. The payment tool has no execute or approve action.
 
 
