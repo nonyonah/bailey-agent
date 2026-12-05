@@ -354,9 +354,32 @@ export class JumiaAdapter implements MerchantAdapter {
    * Cart to the checkout page, with the person's own session. A login redirect here
    * is the handoff, not a failure: chat never signs anyone in.
    */
-  async #reachCheckout(run: Run): Promise<string> {
+  async #reachCheckout(run: Run, item?: { id: string; quantity: number }): Promise<string> {
     await run.open(`${this.#origin}/cart/`);
-    const cart = await run.page.evaluate(extractCart);
+    let cart = await run.page.evaluate(extractCart);
+    if (cart.empty && item) {
+      // A guest cart lives in a cookie, so a later run may start without it: put the
+      // ordered item back rather than refusing to pay for a cart we can see is empty.
+      const url = jumiaUrlFromItemId(item.id, this.#host);
+      await run.open(url);
+      await dismissConsent(run);
+      await run.page.waitForLoadState('load').catch(() => undefined);
+      await run.page.waitForTimeout(800);
+      const addToCart = run.page
+        .locator('button[data-cy="add-to-cart"], a[data-cy="add-to-cart"], button:has-text("Add to cart"), button:has-text("Buy Now")')
+        .first();
+      if ((await addToCart.count()) === 0) {
+        throw new CommerceError('merchant_unsupported', 'this product has no add-to-cart control');
+      }
+      await addToCart.click();
+      await run.page.waitForTimeout(2_500);
+      await run.audit('cart_item_readded', { sku: jumiaProductId(url, this.#host), quantity: item.quantity });
+      run.blockHeavyAssets(true);
+      await run.open(`${this.#origin}/cart/`);
+      await dismissConsent(run);
+      await run.page.waitForTimeout(800);
+      cart = await run.page.evaluate(extractCart);
+    }
     if (cart.empty) throw new CommerceError('store_unavailable', 'the saved cart is empty');
     const checkout = run.page
       .locator('button[data-cy="checkout"], a[data-cy="checkout"], button:has-text("Checkout"), a:has-text("Checkout")')
@@ -385,9 +408,10 @@ export class JumiaAdapter implements MerchantAdapter {
    * then paid by the vaulted card: the card form is the processor's iframe, so the
    * injection searches frames, and only the merchant's own pay control is clicked.
    */
-  async payByCard(order: StoredOrder, context: MerchantContext, vault: CardVault): Promise<CardCheckoutResult> {
+  async payByCard(order: StoredOrder, context: MerchantContext, vault: CardVault,
+                  item?: { id: string; quantity: number }): Promise<CardCheckoutResult> {
     return this.#provider.run(this.#scope(context, true), async (run) => {
-      const url = order.checkoutUrl ?? (await this.#reachCheckout(run));
+      const url = order.checkoutUrl ?? (await this.#reachCheckout(run, item));
       if (order.checkoutUrl) await run.open(url);
       const domain = new URL(url).hostname;
       // The payment section may sit behind a "pay with card" control; choosing it is

@@ -176,7 +176,8 @@ export interface MerchantAdapter {
    * card. Only a merchant that declares the card rail may be asked.
    */
   payByCard?(order: import('./store.ts').StoredOrder, context: MerchantContext,
-              vault: import('../payments/vault.ts').CardVault):
+              vault: import('../payments/vault.ts').CardVault,
+              item?: { id: string; quantity: number }):
     Promise<import('../payments/cardcheckout.ts').CardCheckoutResult>;
   linkSession?(state: unknown, context: MerchantContext): Promise<LinkedSession>;
   unlinkSession?(context: MerchantContext): Promise<boolean>;
