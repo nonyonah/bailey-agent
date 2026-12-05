@@ -178,3 +178,187 @@ def state():
                 'title': truncate(await _evaluate_async(client, session_id, 'document.title'), TITLE_LIMIT)}
 
     return _run(work)
+
+
+_SECRET_HINT = ('password', 'passcode', 'pin', 'otp', 'one-time', 'cc-number', 'cc-csc', 'cc-exp',
+                'cvc', 'cvv', 'card number', 'security code', 'postcode')
+_RISK_HINT = ('pay', 'buy', 'order', 'checkout', 'confirm', 'delete', 'remove', 'send', 'post',
+              'submit', 'subscribe', 'book', 'transfer', 'donate', 'unsubscribe', 'place order')
+
+_PROBE_JS = """
+(() => {
+  const spec = %s;
+  const secret = new RegExp(%s, 'i');
+  const risky = new RegExp(%s, 'i');
+  const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  const pick = () => {
+    let el = null;
+    if (spec.selector) el = document.querySelector(spec.selector);
+    if (!el && spec.text) {
+      const want = spec.text.trim().toLowerCase();
+      const nodes = Array.from(document.querySelectorAll('a,button,[role=button],input[type=submit],input[type=button],summary,label'));
+      el = nodes.find(e => visible(e) && ((e.innerText || e.value || '').trim().toLowerCase() === want))
+        || nodes.find(e => visible(e) && (e.innerText || e.value || '').trim().toLowerCase().includes(want));
+    }
+    return el;
+  };
+  const el = pick();
+  if (!el) return {found: false};
+  el.scrollIntoView({block: 'center', inline: 'center'});
+  const type = (el.getAttribute('type') || '').toLowerCase();
+  const form = el.form || el.closest('form');
+  const label = (el.innerText || el.value || el.getAttribute('aria-label') || el.name || el.id || '').trim().slice(0, 90);
+  const hint = [el.name, el.id, el.getAttribute('autocomplete'), type, label].join(' ').toLowerCase();
+  const submits = type === 'submit' || (el.tagName === 'BUTTON' && !!form && (!type || type === 'submit'));
+  return {found: true, label: label, kind: el.tagName.toLowerCase(), input_type: type,
+          submits: submits, secret: type === 'password' || secret.test(hint) || (spec.forType && secret.test(hint)),
+          risky: submits || risky.test(label), href: el.href || ''};
+})()
+"""
+
+_ACT_JS = """
+(() => {
+  const spec = %s;
+  const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  let el = null;
+  if (spec.selector) el = document.querySelector(spec.selector);
+  if (!el && spec.text) {
+    const want = spec.text.trim().toLowerCase();
+    const nodes = Array.from(document.querySelectorAll('a,button,[role=button],input[type=submit],input[type=button],summary,label'));
+    el = nodes.find(e => visible(e) && ((e.innerText || e.value || '').trim().toLowerCase() === want))
+      || nodes.find(e => visible(e) && (e.innerText || e.value || '').trim().toLowerCase().includes(want));
+  }
+  if (!el) return {clicked: false};
+  el.scrollIntoView({block: 'center', inline: 'center'});
+  el.focus();
+  el.click();
+  return {clicked: true, label: (el.innerText || el.value || '').trim().slice(0, 90)};
+})()
+"""
+
+_TYPE_JS = """
+(() => {
+  const spec = %s;
+  const el = document.querySelector(spec.selector);
+  if (!el) return {typed: false};
+  el.scrollIntoView({block: 'center'});
+  el.focus();
+  const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value');
+  if (setter && setter.set) setter.set.call(el, spec.value); else el.value = spec.value;
+  el.dispatchEvent(new Event('input', {bubbles: true}));
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+  return {typed: true, label: (el.name || el.id || spec.selector).slice(0, 90),
+          value_length: spec.value.length};
+})()
+"""
+
+_SELECT_JS = """
+(() => {
+  const spec = %s;
+  const el = document.querySelector(spec.selector);
+  if (!el) return {selected: false};
+  el.value = spec.value;
+  el.dispatchEvent(new Event('input', {bubbles: true}));
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+  return {selected: true, label: (el.name || el.id || spec.selector).slice(0, 90)};
+})()
+"""
+
+
+def _probe(selector=None, text=None, for_type=False):
+    spec = json.dumps({'selector': selector, 'text': text, 'forType': for_type})
+    return _PROBE_JS % (spec, json.dumps('|'.join(_SECRET_HINT)), json.dumps('|'.join(_RISK_HINT)))
+
+
+def probe_target(selector=None, text=None):
+    async def work(client, session_id):
+        result = await _evaluate_async(client, session_id, _probe(selector, text)) or {'found': False}
+        result['url'] = await _evaluate_async(client, session_id, 'location.href')
+        return result
+    return _run(work)
+
+
+def act_click(selector=None, text=None):
+    spec = json.dumps({'selector': selector, 'text': text})
+
+    async def work(client, session_id):
+        await _evaluate_async(client, session_id, _ACT_JS % spec)
+        await _settle(client, session_id, SETTLE_MS)
+        page = await _snapshot(client, session_id)
+        return page
+    return _run(work)
+
+
+def act_type(selector, value, submit=False):
+    spec = json.dumps({'selector': selector, 'value': value})
+
+    async def work(client, session_id):
+        typed = await _evaluate_async(client, session_id, _TYPE_JS % spec)
+        if not (typed or {}).get('typed'):
+            raise BrowseError('not_found', 'that field is not on the page')
+        if submit:
+            await client.send_raw('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Enter', 'code': 'Enter',
+                                                             'windowsVirtualKeyCode': 13}, session_id=session_id)
+            await client.send_raw('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Enter', 'code': 'Enter',
+                                                             'windowsVirtualKeyCode': 13}, session_id=session_id)
+            await _settle(client, session_id, SETTLE_MS)
+        return {'typed': True, 'submitted': bool(submit), 'url': await _evaluate_async(client, session_id, 'location.href')}
+    return _run(work)
+
+
+def act_press(key):
+    keymap = {'enter': ('Enter', 13), 'tab': ('Tab', 9), 'escape': ('Escape', 27), 'esc': ('Escape', 27),
+              'arrowdown': ('ArrowDown', 40), 'arrowup': ('ArrowUp', 38), 'space': (' ', 32)}
+    name = str(key or 'enter').strip().lower()
+    if name not in keymap:
+        raise BrowseError('invalid_input', 'that key is not supported')
+    label, code = keymap[name]
+
+    async def work(client, session_id):
+        for kind in ('keyDown', 'keyUp'):
+            await client.send_raw('Input.dispatchKeyEvent', {'type': kind, 'key': label, 'code': label,
+                                                             'windowsVirtualKeyCode': code}, session_id=session_id)
+        await _settle(client, session_id, 800)
+        return {'pressed': label, 'url': await _evaluate_async(client, session_id, 'location.href')}
+    return _run(work)
+
+
+def act_select(selector, value):
+    spec = json.dumps({'selector': selector, 'value': value})
+
+    async def work(client, session_id):
+        result = await _evaluate_async(client, session_id, _SELECT_JS % spec)
+        if not (result or {}).get('selected'):
+            raise BrowseError('not_found', 'that dropdown is not on the page')
+        return result
+    return _run(work)
+
+
+def act_scroll(direction='down', amount=800):
+    step = -abs(int(amount)) if str(direction).lower() == 'up' else abs(int(amount))
+
+    async def work(client, session_id):
+        await _evaluate_async(client, session_id, f'window.scrollBy(0, {int(step)})')
+        await asyncio.sleep(0.4)
+        return {'scrolled': step, 'url': await _evaluate_async(client, session_id, 'location.href'),
+                'scroll_y': await _evaluate_async(client, session_id, 'Math.round(window.scrollY)')}
+    return _run(work)
+
+
+def act_back():
+    async def work(client, session_id):
+        await _evaluate_async(client, session_id, 'history.back()')
+        await _settle(client, session_id, 2000)
+        page = await _snapshot(client, session_id)
+        return page
+    return _run(work)
+
+
+def list_tabs():
+    async def work(client, session_id):
+        result = await client.send_raw('Target.getTargets')
+        tabs = [{'index': i, 'title': truncate(t.get('title'), TITLE_LIMIT), 'url': t.get('url')}
+                for i, t in enumerate(t for t in result.get('targetInfos', []) if t.get('type') == 'page')]
+        return {'tabs': tabs, 'current': await _evaluate_async(client, session_id, 'location.href')}
+    return _run(work)

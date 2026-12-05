@@ -2,6 +2,7 @@ import importlib.util
 import json
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from bailey.browse.policy import BrowseError, check_url, clean_links, clean_text
@@ -57,11 +58,24 @@ class BrowseToolTests(unittest.TestCase):
         result = json.loads(browse.handle({'action': 'open', 'url': 'https://example.com', 'password': 'x'}))
         self.assertFalse(result['success'])
 
-    def test_unimplemented_actions_never_report_a_page_action(self):
-        for action in ('click', 'type', 'submit', 'login'):
+    def test_unknown_actions_never_report_a_page_action(self):
+        for action in ('submit', 'login', 'eval', 'javascript'):
             result = json.loads(browse.handle({'action': action}))
             self.assertFalse(result['success'])
             self.assertNotIn('result', result)
+
+    def test_click_needs_a_target(self):
+        result = json.loads(browse.handle({'action': 'click'}))
+        self.assertFalse(result['success'])
+        self.assertEqual(result['code'], 'invalid_input')
+
+    def test_type_never_takes_a_secret(self):
+        with patch.object(browse, 'SCHEMA', browse.SCHEMA):
+            with patch('bailey.browse.driver.probe_target',
+                       return_value={'found': True, 'secret': True, 'label': 'Password', 'url': 'https://a.example/'}):
+                result = json.loads(browse.handle({'action': 'type', 'selector': '#pw', 'value': 'hunter2'}))
+        self.assertFalse(result['success'])
+        self.assertEqual(result['code'], 'secret_field')
 
     def test_open_without_a_url_fails_before_touching_a_browser(self):
         result = json.loads(browse.handle({'action': 'open'}))
@@ -76,3 +90,36 @@ class BrowseToolTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BrowseConfirmationTests(unittest.TestCase):
+    def setUp(self):
+        import os, tempfile
+        self.home = tempfile.mkdtemp()
+        os.environ['HERMES_HOME'] = self.home
+
+    def tearDown(self):
+        import os
+        os.environ.pop('HERMES_HOME', None)
+
+    def test_token_only_fires_the_exact_action(self):
+        from bailey.browse import confirm
+        token = confirm.request('click', '{"selector":"#pay","text":""}', 'https://a.example/cart', 'Pay now')
+        self.assertFalse(confirm.consume(token['confirm'], 'click', '{"selector":"#pay","text":""}', 'https://b.example/'))
+        self.assertFalse(confirm.consume(token['confirm'], 'type', '{"selector":"#pay","text":""}', 'https://a.example/cart'))
+        self.assertTrue(confirm.consume(token['confirm'], 'click', '{"selector":"#pay","text":""}', 'https://a.example/cart'))
+
+    def test_token_is_single_use(self):
+        from bailey.browse import confirm
+        token = confirm.request('click', 't', 'https://a.example/', 'Buy')
+        self.assertTrue(confirm.consume(token['confirm'], 'click', 't', 'https://a.example/'))
+        self.assertFalse(confirm.consume(token['confirm'], 'click', 't', 'https://a.example/'))
+
+    def test_expired_tokens_are_dropped(self):
+        import time
+        from bailey.browse import confirm
+        token = confirm.request('click', 't', 'https://a.example/', 'Buy')
+        items = confirm._load()
+        items[token['confirm']]['expires_at'] = time.time() - 1
+        confirm._save(items)
+        self.assertFalse(confirm.consume(token['confirm'], 'click', 't', 'https://a.example/'))
