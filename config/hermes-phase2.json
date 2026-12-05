@@ -49,6 +49,7 @@
    "bailey_writes",
    "bailey_payments",
    "bailey_commerce",
+   "clarify",
    "web",
    "bailey_browse"
   ],
@@ -56,6 +57,7 @@
    "memory",
    "session_search",
    "tts",
+   "clarify",
    "web",
    "bailey_browse"
   ],
@@ -68,6 +70,7 @@
    "bailey_writes",
    "bailey_payments",
    "bailey_commerce",
+   "clarify",
    "web",
    "bailey_browse"
   ]
@@ -126,7 +129,8 @@
    "bailey_tasks",
    "bailey_accounts",
    "bailey_writes",
-   "bailey_payments"
+   "bailey_payments",
+   "bailey_commerce"
   ],
   "photon": [
    "bailey_tasks",
@@ -139,7 +143,8 @@
    "bailey_tasks",
    "bailey_accounts",
    "bailey_writes",
-   "bailey_payments"
+   "bailey_payments",
+   "bailey_commerce"
   ],
   "slack": [
    "bailey_tasks",
