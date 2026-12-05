@@ -8,3 +8,4 @@ provides_tools:
   - bailey_writes
   - bailey_payments
   - bailey_commerce
+  - bailey_browse

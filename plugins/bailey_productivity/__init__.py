@@ -67,3 +67,6 @@ def register(ctx):
     # preview card when the whole message is the URL.
     bind_context(ctx)
     ctx.register_tool(name="bailey_commerce", toolset="bailey_commerce", schema=commerce_schema, handler=commerce_handler)
+
+    from .browse import SCHEMA as browse_schema, handle as browse_handler
+    ctx.register_tool(name="bailey_browse", toolset="bailey_browse", schema=browse_schema, handler=browse_handler)

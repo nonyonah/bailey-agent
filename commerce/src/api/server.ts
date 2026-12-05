@@ -20,6 +20,8 @@ import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
 import type { Store, StoredOrder, StoredPayment } from '../core/store.ts';
 import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
+import { SigninRelay, signinPage } from './signin.ts';
+import { randomBytes } from 'node:crypto';
 import {
   CONSOLE_COOKIE,
   CONSOLE_TTL_SECONDS,
@@ -310,6 +312,9 @@ export function createApiServer(options: ApiOptions) {
     );
   };
 
+  // One-time password relay for browser sign-ins: memory only, five minutes, one claim.
+  const signin = new SigninRelay();
+
   const route = async (request: IncomingMessage, response: ServerResponse) => {
     const at = now();
     const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
@@ -319,6 +324,37 @@ export function createApiServer(options: ApiOptions) {
     if (method === 'GET' && path === '/healthz') {
       send(response, 200, { ok: true, at: new Date(at).toISOString() });
       return;
+    }
+
+    // Sign-in relay: the person types the password, the browser claims it and nothing is stored.
+    const signinMatch = /^\/signin\/([a-f0-9]{32})$/.exec(path);
+    if (signinMatch) {
+      const token = signinMatch[1] as string;
+      const entry = signin.open(token, at);
+      if (!entry) {
+        return sendHtml(response, 410, signinPage({
+          token, origin: '', label: '', problem: 'This link has expired or was already used. Ask Bailey for a new one.',
+        }));
+      }
+      if (method === 'GET') {
+        return sendHtml(response, 200, signinPage({ token, origin: entry.origin, label: entry.label }));
+      }
+      if (method === 'POST') {
+        const form = await readForm(request);
+        const secret = String(form.password ?? '');
+        if (secret.length === 0 || secret.length > 200) {
+          return sendHtml(response, 400, signinPage({
+            token, origin: entry.origin, label: entry.label, problem: 'Enter the password again.',
+          }));
+        }
+        if (!signin.submit(token, secret, at)) {
+          return sendHtml(response, 410, signinPage({
+            token, origin: entry.origin, label: entry.label, problem: 'This link was already used. Ask Bailey for a new one.',
+          }));
+        }
+        return sendHtml(response, 200, signinPage({ token, origin: entry.origin, label: entry.label, done: true }));
+      }
+      return sendHtml(response, 405, signinPage({ token, origin: entry.origin, label: entry.label }));
     }
 
     if (path === '/approve') {
@@ -519,6 +555,35 @@ export function createApiServer(options: ApiOptions) {
         send(response, 200, { merchant, linked: false, removed });
         return;
       }
+    }
+
+    // Sign-in relay and claim: the keyed side of the one-time password handoff.
+    if (method === 'POST' && path === '/v1/signin') {
+      const body = await readBody(request);
+      const origin = typeof body.origin === 'string' ? body.origin.trim() : '';
+      if (!/^https?:\/\/[^\s/]+/.test(origin) || origin.length > 300) {
+        throw new CommerceError('invalid_input', 'origin must be an http(s) origin');
+      }
+      const label = typeof body.label === 'string' ? body.label.trim().slice(0, 120) : origin;
+      const entry = signin.create({ origin, label, token: randomBytes(16).toString('hex'), at });
+      send(response, 200, {
+        token: entry.token,
+        url: `${options.reviewBaseUrl.replace(/\/$/, '')}/signin/${entry.token}`,
+        expires_at: new Date(entry.expiresAt).toISOString(),
+        instruction: 'Send this link as its own message, then wait for the person to say they entered the password.',
+      });
+      return;
+    }
+
+    const signinClaim = /^\/v1\/signin\/([a-f0-9]{32})\/claim$/.exec(path);
+    if (signinClaim && method === 'POST') {
+      await readBody(request);
+      const claimed = signin.claim(signinClaim[1] as string, at);
+      if (!claimed) {
+        throw new CommerceError('not_found', 'the password has not arrived yet, or this link is spent');
+      }
+      send(response, 200, { origin: claimed.origin, label: claimed.label, password: claimed.secret });
+      return;
     }
 
     if (method === 'POST' && path === '/v1/search') {
