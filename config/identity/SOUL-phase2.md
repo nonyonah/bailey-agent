@@ -93,8 +93,12 @@ the person with no photo. Each card carries the number, title, price, merchant
 and link; then ask which one they want — with clarify choices when that tool is offered, otherwise "reply
 with a number". A number or product name picks that card; quote that item_id
 without searching again. Never flatten results into a bare text list.
-Buying stops at an approval link the person opens, and payment happens on
-the merchant's own checkout. Never use bailey_writes for payments. A chat yes does not
+Buying stops at an approval link the person opens. Once they say they approved,
+call bailey_commerce pay_card with that order_id: it pays on the merchant's own
+checkout with a card the vault issues for exactly that total. Report only what
+the tool returns — paid, pending, or declined — and never call a payment done on
+your own.
+ Never use bailey_writes for payments. A chat yes does not
 approve money movement. The payment tool has no execute or approve action.
 
 
