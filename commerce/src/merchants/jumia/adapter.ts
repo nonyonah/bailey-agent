@@ -28,7 +28,7 @@ import { CommerceError } from '../../core/errors.ts';
 import type { OrderStatus } from '../../core/order.ts';
 import { addMoney, parseMoney } from '../../core/money.ts';
 import { hashTerms } from '../../core/ids.ts';
-import type { BrowserProvider, RunContext } from '../../browser/session.ts';
+import type { BrowserProvider, Run, RunContext } from '../../browser/session.ts';
 import { extractCart, extractCatalog, extractOrders, extractProduct, inspectCatalog, type CatalogInspection } from './extract.ts';
 import { jumiaProductId, parseNaira } from './price.ts';
 import { affiliateLink, isAffiliableUrl, jforceFromEnv, type AffiliateConfig } from './affiliate.ts';
@@ -63,6 +63,22 @@ export function mapMerchantStatus(text: string): OrderStatus | null {
   if (/processing|placed|confirmed|preparing|packed/.test(value)) return 'placed';
   // "Awaiting payment", "pending" and anything unrecognised are not evidence.
   return null;
+}
+
+
+/** A first visit shows Jumia's cookie dialog over the page; dismiss it before clicking. */
+async function dismissConsent(run: Run): Promise<void> {
+  const reject = run.page.getByRole('button', { name: /reject optional cookies/i }).first();
+  const accept = run.page.getByRole('button', { name: /accept all cookies/i }).first();
+  const button = (await reject.count()) > 0 ? reject : (await accept.count()) > 0 ? accept : null;
+  if (!button) return;
+  const choice = button === reject ? 'reject_optional' : 'accept_all';
+  // Choosing reloads the page, which destroys the current execution context.
+  const settled = run.page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 10_000 }).catch(() => null);
+  await button.click({ timeout: 3_000 }).catch(() => undefined);
+  await settled;
+  await run.page.waitForTimeout(500);
+  await run.audit('consent_dismissed', { choice });
 }
 
 export function jumiaItemId(url: string): string {
@@ -176,6 +192,9 @@ export class JumiaAdapter implements MerchantAdapter {
     const url = jumiaUrlFromItemId(id, this.#host);
     return this.#provider.run(this.#scope(context), async (run) => {
       await run.open(url);
+      await dismissConsent(run);
+      await run.page.waitForLoadState('load').catch(() => undefined);
+      await run.page.waitForTimeout(800);
       const page = await run.page.evaluate(extractProduct);
       if (!page.title || !page.price) {
         throw new CommerceError('store_unavailable', 'the product page did not state a title and price');
@@ -220,20 +239,38 @@ export class JumiaAdapter implements MerchantAdapter {
 
     return this.#provider.run(this.#scope(context, request.mode === 'browser'), async (run) => {
       await run.open(url);
+      await dismissConsent(run);
+      await run.page.waitForLoadState('load').catch(() => undefined);
+      await run.page.waitForTimeout(800);
       const page = await run.page.evaluate(extractProduct);
       if (!page.title || !page.price) {
         throw new CommerceError('store_unavailable', 'the product page did not state a title and price');
       }
-      const addToCart = run.page
-        .locator('button[data-cy="add-to-cart"], a[data-cy="add-to-cart"], button:has-text("Add to cart"), button:has-text("Buy Now")')
-        .first();
-      if ((await addToCart.count()) === 0) {
-        throw new CommerceError('merchant_unsupported', 'this product has no add-to-cart control');
+      let cart = await run.page.evaluate(extractCart);
+      for (let attempt = 1; attempt <= 2 && cart.empty; attempt += 1) {
+        if (attempt > 1) {
+          await run.open(url);
+          await dismissConsent(run);
+          await run.page.waitForLoadState('load').catch(() => undefined);
+          await run.page.waitForTimeout(800);
+        }
+        const addToCart = run.page
+          .locator('button[data-cy="add-to-cart"], a[data-cy="add-to-cart"], button:has-text("Add to cart"), button:has-text("Buy Now")')
+          .first();
+        if ((await addToCart.count()) === 0) {
+          throw new CommerceError('merchant_unsupported', 'this product has no add-to-cart control');
+        }
+        await addToCart.click();
+        // Jumia adds to the cart over XHR; navigating immediately can beat the write.
+        await run.page.waitForTimeout(2_500);
+        await run.audit('cart_item_added', { sku: jumiaProductId(url, this.#host), quantity: request.quantity, attempt });
+        run.blockHeavyAssets(true);
+        await run.open(`${this.#origin}/cart/`);
+        await dismissConsent(run);
+        await run.page.waitForTimeout(800);
+        cart = await run.page.evaluate(extractCart);
       }
-      await addToCart.click();
-      await run.audit('cart_item_added', { sku: jumiaProductId(url, this.#host), quantity: request.quantity });
-      run.blockHeavyAssets(true);
-      await run.open(`${this.#origin}/cart/`);
+      if (cart.empty) throw new CommerceError('store_unavailable', 'the cart is empty after adding the item');
 
       if (request.quantity > 1) {
         const field = run.page.locator('[data-cy="qty-input"], input[name="quantity"]').first();
@@ -248,10 +285,8 @@ export class JumiaAdapter implements MerchantAdapter {
         } else {
           throw new CommerceError('merchant_unsupported', 'the store does not expose a quantity control in the cart');
         }
+        cart = await run.page.evaluate(extractCart);
       }
-
-      const cart = await run.page.evaluate(extractCart);
-      if (cart.empty) throw new CommerceError('store_unavailable', 'the cart is empty after adding the item');
       const row = cart.rows.find((entry) => entry.title.trim() === page.title.trim()) ?? cart.rows[0];
       if (!row) throw new CommerceError('store_unavailable', 'the cart does not list the item that was added');
 
