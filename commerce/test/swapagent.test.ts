@@ -98,6 +98,24 @@ describe('agent-signed swaps', () => {
     assert.deepEqual(Object.keys(body.balances).sort(), ['devnet', 'mainnet']);
   });
 
+  it('prepares a devnet SOL transfer behind the same approval link', async () => {
+    const signedBefore = signed.length;
+    const prepared = await post('/v1/transfer/prepare', { to: '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM', amount: '0.01', network: 'devnet' });
+    assert.equal(prepared.status, 200);
+    const body = (await prepared.json()) as { summary: string; network: string; approval_url: string };
+    assert.equal(body.network, 'devnet');
+    assert.match(body.summary, /0\.01 SOL/);
+    assert.match(body.approval_url, /\/swap\?t=/);
+    assert.equal(signed.length, signedBefore, 'nothing is signed before approval');
+  });
+
+  it('refuses a transfer over the cap and a destination that is not an address', async () => {
+    const over = await post('/v1/transfer/prepare', { to: '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM', amount: '1', network: 'devnet' });
+    assert.equal(over.status, 402);
+    const bad = await post('/v1/transfer/prepare', { to: 'not-an-address', amount: '0.01', network: 'devnet' });
+    assert.equal(bad.status, 400);
+  });
+
   it('reports why the agent wallet could not sign instead of a bare 500', async () => {
     const registry = new AdapterRegistry();
     const failing = createApiServer({

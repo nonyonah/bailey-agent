@@ -16,6 +16,7 @@ import { hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import type { CardVault } from '../payments/vault.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
+import { buildSolTransfer } from '../swaps/transfer.ts';
 import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
 import type { Store, StoredOrder, StoredPayment } from '../core/store.ts';
@@ -54,7 +55,7 @@ export interface ApiOptions {
   /** The card rail, when the operator turned one on. */
   readonly vault?: CardVault;
   /** Overrides the env-built Privy Solana signer; tests pass a fake, production leaves it unset. */
-  readonly privy?: { address(): Promise<string>; signAndSend(transaction: string): Promise<{ signature: string; transactionId: string | null }> } | null;
+  readonly privy?: { address(): Promise<string>; signAndSend(transaction: string, caip2?: string): Promise<{ signature: string; transactionId: string | null }> } | null;
   /** Which processor settles an order. Defaults to the processors themselves. */
   readonly rail?: (id: 'paystack' | 'flutterwave') => ProcessorRail | null;
   readonly now?: () => number;
@@ -95,6 +96,20 @@ const SOL_RPC: Record<string, string> = {
   mainnet: 'https://api.mainnet-beta.solana.com',
   devnet: 'https://api.devnet.solana.com',
 };
+
+/** The newest blockhash, read over the same RPC the balance comes from. */
+async function latestBlockhash(network: 'mainnet' | 'devnet', fetchImpl: typeof fetch = fetch): Promise<string> {
+  const response = await fetchImpl(SOL_RPC[network]!, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getLatestBlockhash', params: [{ commitment: 'confirmed' }] }),
+    signal: AbortSignal.timeout(6000),
+  });
+  const body = (await response.json()) as { result?: { value?: { blockhash?: string } } };
+  const blockhash = body.result?.value?.blockhash;
+  if (!blockhash) throw new CommerceError('store_unavailable', 'the Solana RPC did not return a blockhash');
+  return blockhash;
+}
 
 /** Reads the agent wallet on both networks so a deposit can be confirmed, not guessed. */
 async function solBalances(address: string, fetchImpl: typeof fetch = fetch): Promise<Record<string, number | null>> {
@@ -365,7 +380,7 @@ export function createApiServer(options: ApiOptions) {
   const swaps = new JupiterSwaps();
   // When a Privy Solana wallet is configured the agent signs; otherwise the person's own wallet does.
   const privySigner = options.privy !== undefined ? options.privy : privySolanaFromEnv();
-  const pendingSwaps = new Map<string, { transaction: string; summary: string; wallet: string; mode: string; expiresAt: number }>();
+  const pendingSwaps = new Map<string, { transaction: string; summary: string; wallet: string; mode: string; expiresAt: number; caip2?: string }>();
 
   const route = async (request: IncomingMessage, response: ServerResponse) => {
     const at = now();
@@ -426,6 +441,31 @@ export function createApiServer(options: ApiOptions) {
         network: 'mainnet',
         caip2: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
         instruction: 'This is the agent wallet on Solana. Show the full address and both balances as returned; say mainnet pays for real swaps and that a swap needs mainnet SOL for the fee.',
+      });
+      return;
+    }
+
+    if (method === 'POST' && path === '/v1/transfer/prepare') {
+      const body = await readBody(request);
+      const network = body.network === 'mainnet' ? 'mainnet' : 'devnet';
+      const to = String(body.to ?? '');
+      const amount = String(body.amount ?? '');
+      if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(to)) throw new CommerceError('invalid_input', 'a Solana destination address is required');
+      const lamports = BigInt(Math.round(Number(amount) * 1e9));
+      if (lamports <= 0n) throw new CommerceError('invalid_input', 'an amount of SOL to send is required');
+      if (lamports > 100_000_000n) throw new CommerceError('spend_cap', 'this service moves at most 0.1 SOL in one transfer');
+      if (!privySigner) throw new CommerceError('merchant_unsupported', 'agent signing is not configured');
+      const wallet = await privySigner.address();
+      const transaction = buildSolTransfer({ from: wallet, to, lamports, blockhash: await latestBlockhash(network) });
+      const token = randomBytes(16).toString('hex');
+      const summary = `Send ${(Number(lamports) / 1e9)} SOL to ${to.slice(0, 4)}…${to.slice(-4)} on ${network}`;
+      pendingSwaps.set(token, { transaction, summary, wallet, mode: 'agent', expiresAt: at + 10 * 60 * 1000,
+                                caip2: network === 'devnet' ? 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1' : 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp' });
+      send(response, 200, {
+        summary, wallet, network, to, amount,
+        approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/swap?t=${token}`,
+        expires_at: new Date(at + 10 * 60 * 1000).toISOString(),
+        instruction: 'Send this link as a message of its own. Nothing moves until the person opens it.',
       });
       return;
     }
@@ -517,7 +557,7 @@ export function createApiServer(options: ApiOptions) {
       pendingSwaps.delete(token);
       let result: { signature: string; transactionId: string | null };
       try {
-        result = await privySigner.signAndSend(pending.transaction);
+        result = await privySigner.signAndSend(pending.transaction, pending.caip2);
       } catch (cause) {
         throw new CommerceError('store_unavailable', (cause as Error)?.message || 'the agent wallet could not sign this swap');
       }

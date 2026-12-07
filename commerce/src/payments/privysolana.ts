@@ -119,10 +119,10 @@ export class PrivySolanaWallet {
   }
 
   /** Signs the prepared base64 transaction and broadcasts it. Returns the signature. */
-  async signAndSend(transactionBase64: string): Promise<{ signature: string; transactionId: string | null }> {
+  async signAndSend(transactionBase64: string, caip2 = this.#caip2): Promise<{ signature: string; transactionId: string | null }> {
     const data = (await this.#call(`/wallets/${this.#walletId}/rpc`, {
       method: 'signAndSendTransaction',
-      caip2: this.#caip2,
+      caip2,
       params: { transaction: transactionBase64, encoding: 'base64' },
     })) as { data?: { hash?: string; transaction_id?: string } };
     const signature = data.data?.hash;
