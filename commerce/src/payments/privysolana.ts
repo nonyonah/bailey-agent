@@ -14,6 +14,22 @@ export const SOLANA_DEVNET = 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1';
 
 type WalletRow = { id?: string; address?: string; chain_type?: string };
 
+/**
+ * Privy hands the authorization key as base64 PKCS#8, sometimes as a PEM. Node
+ * needs one shape, so normalise both rather than asking an operator to edit it.
+ */
+export function normalizeKey(raw: string): string {
+  const text = String(raw ?? '').replaceAll('\\n', '\n').trim();
+  if (text.includes('BEGIN PRIVATE KEY') || text.includes('BEGIN EC PRIVATE KEY')) return text;
+  const compact = text.replace(/\s+/g, '');
+  const der = Buffer.from(compact, 'base64');
+  if (der.length && der[0] === 0x30) {
+    const lines = der.toString('base64').match(/.{1,64}/g) ?? [];
+    return `-----BEGIN PRIVATE KEY-----\n${lines.join('\n')}\n-----END PRIVATE KEY-----\n`;
+  }
+  return text;
+}
+
 function base64url(value: Buffer | string): string {
   return Buffer.from(value).toString('base64').replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
 }
@@ -31,7 +47,7 @@ export function authorizationSignature(privateKeyPem: string, appId: string, url
   }));
   const signer = createSign('SHA256');
   signer.update(`${header}.${payload}`);
-  const signature = signer.sign(privateKeyPem);
+  const signature = signer.sign(normalizeKey(privateKeyPem));
   return `${header}.${payload}.${base64url(signature)}`;
 }
 
@@ -50,7 +66,7 @@ export class PrivySolanaWallet {
     if (!input.walletId) throw new Error('a Privy Solana wallet id is required');
     this.#appId = input.appId;
     this.#appSecret = input.appSecret;
-    this.#authorizationKey = input.authorizationKey;
+    this.#authorizationKey = normalizeKey(input.authorizationKey);
     this.#walletId = input.walletId;
     this.#fetch = input.fetchImpl ?? fetch;
     this.#caip2 = input.caip2 ?? SOLANA_MAINNET;
@@ -72,14 +88,20 @@ export class PrivySolanaWallet {
         'privy-authorization-signature': authorizationSignature(this.#authorizationKey, this.#appId, url, payload),
         'content-type': 'application/json',
         accept: 'application/json',
+        'user-agent': 'Bailey-commerce/0.1',
       },
       body: payload,
     });
     const text = await response.text();
     const parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
     if (!response.ok) {
-      const error = (parsed.error ?? {}) as { message?: string };
-      throw new Error(error.message ?? `Privy returned HTTP ${response.status}`);
+      const raw = typeof parsed.error === 'string' ? parsed.error : (parsed.error as { message?: string } | undefined)?.message;
+      const detail = String(raw ?? `Privy returned HTTP ${response.status}`)
+        .replace(/^Error broadcasting transaction with message:\s*/, '');
+      if (/InvalidAccountForFee|insufficient (funds|lamports)/i.test(detail)) {
+        throw new Error('the agent wallet has no SOL for the network fee; fund it and quote again');
+      }
+      throw new Error(detail);
     }
     return parsed;
   }
@@ -88,7 +110,7 @@ export class PrivySolanaWallet {
   async address(): Promise<string> {
     const auth = 'Basic ' + Buffer.from(`${this.#appId}:${this.#appSecret}`).toString('base64');
     const response = await this.#fetch(`${PRIVY}/wallets/${this.#walletId}`, {
-      headers: { authorization: auth, 'privy-app-id': this.#appId, accept: 'application/json' },
+      headers: { authorization: auth, 'privy-app-id': this.#appId, accept: 'application/json', 'user-agent': 'Bailey-commerce/0.1' },
     });
     if (!response.ok) throw new Error(`Privy refused the wallet read (HTTP ${response.status})`);
     const data = (await response.json()) as WalletRow;
@@ -119,14 +141,14 @@ export class PrivyWalletAdmin {
   constructor(input: { appId: string; appSecret: string; authorizationKey: string; fetchImpl?: typeof fetch }) {
     this.#appId = input.appId;
     this.#appSecret = input.appSecret;
-    this.#authorizationKey = input.authorizationKey;
+    this.#authorizationKey = normalizeKey(input.authorizationKey);
     this.#fetch = input.fetchImpl ?? fetch;
   }
 
   async listSolanaWallets(): Promise<WalletRow[]> {
     const auth = 'Basic ' + Buffer.from(`${this.#appId}:${this.#appSecret}`).toString('base64');
     const response = await this.#fetch(`${PRIVY}/wallets?chain_type=solana`, {
-      headers: { authorization: auth, 'privy-app-id': this.#appId, accept: 'application/json' },
+      headers: { authorization: auth, 'privy-app-id': this.#appId, accept: 'application/json', 'user-agent': 'Bailey-commerce/0.1' },
     });
     if (!response.ok) throw new Error(`Privy refused the wallet list (HTTP ${response.status})`);
     const data = (await response.json()) as { data?: WalletRow[] };
@@ -145,6 +167,7 @@ export class PrivyWalletAdmin {
         'privy-authorization-signature': authorizationSignature(this.#authorizationKey, this.#appId, url, body),
         'content-type': 'application/json',
         accept: 'application/json',
+        'user-agent': 'Bailey-commerce/0.1',
       },
       body,
     });
