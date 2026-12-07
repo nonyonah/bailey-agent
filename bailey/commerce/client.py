@@ -158,6 +158,11 @@ class CommerceClient:
             raise CommerceError('invalid_input', 'that is not a vault session id')
         return self._call('GET', f'/v1/vault/session/{session_id}')
 
+    def transfer_prepare(self, to, amount, network='devnet'):
+        """A plain SOL move, gated by the same approve link as a swap."""
+        return self._call('POST', '/v1/transfer/prepare', {
+            'to': to, 'amount': str(amount), 'network': network})
+
     def swap_wallet(self):
         """The agent's own Solana wallet, so the person can be shown where to send SOL."""
         return self._call('GET', '/v1/swap/wallet')

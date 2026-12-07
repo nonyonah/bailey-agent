@@ -42,6 +42,7 @@ SCHEMA = {
         'A person must approve every purchase. Funding and merchant payouts are not enabled in this tool. '
         'wallet states the agent\'s own Solana address: use it whenever the person asks where to send SOL or what their '
         'wallet address is, and show the address in full rather than abbreviating it. '
+        'transfer moves SOL to a destination on devnet or mainnet through the same approve link; at most 0.1 SOL moves at a time. '
         'After search, reply with the returned presentation text verbatim: its image lines render as product photos, '
         'each card carries a number, price and the merchant link. Then ask which one they want with clarify when it is '
         'offered as a tool; otherwise ask them to reply with a number. Never strip the images or links from a search answer.'
@@ -49,11 +50,13 @@ SCHEMA = {
     'parameters': {'type': 'object', 'additionalProperties': False,
         'properties': {
             'action': {'type': 'string', 'enum': ['capabilities', 'search', 'quote', 'buy', 'status', 'cancel', 'summary',
-                                                 'login', 'pay_card', 'vault_link', 'vault_status', 'swap', 'swap_quote', 'wallet']},
+                                                 'login', 'pay_card', 'vault_link', 'vault_status', 'swap', 'swap_quote', 'wallet', 'transfer']},
             'input_token': {'type': 'string', 'maxLength': 12, 'description': 'Symbol to swap from: SOL, USDC or USDT.'},
             'output_token': {'type': 'string', 'maxLength': 12, 'description': 'Symbol to swap to: SOL, USDC or USDT.'},
             'amount': {'type': 'string', 'maxLength': 24, 'description': 'Amount of the input token, as decimal text.'},
             'wallet': {'type': 'string', 'maxLength': 60, 'description': "The person's Solana address; omit to use the saved one."},
+            'to': {'type': 'string', 'maxLength': 60, 'description': 'Destination Solana address, for transfer.'},
+            'network': {'type': 'string', 'enum': ['devnet', 'mainnet'], 'description': 'Which Solana network a transfer uses.'},
             'slippage_bps': {'type': 'integer', 'minimum': 10, 'maximum': 300},
             'session_id': {'type': 'string', 'maxLength': 40, 'description': 'Vault session id from vault_link.'},
             'query': {'type': 'string', 'maxLength': 200},
@@ -86,7 +89,7 @@ CAPABILITIES = {
 
 ALLOWED_KEYS = {'action', 'query', 'item_id', 'quantity', 'mode', 'coordinates', 'address',
                 'max_spend', 'request_key', 'order_id', 'session_id', 'input_token', 'output_token',
-                'amount', 'wallet', 'slippage_bps'}
+                'amount', 'wallet', 'slippage_bps', 'to', 'network'}
 
 
 def _client():
@@ -309,6 +312,16 @@ def dispatch(args, client=None):
                                 'returned. Say a real swap needs mainnet SOL for its fee, and never invent an address '
                                 'or a balance.')}
 
+    if action == 'transfer':
+        to = (args.get('to') or '').strip()
+        amount = args.get('amount')
+        if not to or not amount:
+            raise CommerceError('invalid_input', 'a destination address and an amount of SOL are required')
+        prepared = api.transfer_prepare(to, amount, args.get('network', 'devnet'))
+        return {**prepared, 'instruction': ('Send approval_url as a message of its own. Opening that link is the whole '
+                                            'approval: no wallet or passkey is needed, because the agent wallet signs. '
+                                            'Nothing moves until it is opened, so never say the SOL was sent before then, '
+                                            'and report only the signature the service returns, never one you invent.')}
     if action in ('swap', 'swap_quote'):
         wallet = args.get('wallet') or os.environ.get('BAILEY_SOLANA_WALLET', '')
         tokens = (args.get('input_token') or 'SOL', args.get('output_token') or 'USDC')

@@ -269,6 +269,28 @@ class SwapToolTests(unittest.TestCase):
         self.assertIn('mainnet: unknown', result['result']['summary'])
         self.assertNotIn('0.0000', result['result']['summary'])
 
+    def test_transfer_returns_a_link_and_says_nothing_moved_yet(self):
+        seen = {}
+
+        class FakeApi:
+            def transfer_prepare(self, to, amount, network='devnet'):
+                seen.update({'to': to, 'amount': amount, 'network': network})
+                return {'summary': 'Send 0.01 SOL to AB73…41NU on devnet', 'approval_url': 'https://review/swap?t=abc'}
+        result = json.loads(commerce.handle({'action': 'transfer', 'to': 'AB73NU2ocZ49HJMS3jQ8RoC2FNxTPuckAuuw7tY441NU',
+                                             'amount': '0.01'}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertEqual(seen['network'], 'devnet')
+        self.assertIn('/swap?t=', result['result']['approval_url'])
+        self.assertIn('nothing moves', result['result']['instruction'].lower())
+
+    def test_transfer_needs_a_destination(self):
+        class FakeApi:
+            def transfer_prepare(self, to, amount, network='devnet'):
+                raise AssertionError('should not be called')
+        result = json.loads(commerce.handle({'action': 'transfer', 'amount': '0.01'}, client=FakeApi()))
+        self.assertFalse(result['success'])
+        self.assertEqual(result['code'], 'invalid_input')
+
     def test_quote_never_returns_a_transaction(self):
         class FakeApi:
             def swap_quote(self, input_symbol, output_symbol, amount, slippage_bps=50):
