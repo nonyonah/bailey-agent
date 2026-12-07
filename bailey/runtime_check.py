@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from bailey.profile import validate, profile_phase
 
-ALLOWED = {"memory", "session_search", "text_to_speech", "clarify", "web_search", "web_extract", "bailey_browse"}
+ALLOWED = {"memory", "session_search", "text_to_speech", "clarify", "web_search", "web_extract", "bailey_browse", "bailey_crypto"}
 
 
 def main():

@@ -9,3 +9,4 @@ provides_tools:
   - bailey_payments
   - bailey_commerce
   - bailey_browse
+  - bailey_crypto
