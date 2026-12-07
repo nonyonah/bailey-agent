@@ -11,6 +11,10 @@ from bailey.commerce.client import CommerceClient, CommerceError, from_env
 # Defence in depth: the API enforces the developer's caps, and the tool refuses
 # anything above this local ceiling before the request leaves the process.
 MAX_ORDER_NAIRA = Decimal('50000')
+# Solana actions ship here but stay off until the operator turns them on.
+SOLANA_ACTIONS = {'swap', 'swap_quote', 'wallet', 'transfer'}
+ACTIONS = {'capabilities', 'search', 'quote', 'buy', 'status', 'cancel', 'summary', 'login', 'pay_card',
+           'vault_link', 'vault_status'} | SOLANA_ACTIONS
 # Native SOL and wrapped SOL both read as the same balance to the person.
 WRAPPED_SOL = 'So11111111111111111111111111111111111111112'
 # Set at registration: the plugin context, used to post one link per message.
@@ -28,6 +32,8 @@ CARD_SIZE = (640, 340)
 _PHOTO_BOX = 292
 _FONT_DIR = Path('/usr/share/fonts/truetype/dejavu')
 _CURRENCY_SYMBOLS = {'NGN': '₦', 'USD': '$', 'GBP': '£', 'EUR': '€'}
+
+SOLANA_ON = os.environ.get('BAILEY_SOLANA', '').strip().lower() in ('1', 'on', 'true', 'yes')
 
 SCHEMA = {
     'name': 'bailey_commerce',
@@ -49,8 +55,7 @@ SCHEMA = {
     ),
     'parameters': {'type': 'object', 'additionalProperties': False,
         'properties': {
-            'action': {'type': 'string', 'enum': ['capabilities', 'search', 'quote', 'buy', 'status', 'cancel', 'summary',
-                                                 'login', 'pay_card', 'vault_link', 'vault_status', 'swap', 'swap_quote', 'wallet', 'transfer']},
+            'action': {'type': 'string', 'enum': sorted(ACTIONS) if SOLANA_ON else sorted(ACTIONS - SOLANA_ACTIONS)},
             'input_token': {'type': 'string', 'maxLength': 12, 'description': 'Symbol to swap from: SOL, USDC or USDT.'},
             'output_token': {'type': 'string', 'maxLength': 12, 'description': 'Symbol to swap to: SOL, USDC or USDT.'},
             'amount': {'type': 'string', 'maxLength': 24, 'description': 'Amount of the input token, as decimal text.'},
@@ -288,10 +293,21 @@ def _wallet_summary(details):
     return f"Solana wallet: {address}\n" + ' · '.join(parts)
 
 
+def _enabled_actions():
+    """Only advertise actions this deployment can actually serve."""
+    return ACTIONS if SOLANA_ON else ACTIONS - SOLANA_ACTIONS
+
+
+def _refuse_dormant(action):
+    if action in SOLANA_ACTIONS and not SOLANA_ON:
+        raise CommerceError('merchant_unsupported', 'solana support is turned off on this deployment')
+
+
 def dispatch(args, client=None):
     if not isinstance(args, dict) or set(args) - ALLOWED_KEYS:
         raise CommerceError('invalid_input', 'unsupported commerce tool arguments')
     action = args.get('action')
+    _refuse_dormant(action)
     if action == 'capabilities':
         return dict(CAPABILITIES)
     api = client or _client()

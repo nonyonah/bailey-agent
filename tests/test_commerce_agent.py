@@ -10,7 +10,12 @@ import unittest
 from unittest import mock
 from unittest.mock import patch
 
+import os
+
 from bailey.commerce.client import CommerceClient, CommerceError
+
+# The Solana actions ship dormant; these tests cover them, so switch them on here.
+os.environ['BAILEY_SOLANA'] = 'on'
 
 # Load the plugin package the same way the other plugin tests do, so the tool is
 # exercised through its real module boundaries.
@@ -116,6 +121,21 @@ class CommerceToolTests(unittest.TestCase):
             self.skipTest('plugin module unavailable in this environment')
         with patch.dict('os.environ', self.env), patch.object(commerce, 'tester_identity', return_value=IDENTITY):
             return commerce.dispatch({'action': action, **fields}, client=self.client)
+
+    def test_solana_actions_stay_out_of_the_schema_until_switched_on(self):
+        import importlib
+        self.assertIn('swap', commerce.SCHEMA['parameters']['properties']['action']['enum'])
+        try:
+            del os.environ['BAILEY_SOLANA']
+            dormant = importlib.reload(commerce)
+            self.assertNotIn('swap', dormant.SCHEMA['parameters']['properties']['action']['enum'])
+            self.assertNotIn('transfer', dormant.SCHEMA['parameters']['properties']['action']['enum'])
+            with self.assertRaises(Exception) as caught:
+                dormant.dispatch({'action': 'swap', 'amount': '0.01'})
+            self.assertEqual(getattr(caught.exception, 'code', ''), 'merchant_unsupported')
+        finally:
+            os.environ['BAILEY_SOLANA'] = 'on'
+            importlib.reload(commerce)
 
     def test_schema_has_no_approval_or_execution_action(self):
         actions = commerce.SCHEMA['parameters']['properties']['action']['enum']
