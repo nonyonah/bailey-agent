@@ -91,6 +91,33 @@ function orderView(order: StoredOrder) {
   };
 }
 
+const SOL_RPC: Record<string, string> = {
+  mainnet: 'https://api.mainnet-beta.solana.com',
+  devnet: 'https://api.devnet.solana.com',
+};
+
+/** Reads the agent wallet on both networks so a deposit can be confirmed, not guessed. */
+async function solBalances(address: string, fetchImpl: typeof fetch = fetch): Promise<Record<string, number | null>> {
+  const read = async (network: string) => {
+    try {
+      const response = await fetchImpl(SOL_RPC[network]!, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getBalance', params: [address] }),
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!response.ok) return null;
+      const body = (await response.json()) as { result?: { value?: number } };
+      const lamports = body.result?.value;
+      return typeof lamports === 'number' ? Number((lamports / 1e9).toFixed(9)) : null;
+    } catch {
+      return null;
+    }
+  };
+  const [mainnet, devnet] = await Promise.all([read('mainnet'), read('devnet')]);
+  return { mainnet, devnet };
+}
+
 export function createApiServer(options: ApiOptions) {
   const { store } = options;
   const now = () => options.now?.() ?? Date.now();
@@ -391,12 +418,14 @@ export function createApiServer(options: ApiOptions) {
 
     if (method === 'GET' && path === '/v1/swap/wallet') {
       if (!privySigner) throw new CommerceError('merchant_unsupported', 'agent signing is not configured');
+      const walletAddress = await privySigner.address();
       send(response, 200, {
-        address: await privySigner.address(),
+        address: walletAddress,
+        balances: await solBalances(walletAddress),
         chain: 'solana',
         network: 'mainnet',
         caip2: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
-        instruction: 'This is the agent wallet on Solana. Show the full address when the person asks for it, and say it needs SOL to cover network fees.',
+        instruction: 'This is the agent wallet on Solana. Show the full address and both balances as returned; say mainnet pays for real swaps and that a swap needs mainnet SOL for the fee.',
       });
       return;
     }

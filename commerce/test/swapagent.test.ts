@@ -91,10 +91,11 @@ describe('agent-signed swaps', () => {
   it('states the agent wallet address the person can fund', async () => {
     const response = await fetch(`${baseUrl}/v1/swap/wallet`, { headers: { 'x-api-key': key } });
     assert.equal(response.status, 200);
-    const body = (await response.json()) as { address: string; chain: string; network: string };
+    const body = (await response.json()) as { address: string; chain: string; network: string; balances: Record<string, number | null> };
     assert.equal(body.address, '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM');
     assert.equal(body.chain, 'solana');
     assert.equal(body.network, 'mainnet');
+    assert.deepEqual(Object.keys(body.balances).sort(), ['devnet', 'mainnet']);
   });
 
   it('reports why the agent wallet could not sign instead of a bare 500', async () => {
