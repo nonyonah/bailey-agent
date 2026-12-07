@@ -45,7 +45,12 @@ SCHEMA = {
     'parameters': {'type': 'object', 'additionalProperties': False,
         'properties': {
             'action': {'type': 'string', 'enum': ['capabilities', 'search', 'quote', 'buy', 'status', 'cancel', 'summary',
-                                                 'login', 'pay_card', 'vault_link', 'vault_status']},
+                                                 'login', 'pay_card', 'vault_link', 'vault_status', 'swap', 'swap_quote']},
+            'input_token': {'type': 'string', 'maxLength': 12, 'description': 'Symbol to swap from: SOL, USDC or USDT.'},
+            'output_token': {'type': 'string', 'maxLength': 12, 'description': 'Symbol to swap to: SOL, USDC or USDT.'},
+            'amount': {'type': 'string', 'maxLength': 24, 'description': 'Amount of the input token, as decimal text.'},
+            'wallet': {'type': 'string', 'maxLength': 60, 'description': "The person's Solana address; omit to use the saved one."},
+            'slippage_bps': {'type': 'integer', 'minimum': 10, 'maximum': 300},
             'session_id': {'type': 'string', 'maxLength': 40, 'description': 'Vault session id from vault_link.'},
             'query': {'type': 'string', 'maxLength': 200},
             'item_id': {'type': 'string', 'description': 'From a previous search result; never composed by you.'},
@@ -76,7 +81,8 @@ CAPABILITIES = {
 }
 
 ALLOWED_KEYS = {'action', 'query', 'item_id', 'quantity', 'mode', 'coordinates', 'address',
-                'max_spend', 'request_key', 'order_id', 'session_id'}
+                'max_spend', 'request_key', 'order_id', 'session_id', 'input_token', 'output_token',
+                'amount', 'wallet', 'slippage_bps'}
 
 
 def _client():
@@ -278,6 +284,21 @@ def dispatch(args, client=None):
                                            'expiry or CVC in chat.')}
     if action == 'vault_status':
         return api.vault_session(args['session_id']) if args.get('session_id') else api.vault_card()
+    if action in ('swap', 'swap_quote'):
+        wallet = args.get('wallet') or os.environ.get('BAILEY_SOLANA_WALLET', '')
+        tokens = (args.get('input_token') or 'SOL', args.get('output_token') or 'USDC')
+        amount = args.get('amount')
+        if not amount:
+            raise CommerceError('invalid_input', 'an amount to swap is required')
+        if action == 'swap_quote':
+            return {**api.swap_quote(tokens[0], tokens[1], amount, args.get('slippage_bps', 50)),
+                    'instruction': 'A quote only. Nothing moves until the person signs in their own wallet.'}
+        if not wallet:
+            raise CommerceError('invalid_input', 'a Solana wallet address is needed to build the swap; ask for it once')
+        prepared = api.swap_prepare(tokens[0], tokens[1], amount, wallet, args.get('slippage_bps', 50))
+        return {**prepared, 'instruction': ('Send approval_url as a message of its own. The person signs in their own '
+                                            'wallet and nothing moves before that; ask them to say when it is signed, '
+                                            'then report what the chain says — never claim a swap happened without it.')}
     identity = tester_identity()
     if action == 'search':
         return _search(api, args.get('query', ''), identity)

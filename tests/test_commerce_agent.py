@@ -208,3 +208,34 @@ class VaultToolTests(unittest.TestCase):
                 return {'linked': True, 'user_id': 'usr_test123456', 'linked_at': '2026-12-07T00:00:00Z'}
         result = json.loads(commerce.handle({'action': 'vault_status'}, client=FakeApi()))
         self.assertTrue(result['result']['linked'])
+
+
+class SwapToolTests(unittest.TestCase):
+    def test_swap_needs_a_wallet_before_building_a_transaction(self):
+        class FakeApi:
+            def swap_prepare(self, *args, **kwargs):
+                raise AssertionError('no transaction should be built without a wallet')
+        result = json.loads(commerce.handle({'action': 'swap', 'input_token': 'SOL', 'output_token': 'USDC',
+                                             'amount': '0.05'}, client=FakeApi()))
+        self.assertFalse(result['success'])
+        self.assertEqual(result['code'], 'invalid_input')
+
+    def test_swap_returns_a_link_and_says_nothing_moved(self):
+        class FakeApi:
+            def swap_prepare(self, input_symbol, output_symbol, amount, wallet, slippage_bps=50):
+                assert (input_symbol, output_symbol, amount, wallet) == ('SOL', 'USDC', '0.05', '9WzD' + 'x' * 28)
+                return {'summary': '0.05 SOL → 3.01 USDC', 'approval_url': 'https://review/swap?t=abc', 'expires_at': 'soon'}
+        result = json.loads(commerce.handle({'action': 'swap', 'input_token': 'SOL', 'output_token': 'USDC',
+                                             'amount': '0.05', 'wallet': '9WzD' + 'x' * 28}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertIn('/swap?t=', result['result']['approval_url'])
+        self.assertIn('nothing moves', result['result']['instruction'].lower())
+
+    def test_quote_never_returns_a_transaction(self):
+        class FakeApi:
+            def swap_quote(self, input_symbol, output_symbol, amount, slippage_bps=50):
+                return {'input': {'amount': '0.05'}, 'output': {'amount': '3.01'}, 'routes': ['Hadron']}
+        result = json.loads(commerce.handle({'action': 'swap_quote', 'input_token': 'SOL',
+                                             'output_token': 'USDC', 'amount': '0.05'}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertNotIn('swapTransaction', json.dumps(result))
