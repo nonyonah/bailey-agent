@@ -126,6 +126,21 @@ export function extractProduct(): {
     if (price) break;
   }
   price ||= (document.querySelector('[data-cy="price"], .price')?.textContent ?? '').trim();
+  if (!price) {
+    let best = '';
+    let largest = 0;
+    for (const node of Array.from(document.querySelectorAll('span, div'))) {
+      if (node.children.length) continue;
+      const text = (node.textContent ?? '').trim();
+      if (!/^₦\s?[\d,]+(\.\d+)?$/.test(text)) continue;
+      const size = Number.parseFloat(getComputedStyle(node as HTMLElement).fontSize) || 0;
+      if (size > largest) {
+        best = text;
+        largest = size;
+      }
+    }
+    price = best;
+  }
 
   const variants = Array.from(document.querySelectorAll('[data-variant]')).map((node) => ({
     id: node.getAttribute('data-variant') ?? '',
