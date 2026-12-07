@@ -234,6 +234,17 @@ class SwapToolTests(unittest.TestCase):
         self.assertIn('/swap?t=', result['result']['approval_url'])
         self.assertIn('nothing moves', result['result']['instruction'].lower())
 
+    def test_wallet_states_the_agent_address_in_full(self):
+        class FakeApi:
+            def swap_wallet(self):
+                return {'address': '4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt', 'chain': 'solana',
+                        'network': 'mainnet'}
+        result = json.loads(commerce.handle({'action': 'wallet'}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertEqual(result['result']['address'], '4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt')
+        self.assertIn('4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt', result['result']['summary'])
+        self.assertIn('in full', result['result']['instruction'].lower())
+
     def test_quote_never_returns_a_transaction(self):
         class FakeApi:
             def swap_quote(self, input_symbol, output_symbol, amount, slippage_bps=50):
