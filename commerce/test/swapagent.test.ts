@@ -88,6 +88,33 @@ describe('agent-signed swaps', () => {
     assert.equal(again.status, 404, 'a swap link is single use');
   });
 
+  it('reports why the agent wallet could not sign instead of a bare 500', async () => {
+    const registry = new AdapterRegistry();
+    const failing = createApiServer({
+      store, registry, userSalt: 's'.repeat(32), approvalSecret: 's'.repeat(40),
+      reviewBaseUrl: 'https://review.bailey.test', caps: () => caps,
+      privy: { async address() { return '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM'; },
+               async signAndSend() { throw new Error('the agent wallet has no SOL for the network fee; fund it and quote again'); } },
+    });
+    await new Promise<void>((resolve) => failing.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${(failing.address() as AddressInfo).port}`;
+    try {
+      const prepared = await fetch(`${url}/v1/swap/prepare`, { method: 'POST',
+        headers: { 'x-api-key': key, 'content-type': 'application/json' },
+        body: JSON.stringify({ input: 'SOL', output: 'USDC', amount: '0.05', mode: 'agent' }) });
+      const body = (await prepared.json()) as { approval_url: string };
+      const token = new URL(body.approval_url).searchParams.get('t')!;
+      const executed = await fetch(`${url}/v1/swap/execute`, { method: 'POST',
+        headers: { 'x-api-key': key, 'content-type': 'application/json' }, body: JSON.stringify({ t: token }) });
+      assert.equal(executed.status, 503);
+      const failure = (await executed.json()) as { error: string; message: string };
+      assert.equal(failure.error, 'store_unavailable');
+      assert.match(failure.message, /no SOL for the network fee/);
+    } finally {
+      await new Promise<void>((resolve) => failing.close(() => resolve()));
+    }
+  });
+
   it('refuses a swap larger than the cap before any transaction exists', async () => {
     const response = await post('/v1/swap/prepare', { input: 'SOL', output: 'USDC', amount: '50', mode: 'agent' });
     assert.equal(response.status, 402);

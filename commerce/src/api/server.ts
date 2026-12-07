@@ -474,7 +474,12 @@ export function createApiServer(options: ApiOptions) {
       if (pending.mode !== 'agent') throw new CommerceError('invalid_input', 'this swap is signed in your own wallet');
       if (!privySigner) throw new CommerceError('merchant_unsupported', 'agent signing is not configured');
       pendingSwaps.delete(token);
-      const result = await privySigner.signAndSend(pending.transaction);
+      let result: { signature: string; transactionId: string | null };
+      try {
+        result = await privySigner.signAndSend(pending.transaction);
+      } catch (cause) {
+        throw new CommerceError('store_unavailable', (cause as Error)?.message || 'the agent wallet could not sign this swap');
+      }
       send(response, 200, { signature: result.signature, transaction_id: result.transactionId, summary: pending.summary });
       return;
     }
