@@ -162,12 +162,14 @@ class CommerceClient:
         return self._call('POST', '/v1/swap/quote', {
             'input': input_symbol, 'output': output_symbol, 'amount': str(amount), 'slippage_bps': int(slippage_bps)})
 
-    def swap_prepare(self, input_symbol, output_symbol, amount, wallet, slippage_bps=50):
-        if not re.fullmatch(r'[1-9A-HJ-NP-Za-km-z]{32,44}', wallet or ''):
-            raise CommerceError('invalid_input', 'a Solana wallet address is required to build the swap')
-        return self._call('POST', '/v1/swap/prepare', {
-            'input': input_symbol, 'output': output_symbol, 'amount': str(amount),
-            'wallet': wallet, 'slippage_bps': int(slippage_bps)})
+    def swap_prepare(self, input_symbol, output_symbol, amount, wallet=None, slippage_bps=50, mode='agent'):
+        payload = {'input': input_symbol, 'output': output_symbol, 'amount': str(amount),
+                   'slippage_bps': int(slippage_bps), 'mode': mode}
+        if mode == 'wallet':
+            if not re.fullmatch(r'[1-9A-HJ-NP-Za-km-z]{32,44}', wallet or ''):
+                raise CommerceError('invalid_input', 'a Solana wallet address is required to build the swap')
+            payload['wallet'] = wallet
+        return self._call('POST', '/v1/swap/prepare', payload)
 
     def summary(self):
         return self._call('GET', '/v1/usage/summary')

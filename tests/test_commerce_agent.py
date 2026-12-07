@@ -211,19 +211,22 @@ class VaultToolTests(unittest.TestCase):
 
 
 class SwapToolTests(unittest.TestCase):
-    def test_swap_needs_a_wallet_before_building_a_transaction(self):
+    def test_swap_uses_the_agent_wallet_when_no_address_is_given(self):
+        seen = {}
+
         class FakeApi:
-            def swap_prepare(self, *args, **kwargs):
-                raise AssertionError('no transaction should be built without a wallet')
+            def swap_prepare(self, input_symbol, output_symbol, amount, wallet=None, slippage_bps=50, mode='agent'):
+                seen.update({'wallet': wallet, 'mode': mode})
+                return {'summary': '0.05 SOL -> 3.01 USDC', 'approval_url': 'https://review/swap?t=abc', 'mode': mode}
         result = json.loads(commerce.handle({'action': 'swap', 'input_token': 'SOL', 'output_token': 'USDC',
                                              'amount': '0.05'}, client=FakeApi()))
-        self.assertFalse(result['success'])
-        self.assertEqual(result['code'], 'invalid_input')
+        self.assertTrue(result['success'])
+        self.assertEqual(seen, {'wallet': None, 'mode': 'agent'})
 
     def test_swap_returns_a_link_and_says_nothing_moved(self):
         class FakeApi:
-            def swap_prepare(self, input_symbol, output_symbol, amount, wallet, slippage_bps=50):
-                assert (input_symbol, output_symbol, amount, wallet) == ('SOL', 'USDC', '0.05', '9WzD' + 'x' * 28)
+            def swap_prepare(self, input_symbol, output_symbol, amount, wallet=None, slippage_bps=50, mode='agent'):
+                assert (input_symbol, output_symbol, amount, wallet, mode) == ('SOL', 'USDC', '0.05', '9WzD' + 'x' * 28, 'wallet')
                 return {'summary': '0.05 SOL → 3.01 USDC', 'approval_url': 'https://review/swap?t=abc', 'expires_at': 'soon'}
         result = json.loads(commerce.handle({'action': 'swap', 'input_token': 'SOL', 'output_token': 'USDC',
                                              'amount': '0.05', 'wallet': '9WzD' + 'x' * 28}, client=FakeApi()))

@@ -293,9 +293,9 @@ def dispatch(args, client=None):
         if action == 'swap_quote':
             return {**api.swap_quote(tokens[0], tokens[1], amount, args.get('slippage_bps', 50)),
                     'instruction': 'A quote only. Nothing moves until the person signs in their own wallet.'}
-        if not wallet:
-            raise CommerceError('invalid_input', 'a Solana wallet address is needed to build the swap; ask for it once')
-        prepared = api.swap_prepare(tokens[0], tokens[1], amount, wallet, args.get('slippage_bps', 50))
+        # With no explicit wallet the agent's own Privy wallet signs, which is how the Base wallet works.
+        prepared = api.swap_prepare(tokens[0], tokens[1], amount, wallet or None,
+                                   args.get('slippage_bps', 50), mode='wallet' if wallet else 'agent')
         return {**prepared, 'instruction': ('Send approval_url as a message of its own. The person signs in their own '
                                             'wallet and nothing moves before that; ask them to say when it is signed, '
                                             'then report what the chain says — never claim a swap happened without it.')}
