@@ -23,6 +23,7 @@ import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
 import { SigninRelay, signinPage } from './signin.ts';
 import { swapPage } from './swap-page.ts';
 import { JupiterSwaps, SWAP_MINTS, formatUnits, fromSymbol, SOL, USDC } from '../swaps/jupiter.ts';
+import { privySolanaFromEnv } from '../payments/privysolana.ts';
 import { randomBytes } from 'node:crypto';
 import {
   CONSOLE_COOKIE,
@@ -52,6 +53,8 @@ export interface ApiOptions {
   readonly queue?: MerchantQueue;
   /** The card rail, when the operator turned one on. */
   readonly vault?: CardVault;
+  /** Overrides the env-built Privy Solana signer; tests pass a fake, production leaves it unset. */
+  readonly privy?: { address(): Promise<string>; signAndSend(transaction: string): Promise<{ signature: string; transactionId: string | null }> } | null;
   /** Which processor settles an order. Defaults to the processors themselves. */
   readonly rail?: (id: 'paystack' | 'flutterwave') => ProcessorRail | null;
   readonly now?: () => number;
@@ -333,7 +336,9 @@ export function createApiServer(options: ApiOptions) {
   const signin = new SigninRelay();
   // Swaps wait here between quote and signature: a base64 transaction and ten minutes.
   const swaps = new JupiterSwaps();
-  const pendingSwaps = new Map<string, { transaction: string; summary: string; wallet: string; expiresAt: number }>();
+  // When a Privy Solana wallet is configured the agent signs; otherwise the person's own wallet does.
+  const privySigner = options.privy !== undefined ? options.privy : privySolanaFromEnv();
+  const pendingSwaps = new Map<string, { transaction: string; summary: string; wallet: string; mode: string; expiresAt: number }>();
 
   const route = async (request: IncomingMessage, response: ServerResponse) => {
     const at = now();
@@ -413,7 +418,11 @@ export function createApiServer(options: ApiOptions) {
       const inputMint = fromSymbol(String(body.input ?? 'SOL')) ?? String(body.input ?? '');
       const outputMint = fromSymbol(String(body.output ?? 'USDC')) ?? String(body.output ?? '');
       const amount = String(body.amount ?? '');
-      const wallet = String(body.wallet ?? '');
+      const mode = body.mode === 'agent' ? 'agent' : 'wallet';
+      if (mode === 'agent' && !privySigner) {
+        throw new CommerceError('merchant_unsupported', 'agent signing is not configured; send a wallet address instead');
+      }
+      const wallet = mode === 'agent' ? await privySigner!.address() : String(body.wallet ?? '');
       const quote = await swaps.quote(inputMint, outputMint, amount, Number(body.slippage_bps ?? 50));
       const ceiling = swapMaxUnits()[inputMint];
       const units = Number(quote.inAmount) / 10 ** SWAP_MINTS[inputMint]!.decimals;
@@ -425,7 +434,7 @@ export function createApiServer(options: ApiOptions) {
       const token = randomBytes(16).toString('hex');
       const summary = `${formatUnits(quote.inAmount, inputMint)} ${SWAP_MINTS[inputMint]!.symbol} → ` +
         `${formatUnits(quote.outAmount, outputMint)} ${SWAP_MINTS[outputMint]!.symbol}`;
-      pendingSwaps.set(token, { transaction: prepared.swapTransaction, summary, wallet, expiresAt: at + 10 * 60 * 1000 });
+      pendingSwaps.set(token, { transaction: prepared.swapTransaction, summary, wallet, mode, expiresAt: at + 10 * 60 * 1000 });
       if (pendingSwaps.size > 20) {
         for (const [key, value] of pendingSwaps) if (value.expiresAt <= at) pendingSwaps.delete(key);
       }
@@ -435,6 +444,7 @@ export function createApiServer(options: ApiOptions) {
         price_impact_pct: quote.priceImpactPct,
         routes: quote.routes,
         wallet,
+        mode,
         approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/swap?t=${token}`,
         expires_at: new Date(at + 10 * 60 * 1000).toISOString(),
         instruction: 'Send this link to the person as a message of its own. They approve in their wallet; nothing moves before that.',
@@ -450,7 +460,23 @@ export function createApiServer(options: ApiOptions) {
         return sendHtmlScripted(response, 410, swapPage({ summary: '', wallet: '', expired: true, transaction: '' }));
       }
       return sendHtmlScripted(response, 200, swapPage({ summary: pending.summary, wallet: pending.wallet, expired: false,
-                                                        transaction: pending.transaction, token }));
+                                                        transaction: pending.mode === 'agent' ? '' : pending.transaction,
+                                                        token, agent: pending.mode === 'agent' }));
+    }
+
+    if (method === 'POST' && path === '/v1/swap/execute') {
+      const body = await readBody(request);
+      const token = String(body.t ?? '');
+      const pending = pendingSwaps.get(token);
+      if (!pending || pending.expiresAt <= at) {
+        throw new CommerceError('not_found', 'that swap expired or was already used; ask for a fresh quote');
+      }
+      if (pending.mode !== 'agent') throw new CommerceError('invalid_input', 'this swap is signed in your own wallet');
+      if (!privySigner) throw new CommerceError('merchant_unsupported', 'agent signing is not configured');
+      pendingSwaps.delete(token);
+      const result = await privySigner.signAndSend(pending.transaction);
+      send(response, 200, { signature: result.signature, transaction_id: result.transactionId, summary: pending.summary });
+      return;
     }
 
     if (path === '/approve') {

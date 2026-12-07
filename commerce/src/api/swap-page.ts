@@ -10,13 +10,14 @@ export function swapPage(input: {
   expired: boolean;
   transaction: string;
   token?: string;
+  agent?: boolean;
 }): string {
   const body = input.expired
     ? `<h1>This swap expired</h1><p class="muted">Quotes only live ten minutes. Ask Bailey for a fresh one.</p>`
     : `<h1>Approve this swap</h1>
 <p class="big">${escape(input.summary)}</p>
-<p class="muted">Wallet ${escape(input.wallet.slice(0, 4))}…${escape(input.wallet.slice(-4))} · nothing moves until you sign</p>
-<button id="go">Approve in wallet</button>
+<p class="muted">Wallet ${escape(input.wallet.slice(0, 4))}…${escape(input.wallet.slice(-4))} · nothing moves until you approve</p>
+<button id="go">${input.agent ? 'Approve and swap' : 'Approve in wallet'}</button>
 <p id="status" class="muted small">Waiting</p>`;
   return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Approve swap</title>
@@ -32,7 +33,26 @@ export function swapPage(input: {
   button[disabled] { opacity:.5; }
 </style>
 <main>${body}</main>
-<script type="module">
+${input.agent ? `<script>
+const TOKEN = ${JSON.stringify(input.token ?? '')};
+const status = document.getElementById('status');
+const go = document.getElementById('go');
+if (go) go.addEventListener('click', async () => {
+  go.disabled = true;
+  status.textContent = 'Signing…';
+  try {
+    const response = await fetch('/v1/swap/execute', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ t: TOKEN }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.message || data.error || 'the swap was refused');
+    status.textContent = 'Swapped. Signature ' + data.signature;
+  } catch (error) {
+    go.disabled = false;
+    status.textContent = String(error?.message || error);
+  }
+});
+</script>` : `<script type="module">
 import { Transaction, Connection } from 'https://esm.sh/@solana/web3.js@1.95.3';
 const TX = ${JSON.stringify(input.transaction)};
 const status = document.getElementById('status');
@@ -56,7 +76,7 @@ if (go) go.addEventListener('click', async () => {
     status.textContent = String(error?.message || error);
   }
 });
-</script>`;
+</script>`}`;
 }
 
 function escape(value: string): string {
