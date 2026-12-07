@@ -246,29 +246,28 @@ class SwapToolTests(unittest.TestCase):
         self.assertIn('/swap?t=', result['result']['approval_url'])
         self.assertIn('nothing moves', result['result']['instruction'].lower())
 
-    def test_wallet_states_the_agent_address_in_full(self):
+    def test_wallet_states_the_address_and_both_network_balances_in_full(self):
         class FakeApi:
             def swap_wallet(self):
                 return {'address': '4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt', 'chain': 'solana',
-                        'network': 'mainnet'}
-        with mock.patch.dict(sys.modules, fake_crypto([{'mint': None, 'amount': 1.25}])):
-            result = json.loads(commerce.handle({'action': 'wallet'}, client=FakeApi()))
+                        'network': 'mainnet', 'balances': {'mainnet': 0, 'devnet': 0.5}}
+        result = json.loads(commerce.handle({'action': 'wallet'}, client=FakeApi()))
         self.assertTrue(result['success'])
         self.assertEqual(result['result']['address'], '4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt')
-        self.assertEqual(result['result']['balance_sol'], 1.25)
-        self.assertIn('1.2500 SOL', result['result']['summary'])
+        self.assertIn('4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt', result['result']['summary'])
+        self.assertIn('mainnet: 0.0000 SOL', result['result']['summary'])
+        self.assertIn('devnet: 0.5000 SOL', result['result']['summary'])
         self.assertIn('in full', result['result']['instruction'].lower())
 
-    def test_wallet_still_states_the_address_when_the_chain_cannot_be_read(self):
+    def test_wallet_says_unknown_when_the_service_could_not_read_the_chain(self):
         class FakeApi:
             def swap_wallet(self):
                 return {'address': '4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt', 'chain': 'solana',
-                        'network': 'mainnet'}
-        with mock.patch.dict(sys.modules, fake_crypto(side_effect=OSError('rpc down'))):
-            result = json.loads(commerce.handle({'action': 'wallet'}, client=FakeApi()))
+                        'network': 'mainnet', 'balances': {'mainnet': None, 'devnet': None}}
+        result = json.loads(commerce.handle({'action': 'wallet'}, client=FakeApi()))
         self.assertTrue(result['success'])
-        self.assertIsNone(result['result']['balance_sol'])
-        self.assertIn('4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt', result['result']['summary'])
+        self.assertIn('mainnet: unknown', result['result']['summary'])
+        self.assertNotIn('0.0000', result['result']['summary'])
 
     def test_quote_never_returns_a_transaction(self):
         class FakeApi:

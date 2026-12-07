@@ -273,16 +273,16 @@ def _ceiling(value):
     return {'amount': format(amount, 'f'), 'currency': 'NGN'}
 
 
-def _wallet_balance(address):
-    """Read the wallet on chain so a funded address is confirmed, not guessed."""
-    try:
-        from bailey.crypto import solana
-        holdings = solana.balances(address)
-        sol = sum(float(item.get('amount') or 0) for item in holdings if item.get('mint') in (None, WRAPPED_SOL))
-    except Exception:
-        return {'balance_sol': None, 'summary': f'Solana wallet: {address}'}
-    return {'balance_sol': round(sol, 9),
-            'summary': f'Solana wallet: {address}\nBalance: {sol:,.4f} SOL'}
+def _wallet_summary(details):
+    """The address with what each network holds, so a deposit can be confirmed."""
+    address = details['address']
+    balances = details.get('balances') or {}
+    parts = []
+    for network in ('mainnet', 'devnet'):
+        amount = balances.get(network)
+        shown = 'unknown' if amount is None else f'{float(amount):,.4f} SOL'
+        parts.append(f'{network}: {shown}')
+    return f"Solana wallet: {address}\n" + ' · '.join(parts)
 
 
 def dispatch(args, client=None):
@@ -302,9 +302,12 @@ def dispatch(args, client=None):
         return api.vault_session(args['session_id']) if args.get('session_id') else api.vault_card()
     if action == 'wallet':
         details = api.swap_wallet()
-        return {**details, **_wallet_balance(details['address']),
-                'instruction': ('Show the address in full, exactly as returned. Say it is the agent wallet that signs '
-                                'swaps, report the SOL balance as it is returned, and never invent an address or a balance.')}
+        balances = {network: (None if value is None else float(value))
+                    for network, value in (details.get('balances') or {}).items()}
+        return {**details, 'balances': balances, 'summary': _wallet_summary(details),
+                'instruction': ('Show the address in full, exactly as returned, and report both balances as they are '
+                                'returned. Say a real swap needs mainnet SOL for its fee, and never invent an address '
+                                'or a balance.')}
 
     if action in ('swap', 'swap_quote'):
         wallet = args.get('wallet') or os.environ.get('BAILEY_SOLANA_WALLET', '')
