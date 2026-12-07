@@ -21,6 +21,8 @@ import type { MerchantQueue } from '../jobs/queue.ts';
 import type { Store, StoredOrder, StoredPayment } from '../core/store.ts';
 import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
 import { SigninRelay, signinPage } from './signin.ts';
+import { swapPage } from './swap-page.ts';
+import { JupiterSwaps, SWAP_MINTS, formatUnits, fromSymbol, SOL, USDC } from '../swaps/jupiter.ts';
 import { randomBytes } from 'node:crypto';
 import {
   CONSOLE_COOKIE,
@@ -112,6 +114,21 @@ export function createApiServer(options: ApiOptions) {
       'x-frame-options': 'DENY',
       // No script at all on the console, and forms may only post back here.
       'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    });
+    response.end(html);
+  };
+
+  // The swap page needs a wallet library and one RPC host; every other page stays script-free.
+  const sendHtmlScripted = (response: ServerResponse, status: number, html: string) => {
+    response.writeHead(status, {
+      'content-type': 'text/html; charset=utf-8',
+      'content-length': Buffer.byteLength(html),
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+      'x-frame-options': 'DENY',
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' https://esm.sh; " +
+        "connect-src 'self' https://api.mainnet-beta.solana.com https://esm.sh; base-uri 'none'; frame-ancestors 'none'",
     });
     response.end(html);
   };
@@ -314,6 +331,9 @@ export function createApiServer(options: ApiOptions) {
 
   // One-time password relay for browser sign-ins: memory only, five minutes, one claim.
   const signin = new SigninRelay();
+  // Swaps wait here between quote and signature: a base64 transaction and ten minutes.
+  const swaps = new JupiterSwaps();
+  const pendingSwaps = new Map<string, { transaction: string; summary: string; wallet: string; expiresAt: number }>();
 
   const route = async (request: IncomingMessage, response: ServerResponse) => {
     const at = now();
@@ -355,6 +375,82 @@ export function createApiServer(options: ApiOptions) {
         return sendHtml(response, 200, signinPage({ token, origin: entry.origin, label: entry.label, done: true }));
       }
       return sendHtml(response, 405, signinPage({ token, origin: entry.origin, label: entry.label }));
+    }
+
+
+    // Solana swaps: quote now, sign on the person's own device, nothing moves here.
+    const swapMaxUnits = (): Record<string, number> => ({
+      [SOL]: Number(process.env.COMMERCE_SWAP_MAX_SOL ?? 2),
+      [USDC]: Number(process.env.COMMERCE_SWAP_MAX_USDC ?? 200),
+    });
+
+    if (method === 'POST' && path === '/v1/swap/quote') {
+      const body = await readBody(request);
+      const inputMint = fromSymbol(String(body.input ?? 'SOL')) ?? String(body.input ?? '');
+      const outputMint = fromSymbol(String(body.output ?? 'USDC')) ?? String(body.output ?? '');
+      const amount = String(body.amount ?? '');
+      const quote = await swaps.quote(inputMint, outputMint, amount, Number(body.slippage_bps ?? 50));
+      const ceiling = swapMaxUnits()[inputMint];
+      const units = Number(quote.inAmount) / 10 ** SWAP_MINTS[inputMint]!.decimals;
+      if (ceiling !== undefined && units > ceiling) {
+        throw new CommerceError('spend_cap',
+          `this service swaps at most ${ceiling} ${SWAP_MINTS[inputMint]!.symbol} at a time; asked for ${units}`);
+      }
+      send(response, 200, {
+        input: { mint: inputMint, symbol: SWAP_MINTS[inputMint]!.symbol, amount: formatUnits(quote.inAmount, inputMint) },
+        output: { mint: outputMint, symbol: SWAP_MINTS[outputMint]!.symbol, amount: formatUnits(quote.outAmount, outputMint) },
+        minimum_received: formatUnits(quote.otherAmountThreshold, outputMint),
+        price_impact_pct: quote.priceImpactPct,
+        slippage_bps: quote.slippageBps,
+        routes: quote.routes,
+        instruction: 'A quote only. Nothing moves until the person signs in their own wallet.',
+      });
+      return;
+    }
+
+    if (method === 'POST' && path === '/v1/swap/prepare') {
+      const body = await readBody(request);
+      const inputMint = fromSymbol(String(body.input ?? 'SOL')) ?? String(body.input ?? '');
+      const outputMint = fromSymbol(String(body.output ?? 'USDC')) ?? String(body.output ?? '');
+      const amount = String(body.amount ?? '');
+      const wallet = String(body.wallet ?? '');
+      const quote = await swaps.quote(inputMint, outputMint, amount, Number(body.slippage_bps ?? 50));
+      const ceiling = swapMaxUnits()[inputMint];
+      const units = Number(quote.inAmount) / 10 ** SWAP_MINTS[inputMint]!.decimals;
+      if (ceiling !== undefined && units > ceiling) {
+        throw new CommerceError('spend_cap',
+          `this service swaps at most ${ceiling} ${SWAP_MINTS[inputMint]!.symbol} at a time; asked for ${units}`);
+      }
+      const prepared = await swaps.prepare(quote, wallet);
+      const token = randomBytes(16).toString('hex');
+      const summary = `${formatUnits(quote.inAmount, inputMint)} ${SWAP_MINTS[inputMint]!.symbol} → ` +
+        `${formatUnits(quote.outAmount, outputMint)} ${SWAP_MINTS[outputMint]!.symbol}`;
+      pendingSwaps.set(token, { transaction: prepared.swapTransaction, summary, wallet, expiresAt: at + 10 * 60 * 1000 });
+      if (pendingSwaps.size > 20) {
+        for (const [key, value] of pendingSwaps) if (value.expiresAt <= at) pendingSwaps.delete(key);
+      }
+      send(response, 200, {
+        summary,
+        minimum_received: formatUnits(quote.otherAmountThreshold, outputMint),
+        price_impact_pct: quote.priceImpactPct,
+        routes: quote.routes,
+        wallet,
+        approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/swap?t=${token}`,
+        expires_at: new Date(at + 10 * 60 * 1000).toISOString(),
+        instruction: 'Send this link to the person as a message of its own. They approve in their wallet; nothing moves before that.',
+      });
+      return;
+    }
+
+    const swapPageMatch = /^\/swap$/.exec(path);
+    if (swapPageMatch && method === 'GET') {
+      const token = url.searchParams.get('t') ?? '';
+      const pending = pendingSwaps.get(token);
+      if (!pending || pending.expiresAt <= at) {
+        return sendHtmlScripted(response, 410, swapPage({ summary: '', wallet: '', expired: true, transaction: '' }));
+      }
+      return sendHtmlScripted(response, 200, swapPage({ summary: pending.summary, wallet: pending.wallet, expired: false,
+                                                        transaction: pending.transaction, token }));
     }
 
     if (path === '/approve') {
