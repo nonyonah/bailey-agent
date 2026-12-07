@@ -7,6 +7,7 @@
  */
 import { mkdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
 import path from 'node:path';
+import { resilientFetch } from '../net/resilient.ts';
 
 const AGENTCARD_BASE = 'https://api.agentcard.sh/api/v2';
 
@@ -35,7 +36,7 @@ export class AgentcardVaultSessions {
   readonly #fetch: typeof fetch;
   #token: { value: string; expiresAt: number } | null = null;
 
-  constructor(clientId: string, clientSecret: string, fetchImpl: typeof fetch = fetch) {
+  constructor(clientId: string, clientSecret: string, fetchImpl: typeof fetch = resilientFetch()) {
     if (!clientId || !clientSecret) throw new Error('Agentcard client credentials are required');
     this.#clientId = clientId;
     this.#clientSecret = clientSecret;
@@ -134,7 +135,7 @@ export class VaultUserStore {
 
 /** Vault sessions only exist where Agentcard credentials do; otherwise the routes are absent. */
 export function vaultSessionsFromEnv(env: NodeJS.ProcessEnv = process.env,
-                                     fetchImpl: typeof fetch = fetch): AgentcardVaultSessions | null {
+                                     fetchImpl: typeof fetch = resilientFetch()): AgentcardVaultSessions | null {
   const clientId = env.AGENTCARD_CLIENT_ID;
   const clientSecret = env.AGENTCARD_CLIENT_SECRET;
   if (!clientId || !clientSecret) return null;
