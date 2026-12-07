@@ -88,6 +88,15 @@ describe('agent-signed swaps', () => {
     assert.equal(again.status, 404, 'a swap link is single use');
   });
 
+  it('states the agent wallet address the person can fund', async () => {
+    const response = await fetch(`${baseUrl}/v1/swap/wallet`, { headers: { 'x-api-key': key } });
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { address: string; chain: string; network: string };
+    assert.equal(body.address, '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM');
+    assert.equal(body.chain, 'solana');
+    assert.equal(body.network, 'mainnet');
+  });
+
   it('reports why the agent wallet could not sign instead of a bare 500', async () => {
     const registry = new AdapterRegistry();
     const failing = createApiServer({

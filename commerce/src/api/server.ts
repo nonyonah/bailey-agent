@@ -389,6 +389,18 @@ export function createApiServer(options: ApiOptions) {
       [USDC]: Number(process.env.COMMERCE_SWAP_MAX_USDC ?? 200),
     });
 
+    if (method === 'GET' && path === '/v1/swap/wallet') {
+      if (!privySigner) throw new CommerceError('merchant_unsupported', 'agent signing is not configured');
+      send(response, 200, {
+        address: await privySigner.address(),
+        chain: 'solana',
+        network: 'mainnet',
+        caip2: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+        instruction: 'This is the agent wallet on Solana. Show the full address when the person asks for it, and say it needs SOL to cover network fees.',
+      });
+      return;
+    }
+
     if (method === 'POST' && path === '/v1/swap/quote') {
       const body = await readBody(request);
       const inputMint = fromSymbol(String(body.input ?? 'SOL')) ?? String(body.input ?? '');
