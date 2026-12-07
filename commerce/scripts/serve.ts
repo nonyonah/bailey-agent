@@ -21,6 +21,8 @@ const server = createApiServer({
   webhooks: config.webhooks,
   queue: config.queue,
   vault: config.vault,
+  vaultSessions: config.vaultSessions,
+  vaultUsers: config.vaultUsers,
 });
 
 server.listen(config.port, config.host, () => {

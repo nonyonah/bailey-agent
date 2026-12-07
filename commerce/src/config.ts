@@ -18,6 +18,7 @@ import { WebhookSender } from './api/webhooks.ts';
 import { PlaywrightProvider, SessionStore, sessionKeyFromEnv } from './browser/session.ts';
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
+import { AgentcardVaultSessions, VaultUserStore, vaultSessionsFromEnv } from './payments/vaultsession.ts';
 import { vaultFromEnv, type CardVault } from './payments/vault.ts';
 
 export interface RuntimeConfig {
@@ -36,6 +37,10 @@ export interface RuntimeConfig {
   readonly affiliate: AffiliateConfig | null;
   /** The card vault. Off unless the operator sets COMMERCE_CARD_VAULT=sapiom. */
   readonly vault: CardVault;
+  /** Agentcard Vault sessions: the person's own card, stored once. Null without credentials. */
+  readonly vaultSessions: AgentcardVaultSessions | null;
+  /** Where the linked Agentcard user id lives. */
+  readonly vaultUsers: VaultUserStore;
 }
 
 function required(env: NodeJS.ProcessEnv, name: string, minLength: number): string {
@@ -138,5 +143,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     port: Number(env.COMMERCE_PORT ?? 8787),
     affiliate,
     vault: vaultFromEnv(env),
+    vaultSessions: vaultSessionsFromEnv(env),
+    vaultUsers: new VaultUserStore(sessionsDir),
   };
 }
