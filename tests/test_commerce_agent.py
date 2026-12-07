@@ -4,8 +4,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
 import tempfile
+import types
 import threading
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 from bailey.commerce.client import CommerceClient, CommerceError
@@ -27,6 +29,16 @@ with patch.dict('os.environ', {}, clear=False):
         commerce = None
 
 IDENTITY = 'photon:+2348000000000'
+
+def fake_crypto(balances=None, side_effect=None):
+    """Stand in for bailey.crypto when only the wallet read is under test."""
+    package = types.ModuleType('bailey.crypto')
+    solana = types.ModuleType('bailey.crypto.solana')
+    solana.balances = mock.Mock(side_effect=side_effect) if side_effect else mock.Mock(return_value=balances or [])
+    package.solana = solana
+    return {'bailey.crypto': package, 'bailey.crypto.solana': solana}
+
+
 KEY = 'bc_live_' + 'k' * 30
 
 
@@ -239,11 +251,24 @@ class SwapToolTests(unittest.TestCase):
             def swap_wallet(self):
                 return {'address': '4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt', 'chain': 'solana',
                         'network': 'mainnet'}
-        result = json.loads(commerce.handle({'action': 'wallet'}, client=FakeApi()))
+        with mock.patch.dict(sys.modules, fake_crypto([{'mint': None, 'amount': 1.25}])):
+            result = json.loads(commerce.handle({'action': 'wallet'}, client=FakeApi()))
         self.assertTrue(result['success'])
         self.assertEqual(result['result']['address'], '4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt')
-        self.assertIn('4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt', result['result']['summary'])
+        self.assertEqual(result['result']['balance_sol'], 1.25)
+        self.assertIn('1.2500 SOL', result['result']['summary'])
         self.assertIn('in full', result['result']['instruction'].lower())
+
+    def test_wallet_still_states_the_address_when_the_chain_cannot_be_read(self):
+        class FakeApi:
+            def swap_wallet(self):
+                return {'address': '4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt', 'chain': 'solana',
+                        'network': 'mainnet'}
+        with mock.patch.dict(sys.modules, fake_crypto(side_effect=OSError('rpc down'))):
+            result = json.loads(commerce.handle({'action': 'wallet'}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertIsNone(result['result']['balance_sol'])
+        self.assertIn('4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt', result['result']['summary'])
 
     def test_quote_never_returns_a_transaction(self):
         class FakeApi:

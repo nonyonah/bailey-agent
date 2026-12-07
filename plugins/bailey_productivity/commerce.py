@@ -11,6 +11,8 @@ from bailey.commerce.client import CommerceClient, CommerceError, from_env
 # Defence in depth: the API enforces the developer's caps, and the tool refuses
 # anything above this local ceiling before the request leaves the process.
 MAX_ORDER_NAIRA = Decimal('50000')
+# Native SOL and wrapped SOL both read as the same balance to the person.
+WRAPPED_SOL = 'So11111111111111111111111111111111111111112'
 # Set at registration: the plugin context, used to post one link per message.
 _CONTEXT = None
 
@@ -271,6 +273,18 @@ def _ceiling(value):
     return {'amount': format(amount, 'f'), 'currency': 'NGN'}
 
 
+def _wallet_balance(address):
+    """Read the wallet on chain so a funded address is confirmed, not guessed."""
+    try:
+        from bailey.crypto import solana
+        holdings = solana.balances(address)
+        sol = sum(float(item.get('amount') or 0) for item in holdings if item.get('mint') in (None, WRAPPED_SOL))
+    except Exception:
+        return {'balance_sol': None, 'summary': f'Solana wallet: {address}'}
+    return {'balance_sol': round(sol, 9),
+            'summary': f'Solana wallet: {address}\nBalance: {sol:,.4f} SOL'}
+
+
 def dispatch(args, client=None):
     if not isinstance(args, dict) or set(args) - ALLOWED_KEYS:
         raise CommerceError('invalid_input', 'unsupported commerce tool arguments')
@@ -288,9 +302,10 @@ def dispatch(args, client=None):
         return api.vault_session(args['session_id']) if args.get('session_id') else api.vault_card()
     if action == 'wallet':
         details = api.swap_wallet()
-        return {**details, 'summary': f"Solana wallet: {details['address']}",
+        return {**details, **_wallet_balance(details['address']),
                 'instruction': ('Show the address in full, exactly as returned. Say it is the agent wallet that signs '
-                                'swaps, that it needs SOL to cover network fees, and never invent an address.')}
+                                'swaps, report the SOL balance as it is returned, and never invent an address or a balance.')}
+
     if action in ('swap', 'swap_quote'):
         wallet = args.get('wallet') or os.environ.get('BAILEY_SOLANA_WALLET', '')
         tokens = (args.get('input_token') or 'SOL', args.get('output_token') or 'USDC')
