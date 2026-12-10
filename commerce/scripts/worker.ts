@@ -53,12 +53,12 @@ const stop = worker.start();
 process.stdout.write('commerce worker running\n');
 
 let closing = false;
-const shutdown = (signal: string) => {
+const shutdown = async (signal: string) => {
   if (closing) return;
   closing = true;
   process.stdout.write(`${signal}: closing\n`);
   stop();
-  config.store.close();
+  await config.store.close();
   process.exit(0);
 };
 process.on('SIGINT', () => shutdown('SIGINT'));

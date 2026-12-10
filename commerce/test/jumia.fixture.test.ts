@@ -42,7 +42,7 @@ after(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-describe('jumia adapter over a local store', () => {
+describe('jumia adapter over a local store', async () => {
   it('reads exact prices from the catalog page and caches them', async () => {
     const jumia = adapter();
     const first = await jumia.search({ query: 'notebook', limit: 5 }, context);
@@ -221,7 +221,7 @@ describe('jumia adapter over a local store', () => {
   });
 });
 
-describe('saved browser sessions', () => {
+describe('saved browser sessions', async () => {
   it('round trips through encryption and refuses a wrong key', async () => {
     const sessions = new SessionStore(path.join(directory, 'sessions'), key);
     await sessions.save('user-one', { state: { cookies: [] }, expiresAt: Date.now() + 60_000, city: 'Lagos', device: 'desktop' });
@@ -248,8 +248,8 @@ describe('saved browser sessions', () => {
   });
 });
 
-describe('allowlist', () => {
-  it('accepts only https hosts on the list and their subdomains', () => {
+describe('allowlist', async () => {
+  it('accepts only https hosts on the list and their subdomains', async () => {
     assert.equal(isAllowlisted('https://www.jumia.com.ng/cart/', ['jumia.com.ng']), true);
     assert.equal(isAllowlisted('https://jumia.com.ng.evil.example/', ['jumia.com.ng']), false);
     assert.equal(isAllowlisted('http://127.0.0.1:1234/', ['jumia.com.ng']), false);

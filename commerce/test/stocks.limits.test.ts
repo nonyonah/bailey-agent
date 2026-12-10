@@ -41,13 +41,13 @@ function refuses(input: Parameters<typeof assertStockBuy>[0], code: string, patt
   );
 }
 
-describe('stock limits', () => {
-  it('allows a buy inside every ceiling, including one exactly on it', () => {
+describe('stock limits', async () => {
+  it('allows a buy inside every ceiling, including one exactly on it', async () => {
     assert.doesNotThrow(() => assertStockBuy({ symbol: 'AAPLC', amount: usd('1.50'), spentThisWeek: ZERO, rules: rules() }));
     assert.doesNotThrow(() => assertStockBuy({ symbol: 'AAPLC', amount: usd('2.00'), spentThisWeek: usd('8.00'), rules: rules() }));
   });
 
-  it('refuses everything when the global switch is off', () => {
+  it('refuses everything when the global switch is off', async () => {
     refuses(
       { symbol: 'AAPLC', amount: usd('1.00'), spentThisWeek: ZERO, rules: rules({ enabled: false }) },
       'forbidden',
@@ -55,7 +55,7 @@ describe('stock limits', () => {
     );
   });
 
-  it('refuses a symbol outside the allowlist and names what is allowed', () => {
+  it('refuses a symbol outside the allowlist and names what is allowed', async () => {
     refuses(
       { symbol: 'TSLAC', amount: usd('1.00'), spentThisWeek: ZERO, rules: rules({}, { symbols: ['AAPLC', 'MSFTC'] }) },
       'forbidden',
@@ -63,11 +63,11 @@ describe('stock limits', () => {
     );
   });
 
-  it('lets any listed stock through when no allowlist is configured', () => {
+  it('lets any listed stock through when no allowlist is configured', async () => {
     assert.doesNotThrow(() => assertStockBuy({ symbol: 'NVDAC', amount: usd('1.00'), spentThisWeek: ZERO, rules: rules() }));
   });
 
-  it('enforces the operator hard cap even when the per-buy limit is higher', () => {
+  it('enforces the operator hard cap even when the per-buy limit is higher', async () => {
     refuses(
       { symbol: 'AAPLC', amount: usd('6.00'), spentThisWeek: ZERO, rules: rules({}, { perBuy: usd('100.00'), weekly: usd('500.00') }) },
       'spend_cap',
@@ -75,7 +75,7 @@ describe('stock limits', () => {
     );
   });
 
-  it('enforces the per-buy limit below the hard cap', () => {
+  it('enforces the per-buy limit below the hard cap', async () => {
     refuses(
       { symbol: 'AAPLC', amount: usd('2.50'), spentThisWeek: ZERO, rules: rules() },
       'spend_cap',
@@ -83,7 +83,7 @@ describe('stock limits', () => {
     );
   });
 
-  it('enforces the weekly limit and says how much is left', () => {
+  it('enforces the weekly limit and says how much is left', async () => {
     refuses(
       { symbol: 'AAPLC', amount: usd('2.00'), spentThisWeek: usd('9.00'), rules: rules() },
       'spend_cap',
@@ -91,7 +91,7 @@ describe('stock limits', () => {
     );
   });
 
-  it('counts a week of spending against the weekly limit even when each buy is small', () => {
+  it('counts a week of spending against the weekly limit even when each buy is small', async () => {
     refuses(
       { symbol: 'AAPLC', amount: usd('0.50'), spentThisWeek: usd('9.75'), rules: rules() },
       'spend_cap',
@@ -99,7 +99,7 @@ describe('stock limits', () => {
     );
   });
 
-  it('refuses anything that is not a positive USDC amount', () => {
+  it('refuses anything that is not a positive USDC amount', async () => {
     refuses(
       { symbol: 'AAPLC', amount: { currency: 'NGN', units: 100 }, spentThisWeek: ZERO, rules: rules() },
       'invalid_input',
@@ -112,23 +112,23 @@ describe('stock limits', () => {
     );
   });
 
-  it('refuses a symbol that is not a symbol', () => {
+  it('refuses a symbol that is not a symbol', async () => {
     refuses({ symbol: 'aapl c', amount: usd('1.00'), spentThisWeek: ZERO, rules: rules() }, 'invalid_input', /symbol/);
     refuses({ symbol: '', amount: usd('1.00'), spentThisWeek: ZERO, rules: rules() }, 'invalid_input', /symbol/);
   });
 
-  it('lower-cases a symbol rather than refusing it', () => {
+  it('lower-cases a symbol rather than refusing it', async () => {
     assert.doesNotThrow(() => assertStockBuy({ symbol: 'aaplc', amount: usd('1.00'), spentThisWeek: ZERO, rules: rules() }));
   });
 
-  it('floors the remaining weekly amount at zero', () => {
+  it('floors the remaining weekly amount at zero', async () => {
     assert.equal(remainingThisWeek(rules().limits, usd('12.00')).units, 0);
     assert.equal(remainingThisWeek(rules().limits, usd('4.00')).units, 600);
   });
 });
 
-describe('stock rules from the environment', () => {
-  it('defaults to the mock network with the switch off', () => {
+describe('stock rules from the environment', async () => {
+  it('defaults to the mock network with the switch off', async () => {
     const read = stockRulesFromEnv({} as NodeJS.ProcessEnv);
     assert.equal(read.enabled, false);
     assert.equal(read.network, 'sepolia');
@@ -138,7 +138,7 @@ describe('stock rules from the environment', () => {
     assert.deepEqual(read.limits.symbols, []);
   });
 
-  it('reads the operator ceilings and de-duplicates the allowlist', () => {
+  it('reads the operator ceilings and de-duplicates the allowlist', async () => {
     const read = stockRulesFromEnv({
       NETWORK: 'mainnet',
       STOCKS_ENABLED: 'true',
@@ -156,16 +156,16 @@ describe('stock rules from the environment', () => {
     assert.equal(read.slippageBps, 150);
   });
 
-  it('fails at boot on a network it does not serve', () => {
+  it('fails at boot on a network it does not serve', async () => {
     assert.throws(() => stockRulesFromEnv({ NETWORK: 'goerli' } as NodeJS.ProcessEnv), /sepolia or mainnet/);
   });
 
-  it('fails at boot on a limit that is not a USD amount', () => {
+  it('fails at boot on a limit that is not a USD amount', async () => {
     assert.throws(() => stockRulesFromEnv({ STOCKS_PER_BUY_USD: '2.005' } as NodeJS.ProcessEnv), /STOCKS_PER_BUY_USD/);
     assert.throws(() => stockRulesFromEnv({ MAX_MAINNET_USD_PER_BUY: '0' } as NodeJS.ProcessEnv), /MAX_MAINNET_USD_PER_BUY/);
   });
 
-  it('fails at boot on slippage outside the band', () => {
+  it('fails at boot on slippage outside the band', async () => {
     assert.throws(() => stockRulesFromEnv({ STOCKS_SLIPPAGE_BPS: '5' } as NodeJS.ProcessEnv), /slippage/i);
     assert.throws(() => stockRulesFromEnv({ STOCKS_SLIPPAGE_BPS: '900' } as NodeJS.ProcessEnv), /slippage/i);
   });

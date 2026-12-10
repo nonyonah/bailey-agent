@@ -24,7 +24,7 @@ const request = {
   customer: { email: 'agent@example.com', name: 'Bailey Agent', phone: '08000000000' },
 };
 
-describe('paystack rail, through the charge API', () => {
+describe('paystack rail, through the charge API', async () => {
   it('turns a charge into the transfer the person must make', async () => {
     const { http, calls } = stubHttp([PAYSTACK_CHARGE]);
     const rail = new PaystackRail({ env: TEST_ENV, http, now: () => Date.parse('2026-12-04T13:03:56.000Z') });
@@ -125,7 +125,7 @@ describe('paystack rail, through the charge API', () => {
   });
 });
 
-describe('flutterwave rail, through the charges API', () => {
+describe('flutterwave rail, through the charges API', async () => {
   it('turns a charge into the transfer the person must make', async () => {
     const { http, calls } = stubHttp([FLUTTERWAVE_CHARGE]);
     const rail = new FlutterwaveRail({ env: TEST_ENV, http });
@@ -202,8 +202,8 @@ describe('flutterwave rail, through the charges API', () => {
   });
 });
 
-describe('processor rails', () => {
-  it('are chosen by processor name, and only the processors', () => {
+describe('processor rails', async () => {
+  it('are chosen by processor name, and only the processors', async () => {
     assert.equal(processorRail('paystack')?.id, 'paystack');
     assert.equal(processorRail('flutterwave')?.id, 'flutterwave');
     assert.equal(processorRail('bank_transfer'), null);
@@ -211,8 +211,8 @@ describe('processor rails', () => {
   });
 });
 
-describe('expiry text', () => {
-  it('reads Flutterwave’s Lagos wall-clock time as West Africa Time', () => {
+describe('expiry text', async () => {
+  it('reads Flutterwave’s Lagos wall-clock time as West Africa Time', async () => {
     assert.equal(parseLagosTime('2026-12-04 2:04:12 PM'), Date.UTC(2026, 11, 4, 13, 4, 12));
     assert.equal(parseLagosTime('2026-12-04 12:05:00 AM'), Date.UTC(2026, 11, 3, 23, 5, 0));
     assert.equal(parseLagosTime('2026-12-04 12:00:00 PM'), Date.UTC(2026, 11, 4, 11, 0, 0));

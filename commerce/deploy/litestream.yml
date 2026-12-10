@@ -1,9 +1,0 @@
-# The database lives in object storage, because the host it runs on throws the
-# filesystem away between cold starts.
-dbs:
-  - path: ${COMMERCE_DB}
-    replicas:
-      - url: ${LITESTREAM_REPLICA_URL}
-        # A scale-to-zero host may run two instances briefly; Litestream takes a
-        # lease so only one of them streams and the other reads the restored copy.
-        sync-interval: 10s

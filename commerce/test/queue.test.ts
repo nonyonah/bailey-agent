@@ -8,7 +8,7 @@ function deferred<T = void>() {
   return { promise, resolve };
 }
 
-describe('merchant queue', () => {
+describe('merchant queue', async () => {
   it('runs different merchants at the same time and one merchant in order', async () => {
     const queue = new MerchantQueue({ concurrency: 2 });
     let running = 0;

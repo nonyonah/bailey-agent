@@ -26,8 +26,8 @@ const caps = {
   monthly: parseMoney('2000000.00', 'NGN'),
 };
 
-describe('console sessions', () => {
-  it('names one developer until it expires, and refuses anything else', () => {
+describe('console sessions', async () => {
+  it('names one developer until it expires, and refuses anything else', async () => {
     const now = Date.parse('2026-12-04T12:00:00Z');
     const cookie = consoleCookie(approvalSecret, `dev_${'a'.repeat(24)}`, now);
     assert.equal(readConsoleCookie(approvalSecret, cookie, now + 1000), `dev_${'a'.repeat(24)}`);
@@ -44,7 +44,7 @@ describe('console sessions', () => {
     assert.equal(readConsoleCookie(approvalSecret, undefined, now), null);
   });
 
-  it('escapes merchant text on the page, so a product title cannot become script', () => {
+  it('escapes merchant text on the page, so a product title cannot become script', async () => {
     const page = consolePage({
       developer: { id: `dev_${'a'.repeat(24)}`, name: '<script>alert(1)</script>', webhookUrl: null, webhookSecretId: null, testMode: true },
       spend: [{ window: 'daily', used: parseMoney('100.00', 'NGN') }],
@@ -68,7 +68,7 @@ describe('console sessions', () => {
   });
 });
 
-describe('the console over HTTP', () => {
+describe('the console over HTTP', async () => {
   let store: Store;
   let api: ReturnType<typeof createApiServer>;
   let baseUrl: string;
@@ -79,10 +79,10 @@ describe('the console over HTTP', () => {
   before(async () => {
     directory = await mkdtemp(path.join(tmpdir(), 'commerce-console-'));
     store = new Store(path.join(directory, 'commerce.db'));
-    const developer = store.registerDeveloper({ name: 'Console Co', testMode: true });
+    const developer = await store.registerDeveloper({ name: 'Console Co', testMode: true });
     key = developer.apiKey;
     developerId = developer.id;
-    store.createOrder(
+    await store.createOrder(
       {
         developerId,
         merchant: 'jumia',
@@ -133,7 +133,7 @@ describe('the console over HTTP', () => {
 
   after(async () => {
     await new Promise<void>((resolve) => api.close(() => resolve()));
-    store.close();
+    await store.close();
     await rm(directory, { recursive: true, force: true });
   });
 
@@ -196,14 +196,14 @@ describe('the console over HTTP', () => {
     });
     assert.equal(refused.status, 303);
     assert.equal(refused.headers.get('location'), '/console?notice=bad-url');
-    assert.equal(store.developerById(developerId).webhookUrl, null);
+    assert.equal((await store.developerById(developerId)).webhookUrl, null);
 
     const saved = await fetch(`${baseUrl}/console/webhook`, {
       ...form({ webhook_url: 'https://example.test/hook' }),
       headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: session },
     });
     assert.equal(saved.headers.get('location'), '/console?notice=saved');
-    assert.equal(store.developerById(developerId).webhookUrl, 'https://example.test/hook');
+    assert.equal((await store.developerById(developerId)).webhookUrl, 'https://example.test/hook');
   });
 
   it('toggles test mode, and says so', async () => {
@@ -213,19 +213,19 @@ describe('the console over HTTP', () => {
       headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: session },
     });
     assert.equal(off.headers.get('location'), '/console?notice=test-off');
-    assert.equal(store.developerById(developerId).testMode, false);
+    assert.equal((await store.developerById(developerId)).testMode, false);
 
     const on = await fetch(`${baseUrl}/console/test-mode`, {
       ...form({ test_mode: 'on' }),
       headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: session },
     });
     assert.equal(on.headers.get('location'), '/console?notice=test-on');
-    assert.equal(store.developerById(developerId).testMode, true);
+    assert.equal((await store.developerById(developerId)).testMode, true);
   });
 
   it('refuses a console write with no session rather than trusting the form', async () => {
     const response = await fetch(`${baseUrl}/console/webhook`, form({ webhook_url: 'https://example.test/hook' }));
     assert.equal(response.status, 401);
-    assert.equal(store.developerById(developerId).webhookUrl, 'https://example.test/hook');
+    assert.equal((await store.developerById(developerId)).webhookUrl, 'https://example.test/hook');
   });
 });

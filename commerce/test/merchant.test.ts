@@ -41,8 +41,8 @@ const adapter: MerchantAdapter = {
   },
 };
 
-describe('merchant adapter registry', () => {
-  it('registers, reads and lists adapters without duplicates', () => {
+describe('merchant adapter registry', async () => {
+  it('registers, reads and lists adapters without duplicates', async () => {
     const registry = new AdapterRegistry();
     registry.register(adapter);
     assert.equal(registry.get('fixture').id, 'fixture');
@@ -51,20 +51,20 @@ describe('merchant adapter registry', () => {
     assert.throws(() => registry.get('amazon'), /not supported/);
   });
 
-  it('refuses a quote request for a mode the adapter does not declare', () => {
+  it('refuses a quote request for a mode the adapter does not declare', async () => {
     assert.deepEqual(adapter.modes, ['handoff']);
   });
 });
 
-describe('allowlist matching', () => {
+describe('allowlist matching', async () => {
   const allow = ['jumia.com.ng'];
 
-  it('accepts the exact host and its subdomains over https', () => {
+  it('accepts the exact host and its subdomains over https', async () => {
     assert.equal(isAllowlisted('https://jumia.com.ng/cart/', allow), true);
     assert.equal(isAllowlisted('https://www.jumia.com.ng/catalog/?q=mouse', allow), true);
   });
 
-  it('refuses lookalike hosts, other schemes and userinfo tricks', () => {
+  it('refuses lookalike hosts, other schemes and userinfo tricks', async () => {
     assert.equal(isAllowlisted('https://jumia.com.ng.evil.example/', allow), false);
     assert.equal(isAllowlisted('https://evil.example/jumia.com.ng', allow), false);
     assert.equal(isAllowlisted('https://jumia.com.ng@evil.example/', allow), false);

@@ -51,7 +51,7 @@ try {
   );
   console.log(`buy: ${bought.spent} USDC -> ${bought.received} ${bought.symbol}  id=${bought.id}  mock=${bought.mock}`);
 
-  const plan = store.createStockPlan({
+  const plan = await store.createStockPlan({
     userRefHash,
     symbol: apple.symbol,
     usdcUnits: parseMoney('1.00', 'USD').units,
@@ -68,7 +68,7 @@ try {
 
   // A dip plan on a network that posts one price can never be "under" it, which is
   // exactly the case worth showing: the plan holds back and says why.
-  const dipPlan = store.createStockPlan({
+  const dipPlan = await store.createStockPlan({
     userRefHash,
     symbol: apple.symbol,
     usdcUnits: parseMoney('1.00', 'USD').units,
@@ -84,13 +84,15 @@ try {
   console.log(`scheduler: due=${dipReport.due} bought=${dipReport.bought} skipped=${dipReport.skipped} refused=${dipReport.refused} failed=${dipReport.failed}`);
 
   console.log('\nattempts (newest first):');
-  for (const attempt of store.stockAttempts(userRefHash, 10)) {
+  for (const attempt of await store.stockAttempts(userRefHash, 10)) {
     const view = attemptView(attempt);
     console.log(`  ${view.at} ${view.symbol} ${view.amount} USDC ${view.outcome}: ${view.reason}`);
   }
   console.log('\nportfolio:');
-  const held = store.stockPositions(userRefHash);
-  const costs = new Map(store.stockCostBySymbol(userRefHash).map((row) => [row.symbol, row.usdcUnits]));
+  const held = await store.stockPositions(userRefHash);
+  const costs = new Map((await store.stockCostBySymbol(userRefHash)).map((row) => [row.symbol, row.usdcUnits]));
+  const quotes = new Map<string, number | null>();
+  for (const position of held) quotes.set(position.symbol, (await store.latestStockQuote(position.symbol))?.priceMicros ?? null);
   const portfolio = portfolioView({
     holdings: held.map((position) => ({
       symbol: position.symbol,
@@ -98,8 +100,8 @@ try {
       tokensAtomic: position.tokensAtomic,
       costUnits: costs.get(position.symbol) ?? 0,
     })),
-    prices: new Map(held.map((position) => [position.symbol, store.latestStockQuote(position.symbol)?.priceMicros ?? null])),
-    spentThisWeek: { currency: 'USD', units: store.stockSpentSince(userRefHash, Date.now() - 604_800_000) },
+    prices: quotes,
+    spentThisWeek: { currency: 'USD', units: await store.stockSpentSince(userRefHash, Date.now() - 604_800_000) },
     weeklyLimit: rules.limits.weekly,
   });
   for (const line of portfolio.summary.split('\n')) console.log(`  ${line}`);
@@ -121,6 +123,6 @@ try {
   }
   console.log(`past the weekly cap -> ${weekly || 'not reached'}`);
 } finally {
-  store.close();
+  await store.close();
   rmSync(directory, { recursive: true, force: true });
 }

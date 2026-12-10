@@ -66,9 +66,9 @@ export async function runDuePlans(deps: DcaDeps, limit = 10): Promise<DcaReport>
   if (!deps.rules.enabled) return report;
 
   await trackPrices(deps, now);
-  deps.store.pruneStockQuotes(now - RETENTION_DAYS * 86_400_000);
+  await deps.store.pruneStockQuotes(now - RETENTION_DAYS * 86_400_000);
 
-  for (const plan of deps.store.stockPlansDue(now, limit)) {
+  for (const plan of await deps.store.stockPlansDue(now, limit)) {
     report.due += 1;
     const advance = () => deps.store.updateStockPlan(plan.id, { nextRunAt: nextRunAfter(plan.frequency, now) }, now);
     const rule = storedRule(plan.rule);
@@ -77,7 +77,7 @@ export async function runDuePlans(deps: DcaDeps, limit = 10): Promise<DcaReport>
       const signal = await judge(deps, token, rule, now);
       if (!signal.buy) {
         report.skipped += 1;
-        deps.store.recordStockAttempt({
+        await deps.store.recordStockAttempt({
           userRefHash: plan.userRefHash,
           planId: plan.id,
           symbol: token.symbol,
@@ -126,7 +126,7 @@ export async function runDuePlans(deps: DcaDeps, limit = 10): Promise<DcaReport>
       report[refused ? 'refused' : 'failed'] += 1;
       // A symbol that left the catalogue would otherwise be retried forever.
       if (failure.code === 'not_found') {
-        deps.store.updateStockPlan(plan.id, { active: false }, now);
+        await deps.store.updateStockPlan(plan.id, { active: false }, now);
       } else {
         advance();
       }
@@ -152,12 +152,12 @@ export async function runDuePlans(deps: DcaDeps, limit = 10): Promise<DcaReport>
 async function judge(deps: DcaDeps, token: StockToken, rule: PlanRule, now: number) {
   // The tick that tracks prices usually just read this one; reusing it keeps one
   // sample per interval instead of two seconds apart.
-  const latest = deps.store.latestStockQuote(token.symbol);
+  const latest = await deps.store.latestStockQuote(token.symbol);
   const fresh = latest !== null && now - latest.at < 60_000;
   const price = fresh ? (latest as { priceMicros: number }).priceMicros : await tokenPriceMicros(priceDeps(deps), token);
-  if (!fresh) deps.store.recordStockQuote(token.symbol, price, now);
+  if (!fresh) await deps.store.recordStockQuote(token.symbol, price, now);
   const windowDays = rule.kind === 'dip' ? rule.windowDays : 1;
-  const stats = deps.store.stockQuoteStats(token.symbol, now - windowDays * 86_400_000);
+  const stats = await deps.store.stockQuoteStats(token.symbol, now - windowDays * 86_400_000);
   return evaluatePlan({ symbol: token.symbol, rule, priceMicros: price, averageMicros: stats.average, samples: stats.count });
 }
 
@@ -169,12 +169,12 @@ function priceDeps(deps: DcaDeps): { dex: StockDex; signer?: StockSigner | null;
 /** Keep a price history for every symbol an active plan is watching. */
 async function trackPrices(deps: DcaDeps, now: number): Promise<void> {
   const interval = (deps.sampleIntervalSeconds ?? DEFAULT_SAMPLE_INTERVAL_SECONDS) * 1000;
-  for (const symbol of deps.store.stockPlanSymbols()) {
+  for (const symbol of await deps.store.stockPlanSymbols()) {
     try {
-      const latest = deps.store.latestStockQuote(symbol);
+      const latest = await deps.store.latestStockQuote(symbol);
       if (latest && now - latest.at < interval) continue;
       const token = await deps.catalogue.find(symbol);
-      deps.store.recordStockQuote(token.symbol, await tokenPriceMicros(priceDeps(deps), token), now);
+      await deps.store.recordStockQuote(token.symbol, await tokenPriceMicros(priceDeps(deps), token), now);
     } catch {
       // A price that cannot be read is not a reason to stop the scheduler; the
       // due run for this symbol records the failure on its own attempt.

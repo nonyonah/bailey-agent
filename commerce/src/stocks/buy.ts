@@ -65,11 +65,11 @@ export async function buyStock(deps: StockBuyDeps, input: StockBuyInput): Promis
   const now = deps.now?.() ?? Date.now();
   const { store, rules } = deps;
   const { token } = input;
-  const record = (
+  const record = async (
     outcome: 'bought' | 'refused' | 'failed',
     reason: string,
     extra: { txHash?: string | null; tokensAtomic?: string | null } = {},
-  ): StockAttempt =>
+  ): Promise<StockAttempt> =>
     store.recordStockAttempt({
       userRefHash: input.userRefHash,
       planId: input.planId ?? null,
@@ -88,14 +88,14 @@ export async function buyStock(deps: StockBuyDeps, input: StockBuyInput): Promis
       symbol: token.symbol,
       amount: input.usdcAmount,
       // moneyFromUnits refuses zero, and "nothing spent yet" is the normal case here.
-      spentThisWeek: { currency: 'USD', units: store.stockSpentSince(input.userRefHash, now - FREQUENCIES.weekly * 1000) },
+      spentThisWeek: { currency: 'USD', units: await store.stockSpentSince(input.userRefHash, now - FREQUENCIES.weekly * 1000) },
       rules,
     });
   } catch (error) {
     const failure = error instanceof CommerceError
       ? error
       : new CommerceError('internal', (error as Error)?.message || 'the buy was refused');
-    record('refused', failure.message);
+    await record('refused', failure.message);
     throw failure;
   }
 
@@ -104,14 +104,14 @@ export async function buyStock(deps: StockBuyDeps, input: StockBuyInput): Promis
     // USD carries cents, so a dollar is a hundred units and the scale is decimals + 2.
     const tokensAtomic = BigInt(input.usdcAmount.units) * 10n ** BigInt(token.decimals) / 100n;
     if (tokensAtomic <= 0n) {
-      record('refused', 'the amount is too small to buy a whole atomic unit of this token');
+      await record('refused', 'the amount is too small to buy a whole atomic unit of this token');
       throw new CommerceError('invalid_input', 'that amount is too small to buy any of this token');
     }
-    const attempt = record('bought', 'mock buy on Base Sepolia at 1 token per USDC; no transaction was sent', {
+    const attempt = await record('bought', 'mock buy on Base Sepolia at 1 token per USDC; no transaction was sent', {
       txHash: null,
       tokensAtomic: tokensAtomic.toString(),
     });
-    store.addStockPosition(input.userRefHash, token.symbol, tokensAtomic.toString(), now);
+    await store.addStockPosition(input.userRefHash, token.symbol, tokensAtomic.toString(), now);
     return {
       id: `mock_${attempt.id.split('_')[1] ?? attempt.id}`,
       symbol: token.symbol,
@@ -125,7 +125,7 @@ export async function buyStock(deps: StockBuyDeps, input: StockBuyInput): Promis
   }
 
   if (!deps.signer) {
-    record('failed', 'no signing key is configured, so nothing could be sent');
+    await record('failed', 'no signing key is configured, so nothing could be sent');
     throw new CommerceError('rail_unavailable', 'stock trading is not configured with a signing key');
   }
 
@@ -141,7 +141,7 @@ export async function buyStock(deps: StockBuyDeps, input: StockBuyInput): Promis
     });
   } catch (error) {
     const failure = error instanceof CommerceError ? error : new CommerceError('store_unavailable', 'the swap could not be priced');
-    record('failed', failure.message);
+    await record('failed', failure.message);
     throw failure;
   }
 
@@ -162,21 +162,21 @@ export async function buyStock(deps: StockBuyDeps, input: StockBuyInput): Promis
     swapHash = sent.hash;
   } catch (error) {
     const failure = error instanceof CommerceError ? error : new CommerceError('payment_failed', 'the swap was not sent');
-    record('failed', failure.message);
+    await record('failed', failure.message);
     throw failure;
   }
 
   const outcome = await deps.chain.status(swapHash);
   if (outcome === 'reverted') {
-    record('failed', 'the swap reverted on chain; nothing was bought', { txHash: swapHash });
+    await record('failed', 'the swap reverted on chain; nothing was bought', { txHash: swapHash });
     throw new CommerceError('payment_failed', 'the swap reverted on chain; nothing was bought', { tx_hash: swapHash });
   }
 
-  const attempt = record('bought', `swapped on Base through ${plan.source}`, {
+  const attempt = await record('bought', `swapped on Base through ${plan.source}`, {
     txHash: swapHash,
     tokensAtomic: plan.amountOutUnits.toString(),
   });
-  store.addStockPosition(input.userRefHash, token.symbol, plan.amountOutUnits.toString(), now);
+  await store.addStockPosition(input.userRefHash, token.symbol, plan.amountOutUnits.toString(), now);
   return {
     id: attempt.id,
     symbol: token.symbol,

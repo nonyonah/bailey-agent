@@ -126,9 +126,24 @@ function httpsUrl(env: NodeJS.ProcessEnv, name: string, fallback?: string): stri
 }
 
 export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig {
-  const dbPath = env.COMMERCE_DB;
-  if (typeof dbPath !== 'string' || !path.isAbsolute(dbPath)) {
-    throw new Error('COMMERCE_DB must be an absolute path to the SQLite file');
+  /**
+   * Postgres is the deployment: a host that scales to zero keeps no file. A local
+   * path is still accepted, for a development box with no database installed;
+   * it runs the same SQL through PGlite.
+   */
+  const databaseUrl = (env.COMMERCE_DATABASE_URL ?? '').trim();
+  const dbPath = (env.COMMERCE_DB ?? '').trim();
+  let target: string;
+  if (databaseUrl !== '') {
+    if (!/^postgres(ql)?:\/\//.test(databaseUrl)) {
+      throw new Error('COMMERCE_DATABASE_URL must be a postgres:// connection string');
+    }
+    target = databaseUrl;
+  } else if (dbPath !== '') {
+    if (!path.isAbsolute(dbPath)) throw new Error('COMMERCE_DB must be an absolute path');
+    target = dbPath;
+  } else {
+    throw new Error('set COMMERCE_DATABASE_URL (postgres://…) or COMMERCE_DB (a local path)');
   }
   const userSalt = required(env, 'COMMERCE_USER_SALT', 32);
   const approvalSecret = required(env, 'COMMERCE_APPROVAL_SECRET', 40);
@@ -147,13 +162,13 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     throw new Error(`spend caps are unusable: ${(error as CommerceError).message}`);
   }
 
-  const root = path.dirname(dbPath);
+  const root = path.dirname(dbPath !== '' ? dbPath : path.join(process.cwd(), 'commerce.db'));
   const auditDir = env.COMMERCE_AUDIT_DIR ?? path.join(root, 'audit');
   const sessionsDir = env.COMMERCE_SESSIONS_DIR ?? path.join(root, 'sessions');
   mkdirSync(auditDir, { recursive: true, mode: 0o700 });
   mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
 
-  const store = new Store(dbPath);
+  const store = new Store(target);
   const provider = new PlaywrightProvider({
     auditDir,
     store: new SessionStore(sessionsDir, sessionKeyFromEnv(env)),

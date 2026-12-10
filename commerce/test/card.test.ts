@@ -135,7 +135,7 @@ async function pageWith(html: string): Promise<{ run: Run; audits: Array<{ actio
   };
 }
 
-describe('typing a placeholder into a checkout', () => {
+describe('typing a placeholder into a checkout', async () => {
   it('fills the card fields and names them in the audit, never their values', async () => {
     const { run, audits, page, context } = await pageWith(CARD_FORM);
     try {
@@ -215,7 +215,7 @@ describe('typing a placeholder into a checkout', () => {
   });
 });
 
-describe('paying by card through the vault', () => {
+describe('paying by card through the vault', async () => {
   it('refuses when the vault is off, before it asks anything', async () => {
     const { run, context } = await pageWith(CARD_FORM);
     const vault = new FakeVault();
@@ -295,8 +295,8 @@ describe('paying by card through the vault', () => {
   });
 });
 
-describe('the API refuses card data', () => {
-  it('refuses card fields, a bare card number and a nested one', () => {
+describe('the API refuses card data', async () => {
+  it('refuses card fields, a bare card number and a nested one', async () => {
     assert.throws(() => assertNoCardData({ card: { number: '4242424242424242' } }), /card data is never accepted/);
     assert.throws(() => assertNoCardData({ note: '4242 4242 4242 4242' }), /card data is never accepted/);
     assert.throws(() => assertNoCardData({ payment: { cvc: '123' } }), /card data is never accepted/);
@@ -319,7 +319,7 @@ describe('the API refuses card data', () => {
     await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
     const baseUrl = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
     try {
-      const developer = store.registerDeveloper({ name: 'Card Co', testMode: true });
+      const developer = await store.registerDeveloper({ name: 'Card Co', testMode: true });
       const response = await fetch(`${baseUrl}/v1/quote`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-api-key': developer.apiKey },
@@ -331,7 +331,7 @@ describe('the API refuses card data', () => {
       assert.equal(body.at, 'card.number');
     } finally {
       await new Promise<void>((resolve) => api.close(() => resolve()));
-      store.close();
+      await store.close();
       await rm(directory, { recursive: true, force: true });
     }
   });

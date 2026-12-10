@@ -50,11 +50,10 @@ server.listen(config.port, config.host, () => {
   );
 });
 
-const shutdown = (signal: string) => {
+const shutdown = async (signal: string) => {
   process.stdout.write(`${signal}: closing\n`);
   server.close(() => {
-    config.store.close();
-    process.exit(0);
+    void config.store.close().finally(() => process.exit(0));
   });
 };
 process.on('SIGINT', () => shutdown('SIGINT'));

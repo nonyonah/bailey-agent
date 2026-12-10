@@ -64,7 +64,7 @@ function startServer(options: { adapter: MerchantAdapter; vault?: CardVault }) {
 }
 
 async function placedOrder(approved: boolean): Promise<string> {
-  const created = db.createOrder(
+  const created = await db.createOrder(
     {
       developerId,
       merchant: 'jumia',
@@ -81,9 +81,9 @@ async function placedOrder(approved: boolean): Promise<string> {
     },
     caps,
   );
-  db.recordEvent(developerId, created.id, { type: 'approval_opened', actor: 'system' });
+  await db.recordEvent(developerId, created.id, { type: 'approval_opened', actor: 'system' });
   if (approved) {
-    db.recordEvent(developerId, created.id, { type: 'approval_verified', actor: 'human' }, {
+    await db.recordEvent(developerId, created.id, { type: 'approval_verified', actor: 'human' }, {
       approval: { challengeId: 'chl_1', verifiedAt: Date.now(), termsHash: 't'.repeat(32) },
     });
   }
@@ -109,18 +109,18 @@ async function payCard(orderId: string) {
 before(async () => {
   directory = await mkdtemp(path.join(tmpdir(), 'commerce-card-'));
   db = new Store(path.join(directory, 'card.db'));
-  const developer = db.registerDeveloper({ name: 'Card', testMode: true });
+  const developer = await db.registerDeveloper({ name: 'Card', testMode: true });
   developerId = developer.id;
   apiKey = developer.apiKey;
 });
 
 after(async () => {
   await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
-  db.close();
+  await db.close();
   await rm(directory, { recursive: true, force: true });
 });
 
-describe('paying an approved order with the card vault', () => {
+describe('paying an approved order with the card vault', async () => {
   it('refuses when no card rail is configured', async () => {
     await startFresh({ adapter: paidAdapter() });
     const orderId = await placedOrder(true);
@@ -153,6 +153,6 @@ describe('paying an approved order with the card vault', () => {
     assert.equal(result.body.status, 'paid');
     assert.equal(result.body.card_transaction, 'card_1');
     assert.deepEqual(result.body.filled, ['number', 'expiry', 'cvc']);
-    assert.equal(db.order(developerId, orderId).status, 'paid');
+    assert.equal((await db.order(developerId, orderId)).status, 'paid');
   });
 });

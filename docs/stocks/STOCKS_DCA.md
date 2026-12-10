@@ -169,11 +169,16 @@ COMMERCE_API_URL=http://127.0.0.1:8787 \
 node --experimental-strip-types scripts/mcp-http.ts
 ```
 
-For a host that scales to zero, `commerce/Dockerfile` puts the API and `/mcp` on
-one port and wraps the process in Litestream: the SQLite file is restored from
-object storage on boot and its WAL is streamed back out, because those hosts
-throw the filesystem away between runs. `COMMERCE_MCP_PUBLIC_URL` is the host's
-own URL, so the endpoint rides the API's single port.
+### The database
+
+State is Postgres: `COMMERCE_DATABASE_URL=postgres://…`. That is not a preference,
+it is what a scale-to-zero host demands — the filesystem it gives you is gone
+between messages, and a DCA plan has to outlive the instance that took it. A local
+path in `COMMERCE_DB` still works for development: it runs the same SQL through
+PGlite, Postgres compiled to WebAssembly, so a laptop test and the deployed server
+agree on types, constraints and `ON CONFLICT`. `commerce/render.yaml` provisions a
+free Render web service plus a free Postgres in one blueprint; the service sleeps
+after fifteen minutes idle and wakes on the next request.
 
 On the Instabox box this runs as `bailey-mcp-http.service` with the port
 published (`instabox port publish box-1dcd5f 8790 --name bailey-mcp`), which keeps

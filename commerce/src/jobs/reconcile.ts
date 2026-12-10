@@ -49,7 +49,7 @@ export async function reconcileOrder(
   source: Source,
 ): Promise<ReconcileResult> {
   const at = options.now?.() ?? Date.now();
-  const order = options.store.order(developerId, orderId);
+  const order = await options.store.order(developerId, orderId);
   if (!order.approval) return { kind: 'unchanged', order };
 
   const adapter = options.registry.get(order.merchant);
@@ -82,12 +82,12 @@ export async function reconcileOrder(
   let current = order;
   for (const step of steps) {
     if (!step.from.includes(current.status)) continue;
-    current = options.store.recordEvent(developerId, orderId, { type: step.type, actor: step.actor }, {
+    current = await options.store.recordEvent(developerId, orderId, { type: step.type, actor: step.actor }, {
       now: at,
       ...(step.type === 'merchant_confirmed' && observed.receipt ? { receipt: observed.receipt } : {}),
     });
     if (step.usage) {
-      options.store.recordUsage(
+      await options.store.recordUsage(
         {
           developerId,
           source,

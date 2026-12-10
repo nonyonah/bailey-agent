@@ -55,7 +55,7 @@ async function serve(handler: ReturnType<typeof createMcpHttp>): Promise<{ url: 
   return { url, close: () => new Promise((resolve) => server.close(() => resolve())) };
 }
 
-describe('the remote MCP endpoint', () => {
+describe('the remote MCP endpoint', async () => {
   it('publishes the metadata an OAuth client needs to find Clerk', async () => {
     const keys = await jwksServer();
     const endpoint = await serve(createMcpHttp({
@@ -178,7 +178,7 @@ describe('the remote MCP endpoint', () => {
   });
 });
 
-describe('a tool call with no person on it', () => {
+describe('a tool call with no person on it', async () => {
   const stubClient = () => {
     const calls: string[] = [];
     return {
