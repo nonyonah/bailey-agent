@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * The MCP server. Four tools over stdio: search, quote, buy, status.
+ * The MCP server over stdio: shopping tools and tokenized-stock DCA.
  * It sets X-Client: mcp so usage events name this surface.
  */
 import { McpServer } from '@modelcontextprotocol/server';
@@ -23,6 +23,12 @@ export function createMcpServer(options: McpOptions): McpServer {
   server.registerTool('quote', schemas.quote, async (input) => handlers.quote(input));
   server.registerTool('buy', schemas.buy, async (input) => handlers.buy(input));
   server.registerTool('status', schemas.status, async (input) => handlers.status(input));
+  server.registerTool('list_stocks', schemas.list_stocks, async (input) => handlers.listStocks(input));
+  server.registerTool('buy_stock', schemas.buy_stock, async (input) => handlers.buyStock(input));
+  server.registerTool('create_dca_plan', schemas.create_dca_plan, async (input) => handlers.createPlan(input));
+  server.registerTool('list_dca_plans', schemas.list_dca_plans, async (input) => handlers.plans(input));
+  server.registerTool('cancel_dca_plan', schemas.cancel_dca_plan, async (input) => handlers.cancelPlan(input));
+  server.registerTool('stock_activity', schemas.stock_activity, async (input) => handlers.activity(input));
 
   return server;
 }

@@ -68,5 +68,8 @@ def register(ctx):
     bind_context(ctx)
     ctx.register_tool(name="bailey_commerce", toolset="bailey_commerce", schema=commerce_schema, handler=commerce_handler)
 
+    from .stocks import SCHEMA as stocks_schema, handle as stocks_handler
+    ctx.register_tool(name="bailey_stocks", toolset="bailey_stocks", schema=stocks_schema, handler=stocks_handler)
+
     from .browse import SCHEMA as browse_schema, handle as browse_handler
     ctx.register_tool(name="bailey_browse", toolset="bailey_browse", schema=browse_schema, handler=browse_handler)

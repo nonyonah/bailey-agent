@@ -1,7 +1,7 @@
 /** Opaque identifiers and the salted consumer hash. No raw user reference is stored. */
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 
-const PREFIXES = ['dev', 'itm', 'qte', 'ord', 'apt', 'ses', 'evt', 'mer'] as const;
+const PREFIXES = ['dev', 'itm', 'qte', 'ord', 'apt', 'ses', 'evt', 'mer', 'stk', 'pln', 'att'] as const;
 export type IdPrefix = (typeof PREFIXES)[number];
 
 export function newId(prefix: IdPrefix): string {

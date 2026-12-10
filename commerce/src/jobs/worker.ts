@@ -16,6 +16,7 @@ import type { ProcessorRail } from '../payments/rails.ts';
 import { processorRail } from '../payments/rails.ts';
 import type { MerchantQueue } from './queue.ts';
 import { reconcileOrder } from './reconcile.ts';
+import { runDuePlans, type DcaDeps, type DcaReport } from './dca.ts';
 
 export interface WorkerOptions {
   readonly store: Store;
@@ -31,6 +32,13 @@ export interface WorkerOptions {
   readonly now?: () => number;
   /** Called after each tick, for an operator log. */
   readonly onTick?: (report: TickReport) => void;
+  /**
+   * Tokenized-stock DCA. Absent when the operator turned stocks off, so the tick
+   * costs nothing and no plan is read.
+   */
+  readonly stocks?: DcaDeps;
+  /** Called after each tick's stock pass, for an operator log. */
+  readonly onStocks?: (report: DcaReport) => void;
 }
 
 export interface TickReport {
@@ -128,6 +136,17 @@ export class Worker {
       } catch {
         // A store that is slow, down or confusing is retried next tick, untouched.
         failed += 1;
+      }
+    }
+
+    // Stock plans run last: a slow aggregator must never delay a payment reconcile.
+    if (this.#options.stocks) {
+      try {
+        const stockReport = await runDuePlans(this.#options.stocks, batch);
+        this.#options.onStocks?.(stockReport);
+      } catch {
+        // A plan run that throws is retried next tick; the orders above already moved.
+        this.#options.onStocks?.({ due: 0, bought: 0, refused: 0, failed: 1 });
       }
     }
 

@@ -89,6 +89,19 @@ CREATE TABLE IF NOT EXISTS deliveries (
   id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id), status TEXT NOT NULL, url TEXT NOT NULL,
   payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL,
   last_error TEXT, delivered_at INTEGER, UNIQUE(order_id, status));
+CREATE TABLE IF NOT EXISTS stock_plans (
+  id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, symbol TEXT NOT NULL, usdc_units INTEGER NOT NULL,
+  frequency TEXT NOT NULL, next_run_at INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS stock_plans_due ON stock_plans(active, next_run_at);
+CREATE TABLE IF NOT EXISTS stock_attempts (
+  id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, plan_id TEXT, symbol TEXT NOT NULL, usdc_units INTEGER NOT NULL,
+  network TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL, tx_hash TEXT, tokens_atomic TEXT,
+  at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS stock_attempts_user ON stock_attempts(user_ref_hash, at);
+CREATE TABLE IF NOT EXISTS stock_positions (
+  user_ref_hash TEXT NOT NULL, symbol TEXT NOT NULL, tokens_atomic TEXT NOT NULL, updated_at INTEGER NOT NULL,
+  PRIMARY KEY(user_ref_hash, symbol));
 `;
 
 const ROW_ORDER =
@@ -131,6 +144,92 @@ export interface StoredOrder extends Order {
   readonly device: 'desktop' | 'mobile';
   /** Where the browser order stopped: the merchant's own checkout page. */
   readonly checkoutUrl: string | null;
+}
+
+/** A repeating buy. `next_run_at` is the only thing the scheduler reads. */
+export interface StockPlan {
+  readonly id: string;
+  readonly userRefHash: string;
+  readonly symbol: string;
+  /** USDC minor units; the currency never varies here. */
+  readonly usdcUnits: number;
+  readonly frequency: 'daily' | 'weekly';
+  readonly nextRunAt: number;
+  readonly active: boolean;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+/** One buy, kept whether it worked or was refused, so a person can always ask why. */
+export interface StockAttempt {
+  readonly id: string;
+  readonly userRefHash: string;
+  readonly planId: string | null;
+  readonly symbol: string;
+  readonly usdcUnits: number;
+  readonly network: 'sepolia' | 'mainnet';
+  readonly outcome: 'bought' | 'refused' | 'failed';
+  readonly reason: string;
+  readonly txHash: string | null;
+  readonly tokensAtomic: string | null;
+  readonly at: number;
+}
+
+interface StockPlanRow {
+  id: string;
+  user_ref_hash: string;
+  symbol: string;
+  usdc_units: number;
+  frequency: string;
+  next_run_at: number;
+  active: number;
+  created_at: number;
+  updated_at: number;
+}
+
+interface StockAttemptRow {
+  id: string;
+  user_ref_hash: string;
+  plan_id: string | null;
+  symbol: string;
+  usdc_units: number;
+  network: string;
+  outcome: string;
+  reason: string;
+  tx_hash: string | null;
+  tokens_atomic: string | null;
+  at: number;
+}
+
+function toStockPlan(row: StockPlanRow): StockPlan {
+  return {
+    id: row.id,
+    userRefHash: row.user_ref_hash,
+    symbol: row.symbol,
+    usdcUnits: row.usdc_units,
+    frequency: row.frequency === 'daily' ? 'daily' : 'weekly',
+    nextRunAt: row.next_run_at,
+    active: row.active === 1,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function toStockAttempt(row: StockAttemptRow): StockAttempt {
+  const outcome = row.outcome === 'bought' || row.outcome === 'refused' ? row.outcome : 'failed';
+  return {
+    id: row.id,
+    userRefHash: row.user_ref_hash,
+    planId: row.plan_id,
+    symbol: row.symbol,
+    usdcUnits: row.usdc_units,
+    network: row.network === 'mainnet' ? 'mainnet' : 'sepolia',
+    outcome,
+    reason: row.reason,
+    txHash: row.tx_hash,
+    tokensAtomic: row.tokens_atomic,
+    at: row.at,
+  };
 }
 
 function toOrder(row: OrderRow): StoredOrder {
@@ -739,6 +838,128 @@ export class Store {
       .prepare('SELECT attempts,delivered_at,last_error FROM deliveries WHERE order_id=? AND status=?')
       .get(orderId, status) as { attempts: number; delivered_at: number | null; last_error: string | null } | undefined;
     return row ? { attempts: row.attempts, deliveredAt: row.delivered_at, lastError: row.last_error } : null;
+  }
+
+  // Stock DCA. One table per question: what repeats, what happened, what is held.
+
+  createStockPlan(input: {
+    userRefHash: string;
+    symbol: string;
+    usdcUnits: number;
+    frequency: 'daily' | 'weekly';
+    nextRunAt: number;
+    approved?: boolean;
+    now?: number;
+  }): StockPlan {
+    if (!Number.isSafeInteger(input.usdcUnits) || input.usdcUnits <= 0) {
+      throw new CommerceError('invalid_input', 'a plan needs a positive USDC amount');
+    }
+    const at = input.now ?? Date.now();
+    const id = newId('pln');
+    this.#db
+      .prepare(
+        `INSERT INTO stock_plans(id,user_ref_hash,symbol,usdc_units,frequency,next_run_at,active,created_at,updated_at)
+         VALUES(?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(id, input.userRefHash, input.symbol, input.usdcUnits, input.frequency,
+           input.nextRunAt, input.approved === false ? 0 : 1, at, at);
+    return toStockPlan(this.#db.prepare('SELECT * FROM stock_plans WHERE id=?').get(id) as unknown as StockPlanRow);
+  }
+
+  stockPlan(id: string): StockPlan {
+    const row = this.#db.prepare('SELECT * FROM stock_plans WHERE id=?').get(id) as unknown as StockPlanRow | undefined;
+    if (!row) throw new CommerceError('not_found', 'no such stock plan');
+    return toStockPlan(row);
+  }
+
+  stockPlans(userRefHash: string, options: { activeOnly?: boolean } = {}): StockPlan[] {
+    const clauses = ['user_ref_hash=?'];
+    if (options.activeOnly) clauses.push('active=1');
+    return (this.#db
+      .prepare(`SELECT * FROM stock_plans WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC`)
+      .all(userRefHash) as unknown as StockPlanRow[]).map(toStockPlan);
+  }
+
+  /** Due plans, oldest first. An inactive plan is never returned. */
+  stockPlansDue(now = Date.now(), limit = 20): StockPlan[] {
+    return (this.#db
+      .prepare('SELECT * FROM stock_plans WHERE active=1 AND next_run_at<=? ORDER BY next_run_at LIMIT ?')
+      .all(now, limit) as unknown as StockPlanRow[]).map(toStockPlan);
+  }
+
+  updateStockPlan(id: string, change: { nextRunAt?: number; active?: boolean; symbol?: string; usdcUnits?: number; frequency?: 'daily' | 'weekly' }, now = Date.now()): StockPlan {
+    const plan = this.stockPlan(id);
+    const next = {
+      symbol: change.symbol ?? plan.symbol,
+      usdcUnits: change.usdcUnits ?? plan.usdcUnits,
+      frequency: change.frequency ?? plan.frequency,
+      nextRunAt: change.nextRunAt ?? plan.nextRunAt,
+      active: change.active === undefined ? plan.active : change.active,
+    };
+    this.#db
+      .prepare('UPDATE stock_plans SET symbol=?,usdc_units=?,frequency=?,next_run_at=?,active=?,updated_at=? WHERE id=?')
+      .run(next.symbol, next.usdcUnits, next.frequency, next.nextRunAt, next.active ? 1 : 0, now, id);
+    return this.stockPlan(id);
+  }
+
+  recordStockAttempt(input: {
+    userRefHash: string;
+    planId?: string | null;
+    symbol: string;
+    usdcUnits: number;
+    network: 'sepolia' | 'mainnet';
+    outcome: 'bought' | 'refused' | 'failed';
+    reason: string;
+    txHash?: string | null;
+    tokensAtomic?: string | null;
+    now?: number;
+  }): StockAttempt {
+    const id = newId('att');
+    const at = input.now ?? Date.now();
+    this.#db
+      .prepare(
+        `INSERT INTO stock_attempts(id,user_ref_hash,plan_id,symbol,usdc_units,network,outcome,reason,tx_hash,tokens_atomic,at)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(id, input.userRefHash, input.planId ?? null, input.symbol, input.usdcUnits, input.network,
+           input.outcome, input.reason, input.txHash ?? null, input.tokensAtomic ?? null, at);
+    return toStockAttempt(this.#db.prepare('SELECT * FROM stock_attempts WHERE id=?').get(id) as unknown as StockAttemptRow);
+  }
+
+  stockAttempts(userRefHash: string, limit = 20): StockAttempt[] {
+    return (this.#db
+      .prepare('SELECT * FROM stock_attempts WHERE user_ref_hash=? ORDER BY at DESC LIMIT ?')
+      .all(userRefHash, limit) as unknown as StockAttemptRow[]).map(toStockAttempt);
+  }
+
+  /** What a user has actually bought in the rolling week, refusals excluded. */
+  stockSpentSince(userRefHash: string, since: number): number {
+    const row = this.#db
+      .prepare("SELECT COALESCE(SUM(usdc_units),0) AS units FROM stock_attempts WHERE user_ref_hash=? AND outcome='bought' AND at>=?")
+      .get(userRefHash, since) as { units: number } | undefined;
+    return Number(row?.units ?? 0);
+  }
+
+  addStockPosition(userRefHash: string, symbol: string, tokensAtomic: string, now = Date.now()): void {
+    const existing = this.#db
+      .prepare('SELECT tokens_atomic FROM stock_positions WHERE user_ref_hash=? AND symbol=?')
+      .get(userRefHash, symbol) as { tokens_atomic: string } | undefined;
+    let total: bigint;
+    try {
+      total = BigInt(existing?.tokens_atomic ?? '0') + BigInt(tokensAtomic);
+    } catch {
+      throw new CommerceError('invalid_input', 'token amounts must be whole atomic units');
+    }
+    this.#db
+      .prepare('INSERT INTO stock_positions(user_ref_hash,symbol,tokens_atomic,updated_at) VALUES(?,?,?,?) ON CONFLICT(user_ref_hash,symbol) DO UPDATE SET tokens_atomic=excluded.tokens_atomic, updated_at=excluded.updated_at')
+      .run(userRefHash, symbol, total.toString(), now);
+  }
+
+  stockPositions(userRefHash: string): Array<{ symbol: string; tokensAtomic: string; updatedAt: number }> {
+    return (this.#db
+      .prepare('SELECT symbol,tokens_atomic,updated_at FROM stock_positions WHERE user_ref_hash=? ORDER BY symbol')
+      .all(userRefHash) as Array<{ symbol: string; tokens_atomic: string; updated_at: number }>)
+      .map((row) => ({ symbol: row.symbol, tokensAtomic: row.tokens_atomic, updatedAt: row.updated_at }));
   }
 }
 

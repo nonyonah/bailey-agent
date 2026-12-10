@@ -163,6 +163,30 @@ class CommerceClient:
         return self._call('POST', '/v1/transfer/prepare', {
             'to': to, 'amount': str(amount), 'network': network})
 
+    def stocks(self):
+        """The tokenized stocks this deployment can buy, and the limits it enforces."""
+        return self._call('GET', '/v1/stocks')
+
+    def buy_stock(self, symbol, amount, user_ref):
+        return self._call('POST', '/v1/stocks/buy', {
+            'symbol': str(symbol), 'amount': str(amount), 'user_ref': user_ref})
+
+    def create_stock_plan(self, symbol, amount, frequency, user_ref):
+        return self._call('POST', '/v1/stocks/plans', {
+            'symbol': str(symbol), 'amount': str(amount), 'frequency': str(frequency), 'user_ref': user_ref})
+
+    def stock_plans(self, user_ref):
+        return self._call('GET', f'/v1/stocks/plans?user_ref={quote(str(user_ref))}')
+
+    def cancel_stock_plan(self, plan_id, user_ref):
+        return self._call('POST', f'/v1/stocks/plans/{quote(str(plan_id))}/cancel', {'user_ref': user_ref})
+
+    def stock_attempts(self, user_ref):
+        return self._call('GET', f'/v1/stocks/attempts?user_ref={quote(str(user_ref))}')
+
+    def stock_positions(self, user_ref):
+        return self._call('GET', f'/v1/stocks/positions?user_ref={quote(str(user_ref))}')
+
     def swap_wallet(self):
         """The agent's own Solana wallet, so the person can be shown where to send SOL."""
         return self._call('GET', '/v1/swap/wallet')

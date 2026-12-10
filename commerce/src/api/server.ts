@@ -12,10 +12,14 @@ import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '..
 import { processorRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
 import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
-import { hashTerms } from '../core/ids.ts';
+import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import type { CardVault } from '../payments/vault.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
+import { buyStock } from '../stocks/buy.ts';
+import type { StockRuntime } from '../config.ts';
+import { attemptView, describePlans, nextRunAt, parseFrequency, planView } from '../stocks/plans.ts';
+import { remainingThisWeek } from '../stocks/limits.ts';
 import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
 import type { Store, StoredOrder, StoredPayment } from '../core/store.ts';
@@ -52,6 +56,8 @@ export interface ApiOptions {
   readonly vault?: CardVault;
   /** Which processor settles an order. Defaults to the processors themselves. */
   readonly rail?: (id: 'paystack' | 'flutterwave') => ProcessorRail | null;
+  /** Tokenized-stock DCA, when the operator turned it on. */
+  readonly stocks?: StockRuntime;
   readonly now?: () => number;
 }
 
@@ -114,6 +120,19 @@ export function createApiServer(options: ApiOptions) {
       'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
     });
     response.end(html);
+  };
+
+  /**
+   * Stock mutations on mainnet carry the person's approval, signed by the review
+   * site exactly as an order approval is: a timestamped HMAC over the canonical
+   * terms. The mock network skips this on purpose, so a first run needs no wallet.
+   */
+  const requireApproval = (request: IncomingMessage, body: Record<string, unknown>, userRefHash: string, action: string) => {
+    const header = String(request.headers['x-approval-signature'] ?? '');
+    const payload = canonicalJson({ action, user_ref_hash: userRefHash, terms: body });
+    if (!verify(options.approvalSecret, payload, header, now(), APPROVAL_WINDOW_SECONDS)) {
+      throw new CommerceError('approval_required', `this needs the person's passkey approval first (${action}); nothing was changed`);
+    }
   };
 
   const cookiesOf = (request: IncomingMessage): Record<string, string> => {
@@ -502,6 +521,123 @@ export function createApiServer(options: ApiOptions) {
     if (method === 'GET' && path === '/v1/usage/events') {
       send(response, 200, { events: store.events(developer.id, 50) });
       return;
+    }
+
+    // Tokenized stocks: a catalogue, one-off buys, and repeating plans whose
+    // scheduled runs are bounded by the same rules as a person's own click.
+    if (options.stocks) {
+      const stocks = options.stocks;
+      const { rules } = stocks;
+
+      if (method === 'GET' && path === '/v1/stocks') {
+        const tokens = await stocks.catalogue.tokens();
+        const chain = await stocks.catalogue.chain().catch(() => null);
+        send(response, 200, {
+          network: rules.network,
+          enabled: rules.enabled,
+          hard_cap: asAmount(rules.hardCap),
+          limits: {
+            per_buy: asAmount(rules.limits.perBuy),
+            weekly: asAmount(rules.limits.weekly),
+            symbols: rules.limits.symbols,
+            slippage_bps: rules.slippageBps,
+          },
+          chain,
+          stocks: tokens.map((token) => ({
+            symbol: token.symbol,
+            name: token.name,
+            address: token.address,
+            decimals: token.decimals,
+          })),
+        });
+        return;
+      }
+
+      if (method === 'POST' && path === '/v1/stocks/buy') {
+        const body = await readBody(request);
+        const userRef = String(body.user_ref ?? '');
+        const userRefHash = store.userRefHash(userRef, options.userSalt);
+        const amount = parseMoney(String(body.amount ?? ''), 'USD');
+        // A mainnet buy is a real transaction, so it needs the person's approval;
+        // the mock network exists precisely so a first run needs no ceremony.
+        if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_buy');
+        const token = await stocks.catalogue.find(String(body.symbol ?? ''));
+        const bought = await buyStock(
+          { store, rules, dex: stocks.dex, chain: stocks.chain, signer: stocks.signer, now },
+          { userRefHash, token, usdcAmount: amount },
+        );
+        send(response, 201, {
+          buy: bought,
+          next_step: bought.mock
+            ? 'A mock fill on Base Sepolia. Nothing was signed and no real token was bought.'
+            : 'Report the explorer link; the chain confirms the swap, not this response.',
+        });
+        return;
+      }
+
+      if (method === 'POST' && path === '/v1/stocks/plans') {
+        const body = await readBody(request);
+        const userRefHash = store.userRefHash(String(body.user_ref ?? ''), options.userSalt);
+        const amount = parseMoney(String(body.amount ?? ''), 'USD');
+        const symbol = String(body.symbol ?? '').trim().toUpperCase();
+        const frequency = parseFrequency(body.frequency);
+        if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_plan_create');
+        // A plan that could never run is refused at creation, with the reason.
+        const token = await stocks.catalogue.find(symbol);
+        const spent = { currency: 'USD' as const, units: store.stockSpentSince(userRefHash, at - 604_800_000) };
+        void remainingThisWeek(rules.limits, spent);
+        const plan = store.createStockPlan({
+          userRefHash,
+          symbol: token.symbol,
+          usdcUnits: amount.units,
+          frequency,
+          nextRunAt: nextRunAt(frequency, at),
+          now: at,
+        });
+        send(response, 201, {
+          plan: planView(plan),
+          summary: describePlans([plan]),
+          next_step: 'A scheduled run inside the limits buys without asking; anything outside them is refused and recorded.',
+        });
+        return;
+      }
+
+      if (method === 'GET' && path === '/v1/stocks/plans') {
+        const userRefHash = store.userRefHash(String(url.searchParams.get('user_ref') ?? ''), options.userSalt);
+        const plans = store.stockPlans(userRefHash);
+        send(response, 200, { plans: plans.map(planView), summary: describePlans(plans) });
+        return;
+      }
+
+      const cancelPlan = /^\/v1\/stocks\/plans\/(pln_[0-9a-f]{24})\/cancel$/.exec(path);
+      if (cancelPlan && method === 'POST') {
+        const body = await readBody(request);
+        const userRefHash = store.userRefHash(String(body.user_ref ?? ''), options.userSalt);
+        const plan = store.stockPlan(cancelPlan[1] as string);
+        if (plan.userRefHash !== userRefHash) throw new CommerceError('not_found', 'no such plan for this person');
+        if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_plan_cancel');
+        const cancelled = store.updateStockPlan(plan.id, { active: false }, at);
+        send(response, 200, { plan: planView(cancelled), cancelled: true });
+        return;
+      }
+
+      if (method === 'GET' && path === '/v1/stocks/attempts') {
+        const userRefHash = store.userRefHash(String(url.searchParams.get('user_ref') ?? ''), options.userSalt);
+        const attempts = store.stockAttempts(userRefHash, 20);
+        send(response, 200, {
+          attempts: attempts.map(attemptView),
+          summary: attempts.length === 0
+            ? 'No stock buys yet.'
+            : attempts.map((attempt) => `${attemptView(attempt).at} ${attempt.symbol} ${attempt.outcome}: ${attempt.reason}`).join('\n'),
+        });
+        return;
+      }
+
+      if (method === 'GET' && path === '/v1/stocks/positions') {
+        const userRefHash = store.userRefHash(String(url.searchParams.get('user_ref') ?? ''), options.userSalt);
+        send(response, 200, { positions: store.stockPositions(userRefHash) });
+        return;
+      }
     }
 
     // Login handoff: the person signs in at the merchant themselves, and the

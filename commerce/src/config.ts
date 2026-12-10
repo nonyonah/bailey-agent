@@ -19,6 +19,12 @@ import { PlaywrightProvider, SessionStore, sessionKeyFromEnv } from './browser/s
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
 import { vaultFromEnv, type CardVault } from './payments/vault.ts';
+import { StockCatalogue } from './stocks/api.ts';
+import { BaseChain, type ChainReader } from './stocks/chain.ts';
+import { dexFromEnv, type StockDex } from './stocks/dex.ts';
+import { stockRulesFromEnv, type StockRules } from './stocks/limits.ts';
+import { privySignerFromEnv } from './stocks/signer.ts';
+import type { StockSigner } from './stocks/buy.ts';
 
 export interface RuntimeConfig {
   readonly store: Store;
@@ -36,6 +42,17 @@ export interface RuntimeConfig {
   readonly affiliate: AffiliateConfig | null;
   /** The card vault. Off unless the operator sets COMMERCE_CARD_VAULT=sapiom. */
   readonly vault: CardVault;
+  /** Tokenized-stock DCA: the rules, the catalogue and the two transports it needs. */
+  readonly stocks: StockRuntime;
+}
+
+export interface StockRuntime {
+  readonly rules: StockRules;
+  readonly catalogue: StockCatalogue;
+  readonly dex: StockDex;
+  readonly chain: ChainReader;
+  /** Null on the mock network, or when no signing key was configured. */
+  readonly signer: StockSigner | null;
 }
 
 function required(env: NodeJS.ProcessEnv, name: string, minLength: number): string {
@@ -122,6 +139,8 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     resolveSecret: async (id: string) => (id && webhookSecret.length >= 16 ? webhookSecret : null),
   });
 
+  const stockRules = stockRulesFromEnv(env);
+
   return {
     store,
     registry,
@@ -138,5 +157,13 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     port: Number(env.COMMERCE_PORT ?? 8787),
     affiliate,
     vault: vaultFromEnv(env),
+    stocks: {
+      // Read once at boot: a bad cap fails in front of the operator, not at a buy.
+      rules: stockRules,
+      catalogue: new StockCatalogue(),
+      dex: dexFromEnv(env),
+      chain: new BaseChain(stockRules.network),
+      signer: privySignerFromEnv(env),
+    },
   };
 }
