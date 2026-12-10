@@ -169,6 +169,12 @@ COMMERCE_API_URL=http://127.0.0.1:8787 \
 node --experimental-strip-types scripts/mcp-http.ts
 ```
 
+For a host that scales to zero, `commerce/Dockerfile` puts the API and `/mcp` on
+one port and wraps the process in Litestream: the SQLite file is restored from
+object storage on boot and its WAL is streamed back out, because those hosts
+throw the filesystem away between runs. `COMMERCE_MCP_PUBLIC_URL` is the host's
+own URL, so the endpoint rides the API's single port.
+
 On the Instabox box this runs as `bailey-mcp-http.service` with the port
 published (`instabox port publish box-1dcd5f 8790 --name bailey-mcp`), which keeps
 the same URL across restarts. The URL answers only while the machine runs, so a
