@@ -16,11 +16,15 @@ import { hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import type { CardVault } from '../payments/vault.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
+import { buildSolTransfer } from '../swaps/transfer.ts';
 import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
 import type { Store, StoredOrder, StoredPayment } from '../core/store.ts';
 import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
 import { SigninRelay, signinPage } from './signin.ts';
+import { swapPage } from './swap-page.ts';
+import { JupiterSwaps, SWAP_MINTS, formatUnits, fromSymbol, SOL, USDC } from '../swaps/jupiter.ts';
+import { privySolanaFromEnv } from '../payments/privysolana.ts';
 import { randomBytes } from 'node:crypto';
 import {
   CONSOLE_COOKIE,
@@ -50,6 +54,8 @@ export interface ApiOptions {
   readonly queue?: MerchantQueue;
   /** The card rail, when the operator turned one on. */
   readonly vault?: CardVault;
+  /** Overrides the env-built Privy Solana signer; tests pass a fake, production leaves it unset. */
+  readonly privy?: { address(): Promise<string>; signAndSend(transaction: string, caip2?: string): Promise<{ signature: string; transactionId: string | null }> } | null;
   /** Which processor settles an order. Defaults to the processors themselves. */
   readonly rail?: (id: 'paystack' | 'flutterwave') => ProcessorRail | null;
   readonly now?: () => number;
@@ -86,6 +92,47 @@ function orderView(order: StoredOrder) {
   };
 }
 
+const SOL_RPC: Record<string, string> = {
+  mainnet: 'https://api.mainnet-beta.solana.com',
+  devnet: 'https://api.devnet.solana.com',
+};
+
+/** The newest blockhash, read over the same RPC the balance comes from. */
+async function latestBlockhash(network: 'mainnet' | 'devnet', fetchImpl: typeof fetch = fetch): Promise<string> {
+  const response = await fetchImpl(SOL_RPC[network]!, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getLatestBlockhash', params: [{ commitment: 'confirmed' }] }),
+    signal: AbortSignal.timeout(6000),
+  });
+  const body = (await response.json()) as { result?: { value?: { blockhash?: string } } };
+  const blockhash = body.result?.value?.blockhash;
+  if (!blockhash) throw new CommerceError('store_unavailable', 'the Solana RPC did not return a blockhash');
+  return blockhash;
+}
+
+/** Reads the agent wallet on both networks so a deposit can be confirmed, not guessed. */
+async function solBalances(address: string, fetchImpl: typeof fetch = fetch): Promise<Record<string, number | null>> {
+  const read = async (network: string) => {
+    try {
+      const response = await fetchImpl(SOL_RPC[network]!, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getBalance', params: [address] }),
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!response.ok) return null;
+      const body = (await response.json()) as { result?: { value?: number } };
+      const lamports = body.result?.value;
+      return typeof lamports === 'number' ? Number((lamports / 1e9).toFixed(9)) : null;
+    } catch {
+      return null;
+    }
+  };
+  const [mainnet, devnet] = await Promise.all([read('mainnet'), read('devnet')]);
+  return { mainnet, devnet };
+}
+
 export function createApiServer(options: ApiOptions) {
   const { store } = options;
   const now = () => options.now?.() ?? Date.now();
@@ -112,6 +159,21 @@ export function createApiServer(options: ApiOptions) {
       'x-frame-options': 'DENY',
       // No script at all on the console, and forms may only post back here.
       'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    });
+    response.end(html);
+  };
+
+  // The swap page needs a wallet library and one RPC host; every other page stays script-free.
+  const sendHtmlScripted = (response: ServerResponse, status: number, html: string) => {
+    response.writeHead(status, {
+      'content-type': 'text/html; charset=utf-8',
+      'content-length': Buffer.byteLength(html),
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+      'x-frame-options': 'DENY',
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' https://esm.sh; " +
+        "connect-src 'self' https://api.mainnet-beta.solana.com https://esm.sh; base-uri 'none'; frame-ancestors 'none'",
     });
     response.end(html);
   };
@@ -314,6 +376,11 @@ export function createApiServer(options: ApiOptions) {
 
   // One-time password relay for browser sign-ins: memory only, five minutes, one claim.
   const signin = new SigninRelay();
+  // Swaps wait here between quote and signature: a base64 transaction and ten minutes.
+  const swaps = new JupiterSwaps();
+  // When a Privy Solana wallet is configured the agent signs; otherwise the person's own wallet does.
+  const privySigner = options.privy !== undefined ? options.privy : privySolanaFromEnv();
+  const pendingSwaps = new Map<string, { transaction: string; summary: string; wallet: string; mode: string; expiresAt: number; caip2?: string }>();
 
   const route = async (request: IncomingMessage, response: ServerResponse) => {
     const at = now();
@@ -355,6 +422,147 @@ export function createApiServer(options: ApiOptions) {
         return sendHtml(response, 200, signinPage({ token, origin: entry.origin, label: entry.label, done: true }));
       }
       return sendHtml(response, 405, signinPage({ token, origin: entry.origin, label: entry.label }));
+    }
+
+
+    // Solana swaps: quote now, sign on the person's own device, nothing moves here.
+    const swapMaxUnits = (): Record<string, number> => ({
+      [SOL]: Number(process.env.COMMERCE_SWAP_MAX_SOL ?? 2),
+      [USDC]: Number(process.env.COMMERCE_SWAP_MAX_USDC ?? 200),
+    });
+
+    if (method === 'GET' && path === '/v1/swap/wallet') {
+      if (!privySigner) throw new CommerceError('merchant_unsupported', 'agent signing is not configured');
+      const walletAddress = await privySigner.address();
+      send(response, 200, {
+        address: walletAddress,
+        balances: await solBalances(walletAddress),
+        chain: 'solana',
+        network: 'mainnet',
+        caip2: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+        instruction: 'This is the agent wallet on Solana. Show the full address and both balances as returned; say mainnet pays for real swaps and that a swap needs mainnet SOL for the fee.',
+      });
+      return;
+    }
+
+    if (method === 'POST' && path === '/v1/transfer/prepare') {
+      const body = await readBody(request);
+      const network = body.network === 'mainnet' ? 'mainnet' : 'devnet';
+      const to = String(body.to ?? '');
+      const amount = String(body.amount ?? '');
+      if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(to)) throw new CommerceError('invalid_input', 'a Solana destination address is required');
+      const lamports = BigInt(Math.round(Number(amount) * 1e9));
+      if (lamports <= 0n) throw new CommerceError('invalid_input', 'an amount of SOL to send is required');
+      if (lamports > 100_000_000n) throw new CommerceError('spend_cap', 'this service moves at most 0.1 SOL in one transfer');
+      if (!privySigner) throw new CommerceError('merchant_unsupported', 'agent signing is not configured');
+      const wallet = await privySigner.address();
+      const transaction = buildSolTransfer({ from: wallet, to, lamports, blockhash: await latestBlockhash(network) });
+      const token = randomBytes(16).toString('hex');
+      const summary = `Send ${(Number(lamports) / 1e9)} SOL to ${to.slice(0, 4)}…${to.slice(-4)} on ${network}`;
+      pendingSwaps.set(token, { transaction, summary, wallet, mode: 'agent', expiresAt: at + 10 * 60 * 1000,
+                                caip2: network === 'devnet' ? 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1' : 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp' });
+      send(response, 200, {
+        summary, wallet, network, to, amount,
+        approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/swap?t=${token}`,
+        expires_at: new Date(at + 10 * 60 * 1000).toISOString(),
+        instruction: 'Send this link as a message of its own. Nothing moves until the person opens it.',
+      });
+      return;
+    }
+
+    if (method === 'POST' && path === '/v1/swap/quote') {
+      const body = await readBody(request);
+      const inputMint = fromSymbol(String(body.input ?? 'SOL')) ?? String(body.input ?? '');
+      const outputMint = fromSymbol(String(body.output ?? 'USDC')) ?? String(body.output ?? '');
+      const amount = String(body.amount ?? '');
+      const quote = await swaps.quote(inputMint, outputMint, amount, Number(body.slippage_bps ?? 50));
+      const ceiling = swapMaxUnits()[inputMint];
+      const units = Number(quote.inAmount) / 10 ** SWAP_MINTS[inputMint]!.decimals;
+      if (ceiling !== undefined && units > ceiling) {
+        throw new CommerceError('spend_cap',
+          `this service swaps at most ${ceiling} ${SWAP_MINTS[inputMint]!.symbol} at a time; asked for ${units}`);
+      }
+      send(response, 200, {
+        input: { mint: inputMint, symbol: SWAP_MINTS[inputMint]!.symbol, amount: formatUnits(quote.inAmount, inputMint) },
+        output: { mint: outputMint, symbol: SWAP_MINTS[outputMint]!.symbol, amount: formatUnits(quote.outAmount, outputMint) },
+        minimum_received: formatUnits(quote.otherAmountThreshold, outputMint),
+        price_impact_pct: quote.priceImpactPct,
+        slippage_bps: quote.slippageBps,
+        routes: quote.routes,
+        instruction: 'A quote only. Nothing moves until the person signs in their own wallet.',
+      });
+      return;
+    }
+
+    if (method === 'POST' && path === '/v1/swap/prepare') {
+      const body = await readBody(request);
+      const inputMint = fromSymbol(String(body.input ?? 'SOL')) ?? String(body.input ?? '');
+      const outputMint = fromSymbol(String(body.output ?? 'USDC')) ?? String(body.output ?? '');
+      const amount = String(body.amount ?? '');
+      const mode = body.mode === 'agent' ? 'agent' : 'wallet';
+      if (mode === 'agent' && !privySigner) {
+        throw new CommerceError('merchant_unsupported', 'agent signing is not configured; send a wallet address instead');
+      }
+      const wallet = mode === 'agent' ? await privySigner!.address() : String(body.wallet ?? '');
+      const quote = await swaps.quote(inputMint, outputMint, amount, Number(body.slippage_bps ?? 50));
+      const ceiling = swapMaxUnits()[inputMint];
+      const units = Number(quote.inAmount) / 10 ** SWAP_MINTS[inputMint]!.decimals;
+      if (ceiling !== undefined && units > ceiling) {
+        throw new CommerceError('spend_cap',
+          `this service swaps at most ${ceiling} ${SWAP_MINTS[inputMint]!.symbol} at a time; asked for ${units}`);
+      }
+      const prepared = await swaps.prepare(quote, wallet);
+      const token = randomBytes(16).toString('hex');
+      const summary = `${formatUnits(quote.inAmount, inputMint)} ${SWAP_MINTS[inputMint]!.symbol} → ` +
+        `${formatUnits(quote.outAmount, outputMint)} ${SWAP_MINTS[outputMint]!.symbol}`;
+      pendingSwaps.set(token, { transaction: prepared.swapTransaction, summary, wallet, mode, expiresAt: at + 10 * 60 * 1000 });
+      if (pendingSwaps.size > 20) {
+        for (const [key, value] of pendingSwaps) if (value.expiresAt <= at) pendingSwaps.delete(key);
+      }
+      send(response, 200, {
+        summary,
+        minimum_received: formatUnits(quote.otherAmountThreshold, outputMint),
+        price_impact_pct: quote.priceImpactPct,
+        routes: quote.routes,
+        wallet,
+        mode,
+        approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/swap?t=${token}`,
+        expires_at: new Date(at + 10 * 60 * 1000).toISOString(),
+        instruction: 'Send this link to the person as a message of its own. They approve in their wallet; nothing moves before that.',
+      });
+      return;
+    }
+
+    const swapPageMatch = /^\/swap$/.exec(path);
+    if (swapPageMatch && method === 'GET') {
+      const token = url.searchParams.get('t') ?? '';
+      const pending = pendingSwaps.get(token);
+      if (!pending || pending.expiresAt <= at) {
+        return sendHtmlScripted(response, 410, swapPage({ summary: '', wallet: '', expired: true, transaction: '' }));
+      }
+      return sendHtmlScripted(response, 200, swapPage({ summary: pending.summary, wallet: pending.wallet, expired: false,
+                                                        transaction: pending.mode === 'agent' ? '' : pending.transaction,
+                                                        token, agent: pending.mode === 'agent' }));
+    }
+
+    if (method === 'POST' && path === '/v1/swap/execute') {
+      const body = await readBody(request);
+      const token = String(body.t ?? '');
+      const pending = pendingSwaps.get(token);
+      if (!pending || pending.expiresAt <= at) {
+        throw new CommerceError('not_found', 'that swap expired or was already used; ask for a fresh quote');
+      }
+      if (pending.mode !== 'agent') throw new CommerceError('invalid_input', 'this swap is signed in your own wallet');
+      if (!privySigner) throw new CommerceError('merchant_unsupported', 'agent signing is not configured');
+      pendingSwaps.delete(token);
+      let result: { signature: string; transactionId: string | null };
+      try {
+        result = await privySigner.signAndSend(pending.transaction, pending.caip2);
+      } catch (cause) {
+        throw new CommerceError('store_unavailable', (cause as Error)?.message || 'the agent wallet could not sign this swap');
+      }
+      send(response, 200, { signature: result.signature, transaction_id: result.transactionId, summary: pending.summary });
+      return;
     }
 
     if (path === '/approve') {
