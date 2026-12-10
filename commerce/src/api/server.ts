@@ -60,6 +60,8 @@ export interface ApiOptions {
   readonly rail?: (id: 'paystack' | 'flutterwave') => ProcessorRail | null;
   /** Tokenized-stock DCA, when the operator turned it on. */
   readonly stocks?: StockRuntime;
+  /** The remote MCP endpoint, when a browser client should be able to reach it. */
+  readonly mcpHttp?: { handle(request: IncomingMessage, response: ServerResponse): Promise<boolean> };
   readonly now?: () => number;
 }
 
@@ -346,6 +348,11 @@ export function createApiServer(options: ApiOptions) {
       send(response, 200, { ok: true, at: new Date(at).toISOString() });
       return;
     }
+
+    // The remote MCP endpoint answers for itself, including its own 401s: a
+    // browser client discovers how to sign in from that response, so it must
+    // never be rewritten by the JSON API's error shape.
+    if (options.mcpHttp && await options.mcpHttp.handle(request, response)) return;
 
     // Sign-in relay: the person types the password, the browser claims it and nothing is stored.
     const signinMatch = /^\/signin\/([a-f0-9]{32})$/.exec(path);

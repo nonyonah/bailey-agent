@@ -12,11 +12,19 @@ export interface McpOptions {
   readonly baseUrl: string;
   readonly apiKey: string;
   readonly deliverLink?: (link: { orderId: string; url: string }) => Promise<void> | void;
+  /** Set when the call is already attributed to a signed-in person, as over HTTP. */
+  readonly defaultUserRef?: string;
+  /** Which surface these calls are counted as, for usage. */
+  readonly client?: 'mcp' | 'bailey';
 }
 
 export function createMcpServer(options: McpOptions): McpServer {
-  const client = new CommerceClient({ baseUrl: options.baseUrl, apiKey: options.apiKey, client: 'mcp' });
-  const handlers = createToolHandlers({ client, deliverLink: options.deliverLink });
+  const client = new CommerceClient({ baseUrl: options.baseUrl, apiKey: options.apiKey, client: options.client ?? 'mcp' });
+  const handlers = createToolHandlers({
+    client,
+    ...(options.deliverLink ? { deliverLink: options.deliverLink } : {}),
+    ...(options.defaultUserRef ? { defaultUserRef: options.defaultUserRef } : {}),
+  });
   const server = new McpServer({ name: 'bailey-commerce', version: '0.1.0' });
 
   server.registerTool('search', schemas.search, async (input) => handlers.search(input));

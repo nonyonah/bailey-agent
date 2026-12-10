@@ -117,6 +117,45 @@ Tools: `list_stocks`, `buy_stock`, `create_dca_plan` (with `rule`, `dip_pct`,
 Point any MCP client at it over stdio. The tool descriptions carry the limits, so
 a calling model sees the ceilings without reading this file.
 
+## Use it from claude.ai (remote MCP with Clerk)
+
+The stdio server needs something on the machine; claude.ai cannot spawn one. The
+commerce API also serves the same tools over HTTPS at `/mcp`, with Clerk as the
+sign-in, so a browser client — and any judge with a Clerk account — connects with
+a URL.
+
+```sh
+export COMMERCE_MCP_PUBLIC_URL=https://mcp.example.com   # where /mcp is reachable, https
+export CLERK_ISSUER=https://your-instance.clerk.accounts.dev
+export CLERK_MCP_AUDIENCE=https://mcp.example.com/mcp    # optional; defaults to the endpoint
+export COMMERCE_MCP_API_KEY=<a developer key this server calls itself with, 20+ chars>
+cd commerce && node --experimental-strip-types scripts/serve.ts
+```
+
+What the endpoint does:
+
+- `GET /.well-known/oauth-protected-resource/mcp` (and the bare path) publishes
+  the resource document RFC 9728 asks for, naming Clerk as the authorization
+  server, so a client can start the sign-in instead of failing.
+- `POST /mcp` without a token answers `401` with
+  `WWW-Authenticate: Bearer resource_metadata="…"` — the signal OAuth clients
+  need.
+- A bearer token is verified against Clerk's published keys, its issuer and its
+  audience. The token's subject becomes the person's reference (`clerk:<sub>`),
+  so every plan, buy and portfolio belongs to the person who signed in and the
+  tools never ask them to identify themselves. An explicit `user_ref` still wins
+  when a client acts for someone else.
+
+In Clerk: create the application, then **Agents → MCP servers → Add MCP server**
+with the full endpoint (`https://mcp.example.com/mcp`). Clerk turns on audience
+claims and client-metadata registration for that server; leave "allow public
+clients to connect" on unless the connector you use supports client metadata
+documents.
+
+In claude.ai: **Settings → Connectors → Add custom connector**, paste the same
+URL, and sign in through Clerk when it prompts. The eleven tools then appear in
+a chat.
+
 ## Chat commands
 
 `bailey_stocks` teaches the assistant: `stocks` (what is available), `buy 2 AAPL`

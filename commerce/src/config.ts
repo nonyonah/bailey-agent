@@ -44,6 +44,15 @@ export interface RuntimeConfig {
   readonly vault: CardVault;
   /** Tokenized-stock DCA: the rules, the catalogue and the two transports it needs. */
   readonly stocks: StockRuntime;
+  /** The remote MCP endpoint, when a browser client should reach it by URL. */
+  readonly mcpHttp: McpHttpRuntime | null;
+}
+
+export interface McpHttpRuntime {
+  /** Where the endpoint is reachable from the internet, https and without a trailing slash. */
+  readonly publicUrl: string;
+  /** The Clerk instance that signs people in. */
+  readonly clerk: { readonly issuer: string; readonly audience?: string; readonly jwksUrl?: string };
 }
 
 export interface StockRuntime {
@@ -53,6 +62,36 @@ export interface StockRuntime {
   readonly chain: ChainReader;
   /** Null on the mock network, or when no signing key was configured. */
   readonly signer: StockSigner | null;
+}
+
+/**
+ * The remote endpoint a browser client connects to. Off unless both the public
+ * URL and the Clerk instance are set, because half of it is a server anyone could
+ * call with no way to tell who is calling.
+ */
+export function mcpHttpFromEnv(env: NodeJS.ProcessEnv): McpHttpRuntime | null {
+  const publicUrl = String(env.COMMERCE_MCP_PUBLIC_URL ?? '').trim().replace(/\/$/, '');
+  const issuer = String(env.CLERK_ISSUER ?? '').trim().replace(/\/$/, '');
+  if (publicUrl === '' && issuer === '') return null;
+  if (publicUrl === '' || issuer === '') {
+    throw new Error('COMMERCE_MCP_PUBLIC_URL and CLERK_ISSUER must both be set to serve MCP over HTTP');
+  }
+  if (!/^https:\/\/\S+$/.test(publicUrl)) {
+    throw new Error('COMMERCE_MCP_PUBLIC_URL must be an https URL a browser client can reach');
+  }
+  if (!/^https:\/\/\S+$/.test(issuer)) {
+    throw new Error('CLERK_ISSUER must be the https URL of the Clerk instance');
+  }
+  const audience = String(env.CLERK_MCP_AUDIENCE ?? '').trim();
+  const jwksUrl = String(env.CLERK_JWKS_URL ?? '').trim();
+  return {
+    publicUrl,
+    clerk: {
+      issuer,
+      ...(audience ? { audience } : {}),
+      ...(jwksUrl ? { jwksUrl } : {}),
+    },
+  };
 }
 
 function required(env: NodeJS.ProcessEnv, name: string, minLength: number): string {
@@ -157,6 +196,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     port: Number(env.COMMERCE_PORT ?? 8787),
     affiliate,
     vault: vaultFromEnv(env),
+    mcpHttp: mcpHttpFromEnv(env),
     stocks: {
       // Read once at boot: a bad cap fails in front of the operator, not at a buy.
       rules: stockRules,

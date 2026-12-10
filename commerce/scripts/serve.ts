@@ -9,8 +9,27 @@
  */
 import { loadRuntimeConfig } from '../src/config.ts';
 import { createApiServer } from '../src/api/server.ts';
+import { createMcpHttp } from '../src/mcp/http.ts';
 
 const config = loadRuntimeConfig();
+
+/**
+ * The remote MCP endpoint calls this same API over loopback with a server-side
+ * key, so a signed-in person's tool calls land on their own records.
+ */
+const mcpKey = process.env.COMMERCE_MCP_API_KEY ?? '';
+if (config.mcpHttp && mcpKey.length < 20) {
+  throw new Error('COMMERCE_MCP_API_KEY must be set (20+ characters) when the remote MCP endpoint is on');
+}
+const mcpHttp = config.mcpHttp
+  ? createMcpHttp({
+      publicUrl: config.mcpHttp.publicUrl,
+      apiUrl: `http://${config.host}:${config.port}`,
+      apiKey: mcpKey,
+      clerk: config.mcpHttp.clerk,
+    })
+  : undefined;
+
 const server = createApiServer({
   store: config.store,
   registry: config.registry,
@@ -22,6 +41,7 @@ const server = createApiServer({
   queue: config.queue,
   vault: config.vault,
   stocks: config.stocks,
+  ...(mcpHttp ? { mcpHttp } : {}),
 });
 
 server.listen(config.port, config.host, () => {

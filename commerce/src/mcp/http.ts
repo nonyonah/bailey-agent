@@ -1,0 +1,174 @@
+/**
+ * The remote MCP endpoint: the same tools the stdio server exposes, served over
+ * HTTP so a browser-based client — claude.ai's custom connectors, or anything
+ * else that speaks MCP over a URL — can use them without running anything.
+ *
+ * Two halves. `/.well-known/oauth-protected-resource` tells a client which
+ * authorization server to send the person to; `/mcp` refuses anything without a
+ * verified Clerk token, and files every call under the person that token names.
+ * A caller who is not signed in gets a 401 that points at the metadata, which is
+ * how OAuth-capable clients start the sign-in instead of failing.
+ */
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createMcpHandler } from '@modelcontextprotocol/server';
+import { CommerceError } from '../core/errors.ts';
+import { ClerkVerifier, protectedResourceMetadata, unauthorizedResponse, type ClerkConfig } from './clerk.ts';
+import { createMcpServer } from './server.ts';
+
+export interface McpHttpOptions {
+  /** Where this endpoint is reachable, such as https://mcp.example.com. */
+  readonly publicUrl: string;
+  /** The commerce API the tools call; loopback when the server hosts it itself. */
+  readonly apiUrl: string;
+  readonly apiKey: string;
+  readonly clerk: ClerkConfig;
+  readonly path?: string;
+  readonly now?: () => number;
+}
+
+const MAX_BODY = 4 * 1024 * 1024;
+
+function resourceMetadataPath(path: string): string {
+  return `/.well-known/oauth-protected-resource${path}`;
+}
+
+function json(res: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) });
+  res.end(payload);
+}
+
+async function readBody(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    size += buffer.length;
+    if (size > MAX_BODY) throw new CommerceError('invalid_input', 'the request body is too large');
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
+function bearerOf(header: string | undefined): string | null {
+  if (!header) return null;
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  return match ? (match[1] as string).trim() : null;
+}
+
+export interface McpHttp {
+  /** Answers the request when it belongs to MCP and returns true; otherwise false. */
+  handle(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
+}
+
+export function createMcpHttp(options: McpHttpOptions): McpHttp {
+  const path = options.path ?? '/mcp';
+  const base = options.publicUrl.replace(/\/$/, '');
+  const resource = `${base}${path}`;
+  const metadataPath = resourceMetadataPath(path);
+  const legacyMetadataPath = resourceMetadataPath('');
+  const verifier = new ClerkVerifier(
+    { ...options.clerk, ...(options.clerk.audience ? {} : { audience: resource }) },
+    options.now ?? Date.now,
+  );
+
+  const metadata = () =>
+    protectedResourceMetadata({ resource, authorizationServer: verifier.issuer });
+
+  return {
+    async handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+      const url = new URL(req.url ?? '/', base);
+      const route = url.pathname.replace(/\/$/, '') || '/';
+
+      if (route === metadataPath || route === legacyMetadataPath) {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          json(res, 405, { error: 'method_not_allowed', message: 'read this document with GET' });
+          return true;
+        }
+        json(res, 200, metadata());
+        return true;
+      }
+      if (route !== path) return false;
+
+      const unauthorized = (message: string) => {
+        const response = unauthorizedResponse({ resourceMetadataUrl: `${base}${metadataPath}`, message });
+        const payload = Buffer.from(JSON.stringify({ error: 'unauthorized', message }));
+        res.writeHead(response.status, {
+          'content-type': 'application/json',
+          'content-length': payload.length,
+          'www-authenticate': `Bearer resource_metadata="${base}${metadataPath}"`,
+        });
+        res.end(payload);
+      };
+
+      const token = bearerOf(req.headers.authorization);
+      if (!token) {
+        unauthorized('sign in to use these tools');
+        return true;
+      }
+
+      let caller;
+      try {
+        caller = await verifier.verify(token);
+      } catch (error) {
+        unauthorized(error instanceof Error ? error.message : 'the access token was not accepted');
+        return true;
+      }
+
+      let body: Buffer | undefined;
+      if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH') {
+        try {
+          body = await readBody(req);
+        } catch (error) {
+          json(res, 413, { error: 'invalid_input', message: error instanceof Error ? error.message : 'body too large' });
+          return true;
+        }
+      }
+
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(req.headers)) {
+        if (value === undefined) continue;
+        if (Array.isArray(value)) for (const item of value) headers.append(name, item);
+        else headers.set(name, value);
+      }
+
+      const request = new Request(resource + (url.search || ''), {
+        method: req.method ?? 'GET',
+        headers,
+        ...(body && body.length > 0 ? { body: new Uint8Array(body) } : {}),
+      });
+
+      const handler = createMcpHandler(() => createMcpServer({
+        baseUrl: options.apiUrl,
+        apiKey: options.apiKey,
+        defaultUserRef: caller.userRef,
+        client: 'mcp',
+      }), { responseMode: 'auto' });
+
+      let response: Response;
+      try {
+        response = await handler.fetch(request, {
+          authInfo: { token, clientId: caller.subject, scopes: [] },
+        });
+      } catch (error) {
+        json(res, 500, {
+          error: 'internal',
+          message: error instanceof Error ? error.message : 'the tool call failed',
+        });
+        return true;
+      } finally {
+        void handler.close();
+      }
+
+      const out = Buffer.from(await response.arrayBuffer());
+      const outHeaders: Record<string, string | string[]> = { 'content-length': String(out.length) };
+      response.headers.forEach((value, name) => {
+        if (name === 'content-length' || name === 'content-encoding' || name === 'transfer-encoding') return;
+        outHeaders[name] = value;
+      });
+      res.writeHead(response.status, outHeaders);
+      res.end(out);
+      return true;
+    },
+  };
+}
