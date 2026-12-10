@@ -20,13 +20,15 @@ WORKDIR /app
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
     NODE_ENV=production
 
-COPY package.json package-lock.json ./
+# Paths are relative to the repository root, because a host that only takes a
+# Dockerfile path builds with the whole repo as its context.
+COPY commerce/package.json commerce/package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
-COPY tsconfig.json ./
-COPY src ./src
-COPY scripts ./scripts
-COPY test ./test
+COPY commerce/tsconfig.json ./
+COPY commerce/src ./src
+COPY commerce/scripts ./scripts
+COPY commerce/test ./test
 
 RUN chown -R node:node /app
 USER node

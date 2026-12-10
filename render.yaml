@@ -8,7 +8,9 @@ services:
     name: bailey-commerce
     runtime: docker
     dockerfilePath: ./commerce/Dockerfile
-    dockerContext: ./commerce
+    # The repository root is the build context, so the Dockerfile's COPY paths are
+    # repo-relative: commerce/src, commerce/package.json, and so on.
+    dockerContext: .
     plan: free
     region: frankfurt
     healthCheckPath: /healthz
