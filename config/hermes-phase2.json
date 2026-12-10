@@ -34,7 +34,8 @@
    "bailey_writes",
    "bailey_payments",
    "bailey_commerce",
-   "bailey_browse"
+   "bailey_browse",
+   "bailey_crypto"
   ],
   "cron": [
    "memory",
@@ -51,7 +52,8 @@
    "bailey_commerce",
    "clarify",
    "web",
-   "bailey_browse"
+   "bailey_browse",
+   "bailey_crypto"
   ],
   "whatsapp_cloud": [
    "memory",
@@ -59,7 +61,8 @@
    "tts",
    "clarify",
    "web",
-   "bailey_browse"
+   "bailey_browse",
+   "bailey_crypto"
   ],
   "slack": [
    "memory",
@@ -72,7 +75,8 @@
    "bailey_commerce",
    "clarify",
    "web",
-   "bailey_browse"
+   "bailey_browse",
+   "bailey_crypto"
   ]
  },
  "memory": {

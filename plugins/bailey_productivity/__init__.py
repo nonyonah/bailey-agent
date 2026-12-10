@@ -70,3 +70,6 @@ def register(ctx):
 
     from .browse import SCHEMA as browse_schema, handle as browse_handler
     ctx.register_tool(name="bailey_browse", toolset="bailey_browse", schema=browse_schema, handler=browse_handler)
+
+    from .crypto import SCHEMA as crypto_schema, handle as crypto_handler
+    ctx.register_tool(name="bailey_crypto", toolset="bailey_crypto", schema=crypto_schema, handler=crypto_handler)
