@@ -1,0 +1,54 @@
+# Render blueprint: a free web service that sleeps after fifteen minutes and wakes
+# on the next request, in front of a free Postgres that keeps the plans and the
+# portfolio across those sleeps.
+#
+#   render blueprint launch   # or: New → Blueprint, and point it at this repo
+services:
+  - type: web
+    name: bailey-commerce
+    runtime: docker
+    dockerfilePath: ./commerce/Dockerfile
+    dockerContext: ./commerce
+    plan: free
+    region: frankfurt
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: COMMERCE_DATABASE_URL
+        fromDatabase:
+          name: bailey-commerce-db
+          property: connectionString
+      - key: COMMERCE_USER_SALT
+        generateValue: true
+      - key: COMMERCE_APPROVAL_SECRET
+        generateValue: true
+      # Must decode to exactly 32 bytes; generate with:
+      #   node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('base64'))"
+      - key: COMMERCE_SESSION_KEY
+        sync: false
+      - key: COMMERCE_REVIEW_BASE_URL
+        sync: false
+      # Tokenized stocks: the mock network buys nothing real.
+      - key: STOCKS_ENABLED
+        value: 'true'
+      - key: NETWORK
+        value: sepolia
+      - key: STOCKS_PER_BUY_USD
+        value: '2'
+      - key: STOCKS_WEEKLY_USD
+        value: '10'
+      - key: MAX_MAINNET_USD_PER_BUY
+        value: '5'
+      # Remote MCP: set both once the service URL and the Clerk instance exist.
+      - key: COMMERCE_MCP_PUBLIC_URL
+        sync: false
+      - key: CLERK_ISSUER
+        sync: false
+      - key: COMMERCE_MCP_API_KEY
+        sync: false
+
+databases:
+  - name: bailey-commerce-db
+    plan: free
+    databaseName: bailey
+    region: frankfurt

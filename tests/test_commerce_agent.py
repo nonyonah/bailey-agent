@@ -4,11 +4,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
 import tempfile
+import types
 import threading
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
+import os
+
 from bailey.commerce.client import CommerceClient, CommerceError
+
+# The Solana actions ship dormant; these tests cover them, so switch them on here.
+os.environ['BAILEY_SOLANA'] = 'on'
 
 # Load the plugin package the same way the other plugin tests do, so the tool is
 # exercised through its real module boundaries.
@@ -27,6 +34,16 @@ with patch.dict('os.environ', {}, clear=False):
         commerce = None
 
 IDENTITY = 'photon:+2348000000000'
+
+def fake_crypto(balances=None, side_effect=None):
+    """Stand in for bailey.crypto when only the wallet read is under test."""
+    package = types.ModuleType('bailey.crypto')
+    solana = types.ModuleType('bailey.crypto.solana')
+    solana.balances = mock.Mock(side_effect=side_effect) if side_effect else mock.Mock(return_value=balances or [])
+    package.solana = solana
+    return {'bailey.crypto': package, 'bailey.crypto.solana': solana}
+
+
 KEY = 'bc_live_' + 'k' * 30
 
 
@@ -104,6 +121,21 @@ class CommerceToolTests(unittest.TestCase):
             self.skipTest('plugin module unavailable in this environment')
         with patch.dict('os.environ', self.env), patch.object(commerce, 'tester_identity', return_value=IDENTITY):
             return commerce.dispatch({'action': action, **fields}, client=self.client)
+
+    def test_solana_actions_stay_out_of_the_schema_until_switched_on(self):
+        import importlib
+        self.assertIn('swap', commerce.SCHEMA['parameters']['properties']['action']['enum'])
+        try:
+            del os.environ['BAILEY_SOLANA']
+            dormant = importlib.reload(commerce)
+            self.assertNotIn('swap', dormant.SCHEMA['parameters']['properties']['action']['enum'])
+            self.assertNotIn('transfer', dormant.SCHEMA['parameters']['properties']['action']['enum'])
+            with self.assertRaises(Exception) as caught:
+                dormant.dispatch({'action': 'swap', 'amount': '0.01'})
+            self.assertEqual(getattr(caught.exception, 'code', ''), 'merchant_unsupported')
+        finally:
+            os.environ['BAILEY_SOLANA'] = 'on'
+            importlib.reload(commerce)
 
     def test_schema_has_no_approval_or_execution_action(self):
         actions = commerce.SCHEMA['parameters']['properties']['action']['enum']
@@ -189,3 +221,101 @@ class CommerceToolTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class VaultToolTests(unittest.TestCase):
+    def test_vault_link_never_asks_for_card_details(self):
+        class FakeApi:
+            def vault_link(self):
+                return {'id': 'vs_test', 'url': 'https://vault.agentcard.sh/v?vs=test', 'test_mode': True}
+        result = json.loads(commerce.handle({'action': 'vault_link'}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertIn('vault.agentcard.sh', result['result']['url'])
+        instruction = result['result']['instruction'].lower()
+        self.assertIn('never ask for a card number', instruction)
+
+    def test_vault_status_reads_the_remembered_user(self):
+        class FakeApi:
+            def vault_card(self):
+                return {'linked': True, 'user_id': 'usr_test123456', 'linked_at': '2026-12-07T00:00:00Z'}
+        result = json.loads(commerce.handle({'action': 'vault_status'}, client=FakeApi()))
+        self.assertTrue(result['result']['linked'])
+
+
+class SwapToolTests(unittest.TestCase):
+    def test_swap_uses_the_agent_wallet_when_no_address_is_given(self):
+        seen = {}
+
+        class FakeApi:
+            def swap_prepare(self, input_symbol, output_symbol, amount, wallet=None, slippage_bps=50, mode='agent'):
+                seen.update({'wallet': wallet, 'mode': mode})
+                return {'summary': '0.05 SOL -> 3.01 USDC', 'approval_url': 'https://review/swap?t=abc', 'mode': mode}
+        result = json.loads(commerce.handle({'action': 'swap', 'input_token': 'SOL', 'output_token': 'USDC',
+                                             'amount': '0.05'}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertEqual(seen, {'wallet': None, 'mode': 'agent'})
+
+    def test_swap_returns_a_link_and_says_nothing_moved(self):
+        class FakeApi:
+            def swap_prepare(self, input_symbol, output_symbol, amount, wallet=None, slippage_bps=50, mode='agent'):
+                assert (input_symbol, output_symbol, amount, wallet, mode) == ('SOL', 'USDC', '0.05', '9WzD' + 'x' * 28, 'wallet')
+                return {'summary': '0.05 SOL → 3.01 USDC', 'approval_url': 'https://review/swap?t=abc', 'expires_at': 'soon'}
+        result = json.loads(commerce.handle({'action': 'swap', 'input_token': 'SOL', 'output_token': 'USDC',
+                                             'amount': '0.05', 'wallet': '9WzD' + 'x' * 28}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertIn('/swap?t=', result['result']['approval_url'])
+        self.assertIn('nothing moves', result['result']['instruction'].lower())
+
+    def test_wallet_states_the_address_and_both_network_balances_in_full(self):
+        class FakeApi:
+            def swap_wallet(self):
+                return {'address': '4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt', 'chain': 'solana',
+                        'network': 'mainnet', 'balances': {'mainnet': 0, 'devnet': 0.5}}
+        result = json.loads(commerce.handle({'action': 'wallet'}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertEqual(result['result']['address'], '4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt')
+        self.assertIn('4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt', result['result']['summary'])
+        self.assertIn('mainnet: 0.0000 SOL', result['result']['summary'])
+        self.assertIn('devnet: 0.5000 SOL', result['result']['summary'])
+        self.assertIn('in full', result['result']['instruction'].lower())
+
+    def test_wallet_says_unknown_when_the_service_could_not_read_the_chain(self):
+        class FakeApi:
+            def swap_wallet(self):
+                return {'address': '4ZQKoaUuzDtWtvtAsgGJrwweBZWj68Arfk35g3e5QCRt', 'chain': 'solana',
+                        'network': 'mainnet', 'balances': {'mainnet': None, 'devnet': None}}
+        result = json.loads(commerce.handle({'action': 'wallet'}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertIn('mainnet: unknown', result['result']['summary'])
+        self.assertNotIn('0.0000', result['result']['summary'])
+
+    def test_transfer_returns_a_link_and_says_nothing_moved_yet(self):
+        seen = {}
+
+        class FakeApi:
+            def transfer_prepare(self, to, amount, network='devnet'):
+                seen.update({'to': to, 'amount': amount, 'network': network})
+                return {'summary': 'Send 0.01 SOL to AB73…41NU on devnet', 'approval_url': 'https://review/swap?t=abc'}
+        result = json.loads(commerce.handle({'action': 'transfer', 'to': 'AB73NU2ocZ49HJMS3jQ8RoC2FNxTPuckAuuw7tY441NU',
+                                             'amount': '0.01'}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertEqual(seen['network'], 'devnet')
+        self.assertIn('/swap?t=', result['result']['approval_url'])
+        self.assertIn('nothing moves', result['result']['instruction'].lower())
+
+    def test_transfer_needs_a_destination(self):
+        class FakeApi:
+            def transfer_prepare(self, to, amount, network='devnet'):
+                raise AssertionError('should not be called')
+        result = json.loads(commerce.handle({'action': 'transfer', 'amount': '0.01'}, client=FakeApi()))
+        self.assertFalse(result['success'])
+        self.assertEqual(result['code'], 'invalid_input')
+
+    def test_quote_never_returns_a_transaction(self):
+        class FakeApi:
+            def swap_quote(self, input_symbol, output_symbol, amount, slippage_bps=50):
+                return {'input': {'amount': '0.05'}, 'output': {'amount': '3.01'}, 'routes': ['Hadron']}
+        result = json.loads(commerce.handle({'action': 'swap_quote', 'input_token': 'SOL',
+                                             'output_token': 'USDC', 'amount': '0.05'}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertNotIn('swapTransaction', json.dumps(result))

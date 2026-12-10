@@ -1,8 +1,12 @@
 /**
- * MCP tools for search, quote, buy and status. Buy returns the approval link and
- * expects the calling agent to hand it to the person: an MCP tool cannot approve.
+ * MCP tools for shopping and for tokenized-stock DCA.
+ *
+ * Buy returns the approval link and expects the calling agent to hand it to the
+ * person: an MCP tool cannot approve. Stock buys are the same shape — the limits
+ * are enforced inside the API, never by the calling model.
  */
 import * as z from 'zod/v4';
+import { CommerceError } from '../core/errors.ts';
 import type { CommerceClient } from '../sdk/client.ts';
 
 export const deliverySchema = z
@@ -56,7 +60,7 @@ export const schemas = {
     inputSchema: z.object({
       item_id: z.string().min(1),
       delivery: deliverySchema,
-      user_ref: z.string().min(1).max(200),
+      user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
       max_spend: z.object({ amount: z.string().regex(/^\d+(?:\.\d{1,2})?$/), currency: z.enum(['NGN', 'USDC', 'USD']) }),
       idempotency_key: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
       quantity: z.number().int().min(1).max(10).optional(),
@@ -66,6 +70,50 @@ export const schemas = {
   status: {
     description: 'Read one order’s status. Status is quoted, awaiting_user, paid, placed, shipped, failed or cancelled.',
     inputSchema: z.object({ order_id: z.string().min(1) }),
+  },
+  list_stocks: {
+    description:
+      'List the tokenized stocks this deployment can buy on Base, with each token contract and its decimals, plus the per-buy and weekly limits in USDC. Read this before naming a symbol.',
+    inputSchema: z.object({ limit: z.number().int().min(1).max(500).optional() }),
+  },
+  buy_stock: {
+    description:
+      'Buy one tokenized stock with USDC now. The API enforces the per-buy cap, the weekly cap, the symbol allowlist and a global kill switch in code; a refusal says why and buys nothing. On mainnet this needs the person’s approval first. Returns the token amount and a Basescan link, or a mock id on the Sepolia mock network where nothing is signed.',
+    inputSchema: z.object({
+      symbol: z.string().min(1).max(10).describe('Onchain symbol, such as AAPLc. A bare ticker resolves when it is unambiguous.'),
+      amount: z.string().regex(/^\d+(?:\.\d{1,2})?$/).describe('USDC amount, at most two decimals.'),
+      user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
+    }),
+  },
+  create_dca_plan: {
+    description:
+      'Create a repeating USDC buy of one stock. Scheduled runs inside the limits buy without asking; anything outside them is refused and recorded. A plan can carry a rule: "always" buys on the schedule, "dip" buys only when the token is under its own trailing average by dip_pct, and records why it held back otherwise. On mainnet creating, editing or cancelling a plan needs the person’s approval.',
+    inputSchema: z.object({
+      symbol: z.string().min(1).max(10),
+      amount: z.string().regex(/^\d+(?:\.\d{1,2})?$/).describe('USDC per run, at most two decimals.'),
+      frequency: z.enum(['daily', 'weekly']),
+      rule: z.enum(['always', 'dip']).optional().describe('"always" (default) buys every run; "dip" waits for a price below the trailing average.'),
+      dip_pct: z.number().min(0.1).max(50).optional().describe('For a dip rule: how far under the average, in percent. Default 3.'),
+      window_days: z.number().int().min(1).max(30).optional().describe('For a dip rule: the trailing window in days. Default 7.'),
+      user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
+    }),
+  },
+  list_dca_plans: {
+    description: 'List this person’s stock plans with their next run time and whether they are active.',
+    inputSchema: z.object({ user_ref: z.string().min(1).max(200).optional() }),
+  },
+  cancel_dca_plan: {
+    description: 'Stop one stock plan. It stops future runs; nothing already bought is sold.',
+    inputSchema: z.object({ plan_id: z.string().regex(/^pln_[0-9a-f]{24}$/), user_ref: z.string().min(1).max(200) }),
+  },
+  stock_portfolio: {
+    description:
+      'What this person holds: tokens per symbol, what each cost, the last price seen, current value and unrealized gain or loss, plus how much of the weekly USDC cap is left. Read this before telling anyone how their investments are doing.',
+    inputSchema: z.object({ user_ref: z.string().min(1).max(200).optional() }),
+  },
+  stock_activity: {
+    description: 'Every stock buy attempt for this person — bought, refused, failed, or skipped by a plan’s rule — with the reason and price it judged.',
+    inputSchema: z.object({ user_ref: z.string().min(1).max(200).optional() }),
   },
 } as const;
 
@@ -85,11 +133,27 @@ export function createToolHandlers(options: {
   client: CommerceClient;
   /** Optional: also deliver the approval link through the host's own channel. */
   deliverLink?: (link: { orderId: string; url: string }) => Promise<void> | void;
+  /** The person a signed-in caller already is, when the transport proved it. */
+  defaultUserRef?: string;
 }) {
+  /**
+   * A caller may name the person it acts for, or be that person already — a
+   * signed-in HTTP client never has to repeat their own id. A server that can do
+   * neither refuses instead of filing the buy under nobody. Reading a catalogue
+   * needs no person, so search passes whatever it has, including nothing.
+   */
+  const who = (value?: string): string => {
+    const resolved = (value ?? options.defaultUserRef ?? '').trim();
+    if (!resolved) {
+      throw new CommerceError('invalid_input', 'this call needs a signed-in person or an explicit user_ref');
+    }
+    return resolved;
+  };
   return {
     async search(input: { query: string; category?: string; limit?: number; user_ref?: string }): Promise<ToolResult> {
       try {
-        return ok(await options.client.search(input.query, { category: input.category, limit: input.limit, userRef: input.user_ref }));
+        const userRef = input.user_ref ?? options.defaultUserRef;
+        return ok(await options.client.search(input.query, { category: input.category, limit: input.limit, ...(userRef ? { userRef } : {}) }));
       } catch (error) {
         return fail(error);
       }
@@ -106,7 +170,7 @@ export function createToolHandlers(options: {
     async buy(input: {
       item_id: string;
       delivery: DeliveryInput;
-      user_ref: string;
+      user_ref?: string;
       max_spend: { amount: string; currency: 'NGN' | 'USDC' | 'USD' };
       idempotency_key: string;
       quantity?: number;
@@ -116,14 +180,14 @@ export function createToolHandlers(options: {
         const quote = await options.client.quote(input.item_id, toDelivery(input.delivery), {
           quantity: input.quantity,
           mode: input.mode,
-          userRef: input.user_ref,
+          userRef: who(input.user_ref),
         });
         const order = await options.client.createOrder({
           quoteId: quote.quote_id,
           mode: input.mode ?? 'handoff',
           idempotencyKey: input.idempotency_key,
           maxSpend: input.max_spend,
-          userRef: input.user_ref,
+          userRef: who(input.user_ref),
         });
         if (!order.approval_url) throw new Error('the API did not return an approval link');
         await options.deliverLink?.({ orderId: order.order_id, url: order.approval_url });
@@ -140,6 +204,77 @@ export function createToolHandlers(options: {
     async status(input: { order_id: string }): Promise<ToolResult> {
       try {
         return ok(await options.client.order(input.order_id));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async listStocks(input: { limit?: number }): Promise<ToolResult> {
+      try {
+        const catalogue = await options.client.stocks();
+        return ok({ ...catalogue, stocks: catalogue.stocks.slice(0, input.limit ?? 100) });
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async buyStock(input: { symbol: string; amount: string; user_ref?: string }): Promise<ToolResult> {
+      try {
+        return ok(await options.client.buyStock({ symbol: input.symbol, amount: input.amount, userRef: who(input.user_ref) }));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async createPlan(input: { symbol: string; amount: string; frequency: 'daily' | 'weekly'; rule?: 'always' | 'dip'; dip_pct?: number; window_days?: number; user_ref?: string }): Promise<ToolResult> {
+      try {
+        const rule = input.rule === 'dip'
+          ? { kind: 'dip', dip_pct: input.dip_pct ?? 3, window_days: input.window_days ?? 7 }
+          : undefined;
+        return ok(await options.client.createStockPlan({
+          symbol: input.symbol,
+          amount: input.amount,
+          frequency: input.frequency,
+          userRef: who(input.user_ref),
+          ...(rule ? { rule } : {}),
+        }));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async plans(input: { user_ref?: string }): Promise<ToolResult> {
+      try {
+        return ok(await options.client.stockPlans(who(input.user_ref)));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async cancelPlan(input: { plan_id: string; user_ref?: string }): Promise<ToolResult> {
+      try {
+        return ok(await options.client.cancelStockPlan(input.plan_id, who(input.user_ref)));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async stockPortfolio(input: { user_ref?: string }): Promise<ToolResult> {
+      try {
+        return ok(await options.client.stockPortfolio(who(input.user_ref)));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async activity(input: { user_ref?: string }): Promise<ToolResult> {
+      try {
+        const person = who(input.user_ref);
+        const [attempts, portfolio] = await Promise.all([
+          options.client.stockAttempts(person),
+          options.client.stockPortfolio(person),
+        ]);
+        return ok({ ...attempts, portfolio: { positions: portfolio.positions, total_value: portfolio.total_value, week: portfolio.week } });
       } catch (error) {
         return fail(error);
       }

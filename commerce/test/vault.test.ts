@@ -27,8 +27,8 @@ function fakeFetch(handler: (url: string, body: unknown) => { status?: number; j
   return { impl, calls };
 }
 
-describe('the card vault flag', () => {
-  it('is off unless the environment turns it on', () => {
+describe('the card vault flag', async () => {
+  it('is off unless the environment turns it on', async () => {
     assert.equal(vaultFromEnv({}).id, 'none');
     assert.equal(vaultFromEnv({ COMMERCE_CARD_VAULT: 'sapiom' }).id, 'none');
     assert.equal(vaultFromEnv({ COMMERCE_CARD_VAULT: 'sapiom', SAPIOM_USER_KEY: 'sk_test_' + 'k'.repeat(24) }).id, 'sapiom');
@@ -44,7 +44,7 @@ describe('the card vault flag', () => {
   });
 });
 
-describe('sapiom', () => {
+describe('sapiom', async () => {
   it('asks the vault whether a merchant is supported before choosing a checkout type', async () => {
     const { impl, calls } = fakeFetch((url) =>
       url.includes('transaction-compatibility') ? { json: { compatibility: 'supported' } } : { json: {} },
@@ -119,14 +119,14 @@ describe('sapiom', () => {
   });
 });
 
-describe('the Agentcard vault', () => {
+describe('the Agentcard vault', async () => {
   const userId = 'usr_3305e8868868f3665f6cb0ed';
   const tokenFetch = (route: (url: string) => { status?: number; json: unknown }) => fakeFetch((url) => {
     if (url.endsWith('/oauth/token')) return { json: { access_token: 'tok_live_1', expires_in: 3600 } };
     return route(url);
   });
 
-  it('is selected only when the flag, the credentials and a connected user are all present', () => {
+  it('is selected only when the flag, the credentials and a connected user are all present', async () => {
     const base = { COMMERCE_CARD_VAULT: 'agentcard', AGENTCARD_CLIENT_ID: 'cid', AGENTCARD_CLIENT_SECRET: 'secret' };
     assert.equal(vaultFromEnv(base).id, 'none');
     assert.equal(vaultFromEnv({ ...base, AGENTCARD_USER_ID: userId }).id, 'agentcard');

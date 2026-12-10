@@ -28,7 +28,7 @@ describe('agent-signed swaps', () => {
   before(async () => {
     directory = await mkdtemp(path.join(tmpdir(), 'commerce-swapagent-'));
     store = new Store(path.join(directory, 'commerce.db'));
-    key = store.registerDeveloper({ name: 'Swap Co', testMode: true }).apiKey;
+    key = (await store.registerDeveloper({ name: 'Swap Co', testMode: true })).apiKey;
     const registry = new AdapterRegistry();
     registry.register({ id: 'jumia', modes: ['handoff'], rails: ['bank_transfer'], allowlist: ['jumia.com.ng'],
       async search() { return { items: [], cached: false }; },
@@ -61,7 +61,7 @@ describe('agent-signed swaps', () => {
 
   after(async () => {
     await new Promise<void>((resolve) => api.close(() => resolve()));
-    store.close();
+    await store.close();
     await rm(directory, { recursive: true, force: true });
   });
 

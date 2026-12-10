@@ -34,6 +34,7 @@
    "bailey_writes",
    "bailey_payments",
    "bailey_commerce",
+   "bailey_stocks",
    "bailey_browse"
   ],
   "cron": [
@@ -51,6 +52,7 @@
    "bailey_commerce",
    "clarify",
    "web",
+   "bailey_stocks",
    "bailey_browse"
   ],
   "whatsapp_cloud": [
@@ -59,6 +61,7 @@
    "tts",
    "clarify",
    "web",
+   "bailey_stocks",
    "bailey_browse"
   ],
   "slack": [
@@ -72,6 +75,7 @@
    "bailey_commerce",
    "clarify",
    "web",
+   "bailey_stocks",
    "bailey_browse"
   ]
  },

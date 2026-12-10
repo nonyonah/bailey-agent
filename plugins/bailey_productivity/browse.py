@@ -11,7 +11,8 @@ SCHEMA = {
         'and act on it — click, type, choose from a dropdown, press a key, scroll, go back, list tabs. '
         'open returns the title, readable text, links and a screenshot the chat delivers as a photo. '
         'SIGNING IN: type the username or email yourself, then call signin. It returns a one-time link the person '
-        'opens to type their own password; send it as its own message. When they say they entered it, call '
+        'opens to type their own password, and the same link handles a one-time code the site asks for '
+        'afterwards; send it as its own message. When they say they entered it, call '
         'signin_finish with that token and the password is typed for you without ever passing through the chat. '
         'This tool refuses password, PIN, one-time-code and card fields, so never ask anyone to type one to you. '
         'CONSEQUENTIAL ACTIONS: a click that submits, pays, orders, sends, books or deletes needs the person\'s '
@@ -130,22 +131,32 @@ def _client():
 
 
 def _signin(args):
-    """Hand the password step to the person: one link, typed once, never through the chat."""
+    """Hand the secret step to the person: one link, typed once, never through the chat."""
     from bailey.browse import driver
     probe = driver.login_probe()
+    kind, field = 'password', probe
     if not probe.get('found'):
-        raise BrowseError('no_login_form', 'this page is not asking for a password yet; open the login page first')
-    origin = probe.get('origin') or ''
-    label = probe.get('title') or origin
-    handoff = _client().signin_handoff(origin, label)
+        code = driver.code_probe()
+        if not code.get('found'):
+            raise BrowseError('no_login_form', 'this page is not asking for a password or code yet; open that page first')
+        kind, field = 'code', code
+    origin = field.get('origin') or ''
+    label = field.get('title') or origin
+    handoff = _client().signin_handoff(origin, label, kind=kind)
+    instruction = (
+        'Send signin_url to the person as a message of its own and ask them to type the code there, '
+        'since this page wants a one-time code. When they say it is entered, call signin_finish with the token.'
+        if kind == 'code' else
+        'Send signin_url to the person as a message of its own and ask them to type the password there. '
+        'When they say it is entered, call signin_finish with the token.')
     return {
         'signin_url': handoff.get('url'),
         'token': handoff.get('token'),
-        'page': {'title': probe.get('title'), 'url': probe.get('url')},
+        'kind': kind,
+        'page': {'title': field.get('title'), 'url': field.get('url')},
         'username_field': probe.get('username'),
         'submit_control': probe.get('submit'),
-        'instruction': ('Send signin_url to the person as a message of its own and tell them to type the password '
-                        'there. When they say it is entered, call signin_finish with the token.'),
+        'instruction': instruction,
     }
 
 
@@ -162,9 +173,19 @@ def _signin_finish(args):
             raise BrowseError('password_not_arrived',
                               'the password has not arrived yet, or that link is spent; ask them to use the link again') from None
         raise
-    page = driver.login_finish(claimed.get('password'))
-    return {**page, 'origin': claimed.get('origin'), 'signed_in': page.get('signed_in'),
-            'presentation': _presentation(page)}
+    kind = claimed.get('kind') or 'password'
+    secret = claimed.get('password')
+    page = driver.code_finish(secret) if kind == 'code' else driver.login_finish(secret)
+    await_code = bool(page.get('needs_code'))
+    if not page.get('signed_in') and not await_code:
+        code = driver.code_probe()
+        interaction = driver.login_probe()
+        await_code = bool(code.get('found')) and not interaction.get('found')
+    return {**page, 'origin': claimed.get('origin'), 'kind': kind,
+            'signed_in': page.get('signed_in'), 'needs_code': await_code,
+            'presentation': _presentation(page),
+            'next_step': ('This page now wants a one-time code: call signin again and send the new link.'
+                          if await_code else None)}
 
 
 def dispatch(args):

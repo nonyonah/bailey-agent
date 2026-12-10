@@ -33,12 +33,12 @@ function boot(values: Record<string, string>) {
 }
 
 after(async () => {
-  for (const config of configs) config.store.close();
+  for (const config of configs) await config.store.close();
   configs = [];
   if (directory) await rm(directory, { recursive: true, force: true });
 });
 
-describe('runtime config', () => {
+describe('runtime config', async () => {
   it('refuses to boot without the material it cannot invent', async () => {
     const cases: Array<[string, Record<string, string | undefined>]> = [
       ['COMMERCE_DB', { COMMERCE_DB: undefined }],
