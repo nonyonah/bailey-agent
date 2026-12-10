@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE TABLE IF NOT EXISTS stock_plans (
   id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, symbol TEXT NOT NULL, usdc_units INTEGER NOT NULL,
   frequency TEXT NOT NULL, next_run_at INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+  rule TEXT NOT NULL DEFAULT '{"kind":"always"}',
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS stock_plans_due ON stock_plans(active, next_run_at);
 CREATE TABLE IF NOT EXISTS stock_attempts (
@@ -99,6 +100,9 @@ CREATE TABLE IF NOT EXISTS stock_attempts (
   network TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL, tx_hash TEXT, tokens_atomic TEXT,
   at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS stock_attempts_user ON stock_attempts(user_ref_hash, at);
+CREATE TABLE IF NOT EXISTS stock_quotes (
+  symbol TEXT NOT NULL, price_micros INTEGER NOT NULL, at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS stock_quotes_symbol ON stock_quotes(symbol, at);
 CREATE TABLE IF NOT EXISTS stock_positions (
   user_ref_hash TEXT NOT NULL, symbol TEXT NOT NULL, tokens_atomic TEXT NOT NULL, updated_at INTEGER NOT NULL,
   PRIMARY KEY(user_ref_hash, symbol));
@@ -154,6 +158,8 @@ export interface StockPlan {
   /** USDC minor units; the currency never varies here. */
   readonly usdcUnits: number;
   readonly frequency: 'daily' | 'weekly';
+  /** When the plan is willing to buy, kept as opaque text the signal reader parses. */
+  readonly rule: string;
   readonly nextRunAt: number;
   readonly active: boolean;
   readonly createdAt: number;
@@ -168,7 +174,7 @@ export interface StockAttempt {
   readonly symbol: string;
   readonly usdcUnits: number;
   readonly network: 'sepolia' | 'mainnet';
-  readonly outcome: 'bought' | 'refused' | 'failed';
+  readonly outcome: 'bought' | 'refused' | 'failed' | 'skipped';
   readonly reason: string;
   readonly txHash: string | null;
   readonly tokensAtomic: string | null;
@@ -181,6 +187,7 @@ interface StockPlanRow {
   symbol: string;
   usdc_units: number;
   frequency: string;
+  rule: string | null;
   next_run_at: number;
   active: number;
   created_at: number;
@@ -208,6 +215,7 @@ function toStockPlan(row: StockPlanRow): StockPlan {
     symbol: row.symbol,
     usdcUnits: row.usdc_units,
     frequency: row.frequency === 'daily' ? 'daily' : 'weekly',
+    rule: row.rule ?? '{"kind":"always"}',
     nextRunAt: row.next_run_at,
     active: row.active === 1,
     createdAt: row.created_at,
@@ -216,7 +224,7 @@ function toStockPlan(row: StockPlanRow): StockPlan {
 }
 
 function toStockAttempt(row: StockAttemptRow): StockAttempt {
-  const outcome = row.outcome === 'bought' || row.outcome === 'refused' ? row.outcome : 'failed';
+  const outcome = row.outcome === 'bought' || row.outcome === 'refused' || row.outcome === 'skipped' ? row.outcome : 'failed';
   return {
     id: row.id,
     userRefHash: row.user_ref_hash,
@@ -286,6 +294,12 @@ export class Store {
     ];
     for (const [name, definition] of added) {
       if (!present.has(name)) this.#db.exec(`ALTER TABLE orders ADD COLUMN ${name} ${definition}`);
+    }
+    const planColumns = new Set(
+      (this.#db.prepare('PRAGMA table_info(stock_plans)').all() as unknown as Array<{ name: string }>).map((column) => column.name),
+    );
+    if (!planColumns.has('rule')) {
+      this.#db.exec(`ALTER TABLE stock_plans ADD COLUMN rule TEXT NOT NULL DEFAULT '{"kind":"always"}'`);
     }
   }
 
@@ -847,6 +861,7 @@ export class Store {
     symbol: string;
     usdcUnits: number;
     frequency: 'daily' | 'weekly';
+    rule?: string;
     nextRunAt: number;
     approved?: boolean;
     now?: number;
@@ -858,11 +873,11 @@ export class Store {
     const id = newId('pln');
     this.#db
       .prepare(
-        `INSERT INTO stock_plans(id,user_ref_hash,symbol,usdc_units,frequency,next_run_at,active,created_at,updated_at)
-         VALUES(?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO stock_plans(id,user_ref_hash,symbol,usdc_units,frequency,rule,next_run_at,active,created_at,updated_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(id, input.userRefHash, input.symbol, input.usdcUnits, input.frequency,
-           input.nextRunAt, input.approved === false ? 0 : 1, at, at);
+           input.rule ?? '{"kind":"always"}', input.nextRunAt, input.approved === false ? 0 : 1, at, at);
     return toStockPlan(this.#db.prepare('SELECT * FROM stock_plans WHERE id=?').get(id) as unknown as StockPlanRow);
   }
 
@@ -887,19 +902,61 @@ export class Store {
       .all(now, limit) as unknown as StockPlanRow[]).map(toStockPlan);
   }
 
-  updateStockPlan(id: string, change: { nextRunAt?: number; active?: boolean; symbol?: string; usdcUnits?: number; frequency?: 'daily' | 'weekly' }, now = Date.now()): StockPlan {
+  updateStockPlan(id: string, change: { nextRunAt?: number; active?: boolean; symbol?: string; usdcUnits?: number; frequency?: 'daily' | 'weekly'; rule?: string }, now = Date.now()): StockPlan {
     const plan = this.stockPlan(id);
     const next = {
       symbol: change.symbol ?? plan.symbol,
       usdcUnits: change.usdcUnits ?? plan.usdcUnits,
       frequency: change.frequency ?? plan.frequency,
+      rule: change.rule ?? plan.rule,
       nextRunAt: change.nextRunAt ?? plan.nextRunAt,
       active: change.active === undefined ? plan.active : change.active,
     };
     this.#db
-      .prepare('UPDATE stock_plans SET symbol=?,usdc_units=?,frequency=?,next_run_at=?,active=?,updated_at=? WHERE id=?')
-      .run(next.symbol, next.usdcUnits, next.frequency, next.nextRunAt, next.active ? 1 : 0, now, id);
+      .prepare('UPDATE stock_plans SET symbol=?,usdc_units=?,frequency=?,rule=?,next_run_at=?,active=?,updated_at=? WHERE id=?')
+      .run(next.symbol, next.usdcUnits, next.frequency, next.rule, next.nextRunAt, next.active ? 1 : 0, now, id);
     return this.stockPlan(id);
+  }
+
+  /** Every symbol an active plan is watching, so their prices keep a history. */
+  stockPlanSymbols(): string[] {
+    return (this.#db
+      .prepare('SELECT DISTINCT symbol FROM stock_plans WHERE active=1 ORDER BY symbol')
+      .all() as Array<{ symbol: string }>).map((row) => row.symbol);
+  }
+
+  recordStockQuote(symbol: string, priceMicros: number, now = Date.now()): void {
+    if (!Number.isSafeInteger(priceMicros) || priceMicros <= 0) {
+      throw new CommerceError('invalid_input', 'a price must be a positive whole number of micro USDC');
+    }
+    this.#db.prepare('INSERT INTO stock_quotes(symbol,price_micros,at) VALUES(?,?,?)').run(symbol, priceMicros, now);
+  }
+
+  /** The average and count a dip rule judges on, over the window it asked for. */
+  stockQuoteStats(symbol: string, since: number): { average: number | null; count: number } {
+    const row = this.#db
+      .prepare('SELECT AVG(price_micros) AS average, COUNT(*) AS count FROM stock_quotes WHERE symbol=? AND at>=?')
+      .get(symbol, since) as { average: number | null; count: number };
+    return { average: row.average === null ? null : Math.round(row.average), count: Number(row.count) };
+  }
+
+  latestStockQuote(symbol: string): { priceMicros: number; at: number } | null {
+    const row = this.#db
+      .prepare('SELECT price_micros,at FROM stock_quotes WHERE symbol=? ORDER BY at DESC LIMIT 1')
+      .get(symbol) as { price_micros: number; at: number } | undefined;
+    return row ? { priceMicros: row.price_micros, at: row.at } : null;
+  }
+
+  pruneStockQuotes(before: number): void {
+    this.#db.prepare('DELETE FROM stock_quotes WHERE at<?').run(before);
+  }
+
+  /** What each held symbol cost, from the buys that filled, for a portfolio answer. */
+  stockCostBySymbol(userRefHash: string): Array<{ symbol: string; usdcUnits: number }> {
+    return (this.#db
+      .prepare("SELECT symbol, SUM(usdc_units) AS units FROM stock_attempts WHERE user_ref_hash=? AND outcome='bought' GROUP BY symbol ORDER BY symbol")
+      .all(userRefHash) as Array<{ symbol: string; units: number }>)
+      .map((row) => ({ symbol: row.symbol, usdcUnits: Number(row.units ?? 0) }));
   }
 
   recordStockAttempt(input: {
@@ -908,7 +965,7 @@ export class Store {
     symbol: string;
     usdcUnits: number;
     network: 'sepolia' | 'mainnet';
-    outcome: 'bought' | 'refused' | 'failed';
+    outcome: 'bought' | 'refused' | 'failed' | 'skipped';
     reason: string;
     txHash?: string | null;
     tokensAtomic?: string | null;

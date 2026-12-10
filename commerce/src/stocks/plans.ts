@@ -9,6 +9,7 @@ import { CommerceError } from '../core/errors.ts';
 import { formatMoney, moneyFromUnits } from '../core/money.ts';
 import type { StockAttempt, StockPlan } from '../core/store.ts';
 import { FREQUENCIES, type Frequency } from './limits.ts';
+import { describeRule, storedRule, type PlanRule } from './signals.ts';
 
 export function parseFrequency(value: unknown): Frequency {
   const frequency = String(value ?? '').trim().toLowerCase();
@@ -26,17 +27,23 @@ export interface PlanView {
   readonly symbol: string;
   readonly amount: string;
   readonly frequency: Frequency;
+  /** "every run" or "only 3% under its 7-day average". */
+  readonly rule: string;
+  readonly rule_detail: PlanRule;
   readonly active: boolean;
   readonly next_run_at: string;
   readonly created_at: string;
 }
 
 export function planView(plan: StockPlan): PlanView {
+  const rule = storedRule(plan.rule);
   return {
     id: plan.id,
     symbol: plan.symbol,
     amount: formatMoney(moneyFromUnits(plan.usdcUnits, 'USD')),
     frequency: plan.frequency,
+    rule: describeRule(rule),
+    rule_detail: rule,
     active: plan.active,
     next_run_at: new Date(plan.nextRunAt).toISOString(),
     created_at: new Date(plan.createdAt).toISOString(),
@@ -74,7 +81,7 @@ export function describePlans(plans: readonly StockPlan[]): string {
     .map((plan) => {
       const state = plan.active ? 'on' : 'paused';
       const when = new Date(plan.nextRunAt).toISOString().slice(0, 16).replace('T', ' ');
-      return `${plan.id} — ${formatMoney(moneyFromUnits(plan.usdcUnits, 'USD'))} of ${plan.symbol} ${plan.frequency} (${state}, next ${when} UTC)`;
+      return `${plan.id} — ${formatMoney(moneyFromUnits(plan.usdcUnits, 'USD'))} of ${plan.symbol} ${plan.frequency}, ${describeRule(storedRule(plan.rule))} (${state}, next ${when} UTC)`;
     })
     .join('\n');
 }

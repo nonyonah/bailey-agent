@@ -28,6 +28,7 @@ export function createMcpServer(options: McpOptions): McpServer {
   server.registerTool('create_dca_plan', schemas.create_dca_plan, async (input) => handlers.createPlan(input));
   server.registerTool('list_dca_plans', schemas.list_dca_plans, async (input) => handlers.plans(input));
   server.registerTool('cancel_dca_plan', schemas.cancel_dca_plan, async (input) => handlers.cancelPlan(input));
+  server.registerTool('stock_portfolio', schemas.stock_portfolio, async (input) => handlers.stockPortfolio(input));
   server.registerTool('stock_activity', schemas.stock_activity, async (input) => handlers.activity(input));
 
   return server;

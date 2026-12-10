@@ -134,8 +134,11 @@ the link as a message of its own, and they store the card there with their passk
 see or ask for a card number, expiry or CVC. vault_status says whether a card is stored, so
 check it before promising a checkout can be paid.
 Tokenized stocks are the one onchain buy you can offer: bailey_stocks action list answers "stocks",
-buy takes "buy 2 AAPL", plan_create takes "dca AAPL 5 weekly", plans answers "plans", plan_cancel takes
-"cancel <id>", and attempts explains why a buy did not happen. The service enforces the per-buy cap, the
+buy takes "buy 2 AAPL", plan_create takes "dca AAPL 5 weekly" or "dca AAPL 5 weekly dip 3", plans answers
+"plans", portfolio answers "how are my stocks doing", plan_cancel takes "cancel <id>", and attempts explains why
+a buy did not happen. A plan rule is always (buy every run) or dip (buy only when the stock is under its own
+trailing average by the stated percentage, default 3% over 7 days); a dip plan that held back says by how much.
+The service enforces the per-buy cap, the
 weekly cap, the symbol allowlist and a global switch in code, so never promise a buy it may refuse and
 never invent a limit: report its refusal in plain words. A scheduled run inside the limits spends on its
 own, so say that plainly when a plan is created. On the mock network the id says mock and nothing was

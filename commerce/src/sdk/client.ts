@@ -98,14 +98,44 @@ export interface StockBuyView {
   readonly next_step: string;
 }
 
+export interface StockRuleView {
+  readonly kind: 'always' | 'dip';
+  readonly dipPct?: number;
+  readonly windowDays?: number;
+  readonly minSamples?: number;
+}
+
 export interface StockPlanView {
   readonly id: string;
   readonly symbol: string;
   readonly amount: string;
   readonly frequency: 'daily' | 'weekly';
+  /** How the plan is described, e.g. "only 3% under its 7-day average". */
+  readonly rule: string;
+  readonly rule_detail: StockRuleView;
   readonly active: boolean;
   readonly next_run_at: string;
   readonly created_at: string;
+}
+
+export interface StockPositionView {
+  readonly symbol: string;
+  readonly tokens: string;
+  readonly cost: string;
+  readonly price: string | null;
+  readonly value: string | null;
+  readonly unrealized_pnl: string | null;
+  readonly unrealized_pct: number | null;
+}
+
+export interface StockPortfolioView {
+  readonly positions: readonly StockPositionView[];
+  readonly total_cost: string;
+  readonly total_value: string | null;
+  readonly unrealized_pnl: string | null;
+  readonly unrealized_pct: number | null;
+  readonly week: { readonly spent: string; readonly limit: string; readonly remaining: string };
+  readonly summary: string;
 }
 
 export interface StockPlansView {
@@ -118,7 +148,7 @@ export interface StockAttemptsView {
     readonly id: string;
     readonly symbol: string;
     readonly amount: string;
-    readonly outcome: 'bought' | 'refused' | 'failed';
+    readonly outcome: 'bought' | 'refused' | 'failed' | 'skipped';
     readonly reason: string;
     readonly network: 'sepolia' | 'mainnet';
     readonly tx_hash: string | null;
@@ -284,7 +314,7 @@ export class CommerceClient {
     });
   }
 
-  createStockPlan(input: { symbol: string; amount: string; frequency: 'daily' | 'weekly'; userRef: string }) {
+  createStockPlan(input: { symbol: string; amount: string; frequency: 'daily' | 'weekly'; userRef: string; rule?: unknown }) {
     return this.#call<{ plan: StockPlanView; summary: string; next_step: string }>('/v1/stocks/plans', {
       method: 'POST',
       body: JSON.stringify({
@@ -292,6 +322,7 @@ export class CommerceClient {
         amount: input.amount,
         frequency: input.frequency,
         user_ref: input.userRef,
+        ...(input.rule === undefined ? {} : { rule: input.rule }),
       }),
     });
   }
@@ -311,9 +342,8 @@ export class CommerceClient {
     return this.#call<StockAttemptsView>(`/v1/stocks/attempts?user_ref=${encodeURIComponent(userRef)}`);
   }
 
-  stockPositions(userRef: string) {
-    return this.#call<{ positions: ReadonlyArray<{ symbol: string; tokensAtomic: string; updatedAt: number }> }>(
-      `/v1/stocks/positions?user_ref=${encodeURIComponent(userRef)}`,
-    );
+  /** What is held, priced against the last price seen, with the week's cap left. */
+  stockPortfolio(userRef: string) {
+    return this.#call<StockPortfolioView>(`/v1/stocks/positions?user_ref=${encodeURIComponent(userRef)}`);
   }
 }

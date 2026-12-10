@@ -86,11 +86,14 @@ export const schemas = {
   },
   create_dca_plan: {
     description:
-      'Create a repeating USDC buy of one stock. Scheduled runs inside the limits buy without asking; anything outside them is refused and recorded. On mainnet creating, editing or cancelling a plan needs the person’s approval.',
+      'Create a repeating USDC buy of one stock. Scheduled runs inside the limits buy without asking; anything outside them is refused and recorded. A plan can carry a rule: "always" buys on the schedule, "dip" buys only when the token is under its own trailing average by dip_pct, and records why it held back otherwise. On mainnet creating, editing or cancelling a plan needs the person’s approval.',
     inputSchema: z.object({
       symbol: z.string().min(1).max(10),
       amount: z.string().regex(/^\d+(?:\.\d{1,2})?$/).describe('USDC per run, at most two decimals.'),
       frequency: z.enum(['daily', 'weekly']),
+      rule: z.enum(['always', 'dip']).optional().describe('"always" (default) buys every run; "dip" waits for a price below the trailing average.'),
+      dip_pct: z.number().min(0.1).max(50).optional().describe('For a dip rule: how far under the average, in percent. Default 3.'),
+      window_days: z.number().int().min(1).max(30).optional().describe('For a dip rule: the trailing window in days. Default 7.'),
       user_ref: z.string().min(1).max(200),
     }),
   },
@@ -102,8 +105,13 @@ export const schemas = {
     description: 'Stop one stock plan. It stops future runs; nothing already bought is sold.',
     inputSchema: z.object({ plan_id: z.string().regex(/^pln_[0-9a-f]{24}$/), user_ref: z.string().min(1).max(200) }),
   },
+  stock_portfolio: {
+    description:
+      'What this person holds: tokens per symbol, what each cost, the last price seen, current value and unrealized gain or loss, plus how much of the weekly USDC cap is left. Read this before telling anyone how their investments are doing.',
+    inputSchema: z.object({ user_ref: z.string().min(1).max(200) }),
+  },
   stock_activity: {
-    description: 'Every stock buy attempt for this person, bought, refused or failed, with the reason, and what they now hold.',
+    description: 'Every stock buy attempt for this person — bought, refused, failed, or skipped by a plan’s rule — with the reason and price it judged.',
     inputSchema: z.object({ user_ref: z.string().min(1).max(200) }),
   },
 } as const;
@@ -201,13 +209,17 @@ export function createToolHandlers(options: {
       }
     },
 
-    async createPlan(input: { symbol: string; amount: string; frequency: 'daily' | 'weekly'; user_ref: string }): Promise<ToolResult> {
+    async createPlan(input: { symbol: string; amount: string; frequency: 'daily' | 'weekly'; rule?: 'always' | 'dip'; dip_pct?: number; window_days?: number; user_ref: string }): Promise<ToolResult> {
       try {
+        const rule = input.rule === 'dip'
+          ? { kind: 'dip', dip_pct: input.dip_pct ?? 3, window_days: input.window_days ?? 7 }
+          : undefined;
         return ok(await options.client.createStockPlan({
           symbol: input.symbol,
           amount: input.amount,
           frequency: input.frequency,
           userRef: input.user_ref,
+          ...(rule ? { rule } : {}),
         }));
       } catch (error) {
         return fail(error);
@@ -230,13 +242,21 @@ export function createToolHandlers(options: {
       }
     },
 
+    async stockPortfolio(input: { user_ref: string }): Promise<ToolResult> {
+      try {
+        return ok(await options.client.stockPortfolio(input.user_ref));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
     async activity(input: { user_ref: string }): Promise<ToolResult> {
       try {
-        const [attempts, positions] = await Promise.all([
+        const [attempts, portfolio] = await Promise.all([
           options.client.stockAttempts(input.user_ref),
-          options.client.stockPositions(input.user_ref),
+          options.client.stockPortfolio(input.user_ref),
         ]);
-        return ok({ ...attempts, positions: positions.positions });
+        return ok({ ...attempts, portfolio: { positions: portfolio.positions, total_value: portfolio.total_value, week: portfolio.week } });
       } catch (error) {
         return fail(error);
       }

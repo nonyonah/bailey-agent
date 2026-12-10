@@ -146,7 +146,7 @@ export class Worker {
         this.#options.onStocks?.(stockReport);
       } catch {
         // A plan run that throws is retried next tick; the orders above already moved.
-        this.#options.onStocks?.({ due: 0, bought: 0, refused: 0, failed: 1 });
+        this.#options.onStocks?.({ due: 0, bought: 0, refused: 0, failed: 1, skipped: 0 });
       }
     }
 

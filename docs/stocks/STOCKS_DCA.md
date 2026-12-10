@@ -12,8 +12,33 @@ server, and chat commands in iMessage.
 - Buys one stock with USDC: `mainnet` swaps through an aggregator from the agent's
   Privy wallet; `sepolia` is a mock that writes a fake fill and signs nothing.
 - Runs DCA plans (`daily` / `weekly`) from the commerce worker's existing tick.
+- A plan carries a rule. `always` buys every run; `dip` buys only when the token
+  is under its own trailing average by a set percentage, judged against a price
+  history the worker keeps — and a plan that holds back records why, with the
+  price and the average it compared.
+- Prices the portfolio from what was actually paid and the last price seen, so a
+  person can ask how their investments are doing and get arithmetic, not vibes.
 - Refuses any buy that breaks a rule, in plain words, and records every attempt —
   bought, refused or failed — with its reason and transaction hash.
+
+## When a plan buys
+
+| Rule | What it does |
+| --- | --- |
+| `always` (default) | buys on the schedule, inside the caps |
+| `dip` | buys only when the token is at least `dip_pct` (default 3) under its trailing average over `window_days` (default 7), once it has `min_samples` observations |
+
+The worker samples a price every fifteen minutes for every symbol an active plan
+watches (`STOCKS_PRICE_INTERVAL_SECONDS`), keeps thirty days of them, and writes
+each decision to the attempt log. A dip plan that has seen too little of the
+market says so — `only 6 of 24 price samples in the last 7 days; the plan waits
+before it judges a dip` — rather than buying on a guess, and one that is close but
+not close enough says `AAPLc is 1% under its 7-day average of 231.10 USDC; this
+plan buys at 3%`.
+
+On the mock network the posted price is one token per USDC, so a dip plan can
+never trigger there; that is the correct behaviour, and it is why the demo shows a
+held-back run.
 
 ## The rules, all enforced in code
 
@@ -45,8 +70,15 @@ past the weekly cap:
 
 ```
 resolved AAPL -> AAPLc (0xb200000000000000000000C2e324d24d7eEcd1fb)
-buy: 2.00 USDC -> 2.0 AAPLc  id=mock_…  mock=true
-scheduler: due=1 bought=1 refused=0 failed=0
+buy: 2.00 USDC -> 2 AAPLc  id=mock_…  mock=true
+plan: pln_… 1.00 USDC weekly (every run)
+scheduler: due=1 bought=1 skipped=0 refused=0 failed=0
+dip plan: pln_… 1.00 USDC daily (only 3% under its 7-day average)
+scheduler: due=1 bought=0 skipped=1 refused=0 failed=0
+  AAPLc 1.00 USDC skipped: AAPLc is at its 7-day average of 1.00 USDC; this plan buys at 3%
+portfolio:
+  AAPLc: 3 tokens, worth 3.00 USDC against 3.00 spent (+0%)
+  This week: 3.00 of 10.00 USDC used, 7.00 left.
 above the per-buy cap -> refused: this account may buy at most 2.00 USDC at a time; 2.50 was asked for
 past the weekly cap -> refused: this account may spend 10.00 USDC a week; 1.00 is left and 2.00 was asked for
 ```
@@ -65,7 +97,8 @@ cd commerce && node --experimental-strip-types scripts/worker.ts    # DCA schedu
 
 Routes: `GET /v1/stocks`, `POST /v1/stocks/buy`, `POST|GET /v1/stocks/plans`,
 `POST /v1/stocks/plans/:id/cancel`, `GET /v1/stocks/attempts`,
-`GET /v1/stocks/positions`. Every user-scoped call takes `user_ref`, which is
+`GET /v1/stocks/positions` (the priced portfolio). A plan takes `rule`, either
+`"always"` or `{ "kind": "dip", "dip_pct": 3, "window_days": 7 }`. Every user-scoped call takes `user_ref`, which is
 stored only as a salted hash.
 
 ## Use it from MCP (judges, or any agent)
@@ -78,16 +111,19 @@ COMMERCE_API_KEY=<developer key> \
 node --experimental-strip-types src/mcp/server.ts
 ```
 
-Tools: `list_stocks`, `buy_stock`, `create_dca_plan`, `list_dca_plans`,
-`cancel_dca_plan`, `stock_activity` — alongside the existing shopping tools.
+Tools: `list_stocks`, `buy_stock`, `create_dca_plan` (with `rule`, `dip_pct`,
+`window_days`), `list_dca_plans`, `cancel_dca_plan`, `stock_portfolio`,
+`stock_activity` — alongside the existing shopping tools.
 Point any MCP client at it over stdio. The tool descriptions carry the limits, so
 a calling model sees the ceilings without reading this file.
 
 ## Chat commands
 
-`bailey_stocks` teaches the assistant five phrasings: `stocks` (what is
-available), `buy 2 AAPL` (one buy now), `dca AAPL 5 weekly` (a plan), `plans`,
-and `cancel <id>`. Every attempt is readable with `attempts`.
+`bailey_stocks` teaches the assistant: `stocks` (what is available), `buy 2 AAPL`
+(one buy now), `dca AAPL 5 weekly` (a plan), `dca AAPL 5 weekly dip 3` (a plan
+that waits for a dip), `plans`, `portfolio` (what is held, what it cost, what it
+is worth), and `cancel <id>`. Every attempt, skipped ones included, is readable
+with `attempts`.
 
 ## Mainnet
 

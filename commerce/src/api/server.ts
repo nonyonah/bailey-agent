@@ -19,6 +19,8 @@ import { assertCaps, type Caps } from '../core/limits.ts';
 import { buyStock } from '../stocks/buy.ts';
 import type { StockRuntime } from '../config.ts';
 import { attemptView, describePlans, nextRunAt, parseFrequency, planView } from '../stocks/plans.ts';
+import { portfolioView } from '../stocks/portfolio.ts';
+import { parseRule, serializeRule } from '../stocks/signals.ts';
 import { remainingThisWeek } from '../stocks/limits.ts';
 import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
@@ -581,6 +583,7 @@ export function createApiServer(options: ApiOptions) {
         const amount = parseMoney(String(body.amount ?? ''), 'USD');
         const symbol = String(body.symbol ?? '').trim().toUpperCase();
         const frequency = parseFrequency(body.frequency);
+        const rule = parseRule(body.rule);
         if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_plan_create');
         // A plan that could never run is refused at creation, with the reason.
         const token = await stocks.catalogue.find(symbol);
@@ -591,6 +594,7 @@ export function createApiServer(options: ApiOptions) {
           symbol: token.symbol,
           usdcUnits: amount.units,
           frequency,
+          rule: serializeRule(rule),
           nextRunAt: nextRunAt(frequency, at),
           now: at,
         });
@@ -635,7 +639,30 @@ export function createApiServer(options: ApiOptions) {
 
       if (method === 'GET' && path === '/v1/stocks/positions') {
         const userRefHash = store.userRefHash(String(url.searchParams.get('user_ref') ?? ''), options.userSalt);
-        send(response, 200, { positions: store.stockPositions(userRefHash) });
+        const held = store.stockPositions(userRefHash);
+        const costs = new Map(store.stockCostBySymbol(userRefHash).map((row) => [row.symbol, row.usdcUnits]));
+        const holdings = [];
+        const prices = new Map<string, number | null>();
+        for (const position of held) {
+          const token = await stocks.catalogue.find(position.symbol);
+          holdings.push({
+            symbol: position.symbol,
+            decimals: token.decimals,
+            tokensAtomic: position.tokensAtomic,
+            costUnits: costs.get(position.symbol) ?? 0,
+          });
+          prices.set(position.symbol, store.latestStockQuote(position.symbol)?.priceMicros ?? null);
+        }
+        // The mock network posts one price, so a position is never unpriced there.
+        if (rules.network === 'sepolia') {
+          for (const [symbol, price] of prices) if (price === null) prices.set(symbol, 1_000_000);
+        }
+        send(response, 200, portfolioView({
+          holdings,
+          prices,
+          spentThisWeek: { currency: 'USD', units: store.stockSpentSince(userRefHash, at - 604_800_000) },
+          weeklyLimit: rules.limits.weekly,
+        }));
         return;
       }
     }

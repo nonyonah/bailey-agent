@@ -14,12 +14,15 @@ from bailey.commerce.client import CommerceClient, CommerceError, from_env
 
 MAX_BUY_USD = Decimal('5')
 FREQUENCIES = ('daily', 'weekly')
+RULES = ('always', 'dip')
 CAPABILITIES = {
     'market': 'Base mainnet (8453) for real buys, Base Sepolia for the mock',
     'asset': 'Coinbase tokenized stocks, bought with USDC',
     'limits_enforced_by': 'the commerce service, in code; this tool cannot raise them',
     'approval': 'Creating, editing or cancelling a plan and every mainnet buy need your passkey on the review site. A scheduled run inside the limits does not ask.',
-    'commands': 'stocks, buy 2 AAPL, dca AAPL 5 weekly, plans, cancel <id>',
+    'rules': ('A plan can buy every run (always), or only when the stock is under its own trailing average '
+              'by a set percentage (dip). A dip plan records why it held back.'),
+    'commands': 'stocks, buy 2 AAPL, dca AAPL 5 weekly, dca AAPL 5 weekly dip 3, plans, portfolio, cancel <id>',
 }
 
 SCHEMA = {
@@ -29,7 +32,10 @@ SCHEMA = {
         'Use list when the person says "stocks", or asks what they can buy. '
         'Use buy for one purchase now; the person says "buy 2 AAPL". '
         'Use plan_create when they say "dca AAPL 5 weekly": symbol, USDC per run, and daily or weekly. '
+        'A plan rule is always (default) or dip; "dca AAPL 5 weekly dip 3" means buy only when AAPL is 3% '
+        'under its own 7-day average. '
         'Use plans for "plans" and plan_cancel for "cancel <id>". '
+        'Use portfolio when they ask how their investments are doing: cost, value, gain or loss, and the week left. '
         'Use attempts to answer why a buy did not happen: every attempt is logged with its reason. '
         'The service enforces the per-buy cap, the weekly cap, the symbol allowlist and a global switch in code, '
         'so never promise a buy it might refuse and never invent a limit: report the refusal it returns in plain words. '
@@ -40,7 +46,13 @@ SCHEMA = {
     'parameters': {'type': 'object', 'additionalProperties': False,
         'properties': {
             'action': {'type': 'string', 'enum': ['capabilities', 'list', 'buy', 'plan_create', 'plans',
-                                                 'plan_cancel', 'attempts', 'positions']},
+                                                 'plan_cancel', 'attempts', 'positions', 'portfolio']},
+            'rule': {'type': 'string', 'enum': list(RULES),
+                     'description': 'always buys every run; dip waits for a price below the trailing average.'},
+            'dip_pct': {'type': 'string', 'maxLength': 5,
+                        'description': 'For a dip rule: how far under the average, in percent. Default 3.'},
+            'window_days': {'type': 'integer', 'minimum': 1, 'maximum': 30,
+                            'description': 'For a dip rule: the trailing window in days. Default 7.'},
             'symbol': {'type': 'string', 'maxLength': 10,
                        'description': 'Onchain symbol such as AAPLc. A bare ticker is resolved by the service when unambiguous.'},
             'amount': {'type': 'string', 'maxLength': 12,
@@ -51,7 +63,7 @@ SCHEMA = {
                             'description': 'Reuse for a retry of the same request; change it for a new one.'}},
         'required': ['action']}}
 
-ALLOWED_KEYS = {'action', 'symbol', 'amount', 'frequency', 'plan_id', 'request_key'}
+ALLOWED_KEYS = {'action', 'symbol', 'amount', 'frequency', 'rule', 'dip_pct', 'window_days', 'plan_id', 'request_key'}
 
 
 def _client():
@@ -69,6 +81,31 @@ def _usd(value):
     if amount > MAX_BUY_USD:
         raise ValueError(f'a single buy is at most {MAX_BUY_USD} USDC at a time')
     return f'{amount:.2f}'
+
+
+def _rule(args):
+    """The plan's rule, refused here if it is a shape the service would reject."""
+    kind = (args.get('rule') or 'always').strip().lower()
+    if kind not in RULES:
+        raise ValueError('a plan rule is always or dip')
+    if kind == 'always':
+        return {'kind': 'always'}
+    dip_pct = args.get('dip_pct')
+    window_days = args.get('window_days')
+    rule = {'kind': 'dip'}
+    if dip_pct is not None:
+        try:
+            value = Decimal(str(dip_pct))
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise ValueError('a dip percentage is required, such as 3') from exc
+        if value <= 0 or value > 50:
+            raise ValueError('a dip rule buys below the trailing average by 0.1% to 50%')
+        rule['dip_pct'] = float(value)
+    if window_days is not None:
+        if not isinstance(window_days, int) or window_days < 1 or window_days > 30:
+            raise ValueError('a dip rule looks back 1 to 30 days')
+        rule['window_days'] = window_days
+    return rule
 
 
 def dispatch(args, client=None):
@@ -111,7 +148,7 @@ def dispatch(args, client=None):
             raise ValueError('which stock? give a symbol such as AAPLc')
         if frequency not in FREQUENCIES:
             raise ValueError('a plan repeats daily or weekly')
-        result = api.create_stock_plan(symbol, _usd(args.get('amount')), frequency, identity)
+        result = api.create_stock_plan(symbol, _usd(args.get('amount')), frequency, identity, rule=_rule(args))
         return {**result,
                 'instruction': ('Send the summary, then say plainly that each run spends on its own inside the limits. '
                                 'On mainnet, creating the plan needs your passkey on the review site first.')}
@@ -124,8 +161,11 @@ def dispatch(args, client=None):
         return api.cancel_stock_plan(plan_id, identity)
     if action == 'attempts':
         return api.stock_attempts(identity)
-    if action == 'positions':
-        return api.stock_positions(identity)
+    if action in ('positions', 'portfolio'):
+        portfolio = api.stock_portfolio(identity)
+        return {**portfolio,
+                'instruction': ('Read the summary line by line: what is held, what it cost, what it is worth now. '
+                                'Never invent a price or a gain the service did not report.')}
     raise ValueError('Unknown stock action')
 
 

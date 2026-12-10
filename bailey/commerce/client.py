@@ -171,9 +171,11 @@ class CommerceClient:
         return self._call('POST', '/v1/stocks/buy', {
             'symbol': str(symbol), 'amount': str(amount), 'user_ref': user_ref})
 
-    def create_stock_plan(self, symbol, amount, frequency, user_ref):
-        return self._call('POST', '/v1/stocks/plans', {
-            'symbol': str(symbol), 'amount': str(amount), 'frequency': str(frequency), 'user_ref': user_ref})
+    def create_stock_plan(self, symbol, amount, frequency, user_ref, rule=None):
+        payload = {'symbol': str(symbol), 'amount': str(amount), 'frequency': str(frequency), 'user_ref': user_ref}
+        if rule:
+            payload['rule'] = rule
+        return self._call('POST', '/v1/stocks/plans', payload)
 
     def stock_plans(self, user_ref):
         return self._call('GET', f'/v1/stocks/plans?user_ref={quote(str(user_ref))}')
@@ -184,7 +186,8 @@ class CommerceClient:
     def stock_attempts(self, user_ref):
         return self._call('GET', f'/v1/stocks/attempts?user_ref={quote(str(user_ref))}')
 
-    def stock_positions(self, user_ref):
+    def stock_portfolio(self, user_ref):
+        """What is held, priced against the last price seen, and the week's cap left."""
         return self._call('GET', f'/v1/stocks/positions?user_ref={quote(str(user_ref))}')
 
     def swap_wallet(self):

@@ -20,6 +20,8 @@ import type { ChainReader } from '../src/stocks/chain.ts';
 import type { StockDex } from '../src/stocks/dex.ts';
 import { stockRulesFromEnv } from '../src/stocks/limits.ts';
 import { attemptView, planView } from '../src/stocks/plans.ts';
+import { portfolioView } from '../src/stocks/portfolio.ts';
+import { serializeRule } from '../src/stocks/signals.ts';
 import { runDuePlans } from '../src/jobs/dca.ts';
 
 const salt = 'demo-salt-that-is-at-least-32-characters';
@@ -56,23 +58,51 @@ try {
     frequency: 'weekly',
     nextRunAt: Date.now() - 1000,
   });
-  console.log(`plan: ${planView(plan).id} ${planView(plan).amount} USDC ${planView(plan).frequency}`);
+  console.log(`plan: ${planView(plan).id} ${planView(plan).amount} USDC ${planView(plan).frequency} (${planView(plan).rule})`);
 
   const report = await runDuePlans(
     { store, rules, catalogue, dex, chain, now: () => Date.now() + 1000 },
     10,
   );
-  console.log(`scheduler: due=${report.due} bought=${report.bought} refused=${report.refused} failed=${report.failed}`);
+  console.log(`scheduler: due=${report.due} bought=${report.bought} skipped=${report.skipped} refused=${report.refused} failed=${report.failed}`);
+
+  // A dip plan on a network that posts one price can never be "under" it, which is
+  // exactly the case worth showing: the plan holds back and says why.
+  const dipPlan = store.createStockPlan({
+    userRefHash,
+    symbol: apple.symbol,
+    usdcUnits: parseMoney('1.00', 'USD').units,
+    frequency: 'daily',
+    rule: serializeRule({ kind: 'dip', dipPct: 3, windowDays: 7, minSamples: 2 }),
+    nextRunAt: Date.now() - 1000,
+  });
+  console.log(`dip plan: ${planView(dipPlan).id} ${planView(dipPlan).amount} USDC ${planView(dipPlan).frequency} (${planView(dipPlan).rule})`);
+  const dipReport = await runDuePlans(
+    { store, rules, catalogue, dex, chain, now: () => Date.now() + 900_000 },
+    10,
+  );
+  console.log(`scheduler: due=${dipReport.due} bought=${dipReport.bought} skipped=${dipReport.skipped} refused=${dipReport.refused} failed=${dipReport.failed}`);
 
   console.log('\nattempts (newest first):');
   for (const attempt of store.stockAttempts(userRefHash, 10)) {
     const view = attemptView(attempt);
     console.log(`  ${view.at} ${view.symbol} ${view.amount} USDC ${view.outcome}: ${view.reason}`);
   }
-  console.log('\npositions:');
-  for (const position of store.stockPositions(userRefHash)) {
-    console.log(`  ${position.symbol} ${position.tokensAtomic} atomic units`);
-  }
+  console.log('\nportfolio:');
+  const held = store.stockPositions(userRefHash);
+  const costs = new Map(store.stockCostBySymbol(userRefHash).map((row) => [row.symbol, row.usdcUnits]));
+  const portfolio = portfolioView({
+    holdings: held.map((position) => ({
+      symbol: position.symbol,
+      decimals: apple.decimals,
+      tokensAtomic: position.tokensAtomic,
+      costUnits: costs.get(position.symbol) ?? 0,
+    })),
+    prices: new Map(held.map((position) => [position.symbol, store.latestStockQuote(position.symbol)?.priceMicros ?? null])),
+    spentThisWeek: { currency: 'USD', units: store.stockSpentSince(userRefHash, Date.now() - 604_800_000) },
+    weeklyLimit: rules.limits.weekly,
+  });
+  for (const line of portfolio.summary.split('\n')) console.log(`  ${line}`);
 
   // Both refusals, at the sizes that actually bite: one above the per-buy cap,
   // then enough buys to reach the weekly cap.
