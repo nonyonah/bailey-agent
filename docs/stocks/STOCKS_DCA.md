@@ -156,6 +156,24 @@ In claude.ai: **Settings → Connectors → Add custom connector**, paste the sa
 URL, and sign in through Clerk when it prompts. The eleven tools then appear in
 a chat.
 
+### Hosting it
+
+`scripts/mcp-http.ts` serves that endpoint on its own port, so publishing the
+port exposes the Clerk-guarded tools and nothing else — the commerce API stays on
+loopback and the endpoint reaches it with a server-side key:
+
+```sh
+COMMERCE_MCP_PUBLIC_URL=https://mcp.example.com COMMERCE_MCP_PORT=8790 \
+CLERK_ISSUER=https://….clerk.accounts.dev COMMERCE_MCP_API_KEY=… \
+COMMERCE_API_URL=http://127.0.0.1:8787 \
+node --experimental-strip-types scripts/mcp-http.ts
+```
+
+On the Instabox box this runs as `bailey-mcp-http.service` with the port
+published (`instabox port publish box-1dcd5f 8790 --name bailey-mcp`), which keeps
+the same URL across restarts. The URL answers only while the machine runs, so a
+box with an idle auto-suspend will drop a judge's connector until it wakes.
+
 ## Chat commands
 
 `bailey_stocks` teaches the assistant: `stocks` (what is available), `buy 2 AAPL`
