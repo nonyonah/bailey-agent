@@ -47,6 +47,10 @@ export interface CardVault {
   prepare(purchase: CardVaultPurchase, maxSpend: Money, idempotencyKey: string): Promise<{ transactionId: string; nextAction: string; approvalUrl?: string }>;
   placeholder(transactionId: string, expected: Money): Promise<PlaceholderCard>;
   status(transactionId: string): Promise<'paid' | 'pending' | 'failed' | 'unknown'>;
+  /** The newest card this vault issued for the user, when the rail tracks them. */
+  latest?(): Promise<string | null>;
+  /** A short-lived link that shows the card on the vault's own page. */
+  reveal?(cardId: string): Promise<{ url: string; expiresAt: string | null }>;
 }
 
 /** Off is the default, and off means the brand checkout is a handoff, not a card charge. */

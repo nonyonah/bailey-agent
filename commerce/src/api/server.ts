@@ -12,10 +12,16 @@ import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '..
 import { processorRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
 import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
-import { hashTerms } from '../core/ids.ts';
+import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import type { CardVault } from '../payments/vault.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
+import { buyStock } from '../stocks/buy.ts';
+import type { StockRuntime } from '../config.ts';
+import { attemptView, describePlans, nextRunAt, parseFrequency, planView } from '../stocks/plans.ts';
+import { portfolioView } from '../stocks/portfolio.ts';
+import { parseRule, serializeRule } from '../stocks/signals.ts';
+import { remainingThisWeek } from '../stocks/limits.ts';
 import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
 import type { Store, StoredOrder, StoredPayment } from '../core/store.ts';
@@ -52,6 +58,10 @@ export interface ApiOptions {
   readonly vault?: CardVault;
   /** Which processor settles an order. Defaults to the processors themselves. */
   readonly rail?: (id: 'paystack' | 'flutterwave') => ProcessorRail | null;
+  /** Tokenized-stock DCA, when the operator turned it on. */
+  readonly stocks?: StockRuntime;
+  /** The remote MCP endpoint, when a browser client should be able to reach it. */
+  readonly mcpHttp?: { handle(request: IncomingMessage, response: ServerResponse): Promise<boolean> };
   readonly now?: () => number;
 }
 
@@ -114,6 +124,19 @@ export function createApiServer(options: ApiOptions) {
       'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
     });
     response.end(html);
+  };
+
+  /**
+   * Stock mutations on mainnet carry the person's approval, signed by the review
+   * site exactly as an order approval is: a timestamped HMAC over the canonical
+   * terms. The mock network skips this on purpose, so a first run needs no wallet.
+   */
+  const requireApproval = (request: IncomingMessage, body: Record<string, unknown>, userRefHash: string, action: string) => {
+    const header = String(request.headers['x-approval-signature'] ?? '');
+    const payload = canonicalJson({ action, user_ref_hash: userRefHash, terms: body });
+    if (!verify(options.approvalSecret, payload, header, now(), APPROVAL_WINDOW_SECONDS)) {
+      throw new CommerceError('approval_required', `this needs the person's passkey approval first (${action}); nothing was changed`);
+    }
   };
 
   const cookiesOf = (request: IncomingMessage): Record<string, string> => {
@@ -186,11 +209,11 @@ export function createApiServer(options: ApiOptions) {
       request.on('error', reject);
     });
 
-  const authenticate = (request: IncomingMessage) => {
+  const authenticate = async (request: IncomingMessage) => {
     const header = String(request.headers.authorization ?? '');
     const bearer = header.startsWith('Bearer ') ? header.slice(7) : header;
     const key = (request.headers['x-api-key'] as string | undefined) ?? bearer;
-    const developer = key ? store.developerByKey(key) : null;
+    const developer = key ? await store.developerByKey(key) : null;
     if (!developer) throw new CommerceError('unauthorized', 'a valid API key is required');
     return developer;
   };
@@ -291,13 +314,13 @@ export function createApiServer(options: ApiOptions) {
   const viaQueue = <T>(merchant: string, work: () => Promise<T>): Promise<T> =>
     options.queue ? options.queue.run(merchant, work) : work();
 
-  const notify = (order: StoredOrder) => {
-    const developer = store.developerById(order.developerId);
+  const notify = async (order: StoredOrder) => {
+    const developer = await store.developerById(order.developerId);
     if (!developer.webhookUrl) return;
-    store.enqueueDelivery(order.id, order.status, developer.webhookUrl, orderUpdatedPayload(order), now());
+    await store.enqueueDelivery(order.id, order.status, developer.webhookUrl, orderUpdatedPayload(order), now());
   };
 
-  const report = (
+  const report = async (
     developerId: string,
     client: 'bailey' | 'mcp' | 'sdk' | 'rest',
     ref: string,
@@ -306,7 +329,7 @@ export function createApiServer(options: ApiOptions) {
     amount: Money | null,
     orderId: string | null,
   ) => {
-    store.recordUsage(
+    await store.recordUsage(
       { developerId, source: client, userRef: ref, type, merchant, orderId, amount, status: null },
       options.userSalt,
     );
@@ -325,6 +348,11 @@ export function createApiServer(options: ApiOptions) {
       send(response, 200, { ok: true, at: new Date(at).toISOString() });
       return;
     }
+
+    // The remote MCP endpoint answers for itself, including its own 401s: a
+    // browser client discovers how to sign in from that response, so it must
+    // never be rewritten by the JSON API's error shape.
+    if (options.mcpHttp && await options.mcpHttp.handle(request, response)) return;
 
     // Sign-in relay: the person types the password, the browser claims it and nothing is stored.
     const signinMatch = /^\/signin\/([a-f0-9]{32})$/.exec(path);
@@ -368,14 +396,14 @@ export function createApiServer(options: ApiOptions) {
           problem: 'This approval link is not valid. Ask for a fresh one.',
         }));
       }
-      const order = (() => {
+      const order = await (async () => {
         try {
-          return store.orderByAnyDeveloper(orderId);
+          return await store.orderByAnyDeveloper(orderId);
         } catch {
           return null;
         }
       })();
-      const developer = order ? store.tryDeveloperById(order.developerId) : null;
+      const developer = order ? await store.tryDeveloperById(order.developerId) : null;
       if (!order || !developer || !developer.testMode) {
         return sendHtml(response, 404, approvalPage({
           orderId, termsHash, signature, title: '', merchant: '', total: '',
@@ -389,7 +417,7 @@ export function createApiServer(options: ApiOptions) {
           return sendHtml(response, 403, approvalPage({ orderId, termsHash, signature, title: order.title, merchant: order.merchant, total: amount, problem: 'That approval did not match this order.' }));
         }
         if (order.approval === null) {
-          store.recordEvent(developer.id, order.id, { type: 'approval_verified', actor: 'human' }, {
+          await store.recordEvent(developer.id, order.id, { type: 'approval_verified', actor: 'human' }, {
             now: at,
             approval: { challengeId: `link_${signature.slice(0, 12)}`, verifiedAt: at, termsHash: order.termsHash },
           });
@@ -403,7 +431,7 @@ export function createApiServer(options: ApiOptions) {
 
     if (path === '/console' || path.startsWith('/console/')) {
       const cookies = cookiesOf(request);
-      const sessionDeveloper = (() => {
+      const sessionDeveloper = await (async () => {
         const id = readConsoleCookie(options.approvalSecret, cookies[CONSOLE_COOKIE], at);
         return id === null ? null : store.tryDeveloperById(id);
       })();
@@ -416,14 +444,14 @@ export function createApiServer(options: ApiOptions) {
         const noticeKey = url.searchParams.get('notice') ?? '';
         const notice = CONSOLE_NOTICES[noticeKey] ?? '';
         return sendHtml(response, 200, consolePage({
-          ...consoleData(store, sessionDeveloper, at),
+          ...(await consoleData(store, sessionDeveloper, at)),
           ...(notice ? { notice } : {}),
         }));
       }
 
       if (path === '/console/login' && method === 'POST') {
         const form = await readForm(request);
-        const found = store.developerByKey(String(form.api_key ?? ''));
+        const found = await store.developerByKey(String(form.api_key ?? ''));
         if (!found) return sendHtml(response, 401, loginPage('That key was not recognised.'));
         response.writeHead(303, {
           location: '/console',
@@ -450,7 +478,7 @@ export function createApiServer(options: ApiOptions) {
         const form = await readForm(request);
         let notice = 'saved';
         try {
-          store.setWebhookUrl(sessionDeveloper.id, String(form.webhook_url ?? ''));
+          await store.setWebhookUrl(sessionDeveloper.id, String(form.webhook_url ?? ''));
         } catch {
           notice = 'bad-url';
         }
@@ -463,7 +491,7 @@ export function createApiServer(options: ApiOptions) {
         if (!sessionDeveloper) return sendHtml(response, 401, loginPage('Sign in again to change test mode.'));
         const form = await readForm(request);
         const on = form.test_mode === 'on';
-        store.setTestMode(sessionDeveloper.id, on);
+        await store.setTestMode(sessionDeveloper.id, on);
         response.writeHead(303, { location: `/console?notice=${on ? 'test-on' : 'test-off'}`, 'cache-control': 'no-store' });
         response.end();
         return;
@@ -472,36 +500,178 @@ export function createApiServer(options: ApiOptions) {
       return sendHtml(response, 404, loginPage('No such console page.'));
     }
 
-    const developer = authenticate(request);
+    const developer = await authenticate(request);
     const client = clientOf(request);
     const caps = options.caps(developer.id);
     assertCaps(caps);
 
     if (method === 'GET' && path === '/v1/usage/summary') {
       send(response, 200, {
-        active_developers: store.activeDevelopers(30, at),
+        active_developers: await store.activeDevelopers(30, at),
         consumers: {
           week: {
-            all: store.consumers(undefined, 'week', at),
-            bailey: store.consumers('bailey', 'week', at),
-            mcp: store.consumers('mcp', 'week', at),
+            all: await store.consumers(undefined, 'week', at),
+            bailey: await store.consumers('bailey', 'week', at),
+            mcp: await store.consumers('mcp', 'week', at),
           },
           month: {
-            all: store.consumers(undefined, 'month', at),
-            bailey: store.consumers('bailey', 'month', at),
-            mcp: store.consumers('mcp', 'month', at),
+            all: await store.consumers(undefined, 'month', at),
+            bailey: await store.consumers('bailey', 'month', at),
+            mcp: await store.consumers('mcp', 'month', at),
           },
         },
-        orders_by_status: store.ordersByStatus(developer.id),
-        funnel: store.funnel(developer.id),
-        merchant_success: store.merchantSuccessRate(),
+        orders_by_status: await store.ordersByStatus(developer.id),
+        funnel: await store.funnel(developer.id),
+        merchant_success: await store.merchantSuccessRate(),
       });
       return;
     }
 
     if (method === 'GET' && path === '/v1/usage/events') {
-      send(response, 200, { events: store.events(developer.id, 50) });
+      send(response, 200, { events: await store.events(developer.id, 50) });
       return;
+    }
+
+    // Tokenized stocks: a catalogue, one-off buys, and repeating plans whose
+    // scheduled runs are bounded by the same rules as a person's own click.
+    if (options.stocks) {
+      const stocks = options.stocks;
+      const { rules } = stocks;
+
+      if (method === 'GET' && path === '/v1/stocks') {
+        const tokens = await stocks.catalogue.tokens();
+        const chain = await stocks.catalogue.chain().catch(() => null);
+        send(response, 200, {
+          network: rules.network,
+          enabled: rules.enabled,
+          hard_cap: asAmount(rules.hardCap),
+          limits: {
+            per_buy: asAmount(rules.limits.perBuy),
+            weekly: asAmount(rules.limits.weekly),
+            symbols: rules.limits.symbols,
+            slippage_bps: rules.slippageBps,
+          },
+          chain,
+          stocks: tokens.map((token) => ({
+            symbol: token.symbol,
+            name: token.name,
+            address: token.address,
+            decimals: token.decimals,
+          })),
+        });
+        return;
+      }
+
+      if (method === 'POST' && path === '/v1/stocks/buy') {
+        const body = await readBody(request);
+        const userRef = String(body.user_ref ?? '');
+        const userRefHash = store.userRefHash(userRef, options.userSalt);
+        const amount = parseMoney(String(body.amount ?? ''), 'USD');
+        // A mainnet buy is a real transaction, so it needs the person's approval;
+        // the mock network exists precisely so a first run needs no ceremony.
+        if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_buy');
+        const token = await stocks.catalogue.find(String(body.symbol ?? ''));
+        const bought = await buyStock(
+          { store, rules, dex: stocks.dex, chain: stocks.chain, signer: stocks.signer, now },
+          { userRefHash, token, usdcAmount: amount },
+        );
+        send(response, 201, {
+          buy: bought,
+          next_step: bought.mock
+            ? 'A mock fill on Base Sepolia. Nothing was signed and no real token was bought.'
+            : 'Report the explorer link; the chain confirms the swap, not this response.',
+        });
+        return;
+      }
+
+      if (method === 'POST' && path === '/v1/stocks/plans') {
+        const body = await readBody(request);
+        const userRefHash = store.userRefHash(String(body.user_ref ?? ''), options.userSalt);
+        const amount = parseMoney(String(body.amount ?? ''), 'USD');
+        const symbol = String(body.symbol ?? '').trim().toUpperCase();
+        const frequency = parseFrequency(body.frequency);
+        const rule = parseRule(body.rule);
+        if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_plan_create');
+        // A plan that could never run is refused at creation, with the reason.
+        const token = await stocks.catalogue.find(symbol);
+        const spent = { currency: 'USD' as const, units: await store.stockSpentSince(userRefHash, at - 604_800_000) };
+        void remainingThisWeek(rules.limits, spent);
+        const plan = await store.createStockPlan({
+          userRefHash,
+          symbol: token.symbol,
+          usdcUnits: amount.units,
+          frequency,
+          rule: serializeRule(rule),
+          nextRunAt: nextRunAt(frequency, at),
+          now: at,
+        });
+        send(response, 201, {
+          plan: planView(plan),
+          summary: describePlans([plan]),
+          next_step: 'A scheduled run inside the limits buys without asking; anything outside them is refused and recorded.',
+        });
+        return;
+      }
+
+      if (method === 'GET' && path === '/v1/stocks/plans') {
+        const userRefHash = store.userRefHash(String(url.searchParams.get('user_ref') ?? ''), options.userSalt);
+        const plans = await store.stockPlans(userRefHash);
+        send(response, 200, { plans: plans.map(planView), summary: describePlans(plans) });
+        return;
+      }
+
+      const cancelPlan = /^\/v1\/stocks\/plans\/(pln_[0-9a-f]{24})\/cancel$/.exec(path);
+      if (cancelPlan && method === 'POST') {
+        const body = await readBody(request);
+        const userRefHash = store.userRefHash(String(body.user_ref ?? ''), options.userSalt);
+        const plan = await store.stockPlan(cancelPlan[1] as string);
+        if (plan.userRefHash !== userRefHash) throw new CommerceError('not_found', 'no such plan for this person');
+        if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_plan_cancel');
+        const cancelled = await store.updateStockPlan(plan.id, { active: false }, at);
+        send(response, 200, { plan: planView(cancelled), cancelled: true });
+        return;
+      }
+
+      if (method === 'GET' && path === '/v1/stocks/attempts') {
+        const userRefHash = store.userRefHash(String(url.searchParams.get('user_ref') ?? ''), options.userSalt);
+        const attempts = await store.stockAttempts(userRefHash, 20);
+        send(response, 200, {
+          attempts: attempts.map(attemptView),
+          summary: attempts.length === 0
+            ? 'No stock buys yet.'
+            : attempts.map((attempt) => `${attemptView(attempt).at} ${attempt.symbol} ${attempt.outcome}: ${attempt.reason}`).join('\n'),
+        });
+        return;
+      }
+
+      if (method === 'GET' && path === '/v1/stocks/positions') {
+        const userRefHash = store.userRefHash(String(url.searchParams.get('user_ref') ?? ''), options.userSalt);
+        const held = await store.stockPositions(userRefHash);
+        const costs = new Map((await store.stockCostBySymbol(userRefHash)).map((row) => [row.symbol, row.usdcUnits]));
+        const holdings = [];
+        const prices = new Map<string, number | null>();
+        for (const position of held) {
+          const token = await stocks.catalogue.find(position.symbol);
+          holdings.push({
+            symbol: position.symbol,
+            decimals: token.decimals,
+            tokensAtomic: position.tokensAtomic,
+            costUnits: costs.get(position.symbol) ?? 0,
+          });
+          prices.set(position.symbol, (await store.latestStockQuote(position.symbol))?.priceMicros ?? null);
+        }
+        // The mock network posts one price, so a position is never unpriced there.
+        if (rules.network === 'sepolia') {
+          for (const [symbol, price] of prices) if (price === null) prices.set(symbol, 1_000_000);
+        }
+        send(response, 200, portfolioView({
+          holdings,
+          prices,
+          spentThisWeek: { currency: 'USD', units: await store.stockSpentSince(userRefHash, at - 604_800_000) },
+          weeklyLimit: rules.limits.weekly,
+        }));
+        return;
+      }
     }
 
     // Login handoff: the person signs in at the merchant themselves, and the
@@ -651,7 +821,7 @@ export function createApiServer(options: ApiOptions) {
         contextOf(developer.id, ref, delivery.type === 'address' ? delivery.address.city : undefined),
       ));
       const quoteId = `qte_${hashTerms({ itemId, quantity: terms.quantity, mode, total: terms.total, at }).slice(0, 24)}`;
-      store.rememberQuote(developer.id, quoteId, terms, at);
+      await store.rememberQuote(developer.id, quoteId, terms, at);
       if (ref) report(developer.id, client, ref, 'quote', terms.merchant, terms.total, null);
       send(response, 200, {
         quote_id: quoteId,
@@ -685,7 +855,7 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('invalid_input', 'max_spend { amount, currency } is required');
       }
       const maxSpend = parseMoney(maxSpendRaw.amount, maxSpendRaw.currency as Currency);
-      const terms: QuoteTerms = store.quote(developer.id, quoteId, at);
+      const terms: QuoteTerms = await store.quote(developer.id, quoteId, at);
       const mode: OrderMode = body.mode === 'browser' ? 'browser' : 'handoff';
       if (mode !== terms.mode) {
         throw new CommerceError('approval_changed', 'the mode no longer matches the quote; prepare a fresh quote');
@@ -698,7 +868,7 @@ export function createApiServer(options: ApiOptions) {
         terms.delivery.summary,
         body.device === 'mobile' ? 'mobile' : 'desktop',
       );
-      const created = store.createOrder(
+      const created = await store.createOrder(
         {
           developerId: developer.id,
           merchant: terms.merchant,
@@ -717,7 +887,7 @@ export function createApiServer(options: ApiOptions) {
         at,
       );
       const stored = created.status === 'quoted'
-        ? store.recordEvent(developer.id, created.id, { type: 'approval_opened', actor: 'system' }, { now: at })
+        ? await store.recordEvent(developer.id, created.id, { type: 'approval_opened', actor: 'system' }, { now: at })
         : created;
       report(developer.id, client, ref, 'order_created', stored.merchant, stored.total, stored.id);
       report(developer.id, client, ref, 'approval_opened', stored.merchant, stored.total, stored.id);
@@ -744,7 +914,7 @@ export function createApiServer(options: ApiOptions) {
     const cardLinkMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/card-link$/.exec(path);
     if (cardLinkMatch && method === 'POST') {
       const id = cardLinkMatch[1] as string;
-      const order = store.order(developer.id, id);
+      const order = await store.order(developer.id, id);
       const vault = options.vault;
       if (!vault || !vault.enabled || !vault.reveal) {
         throw new CommerceError('rail_unavailable', 'the card vault is off, so there is no card to show');
@@ -762,7 +932,7 @@ export function createApiServer(options: ApiOptions) {
     const payCardMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/pay-card$/.exec(path);
     if (payCardMatch && method === 'POST') {
       const id = payCardMatch[1] as string;
-      const order = store.order(developer.id, id);
+      const order = await store.order(developer.id, id);
       const vault = options.vault;
       if (!vault || !vault.enabled) {
         throw new CommerceError('rail_unavailable', 'the card vault is off; hand the page to the person instead');
@@ -783,7 +953,7 @@ export function createApiServer(options: ApiOptions) {
       // costs us the item id, which the cart re-add uses, so the payment still runs.
       let item: { id: string; quantity: number } | undefined;
       try {
-        const terms = store.quote(developer.id, order.quoteId);
+        const terms = await store.quote(developer.id, order.quoteId);
         item = { id: terms.itemId, quantity: order.quantity };
       } catch {
         item = undefined;
@@ -795,14 +965,14 @@ export function createApiServer(options: ApiOptions) {
         item,
       );
       if (result.kind === 'paid') {
-        const next = store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
+        const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
           now: at,
           receipt: `card:${result.transactionId}`,
         });
         notify(next);
       }
       if (result.kind === 'failed') {
-        const next = store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
+        const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
         notify(next);
       }
       send(response, 200, {
@@ -827,7 +997,7 @@ export function createApiServer(options: ApiOptions) {
       if (!verify(options.approvalSecret, assertion, signature, at, APPROVAL_WINDOW_SECONDS)) {
         throw new CommerceError('unauthorized', 'worker assertion is missing or not valid');
       }
-      const order = store.order(developer.id, id);
+      const order = await store.order(developer.id, id);
       if (!['awaiting_user', 'paid'].includes(order.status)) {
         throw new CommerceError('conflict', `a ${order.status} order is not observed`);
       }
@@ -870,13 +1040,13 @@ export function createApiServer(options: ApiOptions) {
       const action = match[2] ?? '';
 
       if (method === 'GET' && action === '') {
-        send(response, 200, orderView(store.order(developer.id, id)));
+        send(response, 200, orderView(await store.order(developer.id, id)));
         return;
       }
 
       if (method === 'POST' && action === '/transfer') {
         const body = await readBody(request);
-        const order = store.order(developer.id, id);
+        const order = await store.order(developer.id, id);
         if (!['awaiting_user', 'paid'].includes(order.status)) {
           throw new CommerceError('conflict', `a ${order.status} order cannot take a payment instruction`);
         }
@@ -922,7 +1092,7 @@ export function createApiServer(options: ApiOptions) {
             ...(typeof customer.phone === 'string' && customer.phone.trim() ? { phone: customer.phone.trim() } : {}),
           },
         });
-        const stored = store.recordPayment(developer.id, id, {
+        const stored = await store.recordPayment(developer.id, id, {
           rail: details.rail as StoredPayment['rail'],
           reference: details.reference,
           bank: details.bank,
@@ -937,12 +1107,12 @@ export function createApiServer(options: ApiOptions) {
       }
 
       if (method === 'POST' && action === '/cancel') {
-        const order = store.order(developer.id, id);
+        const order = await store.order(developer.id, id);
         if (!['quoted', 'awaiting_user'].includes(order.status)) {
           throw new CommerceError('conflict', `a ${order.status} order cannot be cancelled`);
         }
         await readBody(request);
-        const cancelled = store.recordEvent(developer.id, id, { type: 'cancelled', actor: 'human' }, { now: at });
+        const cancelled = await store.recordEvent(developer.id, id, { type: 'cancelled', actor: 'human' }, { now: at });
         notify(cancelled);
         send(response, 200, orderView(cancelled));
         return;
@@ -961,15 +1131,15 @@ export function createApiServer(options: ApiOptions) {
         if (!Number.isSafeInteger(verifiedAt) || Math.abs(at - verifiedAt) > APPROVAL_WINDOW_SECONDS * 1000) {
           throw new CommerceError('approval_changed', 'the approval is stale; open a fresh link');
         }
-        const order = store.order(developer.id, id);
+        const order = await store.order(developer.id, id);
         if (order.termsHash !== termsHash) {
           throw new CommerceError('approval_changed', 'the terms changed since the link was sent; approve again');
         }
-        const approved = store.recordEvent(developer.id, id, { type: 'approval_verified', actor: 'human' }, {
+        const approved = await store.recordEvent(developer.id, id, { type: 'approval_verified', actor: 'human' }, {
           now: at,
           approval: { challengeId, verifiedAt, termsHash },
         });
-        store.recordUsage(
+        await store.recordUsage(
           { developerId: developer.id, source: client, userRefHash: approved.userRefHash, type: 'approved', merchant: approved.merchant, orderId: id, amount: approved.total },
           options.userSalt,
         );

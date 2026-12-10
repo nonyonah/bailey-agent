@@ -1,0 +1,43 @@
+# The commerce API and its remote MCP endpoint, for a host that scales to zero.
+#
+# The database is Postgres, reached over the network, because a free host throws
+# its filesystem away between messages: a plan somebody created has to outlive the
+# instance that took it.
+#
+#   docker build -t bailey-commerce commerce/
+#   docker run -p 8080:8080 \
+#     -e COMMERCE_DATABASE_URL=postgres://… \
+#     -e COMMERCE_USER_SALT=… -e COMMERCE_APPROVAL_SECRET=… \
+#     -e COMMERCE_SESSION_KEY=… -e COMMERCE_REVIEW_BASE_URL=https://… \
+#     bailey-commerce
+FROM node:22-slim
+
+WORKDIR /app
+
+# Chromium is not baked in: the stock and MCP paths never launch a browser, and a
+# free host's memory is better spent on the app. A deployment that needs the
+# merchant adapters installs browsers itself.
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+    NODE_ENV=production
+
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
+
+COPY tsconfig.json ./
+COPY src ./src
+COPY scripts ./scripts
+COPY test ./test
+
+RUN chown -R node:node /app
+USER node
+
+# One port serves /v1, /mcp and the console: a host that scales to zero exposes one.
+ENV COMMERCE_HOST=0.0.0.0 \
+    COMMERCE_PORT=8080
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
+  CMD node -e "fetch('http://127.0.0.1:8080/healthz').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+CMD ["node", "scripts/serve.ts"]

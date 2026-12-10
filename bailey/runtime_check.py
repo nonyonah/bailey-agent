@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from bailey.profile import validate, profile_phase
 
-ALLOWED = {"memory", "session_search", "text_to_speech", "clarify", "web_search", "web_extract", "bailey_browse"}
+ALLOWED = {"memory", "session_search", "text_to_speech", "clarify", "web_search", "web_extract", "bailey_browse", "bailey_stocks"}
 
 
 def main():
@@ -36,7 +36,7 @@ def main():
         names = {item.get("function", {}).get("name", item.get("name")) for item in definitions}
         permitted = ALLOWED if platform != "cron" else ALLOWED - {"text_to_speech"}
         if phase == 2 and platform in {"cli", "photon", "slack"}:
-            permitted = permitted | {"bailey_tasks", "bailey_accounts", "bailey_writes", "bailey_payments", "bailey_commerce"}
+            permitted = permitted | {"bailey_tasks", "bailey_accounts", "bailey_writes", "bailey_payments", "bailey_commerce", "bailey_stocks"}
         if not names or not names <= permitted:
             raise RuntimeError(f"Unsafe or incompatible resolved tools for {platform}")
         if platform in {"photon", "slack", "whatsapp_cloud"} and names != permitted:

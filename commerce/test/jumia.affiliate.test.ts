@@ -28,12 +28,12 @@ const RESOLVED =
 const PRODUCT = 'https://www.jumia.com.ng/generic-notebook-a5-123456789.html';
 const config: AffiliateConfig = { tracker: '1hao9f64_1heefw7z', campaign: 'JF_Affiliate_NG', label: 'casid*6ffe9a8c^type*jforce' };
 
-describe('jforce links', () => {
-  it('reads the tracker, campaign and label off the resolved link', () => {
+describe('jforce links', async () => {
+  it('reads the tracker, campaign and label off the resolved link', async () => {
     assert.deepEqual(parseJForceLink(RESOLVED), { ...config, host: 'aal4.adj.st' });
   });
 
-  it('refuses what it cannot read: a short code, a stranger domain, a missing tracker', () => {
+  it('refuses what it cannot read: a short code, a stranger domain, a missing tracker', async () => {
     assert.equal(parseJForceLink('https://jmia.io/jdOjE1p'), null);
     assert.equal(parseJForceLink('https://example.com/ng?adjust_t=a_b&adjust_campaign=c'), null);
     assert.equal(parseJForceLink('https://aal4.adj.st/ng?adjust_campaign=JF_Affiliate_NG'), null);
@@ -41,7 +41,7 @@ describe('jforce links', () => {
     assert.equal(parseJForceLink('not a url'), null);
   });
 
-  it('wraps exactly the page it was given, and says who sent them', () => {
+  it('wraps exactly the page it was given, and says who sent them', async () => {
     const link = affiliateLink(PRODUCT, config);
     const tracker = new URL(link);
     assert.equal(tracker.hostname, 'aal4.adj.st');
@@ -58,14 +58,14 @@ describe('jforce links', () => {
     assert.equal(redirect.searchParams.get('adj_label'), config.label);
   });
 
-  it('keeps a query the product page already had, and leaves the label out when there is none', () => {
+  it('keeps a query the product page already had, and leaves the label out when there is none', async () => {
     const link = affiliateLink(`${PRODUCT}?ref=list`, { tracker: 'a_b', campaign: 'JF_Affiliate_NG' });
     const redirect = new URL(new URL(link).searchParams.get('adjust_redirect') ?? '');
     assert.equal(redirect.searchParams.get('ref'), 'list');
     assert.equal(redirect.searchParams.get('adj_label'), null);
   });
 
-  it('refuses anything that is not a Jumia product page, a tracker included', () => {
+  it('refuses anything that is not a Jumia product page, a tracker included', async () => {
     for (const bad of ['http://www.jumia.com.ng/x.html', 'https://jumia.com.ng.evil.example/x.html', 'https://example.com/x', RESOLVED]) {
       assert.equal(isAffiliableUrl(bad), false, bad);
       assert.throws(
@@ -78,7 +78,7 @@ describe('jforce links', () => {
     assert.equal(isAffiliableUrl('https://www.jumia.ng/x.html'), true);
   });
 
-  it('takes its config from the environment, as a link or as its parts', () => {
+  it('takes its config from the environment, as a link or as its parts', async () => {
     assert.equal(jforceFromEnv({}), null);
     assert.equal(jforceFromEnv({ JUMIA_AFFILIATE_TRACKER: 'a_b' }), null);
     assert.equal(jforceFromEnv({ JUMIA_AFFILIATE_LINK: RESOLVED })?.tracker, '1hao9f64_1heefw7z');
@@ -86,7 +86,7 @@ describe('jforce links', () => {
   });
 });
 
-describe('jumia search with the tracker configured', () => {
+describe('jumia search with the tracker configured', async () => {
   let store: FakeStore;
   let directory: string;
   let browser: Browser;

@@ -19,6 +19,12 @@ import { PlaywrightProvider, SessionStore, sessionKeyFromEnv } from './browser/s
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
 import { vaultFromEnv, type CardVault } from './payments/vault.ts';
+import { StockCatalogue } from './stocks/api.ts';
+import { BaseChain, type ChainReader } from './stocks/chain.ts';
+import { dexFromEnv, type StockDex } from './stocks/dex.ts';
+import { stockRulesFromEnv, type StockRules } from './stocks/limits.ts';
+import { privySignerFromEnv } from './stocks/signer.ts';
+import type { StockSigner } from './stocks/buy.ts';
 
 export interface RuntimeConfig {
   readonly store: Store;
@@ -36,6 +42,61 @@ export interface RuntimeConfig {
   readonly affiliate: AffiliateConfig | null;
   /** The card vault. Off unless the operator sets COMMERCE_CARD_VAULT=sapiom. */
   readonly vault: CardVault;
+  /** Tokenized-stock DCA: the rules, the catalogue and the two transports it needs. */
+  readonly stocks: StockRuntime;
+  /** The remote MCP endpoint, when a browser client should reach it by URL. */
+  readonly mcpHttp: McpHttpRuntime | null;
+}
+
+export interface McpHttpRuntime {
+  /** Where the endpoint is reachable from the internet, https and without a trailing slash. */
+  readonly publicUrl: string;
+  /** The Clerk instance that signs people in. */
+  readonly clerk: { readonly issuer: string; readonly audience?: string; readonly jwksUrl?: string };
+}
+
+export interface StockRuntime {
+  readonly rules: StockRules;
+  readonly catalogue: StockCatalogue;
+  readonly dex: StockDex;
+  readonly chain: ChainReader;
+  /** Null on the mock network, or when no signing key was configured. */
+  readonly signer: StockSigner | null;
+}
+
+/**
+ * The remote endpoint a browser client connects to. Off unless both the public
+ * URL and the Clerk instance are set, because half of it is a server anyone could
+ * call with no way to tell who is calling.
+ */
+export function mcpHttpFromEnv(env: NodeJS.ProcessEnv): McpHttpRuntime | null {
+  const publicUrl = String(env.COMMERCE_MCP_PUBLIC_URL ?? '').trim().replace(/\/$/, '');
+  const issuer = String(env.CLERK_ISSUER ?? '').trim().replace(/\/$/, '');
+  if (publicUrl === '' && issuer === '') return null;
+  // A half-configured optional surface must never stop the API the rest of the
+  // product depends on: say so once and stay off.
+  if (publicUrl === '' || issuer === '') {
+    process.stderr.write(
+      'warning: COMMERCE_MCP_PUBLIC_URL and CLERK_ISSUER must both be set; the remote MCP endpoint stays off\n',
+    );
+    return null;
+  }
+  if (!/^https:\/\/\S+$/.test(publicUrl)) {
+    throw new Error('COMMERCE_MCP_PUBLIC_URL must be an https URL a browser client can reach');
+  }
+  if (!/^https:\/\/\S+$/.test(issuer)) {
+    throw new Error('CLERK_ISSUER must be the https URL of the Clerk instance');
+  }
+  const audience = String(env.CLERK_MCP_AUDIENCE ?? '').trim();
+  const jwksUrl = String(env.CLERK_JWKS_URL ?? '').trim();
+  return {
+    publicUrl,
+    clerk: {
+      issuer,
+      ...(audience ? { audience } : {}),
+      ...(jwksUrl ? { jwksUrl } : {}),
+    },
+  };
 }
 
 function required(env: NodeJS.ProcessEnv, name: string, minLength: number): string {
@@ -65,9 +126,24 @@ function httpsUrl(env: NodeJS.ProcessEnv, name: string, fallback?: string): stri
 }
 
 export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig {
-  const dbPath = env.COMMERCE_DB;
-  if (typeof dbPath !== 'string' || !path.isAbsolute(dbPath)) {
-    throw new Error('COMMERCE_DB must be an absolute path to the SQLite file');
+  /**
+   * Postgres is the deployment: a host that scales to zero keeps no file. A local
+   * path is still accepted, for a development box with no database installed;
+   * it runs the same SQL through PGlite.
+   */
+  const databaseUrl = (env.COMMERCE_DATABASE_URL ?? '').trim();
+  const dbPath = (env.COMMERCE_DB ?? '').trim();
+  let target: string;
+  if (databaseUrl !== '') {
+    if (!/^postgres(ql)?:\/\//.test(databaseUrl)) {
+      throw new Error('COMMERCE_DATABASE_URL must be a postgres:// connection string');
+    }
+    target = databaseUrl;
+  } else if (dbPath !== '') {
+    if (!path.isAbsolute(dbPath)) throw new Error('COMMERCE_DB must be an absolute path');
+    target = dbPath;
+  } else {
+    throw new Error('set COMMERCE_DATABASE_URL (postgres://…) or COMMERCE_DB (a local path)');
   }
   const userSalt = required(env, 'COMMERCE_USER_SALT', 32);
   const approvalSecret = required(env, 'COMMERCE_APPROVAL_SECRET', 40);
@@ -86,13 +162,13 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     throw new Error(`spend caps are unusable: ${(error as CommerceError).message}`);
   }
 
-  const root = path.dirname(dbPath);
+  const root = path.dirname(dbPath !== '' ? dbPath : path.join(process.cwd(), 'commerce.db'));
   const auditDir = env.COMMERCE_AUDIT_DIR ?? path.join(root, 'audit');
   const sessionsDir = env.COMMERCE_SESSIONS_DIR ?? path.join(root, 'sessions');
   mkdirSync(auditDir, { recursive: true, mode: 0o700 });
   mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
 
-  const store = new Store(dbPath);
+  const store = new Store(target);
   const provider = new PlaywrightProvider({
     auditDir,
     store: new SessionStore(sessionsDir, sessionKeyFromEnv(env)),
@@ -122,6 +198,8 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     resolveSecret: async (id: string) => (id && webhookSecret.length >= 16 ? webhookSecret : null),
   });
 
+  const stockRules = stockRulesFromEnv(env);
+
   return {
     store,
     registry,
@@ -135,8 +213,18 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     reviewBaseUrl,
     caps,
     host: env.COMMERCE_HOST ?? '127.0.0.1',
-    port: Number(env.COMMERCE_PORT ?? 8787),
+    // A managed host assigns the port; COMMERCE_PORT still wins when set.
+    port: Number(env.COMMERCE_PORT ?? env.PORT ?? 8787),
     affiliate,
     vault: vaultFromEnv(env),
+    mcpHttp: mcpHttpFromEnv(env),
+    stocks: {
+      // Read once at boot: a bad cap fails in front of the operator, not at a buy.
+      rules: stockRules,
+      catalogue: new StockCatalogue(),
+      dex: dexFromEnv(env),
+      chain: new BaseChain(stockRules.network),
+      signer: privySignerFromEnv(env),
+    },
   };
 }

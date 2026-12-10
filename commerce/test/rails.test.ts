@@ -47,7 +47,7 @@ function fakeRun(readings: Raw[]): { run: Run; audits: string[] } {
   };
 }
 
-describe('merchant checkout page rail', () => {
+describe('merchant checkout page rail', async () => {
   it('reads the transfer details the page states, including the amount', async () => {
     const { run, audits } = fakeRun([raw()]);
     const details = await new BankTransferRail().readTransfer(run, naira('6700.00'));
@@ -103,7 +103,7 @@ describe('merchant checkout page rail', () => {
     assert.equal(await new BankTransferRail().watch(run, naira('6700.00'), { timeoutMs: 40, pollMs: 5 }), 'pending');
   });
 
-  it('does not claim a processor host: those are read through their APIs', () => {
+  it('does not claim a processor host: those are read through their APIs', async () => {
     const rail = new BankTransferRail();
     assert.equal(rail.matches('https://checkout.paystack.com/x'), false);
     assert.equal(rail.matches('https://checkout.flutterwave.com/x'), false);

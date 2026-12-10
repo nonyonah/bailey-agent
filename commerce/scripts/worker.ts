@@ -10,6 +10,23 @@ import { loadRuntimeConfig } from '../src/config.ts';
 import { Worker } from '../src/jobs/worker.ts';
 
 const config = loadRuntimeConfig();
+
+/**
+ * A scheduled buy nobody hears about is a bug report waiting to happen. When the
+ * operator sets a notify URL, each finished plan run posts one small JSON body
+ * there; without one the run is still recorded and readable over the API.
+ */
+const notifyUrl = process.env.COMMERCE_STOCKS_NOTIFY_URL ?? '';
+const notify = async (notice: unknown) => {
+  if (!notifyUrl) return;
+  await fetch(notifyUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(notice),
+    signal: AbortSignal.timeout(5_000),
+  }).catch(() => undefined);
+};
+
 const worker = new Worker({
   store: config.store,
   registry: config.registry,
@@ -18,6 +35,13 @@ const worker = new Worker({
   webhooks: config.webhooks,
   batch: Number(process.env.COMMERCE_WORKER_BATCH ?? 20),
   intervalMs: Number(process.env.COMMERCE_WORKER_INTERVAL_MS ?? 30_000),
+  stocks: { ...config.stocks, store: config.store, notify },
+  onStocks: (report) => {
+    if (report.due === 0) return;
+    process.stdout.write(
+      `stocks ${new Date().toISOString()} due=${report.due} bought=${report.bought} refused=${report.refused} failed=${report.failed}\n`,
+    );
+  },
   onTick: (report) => {
     const parts = [`settled=${report.settled}`, `advanced=${report.advanced}`, `delivered=${report.delivered}`];
     if (report.failed > 0) parts.push(`failed=${report.failed}`);
@@ -29,12 +53,12 @@ const stop = worker.start();
 process.stdout.write('commerce worker running\n');
 
 let closing = false;
-const shutdown = (signal: string) => {
+const shutdown = async (signal: string) => {
   if (closing) return;
   closing = true;
   process.stdout.write(`${signal}: closing\n`);
   stop();
-  config.store.close();
+  await config.store.close();
   process.exit(0);
 };
 process.on('SIGINT', () => shutdown('SIGINT'));

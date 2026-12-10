@@ -64,15 +64,15 @@ export class WebhookSender {
     const now = this.#options.now?.() ?? Date.now();
     const send = this.#options.fetchImpl ?? fetch;
     const attempts: WebhookAttempt[] = [];
-    for (const pending of this.#options.store.pendingDeliveries(now, limit)) {
+    for (const pending of await this.#options.store.pendingDeliveries(now, limit)) {
       if (!/^https:\/\//.test(pending.url)) {
-        this.#options.store.markUndelivered(pending.id, 'webhook url is not https', null);
+        await this.#options.store.markUndelivered(pending.id, 'webhook url is not https', null);
         attempts.push({ deliveryId: pending.id, url: pending.url, attempts: pending.attempts, status: null, outcome: 'stopped', reason: 'not https' });
         continue;
       }
       const secret = pending.webhookSecretId ? await this.#options.resolveSecret(pending.webhookSecretId) : null;
       if (!secret) {
-        this.#options.store.markUndelivered(pending.id, 'webhook secret is not configured', null);
+        await this.#options.store.markUndelivered(pending.id, 'webhook secret is not configured', null);
         attempts.push({ deliveryId: pending.id, url: pending.url, attempts: pending.attempts, status: null, outcome: 'stopped', reason: 'no secret' });
         continue;
       }
@@ -92,23 +92,23 @@ export class WebhookSender {
         status = response.status;
       } catch (error) {
         const reason = error instanceof Error ? error.message : 'delivery failed';
-        this.#options.store.markUndelivered(pending.id, reason, nextAttempt(pending.attempts + 1, now));
+        await this.#options.store.markUndelivered(pending.id, reason, nextAttempt(pending.attempts + 1, now));
         attempts.push({ deliveryId: pending.id, url: pending.url, attempts: pending.attempts, status: null, outcome: 'retry', reason });
         continue;
       }
       if (status >= 200 && status < 300) {
-        this.#options.store.markDelivered(pending.id, now);
+        await this.#options.store.markDelivered(pending.id, now);
         attempts.push({ deliveryId: pending.id, url: pending.url, attempts: pending.attempts, status, outcome: 'delivered' });
         continue;
       }
       if (status >= 500) {
         const next = pending.attempts + 1 >= MAX_ATTEMPTS ? null : nextAttempt(pending.attempts + 1, now);
-        this.#options.store.markUndelivered(pending.id, `http ${status}`, next);
+        await this.#options.store.markUndelivered(pending.id, `http ${status}`, next);
         attempts.push({ deliveryId: pending.id, url: pending.url, attempts: pending.attempts, status, outcome: next ? 'retry' : 'stopped', reason: `http ${status}` });
         continue;
       }
       // 4xx is the developer's endpoint refusing us: retrying will not help.
-      this.#options.store.markUndelivered(pending.id, `http ${status}`, null);
+      await this.#options.store.markUndelivered(pending.id, `http ${status}`, null);
       attempts.push({ deliveryId: pending.id, url: pending.url, attempts: pending.attempts, status, outcome: 'stopped', reason: `http ${status}` });
     }
     return attempts;

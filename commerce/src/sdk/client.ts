@@ -69,6 +69,94 @@ export interface OrderView {
   readonly approval_url?: string;
 }
 
+/** The tokenized-stock catalogue plus the rules this deployment enforces. */
+export interface StockCatalogueView {
+  readonly network: 'sepolia' | 'mainnet';
+  readonly enabled: boolean;
+  readonly hard_cap: Money;
+  readonly limits: {
+    readonly per_buy: Money;
+    readonly weekly: Money;
+    readonly symbols: readonly string[];
+    readonly slippage_bps: number;
+  };
+  readonly chain: Record<string, unknown> | null;
+  readonly stocks: ReadonlyArray<{ readonly symbol: string; readonly name: string; readonly address: string; readonly decimals: number }>;
+}
+
+export interface StockBuyView {
+  readonly buy: {
+    readonly id: string;
+    readonly symbol: string;
+    readonly network: 'sepolia' | 'mainnet';
+    readonly spent: string;
+    readonly received: string;
+    readonly txHash: string;
+    readonly explorerUrl: string | null;
+    readonly mock: boolean;
+  };
+  readonly next_step: string;
+}
+
+export interface StockRuleView {
+  readonly kind: 'always' | 'dip';
+  readonly dipPct?: number;
+  readonly windowDays?: number;
+  readonly minSamples?: number;
+}
+
+export interface StockPlanView {
+  readonly id: string;
+  readonly symbol: string;
+  readonly amount: string;
+  readonly frequency: 'daily' | 'weekly';
+  /** How the plan is described, e.g. "only 3% under its 7-day average". */
+  readonly rule: string;
+  readonly rule_detail: StockRuleView;
+  readonly active: boolean;
+  readonly next_run_at: string;
+  readonly created_at: string;
+}
+
+export interface StockPositionView {
+  readonly symbol: string;
+  readonly tokens: string;
+  readonly cost: string;
+  readonly price: string | null;
+  readonly value: string | null;
+  readonly unrealized_pnl: string | null;
+  readonly unrealized_pct: number | null;
+}
+
+export interface StockPortfolioView {
+  readonly positions: readonly StockPositionView[];
+  readonly total_cost: string;
+  readonly total_value: string | null;
+  readonly unrealized_pnl: string | null;
+  readonly unrealized_pct: number | null;
+  readonly week: { readonly spent: string; readonly limit: string; readonly remaining: string };
+  readonly summary: string;
+}
+
+export interface StockPlansView {
+  readonly plans: readonly StockPlanView[];
+  readonly summary: string;
+}
+
+export interface StockAttemptsView {
+  readonly attempts: ReadonlyArray<{
+    readonly id: string;
+    readonly symbol: string;
+    readonly amount: string;
+    readonly outcome: 'bought' | 'refused' | 'failed' | 'skipped';
+    readonly reason: string;
+    readonly network: 'sepolia' | 'mainnet';
+    readonly tx_hash: string | null;
+    readonly at: string;
+  }>;
+  readonly summary: string;
+}
+
 /** Where a person signs in at the merchant themselves. */
 export interface LoginHandoffView {
   readonly merchant: string;
@@ -211,5 +299,51 @@ export class CommerceClient {
 
   events() {
     return this.#call<{ events: Array<Record<string, unknown>> }>('/v1/usage/events');
+  }
+
+  /** The tokenized stocks this deployment can buy, and the limits it enforces. */
+  stocks() {
+    return this.#call<StockCatalogueView>('/v1/stocks');
+  }
+
+  /** One buy. On mainnet the API requires the person's signed approval for it. */
+  buyStock(input: { symbol: string; amount: string; userRef: string }) {
+    return this.#call<StockBuyView>('/v1/stocks/buy', {
+      method: 'POST',
+      body: JSON.stringify({ symbol: input.symbol, amount: input.amount, user_ref: input.userRef }),
+    });
+  }
+
+  createStockPlan(input: { symbol: string; amount: string; frequency: 'daily' | 'weekly'; userRef: string; rule?: unknown }) {
+    return this.#call<{ plan: StockPlanView; summary: string; next_step: string }>('/v1/stocks/plans', {
+      method: 'POST',
+      body: JSON.stringify({
+        symbol: input.symbol,
+        amount: input.amount,
+        frequency: input.frequency,
+        user_ref: input.userRef,
+        ...(input.rule === undefined ? {} : { rule: input.rule }),
+      }),
+    });
+  }
+
+  stockPlans(userRef: string) {
+    return this.#call<StockPlansView>(`/v1/stocks/plans?user_ref=${encodeURIComponent(userRef)}`);
+  }
+
+  cancelStockPlan(id: string, userRef: string) {
+    return this.#call<{ plan: StockPlanView; cancelled: boolean }>(
+      `/v1/stocks/plans/${encodeURIComponent(id)}/cancel`,
+      { method: 'POST', body: JSON.stringify({ user_ref: userRef }) },
+    );
+  }
+
+  stockAttempts(userRef: string) {
+    return this.#call<StockAttemptsView>(`/v1/stocks/attempts?user_ref=${encodeURIComponent(userRef)}`);
+  }
+
+  /** What is held, priced against the last price seen, with the week's cap left. */
+  stockPortfolio(userRef: string) {
+    return this.#call<StockPortfolioView>(`/v1/stocks/positions?user_ref=${encodeURIComponent(userRef)}`);
   }
 }
