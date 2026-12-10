@@ -213,7 +213,8 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     reviewBaseUrl,
     caps,
     host: env.COMMERCE_HOST ?? '127.0.0.1',
-    port: Number(env.COMMERCE_PORT ?? 8787),
+    // A managed host assigns the port; COMMERCE_PORT still wins when set.
+    port: Number(env.COMMERCE_PORT ?? env.PORT ?? 8787),
     affiliate,
     vault: vaultFromEnv(env),
     mcpHttp: mcpHttpFromEnv(env),
