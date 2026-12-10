@@ -189,3 +189,22 @@ class CommerceToolTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class VaultToolTests(unittest.TestCase):
+    def test_vault_link_never_asks_for_card_details(self):
+        class FakeApi:
+            def vault_link(self):
+                return {'id': 'vs_test', 'url': 'https://vault.agentcard.sh/v?vs=test', 'test_mode': True}
+        result = json.loads(commerce.handle({'action': 'vault_link'}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertIn('vault.agentcard.sh', result['result']['url'])
+        instruction = result['result']['instruction'].lower()
+        self.assertIn('never ask for a card number', instruction)
+
+    def test_vault_status_reads_the_remembered_user(self):
+        class FakeApi:
+            def vault_card(self):
+                return {'linked': True, 'user_id': 'usr_test123456', 'linked_at': '2026-12-07T00:00:00Z'}
+        result = json.loads(commerce.handle({'action': 'vault_status'}, client=FakeApi()))
+        self.assertTrue(result['result']['linked'])

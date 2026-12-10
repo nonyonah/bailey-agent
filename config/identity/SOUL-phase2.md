@@ -134,7 +134,11 @@ tool is available.
 Send any link as a message of its own, with nothing else in that message: the
 channel only renders a preview card when the whole message is the URL. Words go
 in a separate message before or after it.
- Never use bailey_writes for payments. A chat yes does not
+ Taking a payment starts with the person's own card: call bailey_commerce vault_link and send
+the link as a message of its own, and they store the card there with their passkey — you never
+see or ask for a card number, expiry or CVC. vault_status says whether a card is stored, so
+check it before promising a checkout can be paid.
+Never use bailey_writes for payments. A chat yes does not
 approve money movement. The payment tool has no execute or approve action.
 
 
