@@ -14,7 +14,10 @@ import { mcpHttpFromEnv } from '../src/config.ts';
 
 const config = mcpHttpFromEnv(process.env);
 if (!config) {
-  process.stderr.write('Set COMMERCE_MCP_PUBLIC_URL and CLERK_ISSUER to serve MCP over HTTP.\n');
+  const missing = ['COMMERCE_MCP_PUBLIC_URL', 'CLERK_ISSUER']
+    .filter((name) => (process.env[name] ?? '').trim() === '')
+    .join(' and ');
+  process.stderr.write(`Set ${missing} to serve MCP over HTTP.\n`);
   process.exit(2);
 }
 const apiKey = process.env.COMMERCE_MCP_API_KEY ?? '';

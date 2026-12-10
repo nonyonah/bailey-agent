@@ -73,8 +73,13 @@ export function mcpHttpFromEnv(env: NodeJS.ProcessEnv): McpHttpRuntime | null {
   const publicUrl = String(env.COMMERCE_MCP_PUBLIC_URL ?? '').trim().replace(/\/$/, '');
   const issuer = String(env.CLERK_ISSUER ?? '').trim().replace(/\/$/, '');
   if (publicUrl === '' && issuer === '') return null;
+  // A half-configured optional surface must never stop the API the rest of the
+  // product depends on: say so once and stay off.
   if (publicUrl === '' || issuer === '') {
-    throw new Error('COMMERCE_MCP_PUBLIC_URL and CLERK_ISSUER must both be set to serve MCP over HTTP');
+    process.stderr.write(
+      'warning: COMMERCE_MCP_PUBLIC_URL and CLERK_ISSUER must both be set; the remote MCP endpoint stays off\n',
+    );
+    return null;
   }
   if (!/^https:\/\/\S+$/.test(publicUrl)) {
     throw new Error('COMMERCE_MCP_PUBLIC_URL must be an https URL a browser client can reach');
