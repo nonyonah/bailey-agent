@@ -120,6 +120,11 @@ export const schemas = {
     description: 'Every stock buy attempt for this person — bought, refused, failed, or skipped by a plan’s rule — with the reason and price it judged.',
     inputSchema: z.object({ user_ref: z.string().min(1).max(200).optional() }),
   },
+  stock_wallets: {
+    description:
+      'The wallet each rail signs from: a Base address for USDC on Base and a Solana address for USDC on Solana, with why a rail has none. Answer "what is your address" from this, never from memory. A rail without a wallet cannot fill a live buy.',
+    inputSchema: z.object({}),
+  },
 } as const;
 
 export type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
@@ -278,6 +283,14 @@ export function createToolHandlers(options: {
     async stockPortfolio(input: { user_ref?: string }): Promise<ToolResult> {
       try {
         return ok(await options.client.stockPortfolio(who(input.user_ref)));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async stockWallets(): Promise<ToolResult> {
+      try {
+        return ok(await options.client.stockWallets());
       } catch (error) {
         return fail(error);
       }
