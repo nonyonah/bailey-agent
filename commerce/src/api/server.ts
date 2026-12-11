@@ -877,8 +877,11 @@ export function createApiServer(options: ApiOptions) {
           if (!signer) return { configured: false, address: null, reason: 'no signing wallet is configured on this deployment' };
           try {
             return { configured: true, address: await signer.address(), reason: null };
-          } catch {
-            return { configured: false, address: null, reason: 'the signing wallet did not answer' };
+          } catch (error) {
+            // The script's own words are the only way to tell a missing wallet id
+            // from a rejected key, so they travel with the answer.
+            const said = error instanceof Error ? error.message.trim().split('\n')[0] : '';
+            return { configured: false, address: null, reason: said ? `the signing wallet did not answer: ${said}` : 'the signing wallet did not answer' };
           }
         };
         const base = await addressOf(stocks.signer);
