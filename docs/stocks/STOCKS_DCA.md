@@ -115,9 +115,14 @@ node --experimental-strip-types src/mcp/server.ts
 Tools: `list_stocks`, `buy_stock`, `create_dca_plan` (with `rule`, `dip_pct`,
 `window_days`), `list_dca_plans`, `cancel_dca_plan`, `stock_portfolio`,
 `stock_activity`, `stock_wallets` — alongside the existing shopping tools.
+<<<<<<< HEAD
 `stock_wallets` answers "what is your address" with that person's own wallet on
 each rail, created for them the first time they ask and reused after that, which
 is where their USDC has to reach.
+=======
+`stock_wallets` answers "what is your address" with each rail's signing wallet,
+which is where a person's USDC has to reach.
+>>>>>>> origin/main
 Point any MCP client at it over stdio. The tool descriptions carry the limits, so
 a calling model sees the ceilings without reading this file.
 

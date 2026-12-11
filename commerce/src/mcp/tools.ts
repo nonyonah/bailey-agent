@@ -122,10 +122,15 @@ export const schemas = {
   },
   stock_wallets: {
     description:
+<<<<<<< HEAD
       'This person’s own wallet on each rail — a Base address for USDC on Base and a Solana address for USDC on Solana — created for them the first time they ask and reused after that. Answer "what is your address" from this, never from memory, and say both addresses so they know where to send funds. Every wallet starts empty; a live buy needs USDC on the right chain.',
     inputSchema: z.object({
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
+=======
+      'The wallet each rail signs from: a Base address for USDC on Base and a Solana address for USDC on Solana, with why a rail has none. Answer "what is your address" from this, never from memory. A rail without a wallet cannot fill a live buy.',
+    inputSchema: z.object({}),
+>>>>>>> origin/main
   },
 } as const;
 
@@ -290,9 +295,15 @@ export function createToolHandlers(options: {
       }
     },
 
+<<<<<<< HEAD
     async stockWallets(input: { user_ref?: string }): Promise<ToolResult> {
       try {
         return ok(await options.client.stockWallets(input.user_ref ? who(input.user_ref) : undefined));
+=======
+    async stockWallets(): Promise<ToolResult> {
+      try {
+        return ok(await options.client.stockWallets());
+>>>>>>> origin/main
       } catch (error) {
         return fail(error);
       }
