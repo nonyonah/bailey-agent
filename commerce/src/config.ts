@@ -18,6 +18,7 @@ import { WebhookSender } from './api/webhooks.ts';
 import { PlaywrightProvider, SessionStore, sessionKeyFromEnv } from './browser/session.ts';
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
+import { AgentcardVaultSessions, VaultUserStore, vaultSessionsFromEnv } from './payments/vaultsession.ts';
 import { vaultFromEnv, type CardVault } from './payments/vault.ts';
 import { StockCatalogue } from './stocks/api.ts';
 import { BaseChain, type ChainReader } from './stocks/chain.ts';
@@ -42,6 +43,10 @@ export interface RuntimeConfig {
   readonly affiliate: AffiliateConfig | null;
   /** The card vault. Off unless the operator sets COMMERCE_CARD_VAULT=sapiom. */
   readonly vault: CardVault;
+  /** Agentcard Vault sessions: the person's own card, stored once. Null without credentials. */
+  readonly vaultSessions: AgentcardVaultSessions | null;
+  /** Where the linked Agentcard user id lives. */
+  readonly vaultUsers: VaultUserStore;
   /** Tokenized-stock DCA: the rules, the catalogue and the two transports it needs. */
   readonly stocks: StockRuntime;
   /** The remote MCP endpoint, when a browser client should reach it by URL. */
@@ -217,6 +222,8 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     port: Number(env.COMMERCE_PORT ?? env.PORT ?? 8787),
     affiliate,
     vault: vaultFromEnv(env),
+    vaultSessions: vaultSessionsFromEnv(env),
+    vaultUsers: new VaultUserStore(sessionsDir),
     mcpHttp: mcpHttpFromEnv(env),
     stocks: {
       // Read once at boot: a bad cap fails in front of the operator, not at a buy.

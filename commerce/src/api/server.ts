@@ -60,6 +60,9 @@ export interface ApiOptions {
   readonly queue?: MerchantQueue;
   /** The card rail, when the operator turned one on. */
   readonly vault?: CardVault;
+  readonly vaultSessions?: { create(): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }>;
+                        read(id: string): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }> } | null;
+  readonly vaultUsers?: { read(): { user_id: string; linked_at: string } | null; write(userId: string): void };
   /** Overrides the env-built Privy Solana signer; tests pass a fake, production leaves it unset. */
   readonly privy?: { address(): Promise<string>; signAndSend(transaction: string, caip2?: string): Promise<{ signature: string; transactionId: string | null }> } | null;
   /** Which processor settles an order. Defaults to the processors themselves. */
@@ -963,6 +966,46 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('not_found', 'the password has not arrived yet, or this link is spent');
       }
       send(response, 200, { origin: claimed.origin, label: claimed.label, kind: claimed.kind, password: claimed.secret });
+      return;
+    }
+
+
+    // Agentcard Vault: the person stores their own card once; we keep only their user id.
+    if (path === '/v1/vault/session' && method === 'POST') {
+      await readBody(request);
+      if (!options.vaultSessions) throw new CommerceError('merchant_unsupported', 'card storage is not configured');
+      const session = await options.vaultSessions.create();
+      send(response, 200, {
+        id: session.id,
+        url: session.url,
+        poll_interval: session.poll_interval,
+        expires_at: session.expires_at,
+        test_mode: session.test_mode,
+        instruction: 'Send this link to the person as a message of its own. They store the card themselves, with their passkey; never ask them for card details here.',
+      });
+      return;
+    }
+
+    const vaultSessionMatch = /^\/v1\/vault\/session\/(vs_[A-Za-z0-9]{8,})$/.exec(path);
+    if (vaultSessionMatch && method === 'GET') {
+      if (!options.vaultSessions) throw new CommerceError('merchant_unsupported', 'card storage is not configured');
+      const session = await options.vaultSessions.read(vaultSessionMatch[1] as string);
+      if (session.user_id && options.vaultUsers) {
+        const stored = options.vaultUsers.read();
+        if (!stored || stored.user_id !== session.user_id) options.vaultUsers.write(session.user_id);
+      }
+      send(response, 200, {
+        id: session.id, status: session.status, user_id: session.user_id,
+        expires_at: session.expires_at, test_mode: session.test_mode,
+        linked: Boolean(session.user_id),
+      });
+      return;
+    }
+
+    if (path === '/v1/vault/card' && method === 'GET') {
+      const stored = options.vaultUsers?.read() ?? null;
+      send(response, 200, stored ? { linked: true, user_id: stored.user_id, linked_at: stored.linked_at }
+                                 : { linked: false, user_id: null });
       return;
     }
 
