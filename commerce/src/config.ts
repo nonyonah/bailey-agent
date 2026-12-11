@@ -63,6 +63,12 @@ export interface McpHttpRuntime {
   readonly publicUrl: string;
   /** The Clerk instance that signs people in. */
   readonly clerk: { readonly issuer: string; readonly audience?: string; readonly jwksUrl?: string };
+  /**
+   * One Clerk OAuth application this server owns. With it, the endpoint registers
+   * clients itself and nobody has to paste a client id and secret; without it, the
+   * endpoint still works, but each person has to bring their own.
+   */
+  readonly oauthClient: { readonly clientId: string; readonly clientSecret: string } | null;
 }
 
 export interface StockRuntime {
@@ -117,6 +123,8 @@ export function mcpHttpFromEnv(env: NodeJS.ProcessEnv): McpHttpRuntime | null {
   }
   const audience = String(env.CLERK_MCP_AUDIENCE ?? '').trim();
   const jwksUrl = String(env.CLERK_JWKS_URL ?? '').trim();
+  const clientId = String(env.CLERK_OAUTH_CLIENT_ID ?? '').trim();
+  const clientSecret = String(env.CLERK_OAUTH_CLIENT_SECRET ?? '').trim();
   return {
     publicUrl,
     clerk: {
@@ -124,6 +132,9 @@ export function mcpHttpFromEnv(env: NodeJS.ProcessEnv): McpHttpRuntime | null {
       ...(audience ? { audience } : {}),
       ...(jwksUrl ? { jwksUrl } : {}),
     },
+    // Half of an OAuth application is worse than none: it would register clients
+    // and then fail at the exchange, after the person has already signed in.
+    oauthClient: clientId !== '' && clientSecret !== '' ? { clientId, clientSecret } : null,
   };
 }
 

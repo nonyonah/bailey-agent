@@ -13,6 +13,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { CommerceError } from '../core/errors.ts';
 import { ClerkVerifier, protectedResourceMetadata, unauthorizedResponse, type ClerkConfig } from './clerk.ts';
+import { createOAuthFacade, type ClerkOAuthClient, type OAuthFacade } from './oauth.ts';
 import { createMcpServer } from './server.ts';
 
 export interface McpHttpOptions {
@@ -22,6 +23,12 @@ export interface McpHttpOptions {
   readonly apiUrl: string;
   readonly apiKey: string;
   readonly clerk: ClerkConfig;
+  /**
+   * The Clerk OAuth application the server registered once. When present, this
+   * server advertises itself as the authorization server and registers clients
+   * on demand, so a person never pastes a client id and secret to connect.
+   */
+  readonly oauthClient?: ClerkOAuthClient | null;
   readonly path?: string;
   readonly now?: () => number;
 }
@@ -72,13 +79,27 @@ export function createMcpHttp(options: McpHttpOptions): McpHttp {
   // rejects every token a person actually signs in with.
   const verifier = new ClerkVerifier({ ...options.clerk }, options.now ?? Date.now);
 
+  // With the facade on, this server is the authorization server a client talks to;
+  // Clerk is where the person actually signs in, one hop behind.
+  const facade: OAuthFacade | null = options.oauthClient
+    ? createOAuthFacade({
+        publicUrl: base,
+        issuer: verifier.issuer,
+        client: options.oauthClient,
+        ...(options.now ? { now: options.now } : {}),
+      })
+    : null;
+
   const metadata = () =>
-    protectedResourceMetadata({ resource, authorizationServer: verifier.issuer });
+    protectedResourceMetadata({ resource, authorizationServer: facade ? base : verifier.issuer });
 
   return {
     async handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
       const url = new URL(req.url ?? '/', base);
       const route = url.pathname.replace(/\/$/, '') || '/';
+
+      // Registration and the sign-in dance come before any authorization check.
+      if (facade && (await facade.handle(req, res))) return true;
 
       if (route === metadataPath || route === legacyMetadataPath) {
         if (req.method !== 'GET' && req.method !== 'HEAD') {

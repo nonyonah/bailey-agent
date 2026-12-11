@@ -65,6 +65,13 @@ services:
         sync: false
       - key: COMMERCE_MCP_API_KEY
         sync: false
+      # One Clerk OAuth application, registered once with
+      # https://<host>/oauth/callback as its redirect. With these set, a person
+      # adding the connector never sees a client id or a secret.
+      - key: CLERK_OAUTH_CLIENT_ID
+        sync: false
+      - key: CLERK_OAUTH_CLIENT_SECRET
+        sync: false
 
 databases:
   - name: bailey-commerce-db
