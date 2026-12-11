@@ -8,6 +8,7 @@
 // swap router. A transaction that calls anything else is refused, so a bug or a
 // compromise on the caller's side cannot turn this into a general-purpose signer.
 import { PrivyClient } from '@privy-io/node';
+import { authContext } from './authorization.mjs';
 import { readFileSync } from 'node:fs';
 
 const SOLANA_MAINNET = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
@@ -22,16 +23,6 @@ const ROUTER_PROGRAMS = new Set(
 function fail(message) {
   console.error(message);
   process.exit(1);
-}
-
-/**
- * Only an app whose wallet sits behind a key quorum needs a signed authorization,
- * and only then is the private key part of the configuration. Sending a placeholder
- * along would be worse than sending nothing.
- */
-function authContext() {
-  const key = String(process.env.PRIVY_AUTHORIZATION_PRIVATE_KEY ?? '').trim();
-  return key.length >= 32 ? { authorization_context: { authorization_private_keys: [key] } } : {};
 }
 
 /** Base58 to bytes, the small version: enough for a 32-byte key, no dependency. */
