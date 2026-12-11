@@ -19,8 +19,8 @@ const caps = {
   monthly: parseMoney('2000000.00', 'NGN'),
 };
 
-describe('the sign-in relay', () => {
-  it('hands a password over exactly once, to the token that was issued', () => {
+describe('the sign-in relay', async () => {
+  it('hands a password over exactly once, to the token that was issued', async () => {
     const at = Date.parse('2026-12-05T12:00:00Z');
     const relay = new SigninRelay();
     const entry = relay.create({ origin: 'https://example.com', label: 'example.com', token: 'a'.repeat(32), at });
@@ -33,7 +33,7 @@ describe('the sign-in relay', () => {
     assert.equal(relay.claim(entry.token, at), null, 'a claimed link is spent');
   });
 
-  it('expires, and forgets what it held', () => {
+  it('expires, and forgets what it held', async () => {
     const at = Date.parse('2026-12-05T12:00:00Z');
     const relay = new SigninRelay(1000);
     relay.create({ origin: 'https://example.com', label: '', token: 'b'.repeat(32), at });
@@ -41,7 +41,14 @@ describe('the sign-in relay', () => {
     assert.equal(relay.open('b'.repeat(32), at + 1001), null);
   });
 
-  it('escapes the merchant label so it cannot become markup', () => {
+  it('asks for a code when the site wants a code', async () => {
+    const page = signinPage({ token: 'd'.repeat(32), origin: 'https://example.com', label: 'Example', kind: 'code' });
+    assert.ok(page.includes('Enter the code'));
+    assert.ok(page.includes('autocomplete="one-time-code"'));
+    assert.equal(page.includes('type="password"'), false);
+  });
+
+  it('escapes the merchant label so it cannot become markup', async () => {
     const page = signinPage({ token: 'c'.repeat(32), origin: 'https://example.com', label: '<img src=x onerror=alert(1)>' });
     assert.equal(page.includes('<img src=x'), false);
     assert.ok(page.includes('&lt;img'));
@@ -50,7 +57,7 @@ describe('the sign-in relay', () => {
   });
 });
 
-describe('the sign-in relay over HTTP', () => {
+describe('the sign-in relay over HTTP', async () => {
   let store: Store;
   let api: ReturnType<typeof createApiServer>;
   let baseUrl: string;
@@ -60,7 +67,7 @@ describe('the sign-in relay over HTTP', () => {
   before(async () => {
     directory = await mkdtemp(path.join(tmpdir(), 'commerce-signin-'));
     store = new Store(path.join(directory, 'commerce.db'));
-    key = store.registerDeveloper({ name: 'Signin Co', testMode: true }).apiKey;
+    key = (await store.registerDeveloper({ name: 'Signin Co', testMode: true })).apiKey;
     const registry = new AdapterRegistry();
     registry.register({
       id: 'jumia',
@@ -97,7 +104,7 @@ describe('the sign-in relay over HTTP', () => {
 
   after(async () => {
     await new Promise<void>((resolve) => api.close(() => resolve()));
-    store.close();
+    await store.close();
     await rm(directory, { recursive: true, force: true });
   });
 
@@ -125,6 +132,19 @@ describe('the sign-in relay over HTTP', () => {
     const form = await fetch(`${baseUrl}/signin/${token}`);
     assert.equal(form.status, 200);
     assert.ok((await form.text()).includes('Enter your password'));
+
+    const codeLink = await fetch(`${baseUrl}/v1/signin`, {
+      method: 'POST',
+      headers: { 'x-api-key': key, 'content-type': 'application/json' },
+      body: JSON.stringify({ origin: 'https://quotes.toscrape.com/login', label: 'Quotes', kind: 'code' }),
+    });
+    const codeBody = (await codeLink.json()) as { token: string; kind: string };
+    assert.equal(codeBody.kind, 'code');
+    const codePage = await fetch(`${baseUrl}/signin/${codeBody.token}`);
+    assert.ok((await codePage.text()).includes('Enter the code'));
+    await fetch(`${baseUrl}/signin/${codeBody.token}`, page({ password: '123456' }));
+    const codeClaim = await fetch(`${baseUrl}/v1/signin/${codeBody.token}/claim`, { method: 'POST', headers: { 'x-api-key': key }, body: '{}' });
+    assert.equal(((await codeClaim.json()) as { password: string }).password, '123456');
 
     const empty = await fetch(`${baseUrl}/v1/signin/${token}/claim`, { method: 'POST', headers: { 'x-api-key': key }, body: '{}' });
     assert.equal(empty.status, 404, 'nothing to claim until the person submits');

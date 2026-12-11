@@ -129,11 +129,13 @@ class CommerceClient:
         query = f'?user_ref={quote(user_ref)}' if user_ref else ''
         return self._call('DELETE', f'/v1/sessions/{merchant}{query}')
 
-    def signin_handoff(self, origin, label=None):
-        """One-time link where the person types a password this process never sees."""
+    def signin_handoff(self, origin, label=None, kind='password'):
+        """One-time link where the person types a secret this process never sees."""
         if not isinstance(origin, str) or not re.fullmatch(r'https?://[^\s/]{1,200}', origin):
             raise CommerceError('invalid_input', 'a page origin is required')
-        payload = {'origin': origin}
+        if kind not in ('password', 'code'):
+            raise CommerceError('invalid_input', 'kind must be password or code')
+        payload = {'origin': origin, 'kind': kind}
         if label:
             payload['label'] = str(label)[:120]
         return self._call('POST', '/v1/signin', payload)
@@ -143,6 +145,67 @@ class CommerceClient:
         if not re.fullmatch(r'[a-f0-9]{32}', token or ''):
             raise CommerceError('invalid_input', 'that is not a sign-in token')
         return self._call('POST', f'/v1/signin/{token}/claim', {})
+
+    def vault_link(self):
+        """A link where the person stores their own card; we only learn their Agentcard user id."""
+        return self._call('POST', '/v1/vault/session', {})
+
+    def vault_card(self):
+        return self._call('GET', '/v1/vault/card')
+
+    def vault_session(self, session_id):
+        if not re.fullmatch(r'vs_[A-Za-z0-9]{8,}', session_id or ''):
+            raise CommerceError('invalid_input', 'that is not a vault session id')
+        return self._call('GET', f'/v1/vault/session/{session_id}')
+
+    def transfer_prepare(self, to, amount, network='devnet'):
+        """A plain SOL move, gated by the same approve link as a swap."""
+        return self._call('POST', '/v1/transfer/prepare', {
+            'to': to, 'amount': str(amount), 'network': network})
+
+    def stocks(self):
+        """The tokenized stocks this deployment can buy, and the limits it enforces."""
+        return self._call('GET', '/v1/stocks')
+
+    def buy_stock(self, symbol, amount, user_ref):
+        return self._call('POST', '/v1/stocks/buy', {
+            'symbol': str(symbol), 'amount': str(amount), 'user_ref': user_ref})
+
+    def create_stock_plan(self, symbol, amount, frequency, user_ref, rule=None):
+        payload = {'symbol': str(symbol), 'amount': str(amount), 'frequency': str(frequency), 'user_ref': user_ref}
+        if rule:
+            payload['rule'] = rule
+        return self._call('POST', '/v1/stocks/plans', payload)
+
+    def stock_plans(self, user_ref):
+        return self._call('GET', f'/v1/stocks/plans?user_ref={quote(str(user_ref))}')
+
+    def cancel_stock_plan(self, plan_id, user_ref):
+        return self._call('POST', f'/v1/stocks/plans/{quote(str(plan_id))}/cancel', {'user_ref': user_ref})
+
+    def stock_attempts(self, user_ref):
+        return self._call('GET', f'/v1/stocks/attempts?user_ref={quote(str(user_ref))}')
+
+    def stock_portfolio(self, user_ref):
+        """What is held, priced against the last price seen, and the week's cap left."""
+        return self._call('GET', f'/v1/stocks/positions?user_ref={quote(str(user_ref))}')
+
+    def swap_wallet(self):
+        """The agent's own Solana wallet, so the person can be shown where to send SOL."""
+        return self._call('GET', '/v1/swap/wallet')
+
+    def swap_quote(self, input_symbol, output_symbol, amount, slippage_bps=50):
+        return self._call('POST', '/v1/swap/quote', {
+            'input': input_symbol, 'output': output_symbol, 'amount': str(amount), 'slippage_bps': int(slippage_bps)})
+
+    def swap_prepare(self, input_symbol, output_symbol, amount, wallet=None, slippage_bps=50, mode='agent'):
+        payload = {'input': input_symbol, 'output': output_symbol, 'amount': str(amount),
+                   'slippage_bps': int(slippage_bps), 'mode': mode}
+        if mode == 'wallet':
+            if not re.fullmatch(r'[1-9A-HJ-NP-Za-km-z]{32,44}', wallet or ''):
+                raise CommerceError('invalid_input', 'a Solana wallet address is required to build the swap')
+            payload['wallet'] = wallet
+        return self._call('POST', '/v1/swap/prepare', payload)
 
     def summary(self):
         return self._call('GET', '/v1/usage/summary')

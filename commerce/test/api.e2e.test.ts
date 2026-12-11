@@ -54,7 +54,7 @@ before(async () => {
   );
 
   db = new Store(path.join(directory, 'commerce', 'e2e.db'));
-  const developer = db.registerDeveloper({ name: 'E2E', testMode: true });
+  const developer = await db.registerDeveloper({ name: 'E2E', testMode: true });
   developerId = developer.id;
   apiKey = developer.apiKey;
 
@@ -72,13 +72,13 @@ before(async () => {
 
 after(async () => {
   await new Promise<void>((resolve) => api.close(() => resolve()));
-  db.close();
+  await db.close();
   await browser.close();
   await store.close();
   await rm(directory, { recursive: true, force: true });
 });
 
-describe('the quickstart, end to end', () => {
+describe('the quickstart, end to end', async () => {
   it('searches, quotes, starts an order and hands the person an approval link', async () => {
     const links: Array<{ orderId: string; url: string }> = [];
     const tool = buyTool({ baseUrl, apiKey, sendLink: (link) => void links.push({ orderId: link.orderId, url: link.url }) });
@@ -171,7 +171,7 @@ describe('the quickstart, end to end', () => {
     const second = await client.createOrder(input);
     assert.equal(second.order_id, first.order_id);
 
-    const other = db.registerDeveloper({ name: 'Other' });
+    const other = await db.registerDeveloper({ name: 'Other' });
     const stranger = new CommerceClient({ baseUrl, apiKey: other.apiKey });
     await assert.rejects(
       () => stranger.order(first.order_id),
@@ -330,7 +330,7 @@ describe('the quickstart, end to end', () => {
   });
 });
 
-describe('login handoff', () => {
+describe('login handoff', async () => {
   it('names the merchant login page and keeps a linked session encrypted', async () => {
     const client = new CommerceClient({ baseUrl, apiKey });
     const handoff = await client.login('jumia');

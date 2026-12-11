@@ -16,6 +16,7 @@ import type { ProcessorRail } from '../payments/rails.ts';
 import { processorRail } from '../payments/rails.ts';
 import type { MerchantQueue } from './queue.ts';
 import { reconcileOrder } from './reconcile.ts';
+import { runDuePlans, type DcaDeps, type DcaReport } from './dca.ts';
 
 export interface WorkerOptions {
   readonly store: Store;
@@ -31,6 +32,13 @@ export interface WorkerOptions {
   readonly now?: () => number;
   /** Called after each tick, for an operator log. */
   readonly onTick?: (report: TickReport) => void;
+  /**
+   * Tokenized-stock DCA. Absent when the operator turned stocks off, so the tick
+   * costs nothing and no plan is read.
+   */
+  readonly stocks?: DcaDeps;
+  /** Called after each tick's stock pass, for an operator log. */
+  readonly onStocks?: (report: DcaReport) => void;
 }
 
 export interface TickReport {
@@ -55,10 +63,10 @@ export class Worker {
     return this.#options.now?.() ?? Date.now();
   }
 
-  #notify(order: StoredOrder): void {
-    const developer = this.#options.store.developerById(order.developerId);
+  async #notify(order: StoredOrder): Promise<void> {
+    const developer = await this.#options.store.developerById(order.developerId);
     if (!developer.webhookUrl) return;
-    this.#options.store.enqueueDelivery(order.id, order.status, developer.webhookUrl, orderUpdatedPayload(order), this.#now());
+    await this.#options.store.enqueueDelivery(order.id, order.status, developer.webhookUrl, orderUpdatedPayload(order), this.#now());
   }
 
   /** The context a run needs to look at a merchant on this order's behalf. */
@@ -66,10 +74,10 @@ export class Worker {
     return { userId: order.userRefHash, city: order.city, device: order.device };
   }
 
-  #record(order: StoredOrder, type: 'payment_confirmed' | 'failed', usage: 'paid' | 'failed'): StoredOrder {
+  async #record(order: StoredOrder, type: 'payment_confirmed' | 'failed', usage: 'paid' | 'failed'): Promise<StoredOrder> {
     const at = this.#now();
-    const next = this.#options.store.recordEvent(order.developerId, order.id, { type, actor: 'rail' }, { now: at });
-    this.#options.store.recordUsage(
+    const next = await this.#options.store.recordEvent(order.developerId, order.id, { type, actor: 'rail' }, { now: at });
+    await this.#options.store.recordUsage(
       {
         developerId: order.developerId,
         // The worker acts for the developer, not on the person's surface.
@@ -82,7 +90,7 @@ export class Worker {
       },
       this.#options.userSalt,
     );
-    this.#notify(next);
+    await this.#notify(next);
     return next;
   }
 
@@ -92,7 +100,7 @@ export class Worker {
     let advanced = 0;
     let failed = 0;
 
-    for (const order of this.#options.store.ordersToReconcile(batch)) {
+    for (const order of await this.#options.store.ordersToReconcile(batch)) {
       try {
         if (order.status === 'awaiting_user' && order.payment && order.payment.rail !== 'bank_transfer') {
           const rail = (this.#options.rail ?? processorRail)(order.payment.rail);
@@ -101,10 +109,10 @@ export class Worker {
           // Pending and unknown both mean nothing moved: only the processor's own
           // verdicts advance an order, and a stranger's status is not a verdict.
           if (outcome === 'paid') {
-            this.#record(order, 'payment_confirmed', 'paid');
+            await this.#record(order, 'payment_confirmed', 'paid');
             settled += 1;
           } else if (outcome === 'failed') {
-            this.#record(order, 'failed', 'failed');
+            await this.#record(order, 'failed', 'failed');
             settled += 1;
           }
           continue;
@@ -128,6 +136,17 @@ export class Worker {
       } catch {
         // A store that is slow, down or confusing is retried next tick, untouched.
         failed += 1;
+      }
+    }
+
+    // Stock plans run last: a slow aggregator must never delay a payment reconcile.
+    if (this.#options.stocks) {
+      try {
+        const stockReport = await runDuePlans(this.#options.stocks, batch);
+        this.#options.onStocks?.(stockReport);
+      } catch {
+        // A plan run that throws is retried next tick; the orders above already moved.
+        this.#options.onStocks?.({ due: 0, bought: 0, refused: 0, failed: 1, skipped: 0 });
       }
     }
 

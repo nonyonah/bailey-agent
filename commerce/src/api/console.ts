@@ -194,12 +194,11 @@ ${eventRows || '<tr><td colspan="6" class="muted">No events yet</td></tr>'}
 }
 
 /** Everything the page shows, read through the store the privacy rules already guard. */
-export function consoleData(store: Store, developer: Developer, now = Date.now()): ConsoleData {
+export async function consoleData(store: Store, developer: Developer, now = Date.now()): Promise<ConsoleData> {
   const currency = 'NGN' as const;
-  const spend = store
-    .spend(developer.id, currency, now)
+  const spend = (await store.spend(developer.id, currency, now))
     .map((entry) => ({ window: entry.window, used: { currency, units: entry.units } as Money }));
-  const orders = store.orders(developer.id, undefined, 20).map((order) => ({
+  const orders = (await store.orders(developer.id, undefined, 20)).map((order) => ({
     id: order.id,
     status: order.status,
     merchant: order.merchant,
@@ -210,10 +209,10 @@ export function consoleData(store: Store, developer: Developer, now = Date.now()
   return {
     developer,
     spend,
-    funnel: store.funnel(developer.id),
-    ordersByStatus: store.ordersByStatus(developer.id),
+    funnel: await store.funnel(developer.id),
+    ordersByStatus: await store.ordersByStatus(developer.id),
     orders,
-    events: store.events(developer.id, 20).map((event) => ({
+    events: (await store.events(developer.id, 20)).map((event) => ({
       type: event.type,
       source: event.source,
       merchant: event.merchant,

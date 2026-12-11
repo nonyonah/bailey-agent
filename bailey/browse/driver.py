@@ -419,5 +419,61 @@ def login_finish(secret):
         await _settle(client, session_id, SETTLE_MS)
         page = await _snapshot(client, session_id)
         still_asking = await _evaluate_async(client, session_id, "!!document.querySelector('input[type=password]')")
-        return {**page, 'submitted': bool((submitted or {}).get('submitted')), 'signed_in': not still_asking}
+        wants_code = await _evaluate_async(client, session_id, f"!!document.querySelector({json.dumps(_OTP_SELECTOR)})")
+        return {**page, 'submitted': bool((submitted or {}).get('submitted')),
+                'needs_code': bool(wants_code), 'signed_in': not still_asking and not wants_code}
+    return _run(work)
+
+
+_OTP_SELECTOR = ('input[autocomplete="one-time-code"],input[name*=otp i],input[id*=otp i],'
+                 'input[name*=code i],input[id*=code i],input[name*=verification i],'
+                 'input[inputmode="numeric"][maxlength],input[type=tel][maxlength]')
+
+_CODE_JS = """
+(() => {
+  const spec = %s;
+  const el = document.querySelector(spec.selector);
+  if (!el) return {found: false};
+  if (spec.action === 'probe') {
+    return {found: true, label: (el.name || el.id || el.getAttribute('aria-label') || 'code field').slice(0, 60),
+            url: location.href, origin: location.origin, title: document.title};
+  }
+  el.scrollIntoView({block: 'center'});
+  el.focus();
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+  if (setter && setter.set) setter.set.call(el, spec.value); else el.value = spec.value;
+  el.dispatchEvent(new Event('input', {bubbles: true}));
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+  const form = el.form || el.closest('form');
+  const submit = form ? form.querySelector('input[type=submit],button[type=submit],button') : null;
+  if (submit) { submit.focus(); submit.click(); }
+  return {found: true, submitted: !!submit};
+})()
+"""
+
+
+def code_probe():
+    spec = json.dumps({'selector': _OTP_SELECTOR, 'action': 'probe'})
+
+    async def work(client, session_id):
+        return await _evaluate_async(client, session_id, _CODE_JS % spec) or {'found': False}
+    return _run(work)
+
+
+def code_finish(secret):
+    """Type the one-time code the person entered, submit the form, and report the page after."""
+    if not secret:
+        raise BrowseError('invalid_input', 'a code from the person is required')
+    spec = json.dumps({'selector': _OTP_SELECTOR, 'action': 'fill', 'value': secret})
+
+    async def work(client, session_id):
+        result = await _evaluate_async(client, session_id, _CODE_JS % spec)
+        if not (result or {}).get('found'):
+            raise BrowseError('no_code_form', 'this page is no longer asking for a code')
+        await _settle(client, session_id, SETTLE_MS)
+        page = await _snapshot(client, session_id)
+        still_asking = await _evaluate_async(client, session_id, f"!!document.querySelector({json.dumps(_OTP_SELECTOR)})")
+        has_password = await _evaluate_async(client, session_id, "!!document.querySelector('input[type=password]')")
+        return {**page, 'submitted': bool(result.get('submitted')),
+                'signed_in': not still_asking and not has_password}
     return _run(work)

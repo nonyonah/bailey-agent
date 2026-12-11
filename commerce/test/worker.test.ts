@@ -106,7 +106,7 @@ let directory: string;
 let registry: AdapterRegistry;
 let merchant: FixtureMerchant;
 
-function order(merchantId = 'fixture', overrides: Record<string, unknown> = {}): StoredOrder {
+async function order(merchantId = 'fixture', overrides: Record<string, unknown> = {}): Promise<StoredOrder> {
   const terms = {
     merchant: merchantId,
     itemId: 'item-1',
@@ -123,7 +123,7 @@ function order(merchantId = 'fixture', overrides: Record<string, unknown> = {}):
     createdAt: Date.now(),
     expiresAt: Date.now() + 90_000,
   };
-  const created = store.createOrder(
+  const created = await store.createOrder(
     {
       developerId: developerId,
       merchant: merchantId,
@@ -141,11 +141,11 @@ function order(merchantId = 'fixture', overrides: Record<string, unknown> = {}):
     },
     caps,
   );
-  store.recordEvent(developerId, created.id, { type: 'approval_opened', actor: 'system' });
-  store.recordEvent(developerId, created.id, { type: 'approval_verified', actor: 'human' }, {
+  await store.recordEvent(developerId, created.id, { type: 'approval_opened', actor: 'system' });
+  await store.recordEvent(developerId, created.id, { type: 'approval_verified', actor: 'human' }, {
     approval: { challengeId: 'apt_' + 'e'.repeat(24), verifiedAt: Date.now(), termsHash: 'c'.repeat(43) },
   });
-  return store.order(developerId, created.id);
+  return await store.order(developerId, created.id);
 }
 
 let developerId: string;
@@ -154,20 +154,20 @@ before(async () => {
   directory = await mkdtemp(path.join(tmpdir(), 'commerce-worker-'));
   store = new Store(path.join(directory, 'commerce.db'));
   userRefHash = store.userRefHash('worker-user', userSalt);
-  developerId = store.registerDeveloper({ name: 'Worker', testMode: true, webhookUrl: 'https://shop.example/hook' }).id;
+  developerId = (await store.registerDeveloper({ name: 'Worker', testMode: true, webhookUrl: 'https://shop.example/hook' })).id;
   merchant = new FixtureMerchant();
   registry = new AdapterRegistry();
   registry.register(merchant);
 });
 
 after(async () => {
-  store.close();
+  await store.close();
   await rm(directory, { recursive: true, force: true });
 });
 
-describe('payment instructions in the store', () => {
-  it('keeps one instruction per order, and hands the same one back', () => {
-    const placed = order();
+describe('payment instructions in the store', async () => {
+  it('keeps one instruction per order, and hands the same one back', async () => {
+    const placed = await order();
     const payment = {
       rail: 'bank_transfer' as const,
       reference: placed.id,
@@ -178,17 +178,16 @@ describe('payment instructions in the store', () => {
       expiresAt: Date.now() + 60_000,
       createdAt: Date.now(),
     };
-    const stored = store.recordPayment(developerId, placed.id, payment);
+    const stored = await store.recordPayment(developerId, placed.id, payment);
     assert.deepEqual(stored.payment, payment);
-    assert.deepEqual(store.recordPayment(developerId, placed.id, payment).payment, payment);
-    assert.throws(
-      () => store.recordPayment(developerId, placed.id, { ...payment, reference: 'other' }),
+    assert.deepEqual((await store.recordPayment(developerId, placed.id, payment)).payment, payment);
+    await assert.rejects(() => store.recordPayment(developerId, placed.id, { ...payment, reference: 'other' }),
       (error: Error & { code?: string }) => error.code === 'conflict',
     );
   });
 
-  it('lists only approved orders that a worker may look at, oldest first', () => {
-    const quoted = store.createOrder(
+  it('lists only approved orders that a worker may look at, oldest first', async () => {
+    const quoted = await store.createOrder(
       {
         developerId,
         merchant: 'fixture',
@@ -203,19 +202,19 @@ describe('payment instructions in the store', () => {
       },
       caps,
     );
-    const approved = order();
-    const listed = store.ordersToReconcile(50).map((entry: StoredOrder) => entry.id);
+    const approved = await order();
+    const listed = ((await store.ordersToReconcile(50))).map((entry: StoredOrder) => entry.id);
     assert.equal(listed.includes(approved.id), true);
     assert.equal(listed.includes(quoted.id), false);
   });
 });
 
-describe('reconciling against the merchant', () => {
+describe('reconciling against the merchant', async () => {
   const context = (): MerchantContext => ({ userId: userRefHash, city: 'Lagos', device: 'desktop' });
 
   it('advances a paid order to placed, and records what was spent', async () => {
     merchant.status = { status: 'paid', receipt: 'MRC-1' };
-    const placed = order();
+    const placed = await order();
     const result = await reconcileOrder(
       { store, registry, userSalt, onUpdate: () => undefined },
       developerId,
@@ -224,33 +223,33 @@ describe('reconciling against the merchant', () => {
       'rest',
     );
     assert.equal(result.kind, 'advanced');
-    assert.equal(store.order(developerId, placed.id).status, 'placed');
-    assert.equal(store.order(developerId, placed.id).receipt, 'MRC-1');
+    assert.equal((await store.order(developerId, placed.id)).status, 'placed');
+    assert.equal((await store.order(developerId, placed.id)).receipt, 'MRC-1');
   });
 
   it('says so, without moving anything, when the merchant shows nothing', async () => {
     merchant.status = null;
-    const placed = order();
+    const placed = await order();
     const result = await reconcileOrder({ store, registry, userSalt }, developerId, placed.id, context(), 'rest');
     assert.equal(result.kind, 'nothing');
-    assert.equal(store.order(developerId, placed.id).status, 'awaiting_user');
+    assert.equal((await store.order(developerId, placed.id)).status, 'awaiting_user');
   });
 
   it('refuses a total that differs from the approved one', async () => {
     merchant.status = { status: 'paid', observedTotal: naira('7200.00') };
-    const placed = order();
+    const placed = await order();
     const result = await reconcileOrder({ store, registry, userSalt }, developerId, placed.id, context(), 'rest');
     assert.equal(result.kind, 'mismatch');
-    assert.equal(store.order(developerId, placed.id).status, 'awaiting_user');
+    assert.equal((await store.order(developerId, placed.id)).status, 'awaiting_user');
   });
 });
 
-describe('the worker', () => {
+describe('the worker', async () => {
   it('settles a processor transfer with the rail and never on a pending reading', async () => {
     const rail = new StubRail();
     const worker = new Worker({ store, registry, userSalt, rail: () => rail });
-    const placed = order();
-    store.recordPayment(developerId, placed.id, {
+    const placed = await order();
+    await store.recordPayment(developerId, placed.id, {
       rail: 'paystack',
       reference: placed.id,
       bank: 'Test Bank',
@@ -264,12 +263,12 @@ describe('the worker', () => {
     rail.outcome = 'pending';
     const idle = await worker.tick();
     assert.equal(idle.settled, 0);
-    assert.equal(store.order(developerId, placed.id).status, 'awaiting_user');
+    assert.equal((await store.order(developerId, placed.id)).status, 'awaiting_user');
 
     rail.outcome = 'paid';
     const report = await worker.tick();
     assert.ok(report.settled >= 1);
-    assert.equal(store.order(developerId, placed.id).status, 'paid');
+    assert.equal((await store.order(developerId, placed.id)).status, 'paid');
     assert.equal(rail.watches, 2);
   });
 
@@ -277,8 +276,8 @@ describe('the worker', () => {
     const rail = new StubRail();
     rail.outcome = 'failed';
     const worker = new Worker({ store, registry, userSalt, rail: () => rail });
-    const placed = order();
-    store.recordPayment(developerId, placed.id, {
+    const placed = await order();
+    await store.recordPayment(developerId, placed.id, {
       rail: 'paystack',
       reference: placed.id,
       bank: null,
@@ -289,15 +288,15 @@ describe('the worker', () => {
       createdAt: Date.now(),
     });
     await worker.tick();
-    assert.equal(store.order(developerId, placed.id).status, 'failed');
-    assert.ok(store.pendingDeliveries(Date.now() + 1, 50).length > 0);
+    assert.equal((await store.order(developerId, placed.id)).status, 'failed');
+    assert.ok(((await store.pendingDeliveries(Date.now() + 1, 50))).length > 0);
   });
 
   it('keeps going when one store throws, and counts the failure', async () => {
     const rail = new StubRail();
     const worker = new Worker({ store, registry, userSalt, rail: () => rail });
-    const broken = order();
-    const fine = order();
+    const broken = await order();
+    const fine = await order();
     let seen = 0;
     (merchant as unknown as { status: MerchantStatus | null }).status = { status: 'paid' };
     const original = merchant.getStatus.bind(merchant);
@@ -309,15 +308,15 @@ describe('the worker', () => {
     const report = await worker.tick();
     merchant.getStatus = original;
     assert.ok(report.failed >= 1);
-    assert.ok(['placed', 'paid', 'awaiting_user'].includes(store.order(developerId, broken.id).status));
-    assert.equal(store.order(developerId, fine.id).status !== 'awaiting_user', true);
+    assert.ok(['placed', 'paid', 'awaiting_user'].includes((await store.order(developerId, broken.id)).status));
+    assert.equal((await store.order(developerId, fine.id)).status !== 'awaiting_user', true);
   });
 
   it('drains the webhook deliveries it is given', async () => {
     const delivered: string[] = [];
     const webhooks = {
       async deliverDue(limit: number): Promise<WebhookAttempt[]> {
-        const due = store.pendingDeliveries(Date.now() + 1, limit);
+        const due = await store.pendingDeliveries(Date.now() + 1, limit);
         delivered.push(...due.map((entry) => entry.id));
         return due.map((entry) => ({ deliveryId: entry.id, url: entry.url, attempts: entry.attempts, status: 200, outcome: 'delivered' as const }));
       },
@@ -328,7 +327,7 @@ describe('the worker', () => {
   });
 });
 
-describe('the transfer route', () => {
+describe('the transfer route', async () => {
   let api: ReturnType<typeof createApiServer>;
   let baseUrl: string;
   let key: string;
@@ -336,7 +335,7 @@ describe('the transfer route', () => {
 
   before(async () => {
     rail = new StubRail();
-    const developer = store.registerDeveloper({ name: 'Transfers', testMode: true });
+    const developer = await store.registerDeveloper({ name: 'Transfers', testMode: true });
     key = developer.apiKey;
     api = createApiServer({
       store,
@@ -365,7 +364,7 @@ describe('the transfer route', () => {
   };
 
   async function placedOrder(): Promise<StoredOrder> {
-    const developer = store.developerByKey(key);
+    const developer = await store.developerByKey(key);
     assert.ok(developer);
     const quote = await post('/v1/quote', {
       item_id: `fixture:item-1`,
@@ -392,7 +391,7 @@ describe('the transfer route', () => {
       'x-approval-signature': sign(approvalSecret, JSON.stringify(approval)),
     });
     assert.equal(approved.status, 200, JSON.stringify(approved.body));
-    return store.order(developer.id, created.body.order_id);
+    return await store.order(developer.id, created.body.order_id);
   }
 
   it('states an instruction only for an approved order, and keeps it', async () => {
@@ -425,7 +424,7 @@ describe('the transfer route', () => {
   });
 
   it('refuses an instruction before the person has approved', async () => {
-    const developer = store.developerByKey(key);
+    const developer = await store.developerByKey(key);
     assert.ok(developer);
     const quote = await post('/v1/quote', {
       item_id: `fixture:item-2`,

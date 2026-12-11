@@ -51,7 +51,7 @@ describe('vault sessions', () => {
   before(async () => {
     directory = await mkdtemp(path.join(tmpdir(), 'commerce-vaultsession-'));
     store = new Store(path.join(directory, 'commerce.db'));
-    key = store.registerDeveloper({ name: 'Vault Co', testMode: true }).apiKey;
+    key = (await store.registerDeveloper({ name: 'Vault Co', testMode: true })).apiKey;
     const registry = new AdapterRegistry();
     registry.register({
       id: 'jumia', modes: ['handoff'], rails: ['bank_transfer'], allowlist: ['jumia.com.ng'],
@@ -73,7 +73,7 @@ describe('vault sessions', () => {
 
   after(async () => {
     await new Promise<void>((resolve) => api.close(() => resolve()));
-    store.close();
+    await store.close();
     await rm(directory, { recursive: true, force: true });
   });
 

@@ -20,8 +20,8 @@ function order(status: Order['status'], approval: Order['approval'] = null): Ord
 
 const verified = { challengeId: 'apt_' + 'd'.repeat(24), verifiedAt: 2_000, termsHash: TERMS };
 
-describe('order state machine', () => {
-  it('walks the happy path in order', () => {
+describe('order state machine', async () => {
+  it('walks the happy path in order', async () => {
     let current = transition(order('quoted'), { type: 'approval_opened', actor: 'system' }, 1_100);
     assert.equal(current.status, 'awaiting_user');
     current = recordApproval(current, verified, 2_000);
@@ -34,7 +34,7 @@ describe('order state machine', () => {
     assert.equal(current.status, 'shipped');
   });
 
-  it('refuses payment before a verified approval', () => {
+  it('refuses payment before a verified approval', async () => {
     const awaiting = transition(order('quoted'), { type: 'approval_opened', actor: 'system' });
     assert.throws(
       () => transition(awaiting, { type: 'payment_confirmed', actor: 'rail', termsHash: TERMS }),
@@ -42,7 +42,7 @@ describe('order state machine', () => {
     );
   });
 
-  it('refuses an approval that describes different terms', () => {
+  it('refuses an approval that describes different terms', async () => {
     const awaiting = transition(order('quoted'), { type: 'approval_opened', actor: 'system' });
     assert.throws(
       () => recordApproval(awaiting, { ...verified, termsHash: 'other' }),
@@ -57,7 +57,7 @@ describe('order state machine', () => {
     );
   });
 
-  it('lets only a rail confirm payment and only a merchant confirm placement', () => {
+  it('lets only a rail confirm payment and only a merchant confirm placement', async () => {
     const awaiting = recordApproval(transition(order('quoted'), { type: 'approval_opened', actor: 'system' }), verified);
     for (const actor of ['human', 'merchant', 'system'] as const) {
       assert.throws(() => transition(awaiting, { type: 'payment_confirmed', actor }), /may not record/);
@@ -68,7 +68,7 @@ describe('order state machine', () => {
     }
   });
 
-  it('refuses an event that carries a different terms hash', () => {
+  it('refuses an event that carries a different terms hash', async () => {
     const awaiting = recordApproval(transition(order('quoted'), { type: 'approval_opened', actor: 'system' }), verified);
     assert.throws(
       () => transition(awaiting, { type: 'payment_confirmed', actor: 'rail', termsHash: 'other' }),
@@ -76,7 +76,7 @@ describe('order state machine', () => {
     );
   });
 
-  it('records approval once, and only while awaiting the user', () => {
+  it('records approval once, and only while awaiting the user', async () => {
     const awaiting = transition(order('quoted'), { type: 'approval_opened', actor: 'system' });
     const approved = recordApproval(awaiting, verified);
     assert.throws(() => recordApproval(approved, verified), /already carries/);
@@ -84,7 +84,7 @@ describe('order state machine', () => {
     assert.throws(() => recordApproval(awaiting, { ...verified, verifiedAt: 0 }), /timestamp/);
   });
 
-  it('treats shipped, failed and cancelled as final', () => {
+  it('treats shipped, failed and cancelled as final', async () => {
     const events: OrderEvent[] = [
       { type: 'approval_opened', actor: 'system' },
       { type: 'payment_confirmed', actor: 'rail' },
@@ -101,7 +101,7 @@ describe('order state machine', () => {
     }
   });
 
-  it('cancels an unapproved order and refuses to cancel a shipped one', () => {
+  it('cancels an unapproved order and refuses to cancel a shipped one', async () => {
     assert.equal(transition(order('quoted'), { type: 'cancelled', actor: 'human' }).status, 'cancelled');
     assert.equal(transition(order('awaiting_user'), { type: 'cancelled', actor: 'human' }).status, 'cancelled');
     assert.throws(() => transition(order('shipped'), { type: 'cancelled', actor: 'human' }), /cannot record/);
