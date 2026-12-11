@@ -21,6 +21,12 @@ const mcpKey = process.env.COMMERCE_MCP_API_KEY ?? '';
 if (config.mcpHttp && mcpKey.length < 20) {
   throw new Error('COMMERCE_MCP_API_KEY must be set (20+ characters) when the remote MCP endpoint is on');
 }
+if (config.mcpHttp && mcpKey !== '') {
+  // The tools call this API with that key, so the key has to belong to somebody:
+  // provision it rather than leave a deployment where every tool call is a 401.
+  const server = await config.store.ensureDeveloperKey(mcpKey, 'mcp server');
+  process.stdout.write(`mcp server key belongs to ${server.id}\n`);
+}
 const mcpHttp = config.mcpHttp
   ? createMcpHttp({
       publicUrl: config.mcpHttp.publicUrl,
@@ -28,6 +34,7 @@ const mcpHttp = config.mcpHttp
       apiKey: mcpKey,
       clerk: config.mcpHttp.clerk,
       oauthClient: config.mcpHttp.oauthClient,
+      guest: config.mcpHttp.guest,
     })
   : undefined;
 

@@ -141,6 +141,24 @@ Without the two `CLERK_OAUTH_CLIENT_ID`/`CLERK_OAUTH_CLIENT_SECRET` values the
 endpoint still works, but each person has to bring their own client id and secret
 — which is exactly what the facade exists to avoid.
 
+### Guest sessions: connecting without an account
+
+On a sandbox (`NETWORK=sepolia`), `COMMERCE_MCP_GUEST` defaults to on. The facade
+then skips Clerk entirely: `authorize` returns a code at once, `token` mints a
+token this server signs itself, and the person is connected as `guest_<id>` with
+no sign-up and no consent screen. The token is a distinct issuer
+(`<host>/oauth/guest`) verified here rather than by Clerk, it expires in twelve
+hours, and it can only reach what the caps already allow — every live rail still
+refuses a test-mode deployment. Set `COMMERCE_MCP_GUEST=off` to require a real
+Clerk account, and it is off by default the moment `NETWORK=mainnet`.
+
+### The MCP server's own key
+
+The tools call the API over loopback with `COMMERCE_MCP_API_KEY`. That key has to
+belong to a developer, so the service provisions a test-mode developer for it at
+boot — whichever value the operator set. Without this, a deployment could come up
+with an MCP endpoint that answers every tool call with `401`.
+
 ### Hosting it
 
 `scripts/mcp-http.ts` serves that endpoint on its own port, so publishing the

@@ -69,6 +69,11 @@ export interface McpHttpRuntime {
    * endpoint still works, but each person has to bring their own.
    */
   readonly oauthClient: { readonly clientId: string; readonly clientSecret: string } | null;
+  /**
+   * Guest sessions: a person connects without an account. Only ever on a
+   * deployment where nothing can spend real money.
+   */
+  readonly guest: { readonly secret: string; readonly ttlSeconds?: number } | null;
 }
 
 export interface StockRuntime {
@@ -103,6 +108,23 @@ export function signupFromEnv(env: NodeJS.ProcessEnv, network: 'sepolia' | 'main
   return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
 }
 
+/**
+ * Guest sessions are for a sandbox: on by default where the network is mocked, off
+ * where a rail can move real money, and never available without a secret to sign
+ * the tokens with.
+ */
+export function guestFromEnv(env: NodeJS.ProcessEnv, publicUrl: string): { secret: string; ttlSeconds?: number } | null {
+  const raw = String(env.COMMERCE_MCP_GUEST ?? '').trim().toLowerCase();
+  const network = String(env.NETWORK ?? 'sepolia').trim().toLowerCase();
+  const wanted = raw === '' ? network === 'sepolia' : raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+  if (!wanted) return null;
+  // The approval secret is already required at boot; deriving from it keeps one
+  // more secret out of the environment and still separates the two purposes.
+  const secret = `${publicUrl}|guest-tokens|${String(env.COMMERCE_APPROVAL_SECRET ?? '').trim()}`;
+  if (secret.length < 40) return null;
+  return { secret };
+}
+
 export function mcpHttpFromEnv(env: NodeJS.ProcessEnv): McpHttpRuntime | null {
   const publicUrl = String(env.COMMERCE_MCP_PUBLIC_URL ?? '').trim().replace(/\/$/, '');
   const issuer = String(env.CLERK_ISSUER ?? '').trim().replace(/\/$/, '');
@@ -135,6 +157,7 @@ export function mcpHttpFromEnv(env: NodeJS.ProcessEnv): McpHttpRuntime | null {
     // Half of an OAuth application is worse than none: it would register clients
     // and then fail at the exchange, after the person has already signed in.
     oauthClient: clientId !== '' && clientSecret !== '' ? { clientId, clientSecret } : null,
+    guest: guestFromEnv(env, publicUrl),
   };
 }
 

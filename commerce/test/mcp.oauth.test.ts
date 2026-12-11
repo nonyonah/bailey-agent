@@ -200,3 +200,59 @@ describe('the OAuth facade', async () => {
     assert.equal(await facade.handle(request as never, response as never), false);
   });
 });
+
+describe('guest sessions, where connecting should not need an account', async () => {
+  const GUEST_SECRET = 'guest-secret-0123456789abcdef0123456789abcdef';
+
+  const setup = () => createOAuthFacade({
+    publicUrl: BASE,
+    issuer: ISSUER,
+    client: null,
+    guest: { secret: GUEST_SECRET, ttlSeconds: 600 },
+  });
+
+  it('completes the whole flow without Clerk: authorize returns a code directly', async () => {
+    const facade = setup();
+    const registered = await run(facade, '/oauth/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [REDIRECT] }) });
+    const clientId = registered.body.client_id as string;
+    const authorize = await run(facade, `/oauth/authorize?${new URLSearchParams({ client_id: clientId, redirect_uri: REDIRECT, response_type: 'code', state: 's', code_challenge: 'c', code_challenge_method: 'S256' })}`);
+    assert.equal(authorize.status, 302);
+    const landing = new URL(authorize.headers.location as string);
+    // Straight back to the client: no Clerk hop, because there is no account to use.
+    assert.equal(`${landing.origin}${landing.pathname}`, REDIRECT);
+    assert.equal(landing.searchParams.get('state'), 's');
+    const code = landing.searchParams.get('code') as string;
+    assert.ok(code.length > 20);
+
+    const exchanged = await run(facade, '/oauth/token', { method: 'POST', body: form({ grant_type: 'authorization_code', code, code_verifier: 'v' }) });
+    assert.equal(exchanged.status, 200);
+    const access = exchanged.body.access_token as string;
+    assert.equal(exchanged.body.token_type, 'Bearer');
+
+    const identity = facade.guestOf(access);
+    assert.ok(identity);
+    assert.match(identity.subject, /^guest_/);
+    assert.equal(identity.userRef, `guest:${identity.subject}`);
+  });
+
+  it('rejects a forged or expired guest token', async () => {
+    const facade = setup();
+    const registered = await run(facade, '/oauth/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [REDIRECT] }) });
+    const clientId = registered.body.client_id as string;
+    const authorize = await run(facade, `/oauth/authorize?${new URLSearchParams({ client_id: clientId, redirect_uri: REDIRECT, response_type: 'code', code_challenge: 'c', code_challenge_method: 'S256' })}`);
+    const code = new URL(authorize.headers.location as string).searchParams.get('code') as string;
+    const exchanged = await run(facade, '/oauth/token', { method: 'POST', body: form({ grant_type: 'authorization_code', code }) });
+    const access = exchanged.body.access_token as string;
+    const [header, payload, signature] = access.split('.') as [string, string, string];
+    assert.equal(facade.guestOf(`${header}.${payload}.${'x'.repeat(signature.length)}`), null);
+
+    // A token signed with the right secret but for somebody else's issuer is still not ours.
+    const foreign = createOAuthFacade({ publicUrl: 'https://other.example.test', issuer: ISSUER, client: null, guest: { secret: GUEST_SECRET } });
+    assert.equal(foreign.guestOf(access), null);
+  });
+
+  it('is refused entirely when the deployment did not turn it on', async () => {
+    const facade = createOAuthFacade({ publicUrl: BASE, issuer: ISSUER, client: { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET } });
+    assert.equal(facade.guestOf('anything'), null);
+  });
+});
