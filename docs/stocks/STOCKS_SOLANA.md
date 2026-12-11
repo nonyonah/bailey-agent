@@ -90,33 +90,46 @@ keeps working.
 | `SOLANA_SIGNER_SCRIPT` | `integrations/privy/send-solana-swap.mjs` | The fixed signer. |
 | `SOLANA_ROUTER_PROGRAMS` | Jupiter v6 | The only programs a signed transaction may call. |
 
-## The agent's wallets
+## Each person's wallet
 
-One wallet per rail, owned by the app and never exported:
+A wallet belongs to the person, not to the deployment:
+
+- The first time somebody asks (`GET /v1/stocks/wallets?user_ref=…`, or the
+  `stock_wallets` MCP tool), the interface asks the signer script for a wallet and
+  stores it in `stock_wallets` against their hashed reference. Two people never
+  see the same address, and one person sees the same address from ChatGPT, Claude,
+  the API or the console, because the identity is their account.
+- The create carries an idempotency key derived from the person and the rail
+  (`bailey-<chain>-<user_ref hash>`), so a retried or concurrent first request
+  returns the wallet that already exists rather than a second one. The table keeps
+  the first row it wrote; later inserts do nothing.
+- Every buy signs from that person's wallet. A wallet id must travel with each
+  signing request, so nothing can silently spend from the deployment's own wallet.
+
+The deployment still owns two wallets of its own, used only to ask a venue what a
+token costs:
 
 ```sh
-PRIVY_APP_ID=… PRIVY_APP_SECRET=… PRIVY_AUTHORIZATION_PRIVATE_KEY=… \
+PRIVY_APP_ID=… PRIVY_APP_SECRET=… \
   node integrations/privy/assign-agent-wallets.mjs
 ```
 
-It finds an existing Base or Solana wallet for the agent, creates one only when
-there is none, and writes ids to `local/privy/agent-wallets.json` (or
-`BAILEY_AGENT_WALLETS`). A second run changes nothing. Then set on the server:
+It writes ids to `local/privy/agent-wallets.json` (or `BAILEY_AGENT_WALLETS`). Set
+on the server:
 
-| variable | rail |
+| variable | use |
 | --- | --- |
-| `PRIVY_STOCK_WALLET_ID` | Base — signs the stock swap |
-| `PRIVY_SOLANA_WALLET_ID` | Solana — signs the Jupiter swap |
+| `PRIVY_STOCK_WALLET_ID` | Base — the taker address a price probe is quoted for |
+| `PRIVY_SOLANA_WALLET_ID` | Solana — the same, on Solana |
 
-Both wallets are app-owned, so `PRIVY_APP_ID` and `PRIVY_APP_SECRET` are the whole
-credential and no authorization key is needed. A wallet owned by a key quorum —
-the original Base one was — also needs `PRIVY_AUTHORIZATION_PRIVATE_KEY`, the
-P-256 key registered in that quorum, because Privy wants each request signed by a
-member. The signer scripts send an authorization only when that key is present and
-looks real, so a deployment without one works, and a placeholder cannot break the
-rail it does not belong to.
+Both are app-owned, so `PRIVY_APP_ID` and `PRIVY_APP_SECRET` are the whole
+credential and no authorization key is needed. A wallet owned by a key quorum also
+needs `PRIVY_AUTHORIZATION_PRIVATE_KEY`, the P-256 key registered in that quorum,
+as base64 PKCS#8 DER — `openssl pkcs8 -topk8 -nocrypt -in key.pem -outform DER | base64`
+— or as the PEM itself, which the signer converts. The scripts send an
+authorization only when that key is present.
 
-Both wallets start empty. A live buy needs USDC on the right chain plus SOL for
+Every wallet starts empty. A live buy needs USDC on the right chain plus SOL for
 fees on Solana; without it the buy is refused by the swap itself, with the reason
 recorded. Nothing else about the deployment changes, and the mock network needs no
 funding at all.
@@ -129,12 +142,10 @@ service's environment, because they are keys:
 - `COINGECKO_API_KEY` — the Pro key (the onchain endpoints refuse a demo key's host).
   Without it the catalogue still lists, and a live buy refuses because it cannot
   check the pool.
-- `PRIVY_SOLANA_WALLET_ID`, so the Solana rail knows which wallet signs. The app's
-  own `PRIVY_APP_ID` and `PRIVY_APP_SECRET` complete the credential: both wallets are
-  app-owned, so `PRIVY_AUTHORIZATION_PRIVATE_KEY` is only needed for a wallet owned
-  by a key quorum. Give that variable the key as base64 PKCS#8 DER — `openssl
-  pkcs8 -topk8 -nocrypt -in key.pem -outform DER | base64` — or as the PEM itself,
-  which the signer converts.
+- `CLERK_ISSUER`, `CLERK_OAUTH_CLIENT_ID` and `CLERK_OAUTH_CLIENT_SECRET`, so a
+  person signs in and their wallets are theirs wherever they connect from. With
+  these set the connector sends them to sign in instead of handing out a guest
+  session; `COMMERCE_MCP_GUEST` stays off wherever money can move.
 
 `NETWORK=sepolia` is the demo setting: every buy is a mock at the CoinGecko pool
 price, and the attempt id says `mock`.

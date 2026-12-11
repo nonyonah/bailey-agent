@@ -365,6 +365,7 @@ describe('a buy on the mock network', async () => {
       });
       const signer: SolanaSigner = {
         address: async () => TAKER,
+        walletFor: async () => ({ walletId: 'swallet-1', address: TAKER }),
         sendTransaction: async () => ({ signature: SIGNATURE }),
       };
       const stock = await stocks.find('AAPLx');

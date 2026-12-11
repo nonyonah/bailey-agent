@@ -104,6 +104,9 @@ CREATE INDEX IF NOT EXISTS stock_attempts_user ON stock_attempts(user_ref_hash, 
 CREATE TABLE IF NOT EXISTS stock_quotes (
   symbol TEXT NOT NULL, price_micros BIGINT NOT NULL, at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS stock_quotes_symbol ON stock_quotes(symbol, at);
+CREATE TABLE IF NOT EXISTS stock_wallets (
+  user_ref_hash TEXT NOT NULL, chain TEXT NOT NULL, wallet_id TEXT NOT NULL, address TEXT NOT NULL,
+  created_at BIGINT NOT NULL, PRIMARY KEY(user_ref_hash, chain));
 CREATE TABLE IF NOT EXISTS stock_positions (
   user_ref_hash TEXT NOT NULL, symbol TEXT NOT NULL, tokens_atomic TEXT NOT NULL, updated_at BIGINT NOT NULL,
   PRIMARY KEY(user_ref_hash, symbol));
@@ -1038,6 +1041,35 @@ export class Store {
   }
 
   /** What a user has actually bought in the rolling week, refusals excluded. */
+  /** The wallet one person trades from on one rail, once it exists. */
+  async stockWallet(userRefHash: string, chain: StockChain): Promise<{ walletId: string; address: string } | null> {
+    const row = await this.#one<{ wallet_id: string; address: string }>(
+      'SELECT wallet_id,address FROM stock_wallets WHERE user_ref_hash=$1 AND chain=$2',
+      [userRefHash, chain],
+    );
+    return row ? { walletId: row.wallet_id, address: row.address } : null;
+  }
+
+  /** Keep the first wallet a person is given; a later create never replaces it. */
+  async saveStockWallet(input: {
+    userRefHash: string;
+    chain: StockChain;
+    walletId: string;
+    address: string;
+    now?: number;
+  }): Promise<{ walletId: string; address: string }> {
+    await this.#all(
+      `INSERT INTO stock_wallets(user_ref_hash,chain,wallet_id,address,created_at) VALUES($1,$2,$3,$4,$5)
+       ON CONFLICT (user_ref_hash, chain) DO NOTHING`,
+      [input.userRefHash, input.chain, input.walletId, input.address, input.now ?? Date.now()],
+    );
+    const row = await this.#one<{ wallet_id: string; address: string }>(
+      'SELECT wallet_id,address FROM stock_wallets WHERE user_ref_hash=$1 AND chain=$2',
+      [input.userRefHash, input.chain],
+    );
+    return { walletId: row?.wallet_id ?? input.walletId, address: row?.address ?? input.address };
+  }
+
   async stockSpentSince(userRefHash: string, since: number): Promise<number> {
     const row = await this.#one<{ units: string | number | null }>(
       "SELECT COALESCE(SUM(usdc_units),0) AS units FROM stock_attempts WHERE user_ref_hash=$1 AND outcome='bought' AND at>=$2",

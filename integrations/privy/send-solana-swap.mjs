@@ -15,6 +15,9 @@ const SOLANA_MAINNET = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
 const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const TRANSACTION = /^[A-Za-z0-9+/=]{100,20000}$/;
 const MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const WALLET_ID = /^[A-Za-z0-9]{8,64}$/;
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,64}$/;
+const BASE58_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 // Jupiter's aggregator, the router this service builds every stock swap through.
 const ROUTER_PROGRAMS = new Set(
   (process.env.SOLANA_ROUTER_PROGRAMS ?? 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4').split(',').map((id) => id.trim()).filter(Boolean),
@@ -57,10 +60,28 @@ function client() {
   return new PrivyClient({ appId, appSecret });
 }
 
-function walletId() {
-  const id = process.env.PRIVY_SOLANA_WALLET_ID || process.env.PRIVY_WALLET_ID;
-  if (!id || !/^[A-Za-z0-9]{8,64}$/.test(id)) fail('A Privy wallet id is required');
+/**
+ * Which wallet signs. Every person trades from their own, so the id travels with
+ * the request; the deployment's own wallet remains the default for a price probe.
+ */
+function walletId(request) {
+  const id = request.wallet_id ?? process.env.PRIVY_SOLANA_WALLET_ID ?? process.env.PRIVY_WALLET_ID;
+  if (!id || !WALLET_ID.test(id)) fail('A Privy wallet id is required');
   return id;
+}
+
+/**
+ * A wallet this app owns, created for one person and reused for them, by the same
+ * idempotency key its owner's Base wallet is created with.
+ */
+async function createWallet(privy, request) {
+  const key = request.idempotency_key;
+  if (typeof key !== 'string' || !IDEMPOTENCY_KEY.test(key)) fail('An idempotency key is required');
+  const wallet = await privy.wallets().create({ chain_type: 'solana', idempotency_key: key, ...authContext() });
+  if (wallet.chain_type !== 'solana' || typeof wallet.id !== 'string' || !BASE58_ADDRESS.test(wallet.address)) {
+    fail('Privy returned an unexpected wallet');
+  }
+  process.stdout.write(JSON.stringify({ wallet_id: wallet.id, address: wallet.address }));
 }
 
 const raw = readFileSync(0, 'utf8');
@@ -73,38 +94,43 @@ try {
 
 try {
   const privy = client();
-  const wallet = await privy.wallets().get(walletId());
-  if (wallet.chain_type !== 'solana') fail('The configured wallet is not a Solana wallet');
 
-  if (request.kind === 'address') {
-    process.stdout.write(JSON.stringify({ address: wallet.address }));
-  } else if (request.kind === 'send') {
-    if (typeof request.input_mint !== 'string' || !MINT.test(request.input_mint)) fail('Invalid input mint');
-    if (typeof request.output_mint !== 'string' || !MINT.test(request.output_mint)) fail('Invalid output mint');
-    if (typeof request.transaction !== 'string' || !TRANSACTION.test(request.transaction)) fail('Invalid transaction');
-
-    const bytes = Buffer.from(request.transaction, 'base64');
-    if (bytes.length < 200) fail('Invalid transaction');
-
-    const owner = decodeBase58(wallet.address);
-    if (!owner || owner.length !== 32) fail('The wallet address did not decode');
-    if (!bytes.includes(owner)) fail('The transaction does not pay for itself out of this wallet');
-
-    const routes = [...ROUTER_PROGRAMS].map(decodeBase58).filter((key) => key && key.length === 32);
-    if (routes.length === 0) fail('No swap router is configured');
-    if (!routes.some((key) => bytes.includes(key))) fail('That transaction does not call a swap router this service uses');
-
-    const result = await privy.wallets().solana().signAndSendTransaction(walletId(), {
-      caip2: SOLANA_MAINNET,
-      transaction: request.transaction,
-      ...authContext(),
-    });
-    if (result.caip2 !== SOLANA_MAINNET || typeof result.hash !== 'string' || result.hash === '') {
-      fail('Unexpected Privy response');
-    }
-    process.stdout.write(JSON.stringify({ signature: result.hash }));
+  if (request.kind === 'create') {
+    await createWallet(privy, request);
   } else {
-    fail('Unknown request kind');
+    const wallet = await privy.wallets().get(walletId(request));
+    if (wallet.chain_type !== 'solana') fail('The configured wallet is not a Solana wallet');
+
+    if (request.kind === 'address') {
+      process.stdout.write(JSON.stringify({ address: wallet.address }));
+    } else if (request.kind === 'send') {
+      if (typeof request.input_mint !== 'string' || !MINT.test(request.input_mint)) fail('Invalid input mint');
+      if (typeof request.output_mint !== 'string' || !MINT.test(request.output_mint)) fail('Invalid output mint');
+      if (typeof request.transaction !== 'string' || !TRANSACTION.test(request.transaction)) fail('Invalid transaction');
+
+      const bytes = Buffer.from(request.transaction, 'base64');
+      if (bytes.length < 200) fail('Invalid transaction');
+
+      const owner = decodeBase58(wallet.address);
+      if (!owner || owner.length !== 32) fail('The wallet address did not decode');
+      if (!bytes.includes(owner)) fail('The transaction does not pay for itself out of this wallet');
+
+      const routes = [...ROUTER_PROGRAMS].map(decodeBase58).filter((key) => key && key.length === 32);
+      if (routes.length === 0) fail('No swap router is configured');
+      if (!routes.some((key) => bytes.includes(key))) fail('That transaction does not call a swap router this service uses');
+
+      const result = await privy.wallets().solana().signAndSendTransaction(walletId(request), {
+        caip2: SOLANA_MAINNET,
+        transaction: request.transaction,
+        ...authContext(),
+      });
+      if (result.caip2 !== SOLANA_MAINNET || typeof result.hash !== 'string' || result.hash === '') {
+        fail('Unexpected Privy response');
+      }
+      process.stdout.write(JSON.stringify({ signature: result.hash }));
+    } else {
+      fail('Unknown request kind');
+    }
   }
 } catch {
   // Never echo provider errors: they can carry credential-bearing request details.

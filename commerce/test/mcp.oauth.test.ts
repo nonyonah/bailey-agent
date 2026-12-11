@@ -251,6 +251,24 @@ describe('guest sessions, where connecting should not need an account', async ()
     assert.equal(foreign.guestOf(access), null);
   });
 
+  it('gives way to a real sign-in when one is configured, so wallets stay with an account', async () => {
+    const facade = createOAuthFacade({
+      publicUrl: BASE,
+      issuer: ISSUER,
+      client: { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET },
+      guest: { secret: GUEST_SECRET },
+    });
+    const registered = await run(facade, '/oauth/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [REDIRECT] }) });
+    const clientId = registered.body.client_id as string;
+    const authorize = await run(
+      facade,
+      `/oauth/authorize?${new URLSearchParams({ client_id: clientId, redirect_uri: REDIRECT, response_type: 'code', code_challenge: 'c', code_challenge_method: 'S256' })}`,
+    );
+    assert.equal(authorize.status, 302);
+    const upstream = new URL(authorize.headers.location as string);
+    assert.equal(`${upstream.origin}${upstream.pathname}`, `${ISSUER}/oauth/authorize`);
+  });
+
   it('is refused entirely when the deployment did not turn it on', async () => {
     const facade = createOAuthFacade({ publicUrl: BASE, issuer: ISSUER, client: { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET } });
     assert.equal(facade.guestOf('anything'), null);

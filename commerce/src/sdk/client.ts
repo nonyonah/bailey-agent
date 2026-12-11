@@ -334,14 +334,14 @@ export class CommerceClient {
     return this.#call<StockCatalogueView>(`/v1/stocks${query}`);
   }
 
-  /** The agent's own wallet on each rail, and why one might be missing. */
-  stockWallets() {
+  /** This person's own wallet on each rail, created for them and reused. */
+  stockWallets(userRef?: string) {
     return this.#call<{
       network: 'sepolia' | 'mainnet';
       base: { configured: boolean; address: string | null; reason: string | null; asset: string };
       solana: { configured: boolean; address: string | null; reason: string | null; asset: string };
       note: string;
-    }>('/v1/stocks/wallets');
+    }>(userRef ? `/v1/stocks/wallets?user_ref=${encodeURIComponent(userRef)}` : '/v1/stocks/wallets');
   }
 
   /** One buy. On mainnet the API requires the person's signed approval for it. */

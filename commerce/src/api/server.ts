@@ -17,6 +17,7 @@ import { assertNoCardData } from '../core/carddata.ts';
 import type { CardVault } from '../payments/vault.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { buyStock } from '../stocks/buy.ts';
+import { userWallet } from '../stocks/walletstore.ts';
 import { buySolanaStock } from '../stocks/solanabuy.ts';
 import type { StockRuntime } from '../config.ts';
 import { attemptView, describePlans, nextRunAt, parseFrequency, planView } from '../stocks/plans.ts';
@@ -873,24 +874,40 @@ export function createApiServer(options: ApiOptions) {
       // Where the agent's own wallets are, so "what is your address?" has an answer
       // that is true even when one rail has no wallet configured.
       if (method === 'GET' && path === '/v1/stocks/wallets') {
-        const addressOf = async (signer: { address(): Promise<string> } | null | undefined) => {
-          if (!signer) return { configured: false, address: null, reason: 'no signing wallet is configured on this deployment' };
+        // A wallet belongs to a person, not to the deployment: two people asking
+        // get two addresses, and the same person gets the same one everywhere.
+        const person = String(url.searchParams.get('user_ref') ?? '').trim();
+        const walletOf = async (
+          chain: 'base' | 'solana',
+          signer: { walletFor(key: string): Promise<{ walletId: string; address: string }> } | null | undefined,
+        ) => {
+          if (!person) {
+            return { configured: false, address: null, reason: 'each person has their own wallet; pass user_ref to see yours' };
+          }
+          if (!signer) return { configured: false, address: null, reason: `no ${chain} signing wallet is configured on this deployment` };
           try {
-            return { configured: true, address: await signer.address(), reason: null };
+            const wallet = await userWallet({
+              store,
+              signer,
+              chain,
+              userRefHash: store.userRefHash(person, options.userSalt),
+              now: now(),
+            });
+            return { configured: true, address: wallet.address, reason: null };
           } catch (error) {
             // The script's own words are the only way to tell a missing wallet id
             // from a rejected key, so they travel with the answer.
             const said = error instanceof Error ? error.message.trim().split('\n')[0] : '';
-            return { configured: false, address: null, reason: said ? `the signing wallet did not answer: ${said}` : 'the signing wallet did not answer' };
+            return { configured: false, address: null, reason: said || 'the wallet could not be created' };
           }
         };
-        const base = await addressOf(stocks.signer);
-        const solana = await addressOf(stocks.solana.signer);
+        const base = await walletOf('base', stocks.signer);
+        const solana = await walletOf('solana', stocks.solana.signer);
         send(response, 200, {
           network: rules.network,
           base: { ...base, asset: 'USDC on Base' },
           solana: { ...solana, asset: 'USDC on Solana' },
-          note: 'A rail without a wallet cannot fill a live buy; the mock network still works, and a mock fill moves nothing.',
+          note: 'These are this person\'s own wallets, created for them. Every wallet starts empty: fund it with USDC on the right chain before a live buy, and the mock network needs no funding at all.',
         });
         return;
       }

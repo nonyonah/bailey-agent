@@ -11,6 +11,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { CommerceError } from '../core/errors.ts';
 import type { StockSigner } from './buy.ts';
+import type { StockWallet } from './walletstore.ts';
 
 export interface PrivySignerOptions {
   /** Absolute path to the signer script. */
@@ -53,6 +54,9 @@ export function runSignerScript(script: string, payload: string, timeoutMs: numb
   });
 }
 
+const WALLET_ID = /^[A-Za-z0-9]{8,64}$/;
+const WALLET_KEY = /^[A-Za-z0-9_-]{8,64}$/;
+
 export class PrivyStockSigner implements StockSigner {
   readonly #options: PrivySignerOptions;
 
@@ -69,10 +73,31 @@ export class PrivyStockSigner implements StockSigner {
     return parsed.address;
   }
 
-  async send(call: { to: string; data: string; value: string; chainId: number }): Promise<{ hash: string }> {
+  /** A wallet for one person, created by the script and reused by its key. */
+  async walletFor(idempotencyKey: string): Promise<StockWallet> {
+    if (!WALLET_KEY.test(idempotencyKey)) {
+      throw new CommerceError('invalid_input', 'a wallet key is 8 to 64 letters, digits, dashes or underscores');
+    }
     const out = await runSignerScript(
       this.#options.script,
-      JSON.stringify({ kind: 'send', to: call.to, data: call.data, value: call.value, chain_id: call.chainId }),
+      JSON.stringify({ kind: 'create', idempotency_key: idempotencyKey }),
+      this.#options.timeoutMs ?? 45_000,
+    );
+    const parsed = JSON.parse(out) as { wallet_id?: string; address?: string };
+    if (typeof parsed.wallet_id !== 'string' || !WALLET_ID.test(parsed.wallet_id) || typeof parsed.address !== 'string'
+        || !/^0x[0-9a-fA-F]{40}$/.test(parsed.address)) {
+      throw new CommerceError('rail_unavailable', 'the signer did not return a wallet');
+    }
+    return { walletId: parsed.wallet_id, address: parsed.address };
+  }
+
+  async send(call: { to: string; data: string; value: string; chainId: number }, walletId: string): Promise<{ hash: string }> {
+    if (!WALLET_ID.test(walletId)) {
+      throw new CommerceError('invalid_input', 'a wallet id is required to sign a buy');
+    }
+    const out = await runSignerScript(
+      this.#options.script,
+      JSON.stringify({ kind: 'send', wallet_id: walletId, to: call.to, data: call.data, value: call.value, chain_id: call.chainId }),
       this.#options.timeoutMs ?? 60_000,
     );
     const parsed = JSON.parse(out) as { hash?: string; chain_id?: number };

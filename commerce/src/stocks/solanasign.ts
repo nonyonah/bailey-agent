@@ -10,10 +10,13 @@
 import { CommerceError } from '../core/errors.ts';
 import { findSignerScript, runSignerScript } from './signer.ts';
 import type { SolanaSigner } from './solanabuy.ts';
+import type { StockWallet } from './walletstore.ts';
 
 const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{40,100}$/;
 const MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const BASE64 = /^[A-Za-z0-9+/=]{100,20000}$/;
+const WALLET_ID = /^[A-Za-z0-9]{8,64}$/;
+const WALLET_KEY = /^[A-Za-z0-9_-]{8,64}$/;
 
 export interface SolanaSignerOptions {
   /** Absolute path to the signer script. */
@@ -37,13 +40,44 @@ export class PrivySolanaSigner implements SolanaSigner {
     return parsed.address;
   }
 
-  async sendTransaction(transaction: string, expected: { inputMint: string; outputMint: string }): Promise<{ signature: string }> {
-    if (!BASE64.test(transaction)) {
-      throw new CommerceError('invalid_input', 'a base64 transaction is required');
+  /** A wallet for one person, created by the script and reused by its key. */
+  async walletFor(idempotencyKey: string): Promise<StockWallet> {
+    if (!WALLET_KEY.test(idempotencyKey)) {
+      throw new CommerceError('invalid_input', 'a wallet key is 8 to 64 letters, digits, dashes or underscores');
     }
     const out = await runSignerScript(
       this.#options.script,
-      JSON.stringify({ kind: 'send', transaction, input_mint: expected.inputMint, output_mint: expected.outputMint }),
+      JSON.stringify({ kind: 'create', idempotency_key: idempotencyKey }),
+      this.#options.timeoutMs ?? 45_000,
+    );
+    const parsed = JSON.parse(out) as { wallet_id?: string; address?: string };
+    if (typeof parsed.wallet_id !== 'string' || !WALLET_ID.test(parsed.wallet_id) || typeof parsed.address !== 'string'
+        || !MINT.test(parsed.address)) {
+      throw new CommerceError('rail_unavailable', 'the signer did not return a Solana wallet');
+    }
+    return { walletId: parsed.wallet_id, address: parsed.address };
+  }
+
+  async sendTransaction(
+    transaction: string,
+    expected: { inputMint: string; outputMint: string },
+    walletId: string,
+  ): Promise<{ signature: string }> {
+    if (!BASE64.test(transaction)) {
+      throw new CommerceError('invalid_input', 'a base64 transaction is required');
+    }
+    if (!WALLET_ID.test(walletId)) {
+      throw new CommerceError('invalid_input', 'a wallet id is required to sign a buy');
+    }
+    const out = await runSignerScript(
+      this.#options.script,
+      JSON.stringify({
+        kind: 'send',
+        wallet_id: walletId,
+        transaction,
+        input_mint: expected.inputMint,
+        output_mint: expected.outputMint,
+      }),
       this.#options.timeoutMs ?? 90_000,
     );
     const parsed = JSON.parse(out) as { signature?: string };

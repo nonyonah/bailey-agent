@@ -15,6 +15,7 @@
  */
 import { CommerceError } from '../core/errors.ts';
 import { formatMoney, type Money } from '../core/money.ts';
+import { userWallet, type StockWallet } from './walletstore.ts';
 import type { Store, StockAttempt } from '../core/store.ts';
 import type { StockToken } from './api.ts';
 import { formatAtomic } from './buy.ts';
@@ -34,12 +35,19 @@ export const MAX_IMPACT_PCT = 1;
 export const IMPACT_CEILING_PCT = 2;
 
 export interface SolanaSigner {
+  /** The deployment's own wallet, used only to ask a venue what a token costs. */
   address(): Promise<string>;
+  /** A person's own wallet, created once and reused by its key. */
+  walletFor(idempotencyKey: string): Promise<StockWallet>;
   /**
-   * Sign and send one Jupiter transaction. The mints are passed so a signer can
-   * refuse anything that is not the swap it was asked to make.
+   * Sign and send one Jupiter transaction from one person's wallet. The mints are
+   * passed so a signer can refuse anything that is not the swap it was asked to make.
    */
-  sendTransaction(transaction: string, expected: { inputMint: string; outputMint: string }): Promise<{ signature: string }>;
+  sendTransaction(
+    transaction: string,
+    expected: { inputMint: string; outputMint: string },
+    walletId: string,
+  ): Promise<{ signature: string }>;
 }
 
 export interface LiquidityGate {
@@ -191,14 +199,15 @@ export async function buySolanaStock(deps: SolanaBuyDeps, input: SolanaBuyInput)
     throw new CommerceError('rail_unavailable', 'stock trading on Solana is not configured with a signing key');
   }
 
-  let taker: string;
+  let wallet: StockWallet;
   try {
-    taker = await deps.signer.address();
+    wallet = await userWallet({ store: deps.store, signer: deps.signer, chain: 'solana', userRefHash: input.userRefHash });
   } catch (error) {
-    const failure = error instanceof CommerceError ? error : new CommerceError('rail_unavailable', 'the signing wallet did not answer');
+    const failure = error instanceof CommerceError ? error : new CommerceError('rail_unavailable', 'your Solana wallet could not be created');
     await record('failed', failure.message);
     throw failure;
   }
+  const taker = wallet.address;
 
   let quote;
   try {
@@ -226,10 +235,11 @@ export async function buySolanaStock(deps: SolanaBuyDeps, input: SolanaBuyInput)
   let signature: string;
   try {
     const swap = await deps.jupiter.swap(quote, taker);
-    const sent = await deps.signer.sendTransaction(swap.transaction, {
-      inputMint: SOLANA_USDC_MINT,
-      outputMint: stock.mint,
-    });
+    const sent = await deps.signer.sendTransaction(
+      swap.transaction,
+      { inputMint: SOLANA_USDC_MINT, outputMint: stock.mint },
+      wallet.walletId,
+    );
     signature = sent.signature;
   } catch (error) {
     const failure = error instanceof CommerceError ? error : new CommerceError('payment_failed', 'the swap was not sent');
