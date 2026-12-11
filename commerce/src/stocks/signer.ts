@@ -19,7 +19,8 @@ export interface PrivySignerOptions {
   readonly timeoutMs?: number;
 }
 
-function run(script: string, payload: string, timeoutMs: number): Promise<string> {
+/** One fixed script, one JSON line in, one JSON line out. */
+export function runSignerScript(script: string, payload: string, timeoutMs: number): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const child = spawn(process.execPath, [script], { stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '';
@@ -59,7 +60,7 @@ export class PrivyStockSigner implements StockSigner {
   }
 
   async address(): Promise<string> {
-    const out = await run(this.#options.script, JSON.stringify({ kind: 'address' }), this.#options.timeoutMs ?? 30_000);
+    const out = await runSignerScript(this.#options.script, JSON.stringify({ kind: 'address' }), this.#options.timeoutMs ?? 30_000);
     const parsed = JSON.parse(out) as { address?: string };
     if (typeof parsed.address !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(parsed.address)) {
       throw new CommerceError('rail_unavailable', 'the signer did not return a wallet address');
@@ -68,7 +69,7 @@ export class PrivyStockSigner implements StockSigner {
   }
 
   async send(call: { to: string; data: string; value: string; chainId: number }): Promise<{ hash: string }> {
-    const out = await run(
+    const out = await runSignerScript(
       this.#options.script,
       JSON.stringify({ kind: 'send', to: call.to, data: call.data, value: call.value, chain_id: call.chainId }),
       this.#options.timeoutMs ?? 60_000,
