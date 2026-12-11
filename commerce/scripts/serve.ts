@@ -27,6 +27,7 @@ const mcpHttp = config.mcpHttp
       apiUrl: `http://${config.host}:${config.port}`,
       apiKey: mcpKey,
       clerk: config.mcpHttp.clerk,
+      oauthClient: config.mcpHttp.oauthClient,
     })
   : undefined;
 
