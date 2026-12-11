@@ -720,13 +720,19 @@ export function createApiServer(options: ApiOptions) {
         const holdings = [];
         const prices = new Map<string, number | null>();
         for (const position of held) {
-          // A holding can come from either rail, and only its own chain knows its precision.
-          let decimals = 0;
+          // A holding can come from either rail, and only its own chain knows its precision and its price.
+          let decimals: number;
+          let livePrice: number | null = null;
           try {
             decimals = (await stocks.catalogue.find(position.symbol)).decimals;
+            // The mock network posts one price on Base, so a position there is never unpriced.
+            if (rules.network === 'sepolia') livePrice = 1_000_000;
           } catch {
             const stock = await stocks.solana.stocks.find(position.symbol).catch(() => null);
-            decimals = stock ? (await stocks.solana.stocks.liquidity(stock.mint).catch(() => null))?.decimals ?? 8 : 0;
+            const liquidity = stock ? await stocks.solana.stocks.liquidity(stock.mint).catch(() => null) : null;
+            decimals = liquidity?.decimals ?? 8;
+            // The Solana mock still prices from CoinGecko's pools, so its holdings are marked at the market.
+            livePrice = liquidity?.priceUsd ? Math.round(liquidity.priceUsd * 1_000_000) : null;
           }
           holdings.push({
             symbol: position.symbol,
@@ -734,11 +740,7 @@ export function createApiServer(options: ApiOptions) {
             tokensAtomic: position.tokensAtomic,
             costUnits: costs.get(position.symbol) ?? 0,
           });
-          prices.set(position.symbol, (await store.latestStockQuote(position.symbol))?.priceMicros ?? null);
-        }
-        // The mock network posts one price, so a position is never unpriced there.
-        if (rules.network === 'sepolia') {
-          for (const [symbol, price] of prices) if (price === null) prices.set(symbol, 1_000_000);
+          prices.set(position.symbol, (await store.latestStockQuote(position.symbol))?.priceMicros ?? livePrice);
         }
         send(response, 200, portfolioView({
           holdings,
