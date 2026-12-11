@@ -24,6 +24,16 @@ function fail(message) {
   process.exit(1);
 }
 
+/**
+ * Only an app whose wallet sits behind a key quorum needs a signed authorization,
+ * and only then is the private key part of the configuration. Sending a placeholder
+ * along would be worse than sending nothing.
+ */
+function authContext() {
+  const key = String(process.env.PRIVY_AUTHORIZATION_PRIVATE_KEY ?? '').trim();
+  return key.length >= 32 ? { authorization_context: { authorization_private_keys: [key] } } : {};
+}
+
 /** Base58 to bytes, the small version: enough for a 32-byte key, no dependency. */
 function decodeBase58(text) {
   const bytes = [];
@@ -95,7 +105,7 @@ try {
     const result = await privy.wallets().solana().signAndSendTransaction(walletId(), {
       caip2: SOLANA_MAINNET,
       transaction: request.transaction,
-      authorization_context: { authorization_private_keys: [process.env.PRIVY_AUTHORIZATION_PRIVATE_KEY] },
+      ...authContext(),
     });
     if (result.caip2 !== SOLANA_MAINNET || typeof result.hash !== 'string' || result.hash === '') {
       fail('Unexpected Privy response');

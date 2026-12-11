@@ -108,6 +108,14 @@ there is none, and writes ids to `local/privy/agent-wallets.json` (or
 | `PRIVY_STOCK_WALLET_ID` | Base — signs the stock swap |
 | `PRIVY_SOLANA_WALLET_ID` | Solana — signs the Jupiter swap |
 
+The two wallets are configured differently in Privy and that changes what the
+server needs. The Solana wallet is app-owned, so `PRIVY_APP_ID` and
+`PRIVY_APP_SECRET` are enough. The Base wallet sits behind a key quorum, so a
+signing request for it also needs `PRIVY_AUTHORIZATION_PRIVATE_KEY` — the P-256
+key registered in that quorum. Both signer scripts send an authorization only
+when that key is present and plausible, so a placeholder value cannot break the
+rail it does not belong to.
+
 Both wallets start empty. A live buy needs USDC on the right chain plus SOL for
 fees on Solana; without it the buy is refused by the swap itself, with the reason
 recorded. Nothing else about the deployment changes, and the mock network needs no

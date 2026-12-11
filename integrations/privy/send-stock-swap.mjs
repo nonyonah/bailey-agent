@@ -21,6 +21,16 @@ function fail(message) {
   process.exit(1);
 }
 
+/**
+ * Only an app whose wallet sits behind a key quorum needs a signed authorization,
+ * and only then is the private key part of the configuration. Sending a placeholder
+ * along would be worse than sending nothing.
+ */
+function authContext() {
+  const key = String(process.env.PRIVY_AUTHORIZATION_PRIVATE_KEY ?? '').trim();
+  return key.length >= 32 ? { authorization_context: { authorization_private_keys: [key] } } : {};
+}
+
 function client() {
   const appId = process.env.PRIVY_APP_ID;
   const appSecret = process.env.PRIVY_APP_SECRET;
@@ -59,7 +69,7 @@ try {
     const result = await privy.wallets().ethereum().sendTransaction(walletId(), {
       caip2: 'eip155:8453',
       idempotency_key: request.idempotency_key ?? undefined,
-      authorization_context: { authorization_private_keys: [process.env.PRIVY_AUTHORIZATION_PRIVATE_KEY] },
+      ...authContext(),
       params: {
         transaction: { to: request.to, data: request.data, value: request.value, chain_id: BASE_MAINNET },
       },
