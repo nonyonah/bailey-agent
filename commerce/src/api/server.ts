@@ -870,6 +870,28 @@ export function createApiServer(options: ApiOptions) {
         return;
       }
 
+      // Where the agent's own wallets are, so "what is your address?" has an answer
+      // that is true even when one rail has no wallet configured.
+      if (method === 'GET' && path === '/v1/stocks/wallets') {
+        const addressOf = async (signer: { address(): Promise<string> } | null | undefined) => {
+          if (!signer) return { configured: false, address: null, reason: 'no signing wallet is configured on this deployment' };
+          try {
+            return { configured: true, address: await signer.address(), reason: null };
+          } catch {
+            return { configured: false, address: null, reason: 'the signing wallet did not answer' };
+          }
+        };
+        const base = await addressOf(stocks.signer);
+        const solana = await addressOf(stocks.solana.signer);
+        send(response, 200, {
+          network: rules.network,
+          base: { ...base, asset: 'USDC on Base' },
+          solana: { ...solana, asset: 'USDC on Solana' },
+          note: 'A rail without a wallet cannot fill a live buy; the mock network still works, and a mock fill moves nothing.',
+        });
+        return;
+      }
+
       if (method === 'POST' && path === '/v1/stocks/buy') {
         const body = await readBody(request);
         const userRef = String(body.user_ref ?? '');
