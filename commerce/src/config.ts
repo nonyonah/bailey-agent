@@ -25,6 +25,11 @@ import { dexFromEnv, type StockDex } from './stocks/dex.ts';
 import { stockRulesFromEnv, type StockRules } from './stocks/limits.ts';
 import { privySignerFromEnv } from './stocks/signer.ts';
 import type { StockSigner } from './stocks/buy.ts';
+import { CoinGeckoStocks, categoriesFromEnv } from './stocks/coingecko.ts';
+import { Jupiter } from './stocks/jupiter.ts';
+import { SolanaCluster } from './stocks/solana.ts';
+import { solanaSignerFromEnv } from './stocks/solanasign.ts';
+import { gateFromEnv, type LiquidityGate, type SolanaSigner } from './stocks/solanabuy.ts';
 
 export interface RuntimeConfig {
   readonly store: Store;
@@ -62,6 +67,17 @@ export interface StockRuntime {
   readonly chain: ChainReader;
   /** Null on the mock network, or when no signing key was configured. */
   readonly signer: StockSigner | null;
+  /** The Solana rail: tokenized stocks from CoinGecko, filled through Jupiter. */
+  readonly solana: SolanaStockRail;
+}
+
+export interface SolanaStockRail {
+  readonly stocks: CoinGeckoStocks;
+  readonly jupiter: Jupiter;
+  readonly cluster: SolanaCluster;
+  /** Null when no Solana key was configured; the mock network still works without one. */
+  readonly signer: SolanaSigner | null;
+  readonly gate: LiquidityGate;
 }
 
 /**
@@ -225,6 +241,13 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
       dex: dexFromEnv(env),
       chain: new BaseChain(stockRules.network),
       signer: privySignerFromEnv(env),
+      solana: {
+        stocks: new CoinGeckoStocks({ apiKey: env.COINGECKO_API_KEY ?? '', categories: categoriesFromEnv(env) }),
+        jupiter: new Jupiter({ apiKey: env.JUPITER_API_KEY ?? '' }),
+        cluster: new SolanaCluster({ url: env.SOLANA_RPC_URL }),
+        signer: solanaSignerFromEnv(env),
+        gate: gateFromEnv(env),
+      },
     },
   };
 }

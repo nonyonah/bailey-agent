@@ -17,6 +17,7 @@ import { assertNoCardData } from '../core/carddata.ts';
 import type { CardVault } from '../payments/vault.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { buyStock } from '../stocks/buy.ts';
+import { buySolanaStock } from '../stocks/solanabuy.ts';
 import type { StockRuntime } from '../config.ts';
 import { attemptView, describePlans, nextRunAt, parseFrequency, planView } from '../stocks/plans.ts';
 import { portfolioView } from '../stocks/portfolio.ts';
@@ -74,6 +75,14 @@ const CONSOLE_NOTICES: Record<string, string> = {
 };
 const CLIENT_SOURCES = new Set(['bailey', 'mcp', 'sdk', 'rest']);
 const APPROVAL_WINDOW_SECONDS = 120;
+
+/** The rail a stock request names. Base stays the default so no old caller changes. */
+export function chainOf(value: unknown): 'base' | 'solana' {
+  const raw = String(value ?? 'base').trim().toLowerCase();
+  if (raw === '' || raw === 'base') return 'base';
+  if (raw === 'solana') return 'solana';
+  throw new CommerceError('invalid_input', 'chain must be base or solana');
+}
 
 function asAmount(money: Money): { amount: string; currency: Currency } {
   return { amount: formatMoney(money), currency: money.currency };
@@ -539,9 +548,13 @@ export function createApiServer(options: ApiOptions) {
       const { rules } = stocks;
 
       if (method === 'GET' && path === '/v1/stocks') {
-        const tokens = await stocks.catalogue.tokens();
-        const chain = await stocks.catalogue.chain().catch(() => null);
-        send(response, 200, {
+        // One catalogue per rail: Coinbase's contracts on Base, CoinGecko's mints
+        // on Solana. `?chain=` narrows it; the default answers for both.
+        const wanted = String(url.searchParams.get('chain') ?? 'all').trim().toLowerCase();
+        if (wanted !== 'all' && wanted !== 'base' && wanted !== 'solana') {
+          throw new CommerceError('invalid_input', 'chain must be base, solana or all');
+        }
+        const body: Record<string, unknown> = {
           network: rules.network,
           enabled: rules.enabled,
           hard_cap: asAmount(rules.hardCap),
@@ -551,14 +564,42 @@ export function createApiServer(options: ApiOptions) {
             symbols: rules.limits.symbols,
             slippage_bps: rules.slippageBps,
           },
-          chain,
-          stocks: tokens.map((token) => ({
+        };
+        if (wanted !== 'solana') {
+          const tokens = await stocks.catalogue.tokens();
+          body.chain = await stocks.catalogue.chain().catch(() => null);
+          body.stocks = tokens.map((token) => ({
             symbol: token.symbol,
             name: token.name,
             address: token.address,
             decimals: token.decimals,
-          })),
-        });
+            chain: 'base',
+          }));
+        }
+        if (wanted !== 'base') {
+          const solana = await stocks.solana.stocks.stocks().catch(() => []);
+          body.solana = {
+            // The category is the catalogue: a new issuer listing appears here without a deploy.
+            source: 'coingecko',
+            gate: {
+              min_pool_usd: stocks.solana.gate.minReserveUsd,
+              max_impact_pct: stocks.solana.gate.maxImpactPct,
+            },
+            stocks: solana.map((stock) => ({
+              id: stock.id,
+              symbol: stock.symbol,
+              name: stock.name,
+              mint: stock.mint,
+              price_usd: stock.priceUsd,
+              market_cap_usd: stock.marketCapUsd,
+              volume_24h_usd: stock.volume24hUsd,
+              ath_usd: stock.athUsd,
+              ath_change_pct: stock.athChangePct,
+              chain: 'solana',
+            })),
+          };
+        }
+        send(response, 200, body);
         return;
       }
 
@@ -570,6 +611,30 @@ export function createApiServer(options: ApiOptions) {
         // A mainnet buy is a real transaction, so it needs the person's approval;
         // the mock network exists precisely so a first run needs no ceremony.
         if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_buy');
+        const chain = chainOf(body.chain);
+        if (chain === 'solana') {
+          const stock = await stocks.solana.stocks.find(String(body.symbol ?? ''));
+          const bought = await buySolanaStock(
+            {
+              store,
+              rules,
+              stocks: stocks.solana.stocks,
+              jupiter: stocks.solana.jupiter,
+              cluster: stocks.solana.cluster,
+              signer: stocks.solana.signer,
+              gate: stocks.solana.gate,
+              now,
+            },
+            { userRefHash, stock, usdcAmount: amount },
+          );
+          send(response, 201, {
+            buy: bought,
+            next_step: bought.mock
+              ? 'A mock fill at the CoinGecko pool price on Solana. Nothing was signed and no real token was bought.'
+              : 'Report the explorer link; the chain confirms the swap, not this response.',
+          });
+          return;
+        }
         const token = await stocks.catalogue.find(String(body.symbol ?? ''));
         const bought = await buyStock(
           { store, rules, dex: stocks.dex, chain: stocks.chain, signer: stocks.signer, now },
@@ -592,8 +657,11 @@ export function createApiServer(options: ApiOptions) {
         const frequency = parseFrequency(body.frequency);
         const rule = parseRule(body.rule);
         if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_plan_create');
+        const chain = chainOf(body.chain);
         // A plan that could never run is refused at creation, with the reason.
-        const token = await stocks.catalogue.find(symbol);
+        const token = chain === 'solana'
+          ? await stocks.solana.stocks.find(symbol)
+          : await stocks.catalogue.find(symbol);
         const spent = { currency: 'USD' as const, units: await store.stockSpentSince(userRefHash, at - 604_800_000) };
         void remainingThisWeek(rules.limits, spent);
         const plan = await store.createStockPlan({
@@ -602,6 +670,7 @@ export function createApiServer(options: ApiOptions) {
           usdcUnits: amount.units,
           frequency,
           rule: serializeRule(rule),
+          chain,
           nextRunAt: nextRunAt(frequency, at),
           now: at,
         });
@@ -651,10 +720,17 @@ export function createApiServer(options: ApiOptions) {
         const holdings = [];
         const prices = new Map<string, number | null>();
         for (const position of held) {
-          const token = await stocks.catalogue.find(position.symbol);
+          // A holding can come from either rail, and only its own chain knows its precision.
+          let decimals = 0;
+          try {
+            decimals = (await stocks.catalogue.find(position.symbol)).decimals;
+          } catch {
+            const stock = await stocks.solana.stocks.find(position.symbol).catch(() => null);
+            decimals = stock ? (await stocks.solana.stocks.liquidity(stock.mint).catch(() => null))?.decimals ?? 8 : 0;
+          }
           holdings.push({
             symbol: position.symbol,
-            decimals: token.decimals,
+            decimals,
             tokensAtomic: position.tokensAtomic,
             costUnits: costs.get(position.symbol) ?? 0,
           });
