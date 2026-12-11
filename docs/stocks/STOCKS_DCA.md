@@ -10,7 +10,8 @@ server, and chat commands in iMessage.
 - Reads the live tokenized-stock catalogue from Coinbase (keyless, ten-minute
   cache, every page) and Base's registry addresses.
 - Buys one stock with USDC: `mainnet` swaps through an aggregator from the agent's
-  Privy wallet; `sepolia` is a mock that writes a fake fill and signs nothing.
+  Privy wallet that belongs to the person buying; `sepolia` is a mock that writes a
+  fake fill and signs nothing.
 - Runs DCA plans (`daily` / `weekly`) from the commerce worker's existing tick.
 - A plan carries a rule. `always` buys every run; `dip` buys only when the token
   is under its own trailing average by a set percentage, judged against a price
@@ -114,8 +115,9 @@ node --experimental-strip-types src/mcp/server.ts
 Tools: `list_stocks`, `buy_stock`, `create_dca_plan` (with `rule`, `dip_pct`,
 `window_days`), `list_dca_plans`, `cancel_dca_plan`, `stock_portfolio`,
 `stock_activity`, `stock_wallets` — alongside the existing shopping tools.
-`stock_wallets` answers "what is your address" with each rail's signing wallet,
-which is where a person's USDC has to reach.
+`stock_wallets` answers "what is your address" with that person's own wallet on
+each rail, created for them the first time they ask and reused after that, which
+is where their USDC has to reach.
 Point any MCP client at it over stdio. The tool descriptions carry the limits, so
 a calling model sees the ceilings without reading this file.
 

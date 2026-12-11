@@ -102,3 +102,93 @@ describe('a mock buy on Base', async () => {
     });
   });
 });
+
+describe('who signs a live buy', async () => {
+  const mainnet = () => rules({ NETWORK: 'mainnet', STOCKS_ENABLED: 'true' });
+  const venueDex: StockDex = {
+    async quote() {
+      return {
+        approvalTarget: null,
+        amountInUnits: 2_000_000n,
+        amountOutUnits: 2_000_000_000_000_000_000n,
+        minimumOutUnits: 2_000_000_000_000_000_000n,
+        call: { to: `0x${'11'.repeat(20)}`, data: '0x', value: '0x0' },
+        source: 'kyberswap' as const,
+      };
+    },
+  };
+  const venueChain: ChainReader = {
+    async allowance() {
+      return 10n ** 30n;
+    },
+    async status() {
+      return 'success' as const;
+    },
+  };
+
+  /** A signer that records what it was asked for, and hands out one wallet per key. */
+  function recorder() {
+    const created: string[] = [];
+    const sends: Array<{ walletId: string; to: string }> = [];
+    return {
+      created,
+      sends,
+      signer: {
+        address: async () => `0x${'00'.repeat(20)}`,
+        async walletFor(key: string) {
+          created.push(key);
+          const n = created.length;
+          return { walletId: `wallet-${n}-${key.slice(-4)}`, address: `0x${String(n).repeat(40).slice(0, 40)}` };
+        },
+        async send(call: { to: string }, walletId: string) {
+          sends.push({ walletId, to: call.to });
+          return { hash: `0x${'ab'.repeat(32)}` };
+        },
+      },
+    };
+  }
+
+  it('gives each person their own wallet, and signs from it', async () => {
+    await withStore(async (store) => {
+      const recorded = recorder();
+      const one = store.userRefHash('person-one', SALT);
+      const two = store.userRefHash('person-two', SALT);
+      const deps = { store, rules: mainnet(), dex: venueDex, chain: venueChain, signer: recorded.signer };
+
+      const first = await buyStock(deps, { userRefHash: one, token: TOKEN, usdcAmount: parseMoney('2.00', 'USD') });
+      const second = await buyStock(deps, { userRefHash: two, token: TOKEN, usdcAmount: parseMoney('2.00', 'USD') });
+
+      assert.equal(recorded.created.length, 2, 'one create per person');
+      assert.notEqual(await store.stockWallet(one, 'base').then((w) => w?.address), await store.stockWallet(two, 'base').then((w) => w?.address));
+      assert.notEqual(recorded.sends[0]?.walletId, recorded.sends[1]?.walletId);
+      assert.ok(first.txHash && second.txHash);
+    });
+  });
+
+  it('reuses the wallet a person already has instead of making another', async () => {
+    await withStore(async (store) => {
+      const recorded = recorder();
+      const one = store.userRefHash('person-one', SALT);
+      const deps = { store, rules: mainnet(), dex: venueDex, chain: venueChain, signer: recorded.signer };
+
+      await buyStock(deps, { userRefHash: one, token: TOKEN, usdcAmount: parseMoney('2.00', 'USD') });
+      await buyStock(deps, { userRefHash: one, token: TOKEN, usdcAmount: parseMoney('2.00', 'USD') });
+
+      assert.equal(recorded.created.length, 1, 'created once');
+      assert.equal(recorded.sends.length, 2);
+      assert.equal(recorded.sends[0]?.walletId, recorded.sends[1]?.walletId);
+    });
+  });
+
+  it('keeps the first wallet a person is given when two requests race', async () => {
+    await withStore(async (store) => {
+      const one = store.userRefHash('person-race', SALT);
+      const [a, b] = await Promise.all([
+        store.saveStockWallet({ userRefHash: one, chain: 'base', walletId: 'wallet-first-1', address: `0x${'aa'.repeat(20)}` }),
+        store.saveStockWallet({ userRefHash: one, chain: 'base', walletId: 'wallet-second', address: `0x${'bb'.repeat(20)}` }),
+      ]);
+      assert.equal(a.walletId, b.walletId);
+      assert.equal((await store.stockWallet(one, 'base'))?.walletId, a.walletId);
+    });
+  });
+});

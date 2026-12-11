@@ -16,10 +16,14 @@ import { BASE_CHAIN_ID, type StockToken } from './api.ts';
 import { BASE_USDC, approveCallData, basescanTx, type ChainReader } from './chain.ts';
 import type { StockDex } from './dex.ts';
 import { FREQUENCIES, assertStockBuy, type StockRules, type StockNetwork } from './limits.ts';
+import { userWallet, type StockWallet } from './walletstore.ts';
 
 export interface StockSigner {
+  /** The deployment's own wallet, used only to ask a venue what a token costs. */
   address(): Promise<string>;
-  send(call: { to: string; data: string; value: string; chainId: number }): Promise<{ hash: string }>;
+  /** A person's own wallet, created once and reused by its key. */
+  walletFor(idempotencyKey: string): Promise<StockWallet>;
+  send(call: { to: string; data: string; value: string; chainId: number }, walletId: string): Promise<{ hash: string }>;
 }
 
 export interface StockBuyDeps {
@@ -132,7 +136,17 @@ export async function buyStock(deps: StockBuyDeps, input: StockBuyInput): Promis
     throw new CommerceError('rail_unavailable', 'stock trading is not configured with a signing key');
   }
 
-  const taker = await deps.signer.address();
+  // The person's own wallet does the buying: the quote is built for it and it is
+  // the only wallet that signs.
+  let wallet: StockWallet;
+  try {
+    wallet = await userWallet({ store, signer: deps.signer, chain: 'base', userRefHash: input.userRefHash, now });
+  } catch (error) {
+    const failure = error instanceof CommerceError ? error : new CommerceError('rail_unavailable', 'your Base wallet could not be created');
+    await record('failed', failure.message);
+    throw failure;
+  }
+  const taker = wallet.address;
   let plan;
   try {
     plan = await deps.dex.quote({
@@ -153,15 +167,18 @@ export async function buyStock(deps: StockBuyDeps, input: StockBuyInput): Promis
     if (plan.approvalTarget) {
       const allowance = await deps.chain.allowance(taker, plan.approvalTarget);
       if (allowance < plan.amountInUnits) {
-        await deps.signer.send({
-          to: BASE_USDC,
-          data: approveCallData(plan.approvalTarget, plan.amountInUnits),
-          value: '0x0',
-          chainId: BASE_CHAIN_ID,
-        });
+        await deps.signer.send(
+          {
+            to: BASE_USDC,
+            data: approveCallData(plan.approvalTarget, plan.amountInUnits),
+            value: '0x0',
+            chainId: BASE_CHAIN_ID,
+          },
+          wallet.walletId,
+        );
       }
     }
-    const sent = await deps.signer.send({ ...plan.call, chainId: BASE_CHAIN_ID });
+    const sent = await deps.signer.send({ ...plan.call, chainId: BASE_CHAIN_ID }, wallet.walletId);
     swapHash = sent.hash;
   } catch (error) {
     const failure = error instanceof CommerceError ? error : new CommerceError('payment_failed', 'the swap was not sent');

@@ -125,7 +125,11 @@ describe('reading a price', async () => {
       return { approvalTarget: null, amountInUnits: 1_000_000n, amountOutUnits: amountOut, minimumOutUnits: amountOut, call: { to: `0x${'11'.repeat(20)}`, data: '0x', value: '0x0' }, source: 'kyberswap' as const };
     },
   });
-  const signer = { address: async () => `0x${'22'.repeat(20)}`, send: async () => ({ hash: '0xdead' }) };
+  const signer = {
+    address: async () => `0x${'22'.repeat(20)}`,
+    walletFor: async () => ({ walletId: 'wallet-price-probe', address: `0x${'22'.repeat(20)}` }),
+    send: async () => ({ hash: '0xdead' }),
+  };
 
   it('prices the mock network at the one-token-per-USDC it fills at', async () => {
     assert.equal(await tokenPriceMicros({ dex: dex(0n), network: 'sepolia', signer: null }, TOKEN), 1_000_000);

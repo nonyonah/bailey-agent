@@ -86,8 +86,13 @@ signing wallet and its own demo script:
 Both rails share one engine: the same caps (`MAX_MAINNET_USD_PER_BUY` is an
 unraisable ceiling), the same plans with dip rules, the same portfolio, and the
 same MCP server. Every response names the rail it ran on — `buy.chain`,
-`plan.chain`, `attempt.chain` — and `GET /v1/stocks/wallets` says where each
-rail's own wallet is.
+`plan.chain`, `attempt.chain`.
+
+A wallet belongs to the person: `GET /v1/stocks/wallets?user_ref=…` and the
+`stock_wallets` MCP tool create this person's Base and Solana addresses the first
+time they ask and return the same two everywhere after that, and every buy signs
+from theirs. Connect from ChatGPT, Claude or the API, and the addresses follow the
+account.
 
 A deployment on the mock network opens `POST /v1/signup`, which mints a test-mode
 key so a visitor can try the API without asking anyone:

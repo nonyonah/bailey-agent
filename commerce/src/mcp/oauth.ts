@@ -270,9 +270,10 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
     if (challenge === '') return fail('invalid_request', 'PKCE is required: send a code_challenge');
     if (method !== 'S256') return fail('invalid_request', 'only the S256 code_challenge_method is served');
 
-    // No account, no detour: the person is connected as a guest the moment they
-    // arrive, which is what a sandbox deployment should feel like.
-    if (options.guest) {
+    // A real sign-in wins whenever there is one to offer: the person's wallets are
+    // keyed to their account, so a throwaway identity would lose them. A guest
+    // session is what a sandbox with no sign-in application falls back to.
+    if (!options.client && options.guest) {
       const guestCode = token();
       codes.set(guestCode, { clerkCode: '', clientId, redirectUri, at: now(), used: false, guest: true });
       const direct = new URL(redirectUri);
@@ -406,7 +407,9 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
 
   return {
     guestOf(token: string): GuestIdentity | null {
-      if (!options.guest) return null;
+      // With a sign-in application configured, every session is the person's own
+      // account and a guest token is not one this server issues.
+      if (!options.guest || options.client) return null;
       return verifyGuestToken(token, `${base}${GUEST_ISSUER_PATH}`, options.guest.secret, now());
     },
 
