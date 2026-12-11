@@ -41,6 +41,23 @@ services:
         value: '10'
       - key: MAX_MAINNET_USD_PER_BUY
         value: '5'
+      # The Solana rail's catalogue, prices and pool depth. The onchain endpoints
+      # (liquidity and decimals) only answer with a key, so a buy refuses without one.
+      - key: COINGECKO_API_KEY
+        sync: false
+      - key: COINGECKO_STOCK_CATEGORIES
+        value: xstocks-ecosystem
+      - key: SOLANA_MIN_POOL_USD
+        value: '10000'
+      - key: SOLANA_MAX_IMPACT_PCT
+        value: '1'
+      - key: JUPITER_API_KEY
+        sync: false
+      # The Solana signer: set the wallet id and Render's secret store holds the rest.
+      - key: PRIVY_SOLANA_WALLET_ID
+        sync: false
+      - key: SOLANA_RPC_URL
+        sync: false
       # Remote MCP: set both once the service URL and the Clerk instance exist.
       - key: COMMERCE_MCP_PUBLIC_URL
         sync: false

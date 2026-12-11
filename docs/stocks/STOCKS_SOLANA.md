@@ -90,6 +90,20 @@ keeps working.
 | `SOLANA_SIGNER_SCRIPT` | `integrations/privy/send-solana-swap.mjs` | The fixed signer. |
 | `SOLANA_ROUTER_PROGRAMS` | Jupiter v6 | The only programs a signed transaction may call. |
 
+## On Render
+
+The blueprint sets the non-secrets already. Two values have to be pasted into the
+service's environment, because they are keys:
+
+- `COINGECKO_API_KEY` — the Pro key (the onchain endpoints refuse a demo key's host).
+  Without it the catalogue still lists, and a live buy refuses because it cannot
+  check the pool.
+- `PRIVY_SOLANA_WALLET_ID` plus the existing `PRIVY_APP_ID`, `PRIVY_APP_SECRET` and
+  `PRIVY_AUTHORIZATION_PRIVATE_KEY`, for a wallet funded with USDC.
+
+`NETWORK=sepolia` is the demo setting: every buy is a mock at the CoinGecko pool
+price, and the attempt id says `mock`.
+
 ## What this is not
 
 - **Not a share.** An xStock is an issuer's token that tracks a share; the
