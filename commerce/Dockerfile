@@ -25,6 +25,12 @@ ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
 COPY commerce/package.json commerce/package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
+# The signing scripts live outside this package and hold the only path to a key,
+# so the image carries them and their one dependency.
+COPY integrations/privy/package.json integrations/privy/package-lock.json ./integrations/privy/
+RUN cd integrations/privy && npm ci --omit=dev --no-audit --no-fund
+COPY integrations/privy/send-stock-swap.mjs integrations/privy/send-solana-swap.mjs ./integrations/privy/
+
 COPY commerce/tsconfig.json ./
 COPY commerce/src ./src
 COPY commerce/scripts ./scripts

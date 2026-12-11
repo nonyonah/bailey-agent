@@ -1029,7 +1029,9 @@ export function createApiServer(options: ApiOptions) {
             tokensAtomic: position.tokensAtomic,
             costUnits: costs.get(position.symbol) ?? 0,
           });
-          prices.set(position.symbol, (await store.latestStockQuote(position.symbol))?.priceMicros ?? livePrice);
+          // A Solana holding is marked at the pool, which is the price a fill would meet;
+          // a recorded quote is only used when no pool could be read.
+          prices.set(position.symbol, livePrice ?? (await store.latestStockQuote(position.symbol))?.priceMicros ?? null);
         }
         send(response, 200, portfolioView({
           holdings,
