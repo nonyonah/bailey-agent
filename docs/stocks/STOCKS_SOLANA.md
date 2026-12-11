@@ -90,6 +90,37 @@ keeps working.
 | `SOLANA_SIGNER_SCRIPT` | `integrations/privy/send-solana-swap.mjs` | The fixed signer. |
 | `SOLANA_ROUTER_PROGRAMS` | Jupiter v6 | The only programs a signed transaction may call. |
 
+## The agent's wallets
+
+One wallet per rail, owned by the app and never exported:
+
+```sh
+PRIVY_APP_ID=… PRIVY_APP_SECRET=… PRIVY_AUTHORIZATION_PRIVATE_KEY=… \
+  node integrations/privy/assign-agent-wallets.mjs
+```
+
+It finds an existing Base or Solana wallet for the agent, creates one only when
+there is none, and writes ids to `local/privy/agent-wallets.json` (or
+`BAILEY_AGENT_WALLETS`). A second run changes nothing. Then set on the server:
+
+| variable | rail |
+| --- | --- |
+| `PRIVY_STOCK_WALLET_ID` | Base — signs the stock swap |
+| `PRIVY_SOLANA_WALLET_ID` | Solana — signs the Jupiter swap |
+
+The two wallets are configured differently in Privy and that changes what the
+server needs. The Solana wallet is app-owned, so `PRIVY_APP_ID` and
+`PRIVY_APP_SECRET` are enough. The Base wallet sits behind a key quorum, so a
+signing request for it also needs `PRIVY_AUTHORIZATION_PRIVATE_KEY` — the P-256
+key registered in that quorum. Both signer scripts send an authorization only
+when that key is present and plausible, so a placeholder value cannot break the
+rail it does not belong to.
+
+Both wallets start empty. A live buy needs USDC on the right chain plus SOL for
+fees on Solana; without it the buy is refused by the swap itself, with the reason
+recorded. Nothing else about the deployment changes, and the mock network needs no
+funding at all.
+
 ## On Render
 
 The blueprint sets the non-secrets already. Two values have to be pasted into the
