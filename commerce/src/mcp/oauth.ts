@@ -18,7 +18,10 @@
  * and a switchboard, not an identity provider.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+
+/** The issuer a guest token carries, which is how the MCP endpoint tells it from Clerk's. */
+export const GUEST_ISSUER_PATH = '/oauth/guest';
 
 export interface ClerkOAuthClient {
   /** The Clerk OAuth application the operator registered once. */
@@ -31,15 +34,58 @@ export interface OAuthFacadeOptions {
   readonly publicUrl: string;
   /** The Clerk instance that signs people in. */
   readonly issuer: string;
-  readonly client: ClerkOAuthClient;
+  readonly client: ClerkOAuthClient | null;
   readonly scopes?: readonly string[];
   readonly fetchImpl?: typeof fetch;
   readonly now?: () => number;
+  /**
+   * On a deployment where nothing can spend real money, a person can connect
+   * without an account: the facade mints its own guest token instead of sending
+   * them to Clerk. Off by default, and it must stay off where a rail is live.
+   */
+  readonly guest?: { readonly secret: string; readonly ttlSeconds?: number } | null;
 }
 
 export interface OAuthFacade {
   /** Answers the request when it belongs to the OAuth flow and returns true. */
   handle(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
+  /** Who a bearer token names, when the facade is the one that minted it. */
+  guestOf(token: string): GuestIdentity | null;
+}
+
+export interface GuestIdentity {
+  readonly subject: string;
+  readonly userRef: string;
+}
+
+const b64 = (value: string | Buffer): string => Buffer.from(value).toString('base64url');
+
+function sign(secret: string, payload: string): string {
+  return createHmac('sha256', secret).update(payload).digest('base64url');
+}
+
+/**
+ * The guest token: our own signature, our own issuer, and nothing it can reach
+ * that spends money. Verified here rather than by Clerk, which never saw it.
+ */
+export function verifyGuestToken(token: string, issuer: string, secret: string, now: number): GuestIdentity | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [header, payload, signature] = parts as [string, string, string];
+  const expected = sign(secret, `${header}.${payload}`);
+  const given = Buffer.from(signature);
+  const wanted = Buffer.from(expected);
+  if (given.length !== wanted.length || !timingSafeEqual(given, wanted)) return null;
+  let claims: { iss?: string; sub?: string; exp?: number };
+  try {
+    claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as typeof claims;
+  } catch {
+    return null;
+  }
+  if (claims.iss !== issuer) return null;
+  if (typeof claims.exp !== 'number' || claims.exp * 1000 <= now) return null;
+  if (typeof claims.sub !== 'string' || claims.sub === '') return null;
+  return { subject: claims.sub, userRef: `guest:${claims.sub}` };
 }
 
 const CLIENT_TTL_MS = 60 * 60 * 1000;
@@ -68,6 +114,8 @@ interface IssuedCode {
   readonly redirectUri: string;
   readonly at: number;
   used: boolean;
+  /** Set when the facade minted this itself, without a Clerk sign-in. */
+  readonly guest?: boolean;
 }
 
 function json(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
@@ -178,6 +226,25 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
     });
   };
 
+  const issueGuestToken = (subject: string, at: number): Record<string, unknown> => {
+    const secret = (options.guest as { secret: string }).secret;
+    const ttl = options.guest?.ttlSeconds ?? 12 * 60 * 60;
+    const header = b64(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+    const payload = b64(JSON.stringify({
+      iss: `${base}${GUEST_ISSUER_PATH}`,
+      sub: subject,
+      iat: Math.floor(at / 1000),
+      exp: Math.floor(at / 1000) + ttl,
+      scope: scopes.join(' '),
+    }));
+    return {
+      access_token: `${header}.${payload}.${sign(secret, `${header}.${payload}`)}`,
+      token_type: 'Bearer',
+      expires_in: ttl,
+      scope: scopes.join(' '),
+    };
+  };
+
   const authorize = async (res: ServerResponse, url: URL) => {
     const clientId = url.searchParams.get('client_id') ?? '';
     const redirectUri = url.searchParams.get('redirect_uri') ?? '';
@@ -203,6 +270,19 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
     if (challenge === '') return fail('invalid_request', 'PKCE is required: send a code_challenge');
     if (method !== 'S256') return fail('invalid_request', 'only the S256 code_challenge_method is served');
 
+    // No account, no detour: the person is connected as a guest the moment they
+    // arrive, which is what a sandbox deployment should feel like.
+    if (options.guest) {
+      const guestCode = token();
+      codes.set(guestCode, { clerkCode: '', clientId, redirectUri, at: now(), used: false, guest: true });
+      const direct = new URL(redirectUri);
+      direct.searchParams.set('code', guestCode);
+      if (state) direct.searchParams.set('state', state);
+      redirect(res, direct.toString());
+      return;
+    }
+
+    if (!options.client) return fail('temporarily_unavailable', 'this server has no sign-in application configured');
     const flow = token();
     flows.set(flow, { clientId, redirectUri, state, scope: url.searchParams.get('scope') ?? scopes.join(' '), at: now() });
     const upstream = new URL(`${issuer}/oauth/authorize`);
@@ -243,7 +323,13 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
   const exchange = async (req: IncomingMessage, res: ServerResponse) => {
     const body = await form(req);
     const grant = body.get('grant_type') ?? '';
-    const basic = Buffer.from(`${options.client.clientId}:${options.client.clientSecret}`).toString('base64');
+    // Only a Clerk exchange needs the sign-in application; a guest code does not.
+    const basic = options.client
+      ? Buffer.from(`${options.client.clientId}:${options.client.clientSecret}`).toString('base64')
+      : '';
+    const needsClient = () => {
+      json(res, 400, { error: 'temporarily_unavailable', error_description: 'this server has no sign-in application configured' });
+    };
 
     if (grant === 'authorization_code') {
       const code = body.get('code') ?? '';
@@ -254,6 +340,11 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
       }
       issued.used = true;
       codes.delete(code);
+      if (issued.guest) {
+        const identity = `guest_${token().slice(0, 20)}`;
+        json(res, 200, issueGuestToken(identity, now()));
+        return;
+      }
       const payload = new URLSearchParams({
         grant_type: 'authorization_code',
         code: issued.clerkCode,
@@ -261,7 +352,14 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
       });
       const verifier = body.get('code_verifier');
       if (verifier) payload.set('code_verifier', verifier);
+      if (!options.client) return needsClient();
       return forward(res, payload, basic);
+    }
+    if (grant === 'refresh_token' && options.guest) {
+      // A guest has no Clerk session to refresh; the token is simply re-minted.
+      const identity = `guest_${token().slice(0, 20)}`;
+      json(res, 200, issueGuestToken(identity, now()));
+      return;
     }
     if (grant === 'refresh_token') {
       const refresh = body.get('refresh_token') ?? '';
@@ -269,6 +367,7 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
         json(res, 400, { error: 'invalid_request', error_description: 'a refresh_token is required' });
         return;
       }
+      if (!options.client) return needsClient();
       return forward(res, new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refresh }), basic);
     }
     json(res, 400, { error: 'unsupported_grant_type', error_description: `${grant || 'that grant'} is not served here` });
@@ -306,6 +405,11 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
   };
 
   return {
+    guestOf(token: string): GuestIdentity | null {
+      if (!options.guest) return null;
+      return verifyGuestToken(token, `${base}${GUEST_ISSUER_PATH}`, options.guest.secret, now());
+    },
+
     async handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
       const url = new URL(req.url ?? '/', base);
       const route = url.pathname.replace(/\/$/, '') || '/';

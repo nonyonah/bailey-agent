@@ -372,6 +372,32 @@ export class Store {
     };
   }
 
+  /**
+   * A developer row for a key the operator already holds — the one the MCP server
+   * calls the API with. Registering creates a key the operator did not choose, so
+   * a deployment that has both halves configured could still come up with a key
+   * that belongs to nobody; this makes the row exist for whichever key was set.
+   */
+  async ensureDeveloperKey(rawKey: string, name: string, now = Date.now()): Promise<Developer> {
+    if (typeof rawKey !== 'string' || rawKey.length < 20) {
+      throw new CommerceError('invalid_input', 'a server key must be at least 20 characters');
+    }
+    const existing = await this.developerByKey(rawKey);
+    if (existing) return existing;
+    const id = newId('dev');
+    // Test mode: a server key exists so tools can be called, not so money can move.
+    await this.#all(
+      'INSERT INTO developers(id,name,key_hash,key_prefix,webhook_url,webhook_secret_id,test_mode,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',
+      [id, name, hashKey(rawKey), rawKey.slice(0, 14), null, null, 1, now],
+    );
+    const row = await this.#one<{ id: string; name: string; webhook_url: string | null; webhook_secret_id: string | null; test_mode: number }>(
+      'SELECT id,name,webhook_url,webhook_secret_id,test_mode FROM developers WHERE id=$1',
+      [id],
+    );
+    if (!row) throw new CommerceError('store_unavailable', 'the server key could not be recorded');
+    return { id: row.id, name: row.name, webhookUrl: row.webhook_url, webhookSecretId: row.webhook_secret_id, testMode: num(row.test_mode) === 1 };
+  }
+
   async developerByKey(rawKey: string): Promise<Developer | null> {
     if (typeof rawKey !== 'string' || rawKey.length < 20) return null;
     const row = await this.#one<{ id: string; name: string; webhook_url: string | null; webhook_secret_id: string | null; test_mode: number }>(
