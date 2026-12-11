@@ -60,8 +60,9 @@ function decodeBase58(text) {
 function client() {
   const appId = process.env.PRIVY_APP_ID;
   const appSecret = process.env.PRIVY_APP_SECRET;
-  const key = process.env.PRIVY_AUTHORIZATION_PRIVATE_KEY;
-  if (!appId || !appSecret || !key) fail('Privy credentials are not configured');
+  // The authorization key belongs to a key quorum, and a wallet the app owns
+  // outright has none to present, so only the app's own credentials are required.
+  if (!appId || !appSecret) fail('Privy credentials are not configured');
   return new PrivyClient({ appId, appSecret });
 }
 

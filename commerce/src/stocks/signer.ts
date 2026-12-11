@@ -90,6 +90,7 @@ export class PrivyStockSigner implements StockSigner {
 export function findSignerScript(name: string): string {
   const candidates = [
     path.resolve(import.meta.dirname, '../../../integrations/privy', name),
+    path.resolve(process.cwd(), 'integrations/privy', name),
     path.resolve('/app/integrations/privy', name),
   ];
   return candidates.find((candidate) => existsSync(candidate)) ?? (candidates[0] as string);
