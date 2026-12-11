@@ -215,13 +215,13 @@ async function solanaToken(deps: DcaDeps, symbol: string): Promise<StockToken> {
  * reads, so the rule and the fill never disagree about what the stock costs.
  */
 async function solanaPriceMicros(deps: DcaDeps, token: StockToken): Promise<number> {
-  if (deps.rules.network === 'sepolia') return 1_000_000;
   if (!deps.solana) throw new CommerceError('rail_unavailable', 'Solana plans are not configured on this deployment');
-  const liquidity = await deps.solana.stocks.liquidity(token.address);
-  if (liquidity.priceUsd === null || !(liquidity.priceUsd > 0)) {
-    throw new CommerceError('store_unavailable', `CoinGecko has no pool price for ${token.symbol} right now`);
-  }
-  return Math.round(liquidity.priceUsd * 1_000_000);
+  const liquidity = await deps.solana.stocks.liquidity(token.address).catch(() => null);
+  // Even on the mock network the pool price is real data, so a dip rule judges the
+  // actual market rather than the one-dollar fiction the Base mock needs.
+  if (liquidity?.priceUsd && liquidity.priceUsd > 0) return Math.round(liquidity.priceUsd * 1_000_000);
+  if (deps.rules.network === 'sepolia') return 1_000_000;
+  throw new CommerceError('store_unavailable', `CoinGecko has no pool price for ${token.symbol} right now`);
 }
 
 /** One scheduled Solana buy, in the same result shape the Base path returns. */

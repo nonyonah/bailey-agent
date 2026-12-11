@@ -7,9 +7,8 @@
  * model turn. The script also refuses anything but the swap it was asked for, so
  * a transaction that arrived from somewhere else cannot be signed by accident.
  */
-import path from 'node:path';
 import { CommerceError } from '../core/errors.ts';
-import { runSignerScript } from './signer.ts';
+import { findSignerScript, runSignerScript } from './signer.ts';
 import type { SolanaSigner } from './solanabuy.ts';
 
 const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{40,100}$/;
@@ -62,8 +61,7 @@ export class PrivySolanaSigner implements SolanaSigner {
  */
 export function solanaSignerFromEnv(env: NodeJS.ProcessEnv = process.env): SolanaSigner | null {
   const configured = String(env.SOLANA_SIGNER_SCRIPT ?? '').trim();
-  const fallback = path.resolve(import.meta.dirname, '../../../integrations/privy/send-solana-swap.mjs');
-  const script = configured || fallback;
+  const script = configured || findSignerScript('send-solana-swap.mjs');
   if (!configured && !env.PRIVY_SOLANA_WALLET_ID) return null;
   return new PrivySolanaSigner({ script });
 }

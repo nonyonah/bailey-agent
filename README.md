@@ -68,27 +68,29 @@ the passkey review site. The tool has no approve, execute or pay action, and it
 holds no card data. Agent wallets, their limits and Paycrest payouts are described
 in [agent wallets](docs/commerce/AGENT_WALLETS.md).
 
-## Stock DCA on Solana (Coingecko Long Tail)
+## Stock DCA
 
-New on this branch, built after 1 December for the Coingecko × Superteam Long
-Tail hackathon: a second rail for Bailey's stock plans that fills on Solana
-instead of Base. The catalogue, the price and the pool depth all come from
-Coingecko's API, the fill comes from Jupiter, and every number a person sees is
-traceable to a call rather than to a model's memory.
+Bailey buys tokenized stocks on a schedule, under caps that live in code and not
+in a prompt. Two rails do the buying, and each has its own catalogue, its own
+signing wallet and its own demo script:
 
-- `commerce/src/stocks/coingecko.ts` — tokenized equities from Coingecko's
-  `xstocks-ecosystem` category, resolved to their Solana mints through
-  `include_platform`, plus onchain pool reserve and volume for the gate.
-- `commerce/src/stocks/jupiter.ts` — one quote, one swap transaction.
-- `commerce/src/stocks/solanabuy.ts` — the buy: the same code-enforced caps as
-  the Base rail, then pool depth, price impact, signer, and the fill read back
-  from the chain's own token balances.
-- `docs/stocks/STOCKS_SOLANA.md` — endpoints, configuration and what it refuses.
-- The Base rail from `docs/stocks/STOCKS_DCA.md` is unchanged and still the
-  default; `chain` is a parameter on the API and on the MCP tools.
+|  | Base | Solana |
+| --- | --- | --- |
+| catalogue | Coinbase's tokenized stocks (497 tokens, `AAPLc`) | Coingecko's tokenized-stock categories (107 tokens, `AAPLx`) |
+| venue | KyberSwap or 0x | Jupiter |
+| price | the venue's own quote | Coingecko's pool price |
+| extra gate | — | pool depth and price impact, from Coingecko's onchain data |
+| docs | [docs/stocks/STOCKS_DCA.md](docs/stocks/STOCKS_DCA.md) | [docs/stocks/STOCKS_SOLANA.md](docs/stocks/STOCKS_SOLANA.md) |
+| demo | `node commerce/scripts/stocks-base-demo.ts` | `COINGECKO_API_KEY=… node commerce/scripts/stocks-solana-demo.ts` |
 
-A deployment on the mock network opens `POST /v1/signup`, which mints a
-test-mode key so a visitor can try the API without asking anyone:
+Both rails share one engine: the same caps (`MAX_MAINNET_USD_PER_BUY` is an
+unraisable ceiling), the same plans with dip rules, the same portfolio, and the
+same MCP server. Every response names the rail it ran on — `buy.chain`,
+`plan.chain`, `attempt.chain` — and `GET /v1/stocks/wallets` says where each
+rail's own wallet is.
+
+A deployment on the mock network opens `POST /v1/signup`, which mints a test-mode
+key so a visitor can try the API without asking anyone:
 
 ```sh
 KEY=$(curl -s -X POST https://<host>/v1/signup -H 'content-type: application/json' -d '{"name":"judge"}' | jq -r .api_key)
@@ -97,11 +99,6 @@ curl -s "https://<host>/v1/stocks?chain=solana" -H "x-api-key: $KEY"
 
 It is off on mainnet unless `COMMERCE_SIGNUP=on`, and it hands out three keys an
 hour per address.
-
-Submission material for the hackathon — what is new, how Coingecko is used, what
-is mock and what is not — is in
-[docs/hackathon/LONG_TAIL_SUBMISSION.md](docs/hackathon/LONG_TAIL_SUBMISSION.md),
-with a shot-by-shot [demo script](docs/hackathon/DEMO_SCRIPT.md).
 
 Data by Coingecko API.
 
