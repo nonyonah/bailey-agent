@@ -67,10 +67,10 @@ export function createMcpHttp(options: McpHttpOptions): McpHttp {
   const resource = `${base}${path}`;
   const metadataPath = resourceMetadataPath(path);
   const legacyMetadataPath = resourceMetadataPath('');
-  const verifier = new ClerkVerifier(
-    { ...options.clerk, ...(options.clerk.audience ? {} : { audience: resource }) },
-    options.now ?? Date.now,
-  );
+  // Clerk's tokens are checked for issuer and signature; `aud` is only checked when
+  // the operator names the value Clerk stamps there, because a guessed audience
+  // rejects every token a person actually signs in with.
+  const verifier = new ClerkVerifier({ ...options.clerk }, options.now ?? Date.now);
 
   const metadata = () =>
     protectedResourceMetadata({ resource, authorizationServer: verifier.issuer });
