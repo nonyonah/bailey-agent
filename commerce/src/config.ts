@@ -25,6 +25,11 @@ import { dexFromEnv, type StockDex } from './stocks/dex.ts';
 import { stockRulesFromEnv, type StockRules } from './stocks/limits.ts';
 import { privySignerFromEnv } from './stocks/signer.ts';
 import type { StockSigner } from './stocks/buy.ts';
+import { CoinGeckoStocks, categoriesFromEnv } from './stocks/coingecko.ts';
+import { Jupiter } from './stocks/jupiter.ts';
+import { SolanaCluster } from './stocks/solana.ts';
+import { solanaSignerFromEnv } from './stocks/solanasign.ts';
+import { gateFromEnv, type LiquidityGate, type SolanaSigner } from './stocks/solanabuy.ts';
 
 export interface RuntimeConfig {
   readonly store: Store;
@@ -46,6 +51,11 @@ export interface RuntimeConfig {
   readonly stocks: StockRuntime;
   /** The remote MCP endpoint, when a browser client should reach it by URL. */
   readonly mcpHttp: McpHttpRuntime | null;
+  /**
+   * Whether a visitor may mint a test-mode key from the API itself. On by default
+   * only on the mock network, where nothing a key can reach spends money.
+   */
+  readonly signup: boolean;
 }
 
 export interface McpHttpRuntime {
@@ -62,6 +72,17 @@ export interface StockRuntime {
   readonly chain: ChainReader;
   /** Null on the mock network, or when no signing key was configured. */
   readonly signer: StockSigner | null;
+  /** The Solana rail: tokenized stocks from CoinGecko, filled through Jupiter. */
+  readonly solana: SolanaStockRail;
+}
+
+export interface SolanaStockRail {
+  readonly stocks: CoinGeckoStocks;
+  readonly jupiter: Jupiter;
+  readonly cluster: SolanaCluster;
+  /** Null when no Solana key was configured; the mock network still works without one. */
+  readonly signer: SolanaSigner | null;
+  readonly gate: LiquidityGate;
 }
 
 /**
@@ -69,6 +90,13 @@ export interface StockRuntime {
  * URL and the Clerk instance are set, because half of it is a server anyone could
  * call with no way to tell who is calling.
  */
+/** An explicit setting wins; unset means open on the mock network and closed on mainnet. */
+export function signupFromEnv(env: NodeJS.ProcessEnv, network: 'sepolia' | 'mainnet'): boolean {
+  const raw = String(env.COMMERCE_SIGNUP ?? '').trim().toLowerCase();
+  if (raw === '') return network === 'sepolia';
+  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+}
+
 export function mcpHttpFromEnv(env: NodeJS.ProcessEnv): McpHttpRuntime | null {
   const publicUrl = String(env.COMMERCE_MCP_PUBLIC_URL ?? '').trim().replace(/\/$/, '');
   const issuer = String(env.CLERK_ISSUER ?? '').trim().replace(/\/$/, '');
@@ -218,6 +246,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     affiliate,
     vault: vaultFromEnv(env),
     mcpHttp: mcpHttpFromEnv(env),
+    signup: signupFromEnv(env, stockRules.network),
     stocks: {
       // Read once at boot: a bad cap fails in front of the operator, not at a buy.
       rules: stockRules,
@@ -225,6 +254,13 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
       dex: dexFromEnv(env),
       chain: new BaseChain(stockRules.network),
       signer: privySignerFromEnv(env),
+      solana: {
+        stocks: new CoinGeckoStocks({ apiKey: env.COINGECKO_API_KEY ?? '', categories: categoriesFromEnv(env) }),
+        jupiter: new Jupiter({ apiKey: env.JUPITER_API_KEY ?? '' }),
+        cluster: new SolanaCluster({ url: env.SOLANA_RPC_URL }),
+        signer: solanaSignerFromEnv(env),
+        gate: gateFromEnv(env),
+      },
     },
   };
 }

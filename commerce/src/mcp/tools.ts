@@ -73,15 +73,19 @@ export const schemas = {
   },
   list_stocks: {
     description:
-      'List the tokenized stocks this deployment can buy on Base, with each token contract and its decimals, plus the per-buy and weekly limits in USDC. Read this before naming a symbol.',
-    inputSchema: z.object({ limit: z.number().int().min(1).max(500).optional() }),
+      'List the tokenized stocks this deployment can buy, with each token’s contract or mint, plus the per-buy and weekly limits in USDC. Two rails: base carries Coinbase’s tokenized stocks, solana carries tokenized equities priced and checked through CoinGecko. Read this before naming a symbol.',
+    inputSchema: z.object({
+      chain: z.enum(['base', 'solana', 'all']).optional().describe('Which rail to list. Default all.'),
+      limit: z.number().int().min(1).max(500).optional(),
+    }),
   },
   buy_stock: {
     description:
       'Buy one tokenized stock with USDC now. The API enforces the per-buy cap, the weekly cap, the symbol allowlist and a global kill switch in code; a refusal says why and buys nothing. On mainnet this needs the person’s approval first. Returns the token amount and a Basescan link, or a mock id on the Sepolia mock network where nothing is signed.',
     inputSchema: z.object({
-      symbol: z.string().min(1).max(10).describe('Onchain symbol, such as AAPLc. A bare ticker resolves when it is unambiguous.'),
+      symbol: z.string().min(1).max(10).describe('Onchain symbol, such as AAPLc on Base or AAPLx on Solana. A bare ticker resolves when it is unambiguous.'),
       amount: z.string().regex(/^\d+(?:\.\d{1,2})?$/).describe('USDC amount, at most two decimals.'),
+      chain: z.enum(['base', 'solana']).optional().describe('Which rail fills the buy. Default base.'),
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
   },
@@ -92,6 +96,7 @@ export const schemas = {
       symbol: z.string().min(1).max(10),
       amount: z.string().regex(/^\d+(?:\.\d{1,2})?$/).describe('USDC per run, at most two decimals.'),
       frequency: z.enum(['daily', 'weekly']),
+      chain: z.enum(['base', 'solana']).optional().describe('Which rail fills the plan. Default base.'),
       rule: z.enum(['always', 'dip']).optional().describe('"always" (default) buys every run; "dip" waits for a price below the trailing average.'),
       dip_pct: z.number().min(0.1).max(50).optional().describe('For a dip rule: how far under the average, in percent. Default 3.'),
       window_days: z.number().int().min(1).max(30).optional().describe('For a dip rule: the trailing window in days. Default 7.'),
@@ -209,24 +214,34 @@ export function createToolHandlers(options: {
       }
     },
 
-    async listStocks(input: { limit?: number }): Promise<ToolResult> {
+    async listStocks(input: { chain?: 'base' | 'solana' | 'all'; limit?: number }): Promise<ToolResult> {
       try {
-        const catalogue = await options.client.stocks();
-        return ok({ ...catalogue, stocks: catalogue.stocks.slice(0, input.limit ?? 100) });
+        const catalogue = await options.client.stocks(input.chain);
+        const limit = input.limit ?? 100;
+        return ok({
+          ...catalogue,
+          ...(catalogue.stocks === undefined ? {} : { stocks: catalogue.stocks.slice(0, limit) }),
+          ...(catalogue.solana === undefined ? {} : { solana: { ...catalogue.solana, stocks: catalogue.solana.stocks.slice(0, limit) } }),
+        });
       } catch (error) {
         return fail(error);
       }
     },
 
-    async buyStock(input: { symbol: string; amount: string; user_ref?: string }): Promise<ToolResult> {
+    async buyStock(input: { symbol: string; amount: string; chain?: 'base' | 'solana'; user_ref?: string }): Promise<ToolResult> {
       try {
-        return ok(await options.client.buyStock({ symbol: input.symbol, amount: input.amount, userRef: who(input.user_ref) }));
+        return ok(await options.client.buyStock({
+          symbol: input.symbol,
+          amount: input.amount,
+          userRef: who(input.user_ref),
+          ...(input.chain === undefined ? {} : { chain: input.chain }),
+        }));
       } catch (error) {
         return fail(error);
       }
     },
 
-    async createPlan(input: { symbol: string; amount: string; frequency: 'daily' | 'weekly'; rule?: 'always' | 'dip'; dip_pct?: number; window_days?: number; user_ref?: string }): Promise<ToolResult> {
+    async createPlan(input: { symbol: string; amount: string; frequency: 'daily' | 'weekly'; chain?: 'base' | 'solana'; rule?: 'always' | 'dip'; dip_pct?: number; window_days?: number; user_ref?: string }): Promise<ToolResult> {
       try {
         const rule = input.rule === 'dip'
           ? { kind: 'dip', dip_pct: input.dip_pct ?? 3, window_days: input.window_days ?? 7 }
@@ -237,6 +252,7 @@ export function createToolHandlers(options: {
           frequency: input.frequency,
           userRef: who(input.user_ref),
           ...(rule ? { rule } : {}),
+          ...(input.chain === undefined ? {} : { chain: input.chain }),
         }));
       } catch (error) {
         return fail(error);

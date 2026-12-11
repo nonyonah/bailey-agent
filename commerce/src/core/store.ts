@@ -93,13 +93,13 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE TABLE IF NOT EXISTS stock_plans (
   id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, symbol TEXT NOT NULL, usdc_units BIGINT NOT NULL,
   frequency TEXT NOT NULL, next_run_at BIGINT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
-  rule TEXT NOT NULL DEFAULT '{"kind":"always"}',
+  rule TEXT NOT NULL DEFAULT '{"kind":"always"}', chain TEXT NOT NULL DEFAULT 'base',
   created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS stock_plans_due ON stock_plans(active, next_run_at);
 CREATE TABLE IF NOT EXISTS stock_attempts (
   id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, plan_id TEXT, symbol TEXT NOT NULL, usdc_units BIGINT NOT NULL,
-  network TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL, tx_hash TEXT, tokens_atomic TEXT,
-  at BIGINT NOT NULL);
+  network TEXT NOT NULL, chain TEXT NOT NULL DEFAULT 'base', outcome TEXT NOT NULL, reason TEXT NOT NULL,
+  tx_hash TEXT, tokens_atomic TEXT, at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS stock_attempts_user ON stock_attempts(user_ref_hash, at);
 CREATE TABLE IF NOT EXISTS stock_quotes (
   symbol TEXT NOT NULL, price_micros BIGINT NOT NULL, at BIGINT NOT NULL);
@@ -151,6 +151,9 @@ export interface StoredOrder extends Order {
   readonly checkoutUrl: string | null;
 }
 
+/** The two chains a stock buy can settle on. */
+export type StockChain = 'base' | 'solana';
+
 /** A repeating buy. `next_run_at` is the only thing the scheduler reads. */
 export interface StockPlan {
   readonly id: string;
@@ -161,6 +164,8 @@ export interface StockPlan {
   readonly frequency: 'daily' | 'weekly';
   /** When the plan is willing to buy, kept as opaque text the signal reader parses. */
   readonly rule: string;
+  /** Which rail fills it: Coinbase's tokens on Base, or Jupiter's on Solana. */
+  readonly chain: StockChain;
   readonly nextRunAt: number;
   readonly active: boolean;
   readonly createdAt: number;
@@ -175,6 +180,7 @@ export interface StockAttempt {
   readonly symbol: string;
   readonly usdcUnits: number;
   readonly network: 'sepolia' | 'mainnet';
+  readonly chain: StockChain;
   readonly outcome: 'bought' | 'refused' | 'failed' | 'skipped';
   readonly reason: string;
   readonly txHash: string | null;
@@ -189,6 +195,7 @@ interface StockPlanRow {
   usdc_units: string | number;
   frequency: string;
   rule: string | null;
+  chain: string | null;
   next_run_at: string | number;
   active: number;
   created_at: string | number;
@@ -202,6 +209,7 @@ interface StockAttemptRow {
   symbol: string;
   usdc_units: string | number;
   network: string;
+  chain: string | null;
   outcome: string;
   reason: string;
   tx_hash: string | null;
@@ -229,6 +237,7 @@ function toStockPlan(row: StockPlanRow): StockPlan {
     usdcUnits: num(row.usdc_units),
     frequency: row.frequency === 'daily' ? 'daily' : 'weekly',
     rule: row.rule ?? '{"kind":"always"}',
+    chain: row.chain === 'solana' ? 'solana' : 'base',
     nextRunAt: num(row.next_run_at),
     active: num(row.active) === 1,
     createdAt: num(row.created_at),
@@ -245,6 +254,7 @@ function toStockAttempt(row: StockAttemptRow): StockAttempt {
     symbol: row.symbol,
     usdcUnits: num(row.usdc_units),
     network: row.network === 'mainnet' ? 'mainnet' : 'sepolia',
+    chain: row.chain === 'solana' ? 'solana' : 'base',
     outcome,
     reason: row.reason,
     txHash: row.tx_hash,
@@ -286,9 +296,15 @@ export class Store {
   readonly #db: Db;
   readonly #ready: Promise<void>;
 
-  /** A `postgres://` URL for the real thing; any other string is a local file. */
+  /**
+   * A `postgres://` URL for the real thing; any other string is a local file.
+   * `COMMERCE_TEST_DATABASE_URL` points every test at a real server instead of the
+   * WebAssembly copy — minutes instead of an hour — with each store in its own
+   * schema so test files can run in parallel.
+   */
   constructor(target: string) {
-    this.#db = openDb(target);
+    const override = (process.env.COMMERCE_TEST_DATABASE_URL ?? '').trim();
+    this.#db = openDb(override === '' ? target : override, override === '' ? undefined : `t_${randomBytes(6).toString('hex')}`);
     this.#ready = this.#init();
   }
 
@@ -301,6 +317,8 @@ export class Store {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS device TEXT NOT NULL DEFAULT 'desktop';
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS checkout_url TEXT;
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS rule TEXT NOT NULL DEFAULT '{"kind":"always"}';
+      ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
+      ALTER TABLE stock_attempts ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
     `);
   }
 
@@ -854,6 +872,7 @@ export class Store {
     usdcUnits: number;
     frequency: 'daily' | 'weekly';
     rule?: string;
+    chain?: StockChain;
     nextRunAt: number;
     approved?: boolean;
     now?: number;
@@ -864,10 +883,10 @@ export class Store {
     const at = input.now ?? Date.now();
     const id = newId('pln');
     await this.#all(
-      `INSERT INTO stock_plans(id,user_ref_hash,symbol,usdc_units,frequency,rule,next_run_at,active,created_at,updated_at)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      `INSERT INTO stock_plans(id,user_ref_hash,symbol,usdc_units,frequency,rule,chain,next_run_at,active,created_at,updated_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
       [id, input.userRefHash, input.symbol, input.usdcUnits, input.frequency,
-       input.rule ?? '{"kind":"always"}', input.nextRunAt, input.approved === false ? 0 : 1, at, at],
+       input.rule ?? '{"kind":"always"}', input.chain ?? 'base', input.nextRunAt, input.approved === false ? 0 : 1, at, at],
     );
     const row = await this.#one<StockPlanRow>('SELECT * FROM stock_plans WHERE id=$1', [id]);
     return toStockPlan(row as StockPlanRow);
@@ -895,27 +914,30 @@ export class Store {
     return rows.map(toStockPlan);
   }
 
-  async updateStockPlan(id: string, change: { nextRunAt?: number; active?: boolean; symbol?: string; usdcUnits?: number; frequency?: 'daily' | 'weekly'; rule?: string }, now = Date.now()): Promise<StockPlan> {
+  async updateStockPlan(id: string, change: { nextRunAt?: number; active?: boolean; symbol?: string; usdcUnits?: number; frequency?: 'daily' | 'weekly'; rule?: string; chain?: StockChain }, now = Date.now()): Promise<StockPlan> {
     const plan = await this.stockPlan(id);
     const next = {
       symbol: change.symbol ?? plan.symbol,
       usdcUnits: change.usdcUnits ?? plan.usdcUnits,
       frequency: change.frequency ?? plan.frequency,
       rule: change.rule ?? plan.rule,
+      chain: change.chain ?? plan.chain,
       nextRunAt: change.nextRunAt ?? plan.nextRunAt,
       active: change.active === undefined ? plan.active : change.active,
     };
     await this.#all(
-      'UPDATE stock_plans SET symbol=$1,usdc_units=$2,frequency=$3,rule=$4,next_run_at=$5,active=$6,updated_at=$7 WHERE id=$8',
-      [next.symbol, next.usdcUnits, next.frequency, next.rule, next.nextRunAt, next.active ? 1 : 0, now, id],
+      'UPDATE stock_plans SET symbol=$1,usdc_units=$2,frequency=$3,rule=$4,chain=$5,next_run_at=$6,active=$7,updated_at=$8 WHERE id=$9',
+      [next.symbol, next.usdcUnits, next.frequency, next.rule, next.chain, next.nextRunAt, next.active ? 1 : 0, now, id],
     );
     return this.stockPlan(id);
   }
 
-  /** Every symbol an active plan is watching, so their prices keep a history. */
-  async stockPlanSymbols(): Promise<string[]> {
-    const rows = await this.#all<{ symbol: string }>('SELECT DISTINCT symbol FROM stock_plans WHERE active=1 ORDER BY symbol');
-    return rows.map((row) => row.symbol);
+  /** Every stock an active plan is watching, with the rail that fills it, so each keeps a history. */
+  async stockPlanTargets(): Promise<Array<{ symbol: string; chain: StockChain }>> {
+    const rows = await this.#all<{ symbol: string; chain: string | null }>(
+      'SELECT DISTINCT symbol, chain FROM stock_plans WHERE active=1 ORDER BY symbol',
+    );
+    return rows.map((row) => ({ symbol: row.symbol, chain: row.chain === 'solana' ? 'solana' : 'base' }));
   }
 
   async recordStockQuote(symbol: string, priceMicros: number, now = Date.now()): Promise<void> {
@@ -962,6 +984,7 @@ export class Store {
     symbol: string;
     usdcUnits: number;
     network: 'sepolia' | 'mainnet';
+    chain?: StockChain;
     outcome: 'bought' | 'refused' | 'failed' | 'skipped';
     reason: string;
     txHash?: string | null;
@@ -971,9 +994,9 @@ export class Store {
     const id = newId('att');
     const at = input.now ?? Date.now();
     await this.#all(
-      `INSERT INTO stock_attempts(id,user_ref_hash,plan_id,symbol,usdc_units,network,outcome,reason,tx_hash,tokens_atomic,at)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-      [id, input.userRefHash, input.planId ?? null, input.symbol, input.usdcUnits, input.network,
+      `INSERT INTO stock_attempts(id,user_ref_hash,plan_id,symbol,usdc_units,network,chain,outcome,reason,tx_hash,tokens_atomic,at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [id, input.userRefHash, input.planId ?? null, input.symbol, input.usdcUnits, input.network, input.chain ?? 'base',
        input.outcome, input.reason, input.txHash ?? null, input.tokensAtomic ?? null, at],
     );
     const row = await this.#one<StockAttemptRow>('SELECT * FROM stock_attempts WHERE id=$1', [id]);

@@ -80,8 +80,32 @@ export interface StockCatalogueView {
     readonly symbols: readonly string[];
     readonly slippage_bps: number;
   };
-  readonly chain: Record<string, unknown> | null;
-  readonly stocks: ReadonlyArray<{ readonly symbol: string; readonly name: string; readonly address: string; readonly decimals: number }>;
+  /** Coinbase's own Base registry, when that rail was listed. */
+  readonly chain?: Record<string, unknown> | null;
+  readonly stocks?: ReadonlyArray<{
+    readonly symbol: string;
+    readonly name: string;
+    readonly address: string;
+    readonly decimals: number;
+    readonly chain: 'base';
+  }>;
+  /** The Solana rail: CoinGecko's catalogue, its mints and the gate a buy has to pass. */
+  readonly solana?: {
+    readonly source: 'coingecko';
+    readonly gate: { readonly min_pool_usd: number; readonly max_impact_pct: number };
+    readonly stocks: ReadonlyArray<{
+      readonly id: string;
+      readonly symbol: string;
+      readonly name: string;
+      readonly mint: string;
+      readonly price_usd: number | null;
+      readonly market_cap_usd: number | null;
+      readonly volume_24h_usd: number | null;
+      readonly ath_usd: number | null;
+      readonly ath_change_pct: number | null;
+      readonly chain: 'solana';
+    }>;
+  };
 }
 
 export interface StockBuyView {
@@ -89,6 +113,7 @@ export interface StockBuyView {
     readonly id: string;
     readonly symbol: string;
     readonly network: 'sepolia' | 'mainnet';
+    readonly chain?: 'base' | 'solana';
     readonly spent: string;
     readonly received: string;
     readonly txHash: string;
@@ -301,20 +326,33 @@ export class CommerceClient {
     return this.#call<{ events: Array<Record<string, unknown>> }>('/v1/usage/events');
   }
 
-  /** The tokenized stocks this deployment can buy, and the limits it enforces. */
-  stocks() {
-    return this.#call<StockCatalogueView>('/v1/stocks');
+  /** The tokenized stocks this deployment can buy, on either rail, and the limits it enforces. */
+  stocks(chain?: 'base' | 'solana' | 'all') {
+    const query = chain ? `?chain=${encodeURIComponent(chain)}` : '';
+    return this.#call<StockCatalogueView>(`/v1/stocks${query}`);
   }
 
   /** One buy. On mainnet the API requires the person's signed approval for it. */
-  buyStock(input: { symbol: string; amount: string; userRef: string }) {
+  buyStock(input: { symbol: string; amount: string; userRef: string; chain?: 'base' | 'solana' }) {
     return this.#call<StockBuyView>('/v1/stocks/buy', {
       method: 'POST',
-      body: JSON.stringify({ symbol: input.symbol, amount: input.amount, user_ref: input.userRef }),
+      body: JSON.stringify({
+        symbol: input.symbol,
+        amount: input.amount,
+        user_ref: input.userRef,
+        ...(input.chain === undefined ? {} : { chain: input.chain }),
+      }),
     });
   }
 
-  createStockPlan(input: { symbol: string; amount: string; frequency: 'daily' | 'weekly'; userRef: string; rule?: unknown }) {
+  createStockPlan(input: {
+    symbol: string;
+    amount: string;
+    frequency: 'daily' | 'weekly';
+    userRef: string;
+    rule?: unknown;
+    chain?: 'base' | 'solana';
+  }) {
     return this.#call<{ plan: StockPlanView; summary: string; next_step: string }>('/v1/stocks/plans', {
       method: 'POST',
       body: JSON.stringify({
@@ -323,6 +361,7 @@ export class CommerceClient {
         frequency: input.frequency,
         user_ref: input.userRef,
         ...(input.rule === undefined ? {} : { rule: input.rule }),
+        ...(input.chain === undefined ? {} : { chain: input.chain }),
       }),
     });
   }

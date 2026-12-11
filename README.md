@@ -68,6 +68,38 @@ the passkey review site. The tool has no approve, execute or pay action, and it
 holds no card data. Agent wallets, their limits and Paycrest payouts are described
 in [agent wallets](docs/commerce/AGENT_WALLETS.md).
 
+## Stock DCA on Solana (Coingecko Long Tail)
+
+New on this branch, built after 1 December for the Coingecko × Superteam Long
+Tail hackathon: a second rail for Bailey's stock plans that fills on Solana
+instead of Base. The catalogue, the price and the pool depth all come from
+Coingecko's API, the fill comes from Jupiter, and every number a person sees is
+traceable to a call rather than to a model's memory.
+
+- `commerce/src/stocks/coingecko.ts` — tokenized equities from Coingecko's
+  `xstocks-ecosystem` category, resolved to their Solana mints through
+  `include_platform`, plus onchain pool reserve and volume for the gate.
+- `commerce/src/stocks/jupiter.ts` — one quote, one swap transaction.
+- `commerce/src/stocks/solanabuy.ts` — the buy: the same code-enforced caps as
+  the Base rail, then pool depth, price impact, signer, and the fill read back
+  from the chain's own token balances.
+- `docs/stocks/STOCKS_SOLANA.md` — endpoints, configuration and what it refuses.
+- The Base rail from `docs/stocks/STOCKS_DCA.md` is unchanged and still the
+  default; `chain` is a parameter on the API and on the MCP tools.
+
+A deployment on the mock network opens `POST /v1/signup`, which mints a
+test-mode key so a visitor can try the API without asking anyone:
+
+```sh
+KEY=$(curl -s -X POST https://<host>/v1/signup -H 'content-type: application/json' -d '{"name":"judge"}' | jq -r .api_key)
+curl -s "https://<host>/v1/stocks?chain=solana" -H "x-api-key: $KEY"
+```
+
+It is off on mainnet unless `COMMERCE_SIGNUP=on`, and it hands out three keys an
+hour per address.
+
+Data by Coingecko API.
+
 ## Existing Hermes personal-assistant prototype
 
 Bailey uses **Nous Research Hermes Agent**, hosted on the existing InstaBox Free
