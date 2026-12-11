@@ -87,6 +87,17 @@ traceable to a call rather than to a model's memory.
 - The Base rail from `docs/stocks/STOCKS_DCA.md` is unchanged and still the
   default; `chain` is a parameter on the API and on the MCP tools.
 
+A deployment on the mock network opens `POST /v1/signup`, which mints a
+test-mode key so a visitor can try the API without asking anyone:
+
+```sh
+KEY=$(curl -s -X POST https://<host>/v1/signup -H 'content-type: application/json' -d '{"name":"judge"}' | jq -r .api_key)
+curl -s "https://<host>/v1/stocks?chain=solana" -H "x-api-key: $KEY"
+```
+
+It is off on mainnet unless `COMMERCE_SIGNUP=on`, and it hands out three keys an
+hour per address.
+
 Data by Coingecko API.
 
 ## Existing Hermes personal-assistant prototype

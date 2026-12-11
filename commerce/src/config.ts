@@ -51,6 +51,11 @@ export interface RuntimeConfig {
   readonly stocks: StockRuntime;
   /** The remote MCP endpoint, when a browser client should reach it by URL. */
   readonly mcpHttp: McpHttpRuntime | null;
+  /**
+   * Whether a visitor may mint a test-mode key from the API itself. On by default
+   * only on the mock network, where nothing a key can reach spends money.
+   */
+  readonly signup: boolean;
 }
 
 export interface McpHttpRuntime {
@@ -85,6 +90,13 @@ export interface SolanaStockRail {
  * URL and the Clerk instance are set, because half of it is a server anyone could
  * call with no way to tell who is calling.
  */
+/** An explicit setting wins; unset means open on the mock network and closed on mainnet. */
+export function signupFromEnv(env: NodeJS.ProcessEnv, network: 'sepolia' | 'mainnet'): boolean {
+  const raw = String(env.COMMERCE_SIGNUP ?? '').trim().toLowerCase();
+  if (raw === '') return network === 'sepolia';
+  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+}
+
 export function mcpHttpFromEnv(env: NodeJS.ProcessEnv): McpHttpRuntime | null {
   const publicUrl = String(env.COMMERCE_MCP_PUBLIC_URL ?? '').trim().replace(/\/$/, '');
   const issuer = String(env.CLERK_ISSUER ?? '').trim().replace(/\/$/, '');
@@ -234,6 +246,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     affiliate,
     vault: vaultFromEnv(env),
     mcpHttp: mcpHttpFromEnv(env),
+    signup: signupFromEnv(env, stockRules.network),
     stocks: {
       // Read once at boot: a bad cap fails in front of the operator, not at a buy.
       rules: stockRules,

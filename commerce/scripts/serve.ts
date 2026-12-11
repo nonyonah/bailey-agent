@@ -41,6 +41,7 @@ const server = createApiServer({
   queue: config.queue,
   vault: config.vault,
   stocks: config.stocks,
+  signup: config.signup,
   ...(mcpHttp ? { mcpHttp } : {}),
 });
 

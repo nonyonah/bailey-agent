@@ -63,6 +63,11 @@ export interface ApiOptions {
   readonly stocks?: StockRuntime;
   /** The remote MCP endpoint, when a browser client should be able to reach it. */
   readonly mcpHttp?: { handle(request: IncomingMessage, response: ServerResponse): Promise<boolean> };
+  /**
+   * Whether an unsigned visitor may mint themselves a test-mode key. Meant for a
+   * mock-network deployment a judge has to be able to try without asking anyone.
+   */
+  readonly signup?: boolean;
   readonly now?: () => number;
 }
 
@@ -347,6 +352,23 @@ export function createApiServer(options: ApiOptions) {
   // One-time password relay for browser sign-ins: memory only, five minutes, one claim.
   const signin = new SigninRelay();
 
+  // Sign-up is for a demo deployment: a few keys per address per hour, and a cap
+  // for the process, so an open endpoint cannot fill the database.
+  const SIGNUPS_PER_HOUR = 3;
+  const SIGNUPS_PER_PROCESS = 200;
+  const signups = new Map<string, number[]>();
+  let signupsTotal = 0;
+  const maySignUp = (address: string, at: number): boolean => {
+    if (!options.signup) return false;
+    if (signupsTotal >= SIGNUPS_PER_PROCESS) return false;
+    const window = (signups.get(address) ?? []).filter((stamp) => at - stamp < 3_600_000);
+    if (window.length >= SIGNUPS_PER_HOUR) return false;
+    window.push(at);
+    signups.set(address, window);
+    signupsTotal += 1;
+    return true;
+  };
+
   const route = async (request: IncomingMessage, response: ServerResponse) => {
     const at = now();
     const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
@@ -355,6 +377,34 @@ export function createApiServer(options: ApiOptions) {
 
     if (method === 'GET' && path === '/healthz') {
       send(response, 200, { ok: true, at: new Date(at).toISOString() });
+      return;
+    }
+
+    // A key for a visitor who has none. Test mode only: it can read the catalogue
+    // and run mock buys, and every live rail still refuses it.
+    if (method === 'POST' && path === '/v1/signup') {
+      const forwarded = String(request.headers['x-forwarded-for'] ?? '').split(',')[0]?.trim();
+      const address = forwarded || request.socket.remoteAddress || 'unknown';
+      if (!options.signup) {
+        throw new CommerceError('forbidden', 'sign-up is closed on this deployment; ask the operator for a key');
+      }
+      if (!maySignUp(address, at)) {
+        throw new CommerceError('rate_limited', 'too many keys were minted from here; try again in an hour');
+      }
+      const body = await readBody(request);
+      const wanted = typeof body.name === 'string' ? body.name.trim() : '';
+      if (wanted.length > 60) throw new CommerceError('invalid_input', 'a name is at most 60 characters');
+      const developer = await store.registerDeveloper({
+        name: wanted || 'sandbox',
+        testMode: true,
+        now: at,
+      });
+      send(response, 201, {
+        developer_id: developer.id,
+        api_key: developer.apiKey,
+        test_mode: true,
+        next_step: 'Send that key as x-api-key. It reads the catalogue and runs mock buys; nothing real is spent.',
+      });
       return;
     }
 
