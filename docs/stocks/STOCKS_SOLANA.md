@@ -108,12 +108,12 @@ there is none, and writes ids to `local/privy/agent-wallets.json` (or
 | `PRIVY_STOCK_WALLET_ID` | Base — signs the stock swap |
 | `PRIVY_SOLANA_WALLET_ID` | Solana — signs the Jupiter swap |
 
-The two wallets are configured differently in Privy and that changes what the
-server needs. The Solana wallet is app-owned, so `PRIVY_APP_ID` and
-`PRIVY_APP_SECRET` are enough. The Base wallet sits behind a key quorum, so a
-signing request for it also needs `PRIVY_AUTHORIZATION_PRIVATE_KEY` — the P-256
-key registered in that quorum. Both signer scripts send an authorization only
-when that key is present and plausible, so a placeholder value cannot break the
+Both wallets are app-owned, so `PRIVY_APP_ID` and `PRIVY_APP_SECRET` are the whole
+credential and no authorization key is needed. A wallet owned by a key quorum —
+the original Base one was — also needs `PRIVY_AUTHORIZATION_PRIVATE_KEY`, the
+P-256 key registered in that quorum, because Privy wants each request signed by a
+member. The signer scripts send an authorization only when that key is present and
+looks real, so a deployment without one works, and a placeholder cannot break the
 rail it does not belong to.
 
 Both wallets start empty. A live buy needs USDC on the right chain plus SOL for
