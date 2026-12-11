@@ -93,6 +93,8 @@ export interface StockCatalogueView {
   readonly solana?: {
     readonly source: 'coingecko';
     readonly gate: { readonly min_pool_usd: number; readonly max_impact_pct: number };
+    /** Present when CoinGecko could not be read, so an empty list is never mistaken for "no stocks". */
+    readonly error?: string;
     readonly stocks: ReadonlyArray<{
       readonly id: string;
       readonly symbol: string;

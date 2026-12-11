@@ -835,7 +835,15 @@ export function createApiServer(options: ApiOptions) {
           }));
         }
         if (wanted !== 'base') {
-          const solana = await stocks.solana.stocks.stocks().catch(() => []);
+          // An empty catalogue and an unreachable one look identical to a person, so
+          // the failure travels with the answer instead of becoming zero rows.
+          let solana: Awaited<ReturnType<typeof stocks.solana.stocks.stocks>> = [];
+          let catalogueError: string | null = null;
+          try {
+            solana = await stocks.solana.stocks.stocks();
+          } catch (error) {
+            catalogueError = error instanceof CommerceError ? error.message : 'the CoinGecko catalogue could not be read';
+          }
           body.solana = {
             // The category is the catalogue: a new issuer listing appears here without a deploy.
             source: 'coingecko',
@@ -843,6 +851,7 @@ export function createApiServer(options: ApiOptions) {
               min_pool_usd: stocks.solana.gate.minReserveUsd,
               max_impact_pct: stocks.solana.gate.maxImpactPct,
             },
+            ...(catalogueError ? { error: catalogueError } : {}),
             stocks: solana.map((stock) => ({
               id: stock.id,
               symbol: stock.symbol,
