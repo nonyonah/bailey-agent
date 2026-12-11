@@ -2,6 +2,7 @@
 // calldata passthrough, no arbitrary target, no second chain. Input comes from the
 // commerce service over stdin; nothing here is reachable from a model tool.
 import { PrivyClient } from '@privy-io/node';
+import { authContext } from './authorization.mjs';
 import { readFileSync } from 'node:fs';
 
 const BASE_MAINNET = 8453;
@@ -19,16 +20,6 @@ const ROUTERS = new Set(
 function fail(message) {
   console.error(message);
   process.exit(1);
-}
-
-/**
- * Only an app whose wallet sits behind a key quorum needs a signed authorization,
- * and only then is the private key part of the configuration. Sending a placeholder
- * along would be worse than sending nothing.
- */
-function authContext() {
-  const key = String(process.env.PRIVY_AUTHORIZATION_PRIVATE_KEY ?? '').trim();
-  return key.length >= 32 ? { authorization_context: { authorization_private_keys: [key] } } : {};
 }
 
 function client() {

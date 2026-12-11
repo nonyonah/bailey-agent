@@ -29,7 +29,7 @@ RUN npm ci --omit=dev --no-audit --no-fund
 # so the image carries them and their one dependency.
 COPY integrations/privy/package.json integrations/privy/package-lock.json ./integrations/privy/
 RUN cd integrations/privy && npm ci --omit=dev --no-audit --no-fund
-COPY integrations/privy/send-stock-swap.mjs integrations/privy/send-solana-swap.mjs ./integrations/privy/
+COPY integrations/privy/authorization.mjs integrations/privy/send-stock-swap.mjs integrations/privy/send-solana-swap.mjs ./integrations/privy/
 
 COPY commerce/tsconfig.json ./
 COPY commerce/src ./src
