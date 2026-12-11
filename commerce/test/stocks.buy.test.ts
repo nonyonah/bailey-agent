@@ -122,7 +122,7 @@ describe('who signs a live buy', async () => {
       return 10n ** 30n;
     },
     async status() {
-      return 'confirmed';
+      return 'success' as const;
     },
   };
 
