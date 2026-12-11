@@ -243,6 +243,7 @@ async function buyOnSolana(
     id: result.id,
     symbol: result.symbol,
     network: result.network,
+    chain: 'base',
     spent: result.spent,
     received: result.received,
     txHash: result.signature,

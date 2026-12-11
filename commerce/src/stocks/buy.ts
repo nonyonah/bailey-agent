@@ -42,6 +42,8 @@ export interface StockBuyResult {
   readonly id: string;
   readonly symbol: string;
   readonly network: StockNetwork;
+  /** Which rail filled it, so a client feeding both never has to remember which it asked. */
+  readonly chain: 'base';
   readonly spent: string;
   readonly received: string;
   readonly txHash: string;
@@ -116,6 +118,7 @@ export async function buyStock(deps: StockBuyDeps, input: StockBuyInput): Promis
       id: `mock_${attempt.id.split('_')[1] ?? attempt.id}`,
       symbol: token.symbol,
       network: 'sepolia',
+      chain: 'base',
       spent: formatMoney(input.usdcAmount),
       received: formatAtomic(tokensAtomic, token.decimals),
       txHash: attempt.id,
@@ -181,6 +184,7 @@ export async function buyStock(deps: StockBuyDeps, input: StockBuyInput): Promis
     id: attempt.id,
     symbol: token.symbol,
     network: 'mainnet',
+    chain: 'base',
     spent: formatMoney(input.usdcAmount),
     received: formatAtomic(plan.amountOutUnits, token.decimals),
     txHash: swapHash,

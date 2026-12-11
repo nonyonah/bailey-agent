@@ -119,6 +119,23 @@ a calling model sees the ceilings without reading this file.
 
 ## Use it from claude.ai (remote MCP with Clerk)
 
+Clerk publishes an OAuth server for this instance (`/.well-known/oauth-authorization-server`)
+but **no dynamic client registration**, so claude.ai needs a client id and secret
+you create yourself:
+
+1. In the Clerk dashboard open **OAuth applications** and create one, with
+   `https://claude.ai/api/mcp/auth_callback` as the redirect URI and the `openid`,
+   `profile` and `email` scopes.
+2. Set on the server: `CLERK_ISSUER`, `COMMERCE_MCP_PUBLIC_URL` and
+   `COMMERCE_MCP_API_KEY`.
+3. In claude.ai add a custom connector pointing at `https://<host>/mcp`, and paste
+   the client id and secret from step 1 when it asks.
+
+The endpoint answers `401` with `www-authenticate: Bearer resource_metadata="..."`,
+serves that document at `/.well-known/oauth-protected-resource/mcp`, and checks
+every token's issuer and signature. A token's `aud` is only checked when
+`CLERK_AUDIENCE` names the value Clerk stamps there.
+
 The stdio server needs something on the machine; claude.ai cannot spawn one. The
 commerce API also serves the same tools over HTTPS at `/mcp`, with Clerk as the
 sign-in, so a browser client — and any judge with a Clerk account — connects with
@@ -208,7 +225,12 @@ approval: a timestamped HMAC over the canonical request, sent as
 `x-approval-signature`, the same shape the order approval flow uses. The mock
 network deliberately skips it so a first run needs no wallet.
 
-## Not built yet
+## Both rails in one place
+
+`chain` is the only difference: `base` fills through Coinbase's tokens, `solana`
+through Jupiter with CoinGecko's catalogue and gate. Every response says which
+one ran — `buy.chain`, `plan.chain`, `attempt.chain` — so a client feeding both
+never has to remember what it asked for.
 
 - The review-site page that mints that approval for stocks (the passkey ceremony
   itself already exists in `bailey/payment_service/passkeys.py`; wiring a
