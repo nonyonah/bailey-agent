@@ -98,6 +98,11 @@ curl -s "https://<host>/v1/stocks?chain=solana" -H "x-api-key: $KEY"
 It is off on mainnet unless `COMMERCE_SIGNUP=on`, and it hands out three keys an
 hour per address.
 
+Submission material for the hackathon — what is new, how Coingecko is used, what
+is mock and what is not — is in
+[docs/hackathon/LONG_TAIL_SUBMISSION.md](docs/hackathon/LONG_TAIL_SUBMISSION.md),
+with a shot-by-shot [demo script](docs/hackathon/DEMO_SCRIPT.md).
+
 Data by Coingecko API.
 
 ## Existing Hermes personal-assistant prototype
