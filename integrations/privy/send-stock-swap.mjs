@@ -2,7 +2,7 @@
 // calldata passthrough, no arbitrary target, no second chain. Input comes from the
 // commerce service over stdin; nothing here is reachable from a model tool.
 import { PrivyClient } from '@privy-io/node';
-import { authContext } from './authorization.mjs';
+import { authContext, signerFailure } from './authorization.mjs';
 import { readFileSync } from 'node:fs';
 
 const BASE_MAINNET = 8453;
@@ -51,11 +51,10 @@ function walletId(request) {
 async function createWallet(privy, request) {
   const key = request.idempotency_key;
   if (typeof key !== 'string' || !IDEMPOTENCY_KEY.test(key)) fail('An idempotency key is required');
-  const wallet = await privy.wallets().create({
-    chain_type: 'ethereum',
-    idempotency_key: key,
-    ...authContext(),
-  });
+  // Creating a wallet is the app's own act, not the wallet's: Privy authenticates
+  // it with the app credentials alone, and sending an authorization with it is a
+  // 400 rather than a stricter check.
+  const wallet = await privy.wallets().create({ chain_type: 'ethereum', idempotency_key: key });
   if (wallet.chain_type !== 'ethereum' || typeof wallet.id !== 'string' || !ADDRESS.test(wallet.address)) {
     fail('Privy returned an unexpected wallet');
   }
@@ -101,7 +100,7 @@ try {
       fail('Unknown request kind');
     }
   }
-} catch {
+} catch (error) {
   // Never echo provider errors: they can carry credential-bearing request details.
-  fail('The signer could not complete the request');
+  fail(signerFailure(error));
 }
