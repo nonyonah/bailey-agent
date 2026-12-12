@@ -23,7 +23,7 @@ import {
   sendCaps,
 } from '../src/stocks/personlimits.ts';
 import { validateSend } from '../src/stocks/walletops.ts';
-import { limitsClosed, limitsLink, limitsPage, readLimitsLink } from '../src/api/limitspage.ts';
+import { limitsLink, readLimitsLink } from '../src/api/limitslink.ts';
 
 const SALT = 'test-salt-0123456789abcdef0123456789';
 const SECRET = 'l'.repeat(40);
@@ -179,7 +179,7 @@ describe('limits belong to one person, in the database', () => {
   });
 });
 
-describe('the page a person opens', () => {
+describe('the link a person opens', () => {
   it('mints a link that reads back, and refuses one that was tampered with', () => {
     const now = 1_700_000_000_000;
     const link = limitsLink({ secret: SECRET, origin: 'https://bailey.test', userRefHash: HASH, now });
@@ -213,42 +213,5 @@ describe('the page a person opens', () => {
     });
     assert.equal(later.ok, false);
     assert.match(later.ok === false ? later.reason : '', /expired/);
-  });
-
-  it('draws every slider with the person’s own value and the deployment’s floor and top', () => {
-    const base = rules({ MAX_MAINNET_USD_PER_BUY: '5' });
-    const fields = limitFields(base);
-    const html = limitsPage({
-      userRefHash: HASH,
-      until: '9999999999',
-      sig: 'b'.repeat(40),
-      limits: defaultPersonLimits(base),
-      fields,
-      saved: true,
-    });
-    for (const field of fields) {
-      assert.match(html, new RegExp(`name="${field.key}"`));
-      assert.match(html, new RegExp(`max="${field.ceiling}"`));
-      assert.match(html, new RegExp(`min="${field.floor}"`));
-    }
-    assert.match(html, /type="range"/);
-    assert.match(html, /Saved\./);
-    assert.match(html, /action="\/limits\?u=u_a{22}&amp;until=9999999999&amp;sig=b{40}"/);
-    assert.doesNotMatch(html, /gradient/);
-  });
-
-  it('escapes what it prints and says plainly when a link is spent', () => {
-    const base = rules();
-    const html = limitsPage({
-      userRefHash: HASH,
-      until: '9999999999',
-      sig: 'b'.repeat(40),
-      limits: defaultPersonLimits(base),
-      fields: limitFields(base),
-      problem: '<script>alert(1)</script>',
-    });
-    assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
-    assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/);
-    assert.match(limitsClosed('This link has expired.'), /expired/);
   });
 });

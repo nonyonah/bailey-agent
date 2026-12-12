@@ -41,7 +41,8 @@ import {
   rulesForPerson,
   sendCaps,
 } from '../stocks/personlimits.ts';
-import { limitsClosed, limitsLink, limitsPage, readLimitsLink } from './limitspage.ts';
+import { limitsLink, readLimitsLink } from './limitslink.ts';
+import { webAppAt, type WebApp } from './web.ts';
 import { buildSolTransfer } from '../swaps/transfer.ts';
 import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
@@ -94,6 +95,8 @@ export interface ApiOptions {
    * tool calls over loopback.
    */
   readonly publicUrl?: string;
+  /** The built web app (frontend/dist), when this deployment serves the pages. */
+  readonly web?: WebApp;
   /**
    * Whether the sign-in path a person will be sent through actually works, so
    * "connecting an agent fails" can be answered from a browser tab.
@@ -466,11 +469,48 @@ export function createApiServer(options: ApiOptions) {
     return true;
   };
 
+  const web = options.web ?? null;
+
+  const sendShell = async (response: ServerResponse) => {
+    const html = web ? await web.index() : null;
+    if (!web || !html) {
+      return send(response, 503, {
+        error: 'not_available',
+        message: 'the web app was not built into this deployment',
+        status: 503,
+      });
+    }
+    response.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-cache',
+    });
+    response.end(html);
+  };
+
   const route = async (request: IncomingMessage, response: ServerResponse) => {
     const at = now();
     const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
     const path = url.pathname.replace(/\/+$/, '') || '/';
     const method = request.method ?? 'GET';
+
+    // The compiled app's own files. A hashed name never changes, so it can be
+    // kept for a year; the shell above is the opposite.
+    const assetMatch = /^\/assets\/([^/]+)$/.exec(path);
+    if (method === 'GET' && assetMatch) {
+      const name = assetMatch[1] as string;
+      const bytes = web ? await web.asset(name) : null;
+      if (!web || !bytes) {
+        send(response, 404, { error: 'not_found', message: 'no such asset', status: 404 });
+        return;
+      }
+      response.writeHead(200, {
+        'content-type': web.typeOf(name),
+        'content-length': String(bytes.byteLength),
+        'cache-control': 'public, max-age=31536000, immutable',
+      });
+      response.end(bytes);
+      return;
+    }
 
     if (method === 'GET' && path === '/healthz') {
       send(response, 200, {
@@ -548,59 +588,49 @@ export function createApiServer(options: ApiOptions) {
     // A person's own limits live on a page they open from a signed link, so
     // setting them needs no API key and no model in the middle. The link names
     // the person by hash and nothing else, and it expires after a week.
-    const stockOptions = options.stocks;
-    if (stockOptions && path === '/limits') {
-      // The page posts back to the same signed link, so the signature is in the
-      // query string; a plain form post may also carry it in the body.
-      const form = method === 'POST' ? await readForm(request) : {};
-      const from = (name: 'u' | 'until' | 'sig'): string | null => {
-        const inUrl = url.searchParams.get(name);
-        if (inUrl !== null) return inUrl;
-        const inForm = form[name];
-        return typeof inForm === 'string' ? inForm : null;
+    // The limits page is the React app; these two routes are everything it
+    // needs. The link is the credential, so neither asks for an API key.
+    if (path === '/limits' && method === 'GET') {
+      return sendShell(response);
+    }
+
+    if (options.stocks && (path === '/limits/data' || (path === '/limits' && method === 'POST'))) {
+      const stockOptions = options.stocks;
+      const read = path === '/limits/data' ? null : await readBody(request);
+      const pick = (name: 'u' | 'until' | 'sig'): string | null => {
+        const fromQuery = url.searchParams.get(name);
+        if (fromQuery !== null) return fromQuery;
+        const fromBody = read?.[name];
+        return typeof fromBody === 'string' ? fromBody : null;
       };
-      const until = from('until');
-      const sig = from('sig');
       const link = readLimitsLink({
         secret: options.approvalSecret,
-        userRefHash: from('u'),
-        until,
-        sig,
+        userRefHash: pick('u'),
+        until: pick('until'),
+        sig: pick('sig'),
         now: at,
       });
-      if (!link.ok) return sendHtml(response, 410, limitsClosed(link.reason));
-      const stored = await store.stockLimits(link.userRefHash);
-      const limits = stored ?? defaultPersonLimits(stockOptions.rules);
-      const page = (extra: { saved?: boolean; problem?: string }) =>
-        limitsPage({
-          userRefHash: link.userRefHash,
-          until: String(until),
-          sig: String(sig),
-          limits,
+      if (!link.ok) {
+        send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
+        return;
+      }
+      if (path === '/limits/data') {
+        const stored = await store.stockLimits(link.userRefHash);
+        send(response, 200, {
+          limits: stored ?? defaultPersonLimits(stockOptions.rules),
           fields: limitFields(stockOptions.rules),
-          ...extra,
         });
-      if (method === 'GET') {
-        return sendHtml(response, 200, page({ saved: url.searchParams.get('saved') === '1' }));
+        return;
       }
-      if (method === 'POST') {
-        try {
-          const wanted = readPersonLimits(form, stockOptions.rules);
-          await store.saveStockLimits({ userRefHash: link.userRefHash, ...wanted, updated_at: at });
-          const query = new URLSearchParams({
-            u: link.userRefHash,
-            until: String(until),
-            sig: String(sig),
-            saved: '1',
-          }).toString();
-          response.writeHead(303, { location: `/limits?${query}` });
-          response.end();
-          return;
-        } catch (error) {
-          const said = error instanceof CommerceError ? error.message : 'those numbers could not be saved';
-          return sendHtml(response, 400, page({ problem: said }));
-        }
+      const values = read?.values;
+      if (!values || typeof values !== 'object' || Array.isArray(values)) {
+        throw new CommerceError('invalid_input', 'send the five numbers as values');
       }
+      const wanted = readPersonLimits(values as Record<string, unknown>, stockOptions.rules);
+      const saved = { userRefHash: link.userRefHash, ...wanted, updated_at: at };
+      await store.saveStockLimits(saved);
+      send(response, 200, { limits: { ...wanted, updated_at: at }, saved: true });
+      return;
     }
 
     // Solana swaps: quote now, sign on the person's own device, nothing moves here.

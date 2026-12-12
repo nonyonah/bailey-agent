@@ -64,10 +64,16 @@ A person sets them, on a page they open from a signed link — no API key, no mo
 in the middle:
 
 ```
-GET  /limits?u=<salted hash>&until=<unix>&sig=<hmac>   ← the page, five sliders
-POST /limits                                          ← the page saves
-GET  /v1/stocks/limits?user_ref=…                     ← the numbers and the link
+GET  /limits?u=<salted hash>&until=<unix>&sig=<hmac>   ← the React page
+GET  /limits/data?…                                    ← its numbers and bounds
+POST /limits                                           ← the page saves
+GET  /v1/stocks/limits?user_ref=…                      ← the numbers and the link
 ```
+
+The page is the web app in `frontend/` (React, Tailwind v4, Coss UI components),
+compiled to static files and served by this API. `npm run dev` in `frontend/`
+serves the page on Vite's port and sends `/v1`, `/limits/data` and the save to an
+API at `BAILEY_API_ORIGIN` (default `http://127.0.0.1:8080`).
 
 `GET /v1/stocks/limits` mints the link (seven days), so a chat client asks for the
 limits and gets both the current numbers and a URL to hand over. The `stock_limits`

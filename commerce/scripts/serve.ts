@@ -9,6 +9,7 @@
  */
 import { loadRuntimeConfig } from '../src/config.ts';
 import { createApiServer } from '../src/api/server.ts';
+import { webAppAt } from '../src/api/web.ts';
 import { createMcpHttp } from '../src/mcp/http.ts';
 import { checkSignInApplication } from '../src/mcp/oauth.ts';
 
@@ -60,6 +61,10 @@ if (signIn === 'unregistered') {
 // the loopback address an MCP tool calls in on.
 const publicUrl = (process.env.COMMERCE_PUBLIC_URL ?? '').trim() || config.mcpHttp?.publicUrl || '';
 
+// The compiled web app. It is built from frontend/ into frontend/dist in a
+// checkout, and copied to /app/web in the image.
+const webDir = (process.env.COMMERCE_WEB_DIR ?? '').trim() || new URL('../../frontend/dist/', import.meta.url).pathname;
+
 const server = createApiServer({
   store: config.store,
   registry: config.registry,
@@ -73,6 +78,7 @@ const server = createApiServer({
   stocks: config.stocks,
   signup: config.signup,
   ...(publicUrl ? { publicUrl } : {}),
+  web: webAppAt(webDir),
   ...(mcpHttp ? { mcpHttp } : {}),
   ...(signIn ? { signIn } : {}),
 });
