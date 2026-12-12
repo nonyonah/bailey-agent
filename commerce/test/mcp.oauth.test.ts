@@ -8,7 +8,7 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { createOAuthFacade } from '../src/mcp/oauth.ts';
+import { checkSignInApplication, createOAuthFacade } from '../src/mcp/oauth.ts';
 
 const BASE = 'https://bailey.example.test';
 const ISSUER = 'https://instance.clerk.accounts.dev';
@@ -272,5 +272,40 @@ describe('guest sessions, where connecting should not need an account', async ()
   it('is refused entirely when the deployment did not turn it on', async () => {
     const facade = createOAuthFacade({ publicUrl: BASE, issuer: ISSUER, client: { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET } });
     assert.equal(facade.guestOf('anything'), null);
+  });
+});
+
+describe('knowing whether the sign-in path works', async () => {
+  const client = { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET };
+  const answer = (status: number, body = '') => (async () => new Response(body, { status })) as unknown as typeof fetch;
+
+  it('is ready when the issuer sends the browser on to its sign-in page', async () => {
+    const seen: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      seen.push(String(input));
+      return new Response('', { status: 302, headers: { location: `${ISSUER}/sign-in` } });
+    }) as unknown as typeof fetch;
+    assert.equal(await checkSignInApplication({ issuer: ISSUER, publicUrl: BASE, client, fetchImpl }), 'ready');
+    const url = new URL(seen[0] as string);
+    assert.equal(`${url.origin}${url.pathname}`, `${ISSUER}/oauth/authorize`);
+    assert.equal(url.searchParams.get('client_id'), CLIENT_ID);
+    assert.equal(url.searchParams.get('redirect_uri'), `${BASE}/oauth/callback`);
+    assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
+  });
+
+  it('names the failure a client id from another instance causes', async () => {
+    const body = JSON.stringify({ error: 'invalid_client', error_description: 'this client is not registered' });
+    assert.equal(
+      await checkSignInApplication({ issuer: ISSUER, publicUrl: BASE, client, fetchImpl: answer(400, body) }),
+      'unregistered',
+    );
+  });
+
+  it('separates a missing application from an unreachable issuer', async () => {
+    assert.equal(await checkSignInApplication({ issuer: ISSUER, publicUrl: BASE, client: null }), 'not_configured');
+    const down = (async () => {
+      throw new TypeError('fetch failed');
+    }) as unknown as typeof fetch;
+    assert.equal(await checkSignInApplication({ issuer: ISSUER, publicUrl: BASE, client, fetchImpl: down }), 'unreachable');
   });
 });
