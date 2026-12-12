@@ -18,6 +18,16 @@ function recorder() {
       seen.push({ tool: 'stockWallets', userRef });
       return { network: 'sepolia' as const, base: { configured: true, address: `0x${'11'.repeat(20)}`, reason: null, asset: 'USDC on Base' }, solana: { configured: true, address: 'So1anaWa11etAddre55', reason: null, asset: 'USDC on Solana' }, note: '' };
     },
+    async stockLimits(userRef: string) {
+      seen.push({ tool: 'stockLimits', userRef });
+      return {
+        limits: { buy_per_usd: '2.00', buy_weekly_usd: '10.00', send_usdc: '25', send_eth: '0.05', send_sol: '0.05', updated_at: null },
+        fields: [],
+        url: 'https://bailey.test/limits?u=' + 'a'.repeat(40),
+        expires_at: '2026-12-19T00:00:00.000Z',
+        note: '',
+      };
+    },
     async stockBalance(userRef: string) {
       seen.push({ tool: 'stockBalance', userRef });
       return {
@@ -74,6 +84,16 @@ describe('a stock tool asked by a signed-in caller', async () => {
     const result = await handlers.stockBalance({});
     assert.deepEqual(seen, [{ tool: 'stockBalance', userRef: 'person-7' }]);
     assert.equal((text(result) as { read_on: string }).read_on, 'mainnet');
+  });
+
+  it('hands over the person’s own limits and the page that changes them', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const result = await handlers.stockLimits({});
+    assert.deepEqual(seen, [{ tool: 'stockLimits', userRef: 'person-7' }]);
+    const body = text(result) as { limits: { buy_per_usd: string }; url: string };
+    assert.equal(body.limits.buy_per_usd, '2.00');
+    assert.match(body.url, /\/limits\?u=/);
   });
 
   it('sends only when there is a person to send for, and says when nothing moved', async () => {

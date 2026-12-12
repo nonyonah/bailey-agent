@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nothing at that address — Bailey</title>
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#0b1015">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%230b4c60'/%3E%3Cpath d='M11 20.5 20.5 11M13 11h7.5v7.5' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
+<style>
+  @font-face {
+    font-family: "Allo";
+    src: url(allo-variable.woff2) format("woff2");
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: swap;
+  }
+
+  :root {
+    --bg: #0b1015;
+    --surface: #121a21;
+    --line: #27323d;
+    --line-strong: #5b6875;
+    --text: #e9eff5;
+    --text-soft: #b6c2ce;
+    --muted: #8c99a7;
+    --accent: #79bed1;
+    --focus: #79bed1;
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Allo", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-size: 1.0625rem;
+    line-height: 1.5;
+    font-variation-settings: "wght" 420, "opsz" 17;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection { background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--text); }
+
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: 6px; }
+
+  a { color: inherit; text-decoration: none; }
+
+  .wrap { width: min(1120px, 100% - 48px); margin-inline: auto; }
+
+  header .wrap { display: flex; align-items: center; min-height: 64px; }
+
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 11px 0;
+    font-size: 1.125rem;
+    font-variation-settings: "wght" 620, "opsz" 18;
+    letter-spacing: -0.015em;
+  }
+
+  .mark { width: 22px; height: 22px; border-radius: 6px; background: var(--accent); position: relative; }
+
+  .mark::after {
+    content: "";
+    position: absolute;
+    inset: 5px;
+    border-radius: 2px;
+    border: 1.5px solid var(--bg);
+    border-bottom-color: transparent;
+    border-right-color: transparent;
+    transform: rotate(-45deg);
+  }
+
+  main { flex: 1; display: flex; align-items: center; padding: 64px 0 96px; }
+
+  main .wrap { max-width: 640px; }
+
+  p.kicker { margin: 0; font-size: 0.875rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  h1 {
+    margin: 16px 0 0;
+    font-size: clamp(2rem, 4.6vw, 3.25rem);
+    line-height: 1.04;
+    letter-spacing: -0.03em;
+    font-variation-settings: "wght" 600, "opsz" 52;
+    text-wrap: balance;
+  }
+
+  p.body { margin: 20px 0 0; color: var(--text-soft); max-width: 52ch; text-wrap: pretty; }
+
+  .links { display: flex; flex-wrap: wrap; gap: 12px 24px; margin-top: 32px; font-size: 0.9375rem; }
+
+  .links a {
+    color: var(--text);
+    text-decoration: underline;
+    text-decoration-color: var(--line-strong);
+    text-underline-offset: 6px;
+    text-decoration-thickness: 1px;
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    transition: text-decoration-color 160ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+
+  .links a:hover { text-decoration-color: var(--text); }
+
+  footer { padding: 32px 0 56px; color: var(--muted); font-size: 0.8125rem; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition-duration: 0.01ms !important; }
+  }
+
+  @media (max-width: 720px) {
+    .wrap { width: min(1120px, 100% - 32px); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <a class="brand" href="index.html"><span class="mark" aria-hidden="true"></span>Bailey</a>
+  </div>
+</header>
+<main>
+  <div class="wrap">
+    <p class="kicker">404</p>
+    <h1>Nothing lives at that address.</h1>
+    <p class="body">
+      The page moved or never existed. Bailey is still running: the connector answers, both catalogues are open, and the
+      tools work from whichever app you use.
+    </p>
+    <div class="links">
+      <a href="index.html">The page you wanted</a>
+      <a href="index.html#install">Install the connector</a>
+      <a href="https://bailey-agent.onrender.com/v1/stocks?chain=solana">Solana catalogue</a>
+      <a href="https://bailey-agent.onrender.com/v1/stocks?chain=base">Base catalogue</a>
+    </div>
+  </div>
+</main>
+<footer>
+  <div class="wrap">Bailey buys tokenized stocks on Solana and Base. Base prices come from Coinbase, Solana prices from Coingecko.</div>
+</footer>
+</body>
+</html>

@@ -110,6 +110,25 @@ export interface StockCatalogueView {
   };
 }
 
+export interface PersonLimitsView {
+  buy_per_usd: string;
+  buy_weekly_usd: string;
+  send_usdc: string;
+  send_eth: string;
+  send_sol: string;
+  updated_at: number | null;
+}
+
+export interface LimitFieldView {
+  key: keyof PersonLimitsView;
+  label: string;
+  help: string;
+  floor: string;
+  ceiling: string;
+  step: string;
+  unit: string;
+}
+
 export interface BalanceRead {
   chain: 'base' | 'solana';
   address: string | null;
@@ -366,6 +385,17 @@ export class CommerceClient {
       solana: { configured: boolean; address: string | null; reason: string | null; asset: string };
       note: string;
     }>(userRef ? `/v1/stocks/wallets?user_ref=${encodeURIComponent(userRef)}` : '/v1/stocks/wallets');
+  }
+
+  /** The limits this person set, and the page where they change them. */
+  stockLimits(userRef: string) {
+    return this.#call<{
+      limits: PersonLimitsView;
+      fields: LimitFieldView[];
+      url: string;
+      expires_at: string;
+      note: string;
+    }>(`/v1/stocks/limits?user_ref=${encodeURIComponent(userRef)}`);
   }
 
   /** What this person's two wallets hold right now, read from each chain. */

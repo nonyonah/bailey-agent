@@ -10,6 +10,20 @@
 #     -e COMMERCE_USER_SALT=… -e COMMERCE_APPROVAL_SECRET=… \
 #     -e COMMERCE_SESSION_KEY=… -e COMMERCE_REVIEW_BASE_URL=https://… \
 #     bailey-commerce
+# The web app (frontend/) compiles to static files first; the image then carries
+# the bundle, not the toolchain.
+FROM node:22-slim AS web
+
+WORKDIR /web
+
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY frontend/index.html frontend/tsconfig.json frontend/vite.config.ts frontend/components.json ./
+COPY frontend/public ./public
+COPY frontend/src ./src
+RUN npm run build
+
 FROM node:22-slim
 
 WORKDIR /app
@@ -18,7 +32,8 @@ WORKDIR /app
 # free host's memory is better spent on the app. A deployment that needs the
 # merchant adapters installs browsers itself.
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
-    NODE_ENV=production
+    NODE_ENV=production \
+    COMMERCE_WEB_DIR=/app/web
 
 # Paths are relative to the repository root, because a host that only takes a
 # Dockerfile path builds with the whole repo as its context.
@@ -35,6 +50,7 @@ COPY commerce/tsconfig.json ./
 COPY commerce/src ./src
 COPY commerce/scripts ./scripts
 COPY commerce/test ./test
+COPY --from=web /web/dist ./web
 
 RUN chown -R node:node /app
 USER node

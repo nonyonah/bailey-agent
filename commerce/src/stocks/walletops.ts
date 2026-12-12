@@ -42,6 +42,19 @@ export const SEND_CAP = {
   native: { base: 50_000_000_000_000_000n, solana: 50_000_000n } as Record<StockChain, bigint>,
 } as const;
 
+/** What one transfer may move, per asset. A person's own limits replace these. */
+export interface SendCaps {
+  readonly usdc: bigint;
+  readonly base: bigint;
+  readonly solana: bigint;
+}
+
+export const DEFAULT_SEND_CAPS: SendCaps = {
+  usdc: SEND_CAP.usdc,
+  base: SEND_CAP.native.base,
+  solana: SEND_CAP.native.solana,
+};
+
 export interface WalletBalance {
   readonly chain: StockChain;
   readonly address: string;
@@ -186,11 +199,14 @@ export async function readSolanaBalance(address: string, options: RpcOptions = {
 }
 
 /** Shape checks that do not need a chain read, used before a mock or live send. */
-export function validateSend(input: { chain: StockChain; asset: SendAsset; to: string; amount: string }): void {
+export function validateSend(
+  input: { chain: StockChain; asset: SendAsset; to: string; amount: string },
+  caps: SendCaps = DEFAULT_SEND_CAPS,
+): void {
   if (input.chain === 'base') {
     if (!EVM_ADDRESS.test(input.to)) throw new CommerceError('invalid_input', 'that is not a Base address');
     const units = parseUnits(input.amount, input.asset === 'usdc' ? 6 : NATIVE.base.decimals);
-    const cap = input.asset === 'usdc' ? SEND_CAP.usdc : SEND_CAP.native.base;
+    const cap = input.asset === 'usdc' ? caps.usdc : caps.base;
     if (units > cap) {
       const symbol = input.asset === 'usdc' ? 'USDC' : NATIVE.base.symbol;
       const decimals = input.asset === 'usdc' ? 6 : NATIVE.base.decimals;
@@ -203,8 +219,8 @@ export function validateSend(input: { chain: StockChain; asset: SendAsset; to: s
   }
   if (!SOLANA_ADDRESS.test(input.to)) throw new CommerceError('invalid_input', 'that is not a Solana address');
   const lamports = parseUnits(input.amount, NATIVE.solana.decimals);
-  if (lamports > SEND_CAP.native.solana) {
-    throw new CommerceError('spend_cap', `one transfer moves at most ${unitString(SEND_CAP.native.solana, 9)} SOL; ${input.amount} was asked for`);
+  if (lamports > caps.solana) {
+    throw new CommerceError('spend_cap', `one transfer moves at most ${unitString(caps.solana, 9)} SOL; ${input.amount} was asked for`);
   }
 }
 
@@ -220,12 +236,15 @@ export interface BaseTransferPlan {
 }
 
 /** A USDC or ETH transfer on Base, as the fixed signer script expects it. */
-export function planBaseTransfer(input: { asset: SendAsset; to: string; amount: string }): BaseTransferPlan {
+export function planBaseTransfer(
+  input: { asset: SendAsset; to: string; amount: string },
+  caps: SendCaps = DEFAULT_SEND_CAPS,
+): BaseTransferPlan {
   if (!EVM_ADDRESS.test(input.to)) throw new CommerceError('invalid_input', 'that is not a Base address');
   if (input.asset === 'usdc') {
     const units = parseUnits(input.amount, 6);
-    if (units > SEND_CAP.usdc) {
-      throw new CommerceError('spend_cap', `one transfer moves at most ${unitString(SEND_CAP.usdc, 6)} USDC; ${input.amount} was asked for`);
+    if (units > caps.usdc) {
+      throw new CommerceError('spend_cap', `one transfer moves at most ${unitString(caps.usdc, 6)} USDC; ${input.amount} was asked for`);
     }
     return {
       to: BASE_USDC,
@@ -235,12 +254,12 @@ export function planBaseTransfer(input: { asset: SendAsset; to: string; amount: 
       amount: unitString(units, 6),
       asset: 'usdc',
       symbol: 'USDC',
-      cap: unitString(SEND_CAP.usdc, 6),
+      cap: unitString(caps.usdc, 6),
     };
   }
   const units = parseUnits(input.amount, NATIVE.base.decimals);
-  if (units > SEND_CAP.native.base) {
-    throw new CommerceError('spend_cap', `one transfer moves at most ${unitString(SEND_CAP.native.base, 18)} ETH; ${input.amount} was asked for`);
+  if (units > caps.base) {
+    throw new CommerceError('spend_cap', `one transfer moves at most ${unitString(caps.base, 18)} ETH; ${input.amount} was asked for`);
   }
   return {
     to: input.to,
@@ -250,7 +269,7 @@ export function planBaseTransfer(input: { asset: SendAsset; to: string; amount: 
     amount: unitString(units, NATIVE.base.decimals),
     asset: 'native',
     symbol: NATIVE.base.symbol,
-    cap: unitString(SEND_CAP.native.base, 18),
+    cap: unitString(caps.base, 18),
   };
 }
 
@@ -269,7 +288,10 @@ export interface SolanaTransferPlan {
  * before a plain transfer can land, so it is refused in words rather than built
  * into a transaction that would fail on chain.
  */
-export function planSolanaTransfer(input: { asset: SendAsset; from: string; to: string; amount: string; blockhash: string }): SolanaTransferPlan {
+export function planSolanaTransfer(
+  input: { asset: SendAsset; from: string; to: string; amount: string; blockhash: string },
+  caps: SendCaps = DEFAULT_SEND_CAPS,
+): SolanaTransferPlan {
   if (input.asset !== 'native') {
     throw new CommerceError(
       'invalid_input',
@@ -278,8 +300,8 @@ export function planSolanaTransfer(input: { asset: SendAsset; from: string; to: 
   }
   if (!SOLANA_ADDRESS.test(input.to)) throw new CommerceError('invalid_input', 'that is not a Solana address');
   const lamports = parseUnits(input.amount, NATIVE.solana.decimals);
-  if (lamports > SEND_CAP.native.solana) {
-    throw new CommerceError('spend_cap', `one transfer moves at most ${unitString(SEND_CAP.native.solana, 9)} SOL; ${input.amount} was asked for`);
+  if (lamports > caps.solana) {
+    throw new CommerceError('spend_cap', `one transfer moves at most ${unitString(caps.solana, 9)} SOL; ${input.amount} was asked for`);
   }
   return {
     transaction: buildSolTransfer({ from: input.from, to: input.to, lamports, blockhash: input.blockhash }),
@@ -287,6 +309,6 @@ export function planSolanaTransfer(input: { asset: SendAsset; from: string; to: 
     amount: unitString(lamports, NATIVE.solana.decimals),
     to: input.to,
     symbol: NATIVE.solana.symbol,
-    cap: unitString(SEND_CAP.native.solana, 9),
+    cap: unitString(caps.solana, 9),
   };
 }

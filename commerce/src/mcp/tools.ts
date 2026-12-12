@@ -120,6 +120,13 @@ export const schemas = {
     description: 'Every stock buy attempt for this person — bought, refused, failed, or skipped by a plan’s rule — with the reason and price it judged.',
     inputSchema: z.object({ user_ref: z.string().min(1).max(200).optional() }),
   },
+  stock_limits: {
+    description:
+      'The limits this person set for themselves: the most one stock buy may spend, the weekly total, and the most one transfer may move. Also returns the page where they change them. Read the limits when someone asks what their limits are, and send them the url so they can move the sliders themselves. Never set a limit on their behalf.',
+    inputSchema: z.object({
+      user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
+    }),
+  },
   stock_balance: {
     description:
       'What this person’s two wallets hold right now: ETH and USDC on Base, SOL and USDC on Solana, read from each chain. Read this before answering “how much do I have”, before promising a buy can be paid for, or before a transfer. A chain that did not answer returns an error for that chain, not a zero. Balances are read on mainnet even when the deployment fills mock buys.',
@@ -304,6 +311,14 @@ export function createToolHandlers(options: {
     async stockPortfolio(input: { user_ref?: string }): Promise<ToolResult> {
       try {
         return ok(await options.client.stockPortfolio(who(input.user_ref)));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async stockLimits(input: { user_ref?: string }): Promise<ToolResult> {
+      try {
+        return ok(await options.client.stockLimits(who(input.user_ref)));
       } catch (error) {
         return fail(error);
       }
