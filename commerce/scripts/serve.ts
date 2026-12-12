@@ -10,6 +10,7 @@
 import { loadRuntimeConfig } from '../src/config.ts';
 import { createApiServer } from '../src/api/server.ts';
 import { createMcpHttp } from '../src/mcp/http.ts';
+import { checkSignInApplication } from '../src/mcp/oauth.ts';
 
 const config = loadRuntimeConfig();
 
@@ -38,6 +39,23 @@ const mcpHttp = config.mcpHttp
     })
   : undefined;
 
+// A sign-in application from another Clerk instance fails only when a person tries
+// to connect, so this says it at boot instead of leaving it to be discovered.
+const signIn = config.mcpHttp
+  ? await checkSignInApplication({
+      issuer: config.mcpHttp.clerk.issuer,
+      publicUrl: config.mcpHttp.publicUrl,
+      client: config.mcpHttp.oauthClient,
+    })
+  : undefined;
+if (signIn === 'unregistered') {
+  process.stdout.write(
+    `sign-in is misconfigured: CLERK_OAUTH_CLIENT_ID is not registered with ${config.mcpHttp?.clerk.issuer}, so a person connecting an agent gets invalid_client\n`,
+  );
+} else if (signIn) {
+  process.stdout.write(`sign-in: ${signIn} against ${config.mcpHttp?.clerk.issuer}\n`);
+}
+
 const server = createApiServer({
   store: config.store,
   registry: config.registry,
@@ -51,6 +69,7 @@ const server = createApiServer({
   stocks: config.stocks,
   signup: config.signup,
   ...(mcpHttp ? { mcpHttp } : {}),
+  ...(signIn ? { signIn } : {}),
 });
 
 server.listen(config.port, config.host, () => {

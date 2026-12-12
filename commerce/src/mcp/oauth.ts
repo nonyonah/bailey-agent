@@ -151,6 +151,43 @@ function token(): string {
   return randomBytes(24).toString('base64url');
 }
 
+/**
+ * Whether the sign-in application this server advertises actually works with the
+ * issuer it advertises. A client id from another Clerk instance is the failure
+ * nobody can see otherwise: Clerk answers `invalid_client`, the person sees a raw
+ * error page, and the server's own logs say nothing at all.
+ *
+ * Non-throwing by design — a deployment should still boot and answer when Clerk
+ * is down or misconfigured, it should just say so.
+ */
+export async function checkSignInApplication(input: {
+  issuer: string;
+  publicUrl: string;
+  client: ClerkOAuthClient | null;
+  fetchImpl?: typeof fetch;
+}): Promise<'ready' | 'not_configured' | 'unregistered' | 'unreachable'> {
+  if (!input.client) return 'not_configured';
+  const base = input.publicUrl.replace(/\/$/, '');
+  const issuer = input.issuer.replace(/\/$/, '');
+  const probe = new URL(`${issuer}/oauth/authorize`);
+  probe.searchParams.set('client_id', input.client.clientId);
+  probe.searchParams.set('redirect_uri', `${base}/oauth/callback`);
+  probe.searchParams.set('response_type', 'code');
+  probe.searchParams.set('scope', 'openid profile email');
+  probe.searchParams.set('code_challenge', 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM');
+  probe.searchParams.set('code_challenge_method', 'S256');
+  const fetchImpl = input.fetchImpl ?? fetch;
+  try {
+    const response = await fetchImpl(probe, { redirect: 'manual' });
+    // A registered client is sent onward to the sign-in page, which is a redirect.
+    if (response.status >= 300 && response.status < 400) return 'ready';
+    const body = await response.text().catch(() => '');
+    return body.includes('invalid_client') ? 'unregistered' : 'ready';
+  } catch {
+    return 'unreachable';
+  }
+}
+
 export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
   const base = options.publicUrl.replace(/\/$/, '');
   const issuer = options.issuer.replace(/\/$/, '');

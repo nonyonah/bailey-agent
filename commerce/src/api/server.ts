@@ -71,6 +71,11 @@ export interface ApiOptions {
   /** The remote MCP endpoint, when a browser client should be able to reach it. */
   readonly mcpHttp?: { handle(request: IncomingMessage, response: ServerResponse): Promise<boolean> };
   /**
+   * Whether the sign-in path a person will be sent through actually works, so
+   * "connecting an agent fails" can be answered from a browser tab.
+   */
+  readonly signIn?: 'ready' | 'not_configured' | 'unregistered' | 'unreachable';
+  /**
    * Whether an unsigned visitor may mint themselves a test-mode key. Meant for a
    * mock-network deployment a judge has to be able to try without asking anyone.
    */
@@ -444,7 +449,11 @@ export function createApiServer(options: ApiOptions) {
     const method = request.method ?? 'GET';
 
     if (method === 'GET' && path === '/healthz') {
-      send(response, 200, { ok: true, at: new Date(at).toISOString() });
+      send(response, 200, {
+        ok: true,
+        at: new Date(at).toISOString(),
+        ...(options.signIn ? { sign_in: options.signIn } : {}),
+      });
       return;
     }
 
