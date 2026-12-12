@@ -1,0 +1,227 @@
+@import "tailwindcss";
+
+@font-face {
+  font-family: "Allo";
+  src: url("/assets/allo-variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+/*
+ * The product's palette, in the token names the components expect. Dark is the
+ * only mode: the base is a cool near-black, surfaces lift one step, type stays
+ * off pure white, and a single teal marks what Bailey has checked.
+ */
+:root {
+  --background: #0b1015;
+  --foreground: #e9eff5;
+  --card: #121a21;
+  --card-foreground: #e9eff5;
+  --popover: #121a21;
+  --popover-foreground: #e9eff5;
+  --primary: #e9eff5;
+  --primary-foreground: #0b1015;
+  --secondary: #19232c;
+  --secondary-foreground: #e9eff5;
+  --muted: #19232c;
+  --muted-foreground: #8c99a7;
+  --accent: #1d2831;
+  --accent-foreground: #e9eff5;
+  --destructive: #e29182;
+  --destructive-foreground: #f0c9c2;
+  --success: #62b78f;
+  --info: #79bed1;
+  --warning: #e8d6a0;
+  --border: #27323d;
+  --input: #27323d;
+  --ring: #79bed1;
+  --radius: 0.75rem;
+  --font-sans: "Allo", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-info: var(--info);
+  --color-warning: var(--warning);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    margin: 0;
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 1.0625rem;
+    line-height: 1.5;
+    font-variation-settings: "wght" 420, "opsz" 17;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--ring) 22%, transparent);
+    color: var(--foreground);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 3px;
+  }
+}
+
+/* The one highlight idea: a ruled accent line under a word that says something
+   has been checked. Used once on the page. */
+.checked {
+  text-decoration: underline;
+  text-decoration-color: var(--ring);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.18em;
+  text-decoration-skip-ink: none;
+}
+
+/* The slider keeps the accent even though the primary button is the light one:
+   the teal is what marks a value here, and it is the only colour on the control. */
+[data-slot="slider-indicator"] {
+  background-color: var(--ring);
+}
+
+[data-slot="slider-thumb"] {
+  background-color: var(--ring);
+  border-color: var(--background);
+}
+
+/* Brand type: the landing's own scale, in the few places a page needs it. */
+.type-title {
+  margin: 0;
+  font-size: clamp(1.75rem, 3.8vw, 2.75rem);
+  line-height: 1.08;
+  letter-spacing: -0.025em;
+  font-variation-settings: "wght" 600, "opsz" 44;
+  text-wrap: balance;
+}
+
+.type-lede {
+  margin: 20px 0 0;
+  max-width: 54ch;
+  font-size: 1.125rem;
+  line-height: 1.5;
+  color: var(--muted-foreground);
+  text-wrap: pretty;
+}
+
+.type-section {
+  margin: 0;
+  font-size: 1.0625rem;
+  font-variation-settings: "wght" 600, "opsz" 18;
+  letter-spacing: -0.005em;
+}
+
+.type-value {
+  font-variant-numeric: tabular-nums;
+  font-variation-settings: "wght" 600, "opsz" 17;
+}
+
+.type-wordmark {
+  font-size: 1.125rem;
+  font-variation-settings: "wght" 620, "opsz" 18;
+  letter-spacing: -0.015em;
+}
+
+/*
+ * The polish pass over the components, kept here rather than edited into the
+ * copied source so a component update does not lose it.
+ *
+ * Coss's button darkens its fill on press; a control that also gives a little
+ * under the finger reads as heard. 120ms on a strong ease-out, no bounce.
+ * The slider thumb's own drag feedback jumps to 1.2× on the default curve; a
+ * smaller step on a short curve keeps the feedback without the pop.
+ */
+[data-slot="button"] {
+  transition:
+    transform 120ms var(--ease-out),
+    background-color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out);
+}
+
+[data-slot="button"]:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+[data-slot="slider-thumb"] {
+  transition:
+    scale 150ms var(--ease-out),
+    box-shadow 150ms var(--ease-out);
+}
+
+[data-slot="slider-thumb"][data-dragging] {
+  scale: 1.12;
+}
+
+/* Something appearing without a transition feels broken, so the one banner
+   that appears after a save slides in by four pixels and fades. */
+@keyframes banner-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.banner-in {
+  animation: banner-in 180ms var(--ease-out) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="button"],
+  [data-slot="slider-thumb"] {
+    transition: none;
+  }
+
+  [data-slot="button"]:active:not(:disabled) {
+    transform: none;
+  }
+
+  .banner-in {
+    animation: none;
+  }
+}

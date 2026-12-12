@@ -46,14 +46,50 @@ held-back run.
 | Ceiling | Source | Default |
 | --- | --- | --- |
 | Global kill switch | `STOCKS_ENABLED` | off |
-| Hard cap per buy | `MAX_MAINNET_USD_PER_BUY` | 5.00 USDC |
-| Per-buy limit | `STOCKS_PER_BUY_USD` | 2.00 USDC |
-| Rolling weekly limit | `STOCKS_WEEKLY_USD` | 10.00 USDC |
+| Top of the per-buy slider | `MAX_MAINNET_USD_PER_BUY` | 5.00 USDC |
+| Where a person starts: per buy | `STOCKS_PER_BUY_USD` | 2.00 USDC |
+| Where a person starts: each week | `STOCKS_WEEKLY_USD` | 10.00 USDC |
 | Symbol allowlist | `STOCKS_SYMBOLS` (empty = any listed stock) | empty |
 | Slippage | `STOCKS_SLIPPAGE_BPS` | 100 |
 
-The hard cap wins over the per-buy limit, so no account configuration can raise
-it. `NETWORK` chooses `sepolia` (mock) or `mainnet`. A scheduled run inside the
+The environment numbers are starting points, not policy. A person opens their own
+limits page and moves the sliders; their numbers are what a buy and a transfer are
+measured against from then on. The one number they cannot pass is the top of the
+slider, and that top is `MAX_MAINNET_USD_PER_BUY` for a buy and a code ceiling for
+a transfer (250 USDC, 0.25 ETH, 2 SOL).
+
+## Who sets the limits
+
+A person sets them, on a page they open from a signed link — no API key, no model
+in the middle:
+
+```
+GET  /limits?u=<salted hash>&until=<unix>&sig=<hmac>   ← the React page
+GET  /limits/data?…                                    ← its numbers and bounds
+POST /limits                                           ← the page saves
+GET  /v1/stocks/limits?user_ref=…                      ← the numbers and the link
+```
+
+The page is the web app in `frontend/` (React, Tailwind v4, Coss UI components),
+compiled to static files and served by this API. `npm run dev` in `frontend/`
+serves the page on Vite's port and sends `/v1`, `/limits/data` and the save to an
+API at `BAILEY_API_ORIGIN` (default `http://127.0.0.1:8080`).
+
+`GET /v1/stocks/limits` mints the link (seven days), so a chat client asks for the
+limits and gets both the current numbers and a URL to hand over. The `stock_limits`
+MCP tool is that call. The link's `u` is the same salted hash orders and wallets
+use, and a tampered or expired signature answers 410 and changes nothing.
+
+Sliders: one stock buy (0.50 → the operator's ceiling, step 0.50), each week
+(1 → ten buys, at most 500 USDC), one USDC transfer (1 → 250), one ETH transfer (0.001 → 0.25), one
+SOL transfer (0.01 → 2). Every value is re-checked server-side against the same
+floor and top, and a week lower than one buy is refused because no buy would fit.
+
+Transfers obey the same numbers: `POST /v1/stocks/send` measures USDC, ETH and SOL
+against the person's own per-transfer limits, and the signer scripts keep their own
+absolute ceilings behind that (25 USDC, 0.05 ETH, 0.05 SOL) so a bug here cannot
+become a large transfer. Change those two ceilings together if you need a bigger
+demo transfer. `NETWORK` chooses `sepolia` (mock) or `mainnet`. A scheduled run inside the
 limits buys without asking; anything outside them is refused and the plan
 advances anyway, so a broken plan cannot spin a buy every tick.
 
@@ -114,7 +150,8 @@ node --experimental-strip-types src/mcp/server.ts
 
 Tools: `list_stocks`, `buy_stock`, `create_dca_plan` (with `rule`, `dip_pct`,
 `window_days`), `list_dca_plans`, `cancel_dca_plan`, `stock_portfolio`,
-`stock_activity`, `stock_wallets` — alongside the existing shopping tools.
+`stock_activity`, `stock_wallets`, `stock_balance`, `stock_send`, `stock_limits`
+— alongside the existing shopping tools.
 `stock_wallets` answers "what is your address" with that person's own wallet on
 each rail, created for them the first time they ask and reused after that, which
 is where their USDC has to reach.

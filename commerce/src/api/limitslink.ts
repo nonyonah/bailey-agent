@@ -1,0 +1,62 @@
+/**
+ * The signed link behind a person's limits page, and nothing else.
+ *
+ * The page itself is the React app (frontend/), which asks this API for the
+ * numbers and posts them back. What lives here is the part only the server can
+ * do: mint a URL that proves which person it names, and check one that arrives.
+ */
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+/** A week, so a link sent in a chat still works when the person gets to it. */
+export const LIMITS_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+/** The salted hash orders and wallets already use, never the person's own text. */
+const HASH = /^u_[A-Za-z0-9_-]{22}$/;
+
+function signature(secret: string, userRefHash: string, expiresAt: number): string {
+  return createHmac('sha256', secret).update(`limits.${userRefHash}.${expiresAt}`).digest('hex').slice(0, 40);
+}
+
+/** The link a person opens to move their own sliders. */
+export function limitsLink(input: {
+  secret: string;
+  origin: string;
+  userRefHash: string;
+  now?: number;
+  ttlSeconds?: number;
+}): { url: string; expires_at: string } {
+  const at = input.now ?? Date.now();
+  const expiresAt = Math.floor(at / 1000) + (input.ttlSeconds ?? LIMITS_TTL_SECONDS);
+  const sig = signature(input.secret, input.userRefHash, expiresAt);
+  const origin = input.origin.replace(/\/$/, '');
+  return {
+    url: `${origin}/limits?u=${input.userRefHash}&until=${expiresAt}&sig=${sig}`,
+    expires_at: new Date(expiresAt * 1000).toISOString(),
+  };
+}
+
+/** Whether a link was minted here and has not run out. */
+export function readLimitsLink(input: {
+  secret: string;
+  userRefHash: string | null;
+  until: string | null;
+  sig: string | null;
+  now?: number;
+}): { ok: true; userRefHash: string } | { ok: false; reason: string } {
+  const userRefHash = String(input.userRefHash ?? '');
+  if (!HASH.test(userRefHash)) return { ok: false, reason: 'This link is missing who it is for.' };
+  const expiresAt = Number(input.until ?? '');
+  if (!Number.isSafeInteger(expiresAt)) return { ok: false, reason: 'This link is malformed.' };
+  if (expiresAt * 1000 <= (input.now ?? Date.now())) {
+    return { ok: false, reason: 'This link has expired. Ask Bailey for a fresh one.' };
+  }
+  const presented = String(input.sig ?? '');
+  if (!/^[0-9a-f]{40}$/.test(presented)) return { ok: false, reason: 'This link is malformed.' };
+  const expected = signature(input.secret, userRefHash, expiresAt);
+  const a = Buffer.from(presented, 'hex');
+  const b = Buffer.from(expected, 'hex');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { ok: false, reason: 'This link was not made here. Ask Bailey for a fresh one.' };
+  }
+  return { ok: true, userRefHash };
+}

@@ -83,10 +83,12 @@ signing wallet and its own demo script:
 | docs | [docs/stocks/STOCKS_DCA.md](docs/stocks/STOCKS_DCA.md) | [docs/stocks/STOCKS_SOLANA.md](docs/stocks/STOCKS_SOLANA.md) |
 | demo | `node commerce/scripts/stocks-base-demo.ts` | `COINGECKO_API_KEY=… node commerce/scripts/stocks-solana-demo.ts` |
 
-Both rails share one engine: the same caps (`MAX_MAINNET_USD_PER_BUY` is an
-unraisable ceiling), the same plans with dip rules, the same portfolio, and the
-same MCP server. Every response names the rail it ran on — `buy.chain`,
-`plan.chain`, `attempt.chain`.
+Both rails share one engine: the same caps, the same plans with dip rules, the
+same portfolio, and the same MCP server. Every response names the rail it ran on
+— `buy.chain`, `plan.chain`, `attempt.chain`. The numbers are the person's to
+set: `GET /v1/stocks/limits?user_ref=…` (and the `stock_limits` tool) return their
+limits plus a signed link to a page of sliders, which is where they raise or lower
+what a buy and a transfer may move.
 
 A wallet belongs to the person: `GET /v1/stocks/wallets?user_ref=…` and the
 `stock_wallets` MCP tool create this person's Base and Solana addresses the first
