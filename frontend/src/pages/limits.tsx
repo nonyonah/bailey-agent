@@ -161,24 +161,6 @@ export function LimitsPage() {
           refused with the number it hit.
         </p>
 
-        {state.kind === "ready" && saved ? (
-          <Alert
-            role="status"
-            className="banner-in mt-8 border-[color:var(--border)] bg-[color:var(--card)] text-[0.9375rem] text-[color:var(--muted-foreground)]"
-          >
-            <span>
-              <span className="checked text-[color:var(--foreground)]">Saved</span> — these are the numbers Bailey
-              checks from now on.
-            </span>
-          </Alert>
-        ) : null}
-
-        {problem ? (
-          <Alert variant="error" role="status" className="banner-in mt-8 text-[0.9375rem]">
-            {problem}
-          </Alert>
-        ) : null}
-
         {state.kind === "closed" ? (
           <>
             <Alert variant="error" className="banner-in mt-8 text-[0.9375rem]">
@@ -230,11 +212,22 @@ export function LimitsPage() {
               );
             })}
 
-            <div className="mt-8 flex flex-wrap items-center gap-4">
+            <div className="mt-8 flex flex-wrap items-center gap-x-4 gap-y-2">
               <Button type="submit" size="xl" loading={saving}>
-                Save limits
+                {saved ? "Saved" : "Save limits"}
               </Button>
-              <span className="text-[0.875rem] text-[color:var(--muted-foreground)]">A change applies straight away.</span>
+              <span
+                role={problem ? "alert" : "status"}
+                className="min-h-[1.25rem] text-[0.875rem] text-[color:var(--muted-foreground)]"
+              >
+                {problem ? (
+                  <span className="text-[color:var(--destructive)]">{problem}</span>
+                ) : saved ? (
+                  "These are the numbers Bailey checks from now on."
+                ) : (
+                  "A change applies straight away."
+                )}
+              </span>
             </div>
           </form>
         ) : null}
