@@ -56,6 +56,10 @@ if (signIn === 'unregistered') {
   process.stdout.write(`sign-in: ${signIn} against ${config.mcpHttp?.clerk.issuer}\n`);
 }
 
+// Links a person opens (their limits) must point at the public origin, not at
+// the loopback address an MCP tool calls in on.
+const publicUrl = (process.env.COMMERCE_PUBLIC_URL ?? '').trim() || config.mcpHttp?.publicUrl || '';
+
 const server = createApiServer({
   store: config.store,
   registry: config.registry,
@@ -68,6 +72,7 @@ const server = createApiServer({
   vault: config.vault,
   stocks: config.stocks,
   signup: config.signup,
+  ...(publicUrl ? { publicUrl } : {}),
   ...(mcpHttp ? { mcpHttp } : {}),
   ...(signIn ? { signIn } : {}),
 });

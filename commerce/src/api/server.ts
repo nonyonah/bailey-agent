@@ -34,6 +34,14 @@ import { attemptView, describePlans, nextRunAt, parseFrequency, planView } from 
 import { portfolioView } from '../stocks/portfolio.ts';
 import { parseRule, serializeRule } from '../stocks/signals.ts';
 import { remainingThisWeek } from '../stocks/limits.ts';
+import {
+  defaultPersonLimits,
+  limitFields,
+  readPersonLimits,
+  rulesForPerson,
+  sendCaps,
+} from '../stocks/personlimits.ts';
+import { limitsClosed, limitsLink, limitsPage, readLimitsLink } from './limitspage.ts';
 import { buildSolTransfer } from '../swaps/transfer.ts';
 import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
@@ -80,6 +88,12 @@ export interface ApiOptions {
   readonly stocks?: StockRuntime;
   /** The remote MCP endpoint, when a browser client should be able to reach it. */
   readonly mcpHttp?: { handle(request: IncomingMessage, response: ServerResponse): Promise<boolean> };
+  /**
+   * Where this API is reachable from the internet, for links a person opens in
+   * a browser. Unset means the request's own host, which is wrong only when a
+   * tool calls over loopback.
+   */
+  readonly publicUrl?: string;
   /**
    * Whether the sign-in path a person will be sent through actually works, so
    * "connecting an agent fails" can be answered from a browser tab.
@@ -531,6 +545,63 @@ export function createApiServer(options: ApiOptions) {
       return sendHtml(response, 405, signinPage({ token, origin: entry.origin, label: entry.label, kind: entry.kind }));
     }
 
+    // A person's own limits live on a page they open from a signed link, so
+    // setting them needs no API key and no model in the middle. The link names
+    // the person by hash and nothing else, and it expires after a week.
+    const stockOptions = options.stocks;
+    if (stockOptions && path === '/limits') {
+      // The page posts back to the same signed link, so the signature is in the
+      // query string; a plain form post may also carry it in the body.
+      const form = method === 'POST' ? await readForm(request) : {};
+      const from = (name: 'u' | 'until' | 'sig'): string | null => {
+        const inUrl = url.searchParams.get(name);
+        if (inUrl !== null) return inUrl;
+        const inForm = form[name];
+        return typeof inForm === 'string' ? inForm : null;
+      };
+      const until = from('until');
+      const sig = from('sig');
+      const link = readLimitsLink({
+        secret: options.approvalSecret,
+        userRefHash: from('u'),
+        until,
+        sig,
+        now: at,
+      });
+      if (!link.ok) return sendHtml(response, 410, limitsClosed(link.reason));
+      const stored = await store.stockLimits(link.userRefHash);
+      const limits = stored ?? defaultPersonLimits(stockOptions.rules);
+      const page = (extra: { saved?: boolean; problem?: string }) =>
+        limitsPage({
+          userRefHash: link.userRefHash,
+          until: String(until),
+          sig: String(sig),
+          limits,
+          fields: limitFields(stockOptions.rules),
+          ...extra,
+        });
+      if (method === 'GET') {
+        return sendHtml(response, 200, page({ saved: url.searchParams.get('saved') === '1' }));
+      }
+      if (method === 'POST') {
+        try {
+          const wanted = readPersonLimits(form, stockOptions.rules);
+          await store.saveStockLimits({ userRefHash: link.userRefHash, ...wanted, updated_at: at });
+          const query = new URLSearchParams({
+            u: link.userRefHash,
+            until: String(until),
+            sig: String(sig),
+            saved: '1',
+          }).toString();
+          response.writeHead(303, { location: `/limits?${query}` });
+          response.end();
+          return;
+        } catch (error) {
+          const said = error instanceof CommerceError ? error.message : 'those numbers could not be saved';
+          return sendHtml(response, 400, page({ problem: said }));
+        }
+      }
+    }
 
     // Solana swaps: quote now, sign on the person's own device, nothing moves here.
     const swapMaxUnits = (): Record<string, number> => ({
@@ -825,6 +896,29 @@ export function createApiServer(options: ApiOptions) {
       const stocks = options.stocks;
       const { rules } = stocks;
 
+      // Where a person's own pages live. A tool calls this API over loopback, so
+      // the address it sees is never the one to put in a link a person opens.
+      const publicOrigin = () => {
+        if (options.publicUrl) {
+          try {
+            return new URL(options.publicUrl).origin;
+          } catch {
+            // A malformed public URL falls back to the request's own host.
+          }
+        }
+        const host = String(request.headers.host ?? 'localhost');
+        const forwarded = String(request.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim();
+        const proto = forwarded || (/^(localhost|127\.|\[::1\])/.test(host) ? 'http' : 'https');
+        return `${proto}://${host}`;
+      };
+
+      // The numbers that govern one person: theirs when they set any, the
+      // deployment's defaults until then.
+      const personOf = async (userRefHash: string) => {
+        const limits = (await store.stockLimits(userRefHash)) ?? defaultPersonLimits(rules);
+        return { limits, rules: rulesForPerson(rules, limits), caps: sendCaps(limits) };
+      };
+
       if (method === 'GET' && path === '/v1/stocks') {
         // One catalogue per rail: Coinbase's contracts on Base, CoinGecko's mints
         // on Solana. `?chain=` narrows it; the default answers for both.
@@ -839,6 +933,9 @@ export function createApiServer(options: ApiOptions) {
           limits: {
             per_buy: asAmount(rules.limits.perBuy),
             weekly: asAmount(rules.limits.weekly),
+            // These are where a person starts, not what is enforced on them:
+            // their own page replaces both numbers, and /v1/stocks/limits says so.
+            defaults: true,
             symbols: rules.limits.symbols,
             slippage_bps: rules.slippageBps,
           },
@@ -968,6 +1065,25 @@ export function createApiServer(options: ApiOptions) {
         return;
       }
 
+      // What this person set, and the page that changes it. The link is the
+      // answer: a model can hand it over, but never sets a limit itself.
+      if (method === 'GET' && path === '/v1/stocks/limits') {
+        const person = String(url.searchParams.get('user_ref') ?? '').trim();
+        if (!person) throw new CommerceError('invalid_input', 'pass user_ref so the limits belong to someone');
+        const userRefHash = store.userRefHash(person, options.userSalt);
+        const stored = await store.stockLimits(userRefHash);
+        const limits = stored ?? defaultPersonLimits(rules);
+        const link = limitsLink({ secret: options.approvalSecret, origin: publicOrigin(), userRefHash, now: at });
+        send(response, 200, {
+          limits,
+          fields: limitFields(rules),
+          url: link.url,
+          expires_at: link.expires_at,
+          note: "These are this person's own numbers. Show them the link to change them; never set a limit on their behalf.",
+        });
+        return;
+      }
+
       // One transfer out of the person's own wallet. A model can ask for it, but
       // the shape is checked here and re-checked by the signer script, and a live
       // send needs the person to have confirmed it in so many words.
@@ -980,9 +1096,10 @@ export function createApiServer(options: ApiOptions) {
         if (asset !== 'usdc' && asset !== 'native') throw new CommerceError('invalid_input', 'asset must be usdc or native');
         const to = String(body.to ?? '').trim();
         const amount = String(body.amount ?? '').trim();
-        // Address, amount and cap first, so a bad request touches no wallet.
-        validateSend({ chain, asset, to, amount });
         const userRefHash = store.userRefHash(person, options.userSalt);
+        const theirs = await personOf(userRefHash);
+        // Address, amount and their own cap first, so a bad request touches no wallet.
+        validateSend({ chain, asset, to, amount }, theirs.caps);
         const symbol = asset === 'usdc' ? 'USDC' : chain === 'base' ? 'ETH' : 'SOL';
 
         const mockView = (from: string) => ({
@@ -1009,7 +1126,7 @@ export function createApiServer(options: ApiOptions) {
           if (body.confirm !== true) {
             throw new CommerceError('approval_required', 'a live transfer needs the person to confirm it first; nothing moved');
           }
-          const plan = planBaseTransfer({ asset: asset as SendAsset, to, amount });
+          const plan = planBaseTransfer({ asset: asset as SendAsset, to, amount }, theirs.caps);
           const { hash } = await stocks.signer.send(
             { to: plan.to, data: plan.data, value: plan.value, chainId: plan.chain_id },
             wallet.walletId,
@@ -1031,7 +1148,7 @@ export function createApiServer(options: ApiOptions) {
           throw new CommerceError('approval_required', 'a live transfer needs the person to confirm it first; nothing moved');
         }
         const blockhash = await latestBlockhash('mainnet');
-        const plan = planSolanaTransfer({ asset: asset as SendAsset, from: wallet.address, to, amount, blockhash });
+        const plan = planSolanaTransfer({ asset: asset as SendAsset, from: wallet.address, to, amount, blockhash }, theirs.caps);
         const { signature } = await stocks.solana.signer.sendTransfer(
           plan.transaction,
           { to: plan.to, lamports: plan.lamports },
@@ -1049,6 +1166,7 @@ export function createApiServer(options: ApiOptions) {
         const userRef = String(body.user_ref ?? '');
         const userRefHash = store.userRefHash(userRef, options.userSalt);
         const amount = parseMoney(String(body.amount ?? ''), 'USD');
+        const theirs = await personOf(userRefHash);
         // A mainnet buy is a real transaction, so it needs the person's approval;
         // the mock network exists precisely so a first run needs no ceremony.
         if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_buy');
@@ -1058,7 +1176,7 @@ export function createApiServer(options: ApiOptions) {
           const bought = await buySolanaStock(
             {
               store,
-              rules,
+              rules: theirs.rules,
               stocks: stocks.solana.stocks,
               jupiter: stocks.solana.jupiter,
               cluster: stocks.solana.cluster,
@@ -1078,7 +1196,7 @@ export function createApiServer(options: ApiOptions) {
         }
         const token = await stocks.catalogue.find(String(body.symbol ?? ''));
         const bought = await buyStock(
-          { store, rules, dex: stocks.dex, chain: stocks.chain, signer: stocks.signer, now },
+          { store, rules: theirs.rules, dex: stocks.dex, chain: stocks.chain, signer: stocks.signer, now },
           { userRefHash, token, usdcAmount: amount },
         );
         send(response, 201, {
@@ -1104,7 +1222,7 @@ export function createApiServer(options: ApiOptions) {
           ? await stocks.solana.stocks.find(symbol)
           : await stocks.catalogue.find(symbol);
         const spent = { currency: 'USD' as const, units: await store.stockSpentSince(userRefHash, at - 604_800_000) };
-        void remainingThisWeek(rules.limits, spent);
+        void remainingThisWeek((await personOf(userRefHash)).rules.limits, spent);
         const plan = await store.createStockPlan({
           userRefHash,
           symbol: token.symbol,
@@ -1189,7 +1307,7 @@ export function createApiServer(options: ApiOptions) {
           holdings,
           prices,
           spentThisWeek: { currency: 'USD', units: await store.stockSpentSince(userRefHash, at - 604_800_000) },
-          weeklyLimit: rules.limits.weekly,
+          weeklyLimit: (await personOf(userRefHash)).rules.limits.weekly,
         }));
         return;
       }

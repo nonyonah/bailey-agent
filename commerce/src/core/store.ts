@@ -110,6 +110,9 @@ CREATE TABLE IF NOT EXISTS stock_wallets (
 CREATE TABLE IF NOT EXISTS stock_positions (
   user_ref_hash TEXT NOT NULL, symbol TEXT NOT NULL, tokens_atomic TEXT NOT NULL, updated_at BIGINT NOT NULL,
   PRIMARY KEY(user_ref_hash, symbol));
+CREATE TABLE IF NOT EXISTS stock_limits (
+  user_ref_hash TEXT PRIMARY KEY, buy_per_usd TEXT NOT NULL, buy_weekly_usd TEXT NOT NULL,
+  send_usdc TEXT NOT NULL, send_eth TEXT NOT NULL, send_sol TEXT NOT NULL, updated_at BIGINT NOT NULL);
 `;
 
 const ROW_ORDER =
@@ -176,6 +179,15 @@ export interface StockPlan {
 }
 
 /** One buy, kept whether it worked or was refused, so a person can always ask why. */
+export interface StoredStockLimits {
+  buy_per_usd: string;
+  buy_weekly_usd: string;
+  send_usdc: string;
+  send_eth: string;
+  send_sol: string;
+  updated_at: number;
+}
+
 export interface StockAttempt {
   readonly id: string;
   readonly userRefHash: string;
@@ -1068,6 +1080,37 @@ export class Store {
       [input.userRefHash, input.chain],
     );
     return { walletId: row?.wallet_id ?? input.walletId, address: row?.address ?? input.address };
+  }
+
+  /** The limits a person set for themselves, or null while they are still the defaults. */
+  async stockLimits(userRefHash: string): Promise<StoredStockLimits | null> {
+    const row = await this.#one<{
+      buy_per_usd: string;
+      buy_weekly_usd: string;
+      send_usdc: string;
+      send_eth: string;
+      send_sol: string;
+      updated_at: string | number;
+    }>('SELECT buy_per_usd,buy_weekly_usd,send_usdc,send_eth,send_sol,updated_at FROM stock_limits WHERE user_ref_hash=$1', [userRefHash]);
+    if (!row) return null;
+    return {
+      buy_per_usd: row.buy_per_usd,
+      buy_weekly_usd: row.buy_weekly_usd,
+      send_usdc: row.send_usdc,
+      send_eth: row.send_eth,
+      send_sol: row.send_sol,
+      updated_at: num(row.updated_at),
+    };
+  }
+
+  /** Replace a person's limits in one statement, so no half-set row is ever read. */
+  async saveStockLimits(input: StoredStockLimits & { userRefHash: string }): Promise<void> {
+    await this.#all(
+      `INSERT INTO stock_limits(user_ref_hash,buy_per_usd,buy_weekly_usd,send_usdc,send_eth,send_sol,updated_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7)
+       ON CONFLICT (user_ref_hash) DO UPDATE SET buy_per_usd=$2,buy_weekly_usd=$3,send_usdc=$4,send_eth=$5,send_sol=$6,updated_at=$7`,
+      [input.userRefHash, input.buy_per_usd, input.buy_weekly_usd, input.send_usdc, input.send_eth, input.send_sol, input.updated_at],
+    );
   }
 
   async stockSpentSince(userRefHash: string, since: number): Promise<number> {
