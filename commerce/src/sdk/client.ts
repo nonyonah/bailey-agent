@@ -14,11 +14,15 @@ export interface ApiErrorBody {
 export class ApiError extends Error {
   readonly code: string;
   readonly status: number;
+  /** Whatever else the API sent with the refusal, such as an approval_url. */
+  readonly details: Record<string, unknown>;
   constructor(body: ApiErrorBody) {
     super(body.message);
     this.name = 'ApiError';
     this.code = body.error;
     this.status = body.status;
+    const { error: _error, message: _message, status: _status, ...rest } = body as Record<string, unknown>;
+    this.details = rest;
   }
 }
 

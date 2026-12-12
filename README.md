@@ -90,6 +90,11 @@ set: `GET /v1/stocks/limits?user_ref=…` (and the `stock_limits` tool) return t
 limits plus a signed link to a page of sliders, which is where they raise or lower
 what a buy and a transfer may move.
 
+A live transfer is approved by the person's own passkey, not by a flag in a
+request: `POST /v1/stocks/send` answers `approval_required` with a signed link to
+`/approve`, and only a verified WebAuthn assertion for those exact terms lets the
+retry sign.
+
 A wallet belongs to the person: `GET /v1/stocks/wallets?user_ref=…` and the
 `stock_wallets` MCP tool create this person's Base and Solana addresses the first
 time they ask and return the same two everywhere after that, and every buy signs

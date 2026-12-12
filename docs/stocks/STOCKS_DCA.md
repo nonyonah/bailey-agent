@@ -89,7 +89,29 @@ Transfers obey the same numbers: `POST /v1/stocks/send` measures USDC, ETH and S
 against the person's own per-transfer limits, and the signer scripts keep their own
 absolute ceilings behind that (25 USDC, 0.05 ETH, 0.05 SOL) so a bug here cannot
 become a large transfer. Change those two ceilings together if you need a bigger
-demo transfer. `NETWORK` chooses `sepolia` (mock) or `mainnet`. A scheduled run inside the
+demo transfer.
+
+## Who approves a transfer
+
+A live transfer is signed only after the person's own authenticator approves it.
+The first call answers `approval_required` with an `approval_url` signed over that
+exact chain, asset, recipient and amount:
+
+```
+POST /v1/stocks/send        → 409 approval_required, approval_url
+GET  /approve?u=…&sig=…     → the page: the terms, and the passkey prompt
+GET  /approve/data          → enrolled?, the terms, the window
+POST /approve/passkey/options  → registration or assertion options
+POST /approve/passkey/verify   → verify, then store the approval
+POST /v1/stocks/send        → the same arguments, now signed
+```
+
+WebAuthn happens in the browser (`@simplewebauthn/browser`), verification in the
+API (`@simplewebauthn/server`), and the credential lives beside the person's
+wallets. An approval is bound to the hash of the terms, can be spent once, and
+expires after five minutes; a page showing different terms cannot approve these.
+A chat client never sees an approval it could reuse: the link is the only thing
+that travels, and only an authenticator can act on it. `NETWORK` chooses `sepolia` (mock) or `mainnet`. A scheduled run inside the
 limits buys without asking; anything outside them is refused and the plan
 advances anyway, so a broken plan cannot spin a buy every tick.
 
