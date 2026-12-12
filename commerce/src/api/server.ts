@@ -590,7 +590,7 @@ export function createApiServer(options: ApiOptions) {
     // the person by hash and nothing else, and it expires after a week.
     // The limits page is the React app; these two routes are everything it
     // needs. The link is the credential, so neither asks for an API key.
-    if (path === '/limits' && method === 'GET') {
+    if ((path === '/' || path === '/limits') && method === 'GET') {
       return sendShell(response);
     }
 

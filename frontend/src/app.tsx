@@ -1,8 +1,10 @@
+import { LandingPage } from "@/landing";
 import { LimitsPage } from "@/pages/limits";
 
 const path = window.location.pathname.replace(/\/+$/, "") || "/";
 
 export function App() {
+  if (path === "/") return <LandingPage />;
   if (path === "/limits") return <LimitsPage />;
   return (
     <main className="mx-auto w-full max-w-[720px] px-6 py-20">

@@ -77,6 +77,15 @@ export function LimitsPage() {
   const query = window.location.search;
 
   useEffect(() => {
+    document.title = "Your limits";
+    const robots = document.createElement("meta");
+    robots.name = "robots";
+    robots.content = "noindex";
+    document.head.append(robots);
+    return () => robots.remove();
+  }, []);
+
+  useEffect(() => {
     let live = true;
     void (async () => {
       try {
