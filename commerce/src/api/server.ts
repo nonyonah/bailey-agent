@@ -18,6 +18,16 @@ import type { CardVault } from '../payments/vault.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { buyStock } from '../stocks/buy.ts';
 import { userWallet } from '../stocks/walletstore.ts';
+import {
+  planBaseTransfer,
+  planSolanaTransfer,
+  readBaseBalance,
+  readSolanaBalance,
+  validateSend,
+  type SendAsset,
+} from '../stocks/walletops.ts';
+import { basescanTx } from '../stocks/chain.ts';
+import { solscanTx } from '../stocks/solana.ts';
 import { buySolanaStock } from '../stocks/solanabuy.ts';
 import type { StockRuntime } from '../config.ts';
 import { attemptView, describePlans, nextRunAt, parseFrequency, planView } from '../stocks/plans.ts';
@@ -917,6 +927,119 @@ export function createApiServer(options: ApiOptions) {
           base: { ...base, asset: 'USDC on Base' },
           solana: { ...solana, asset: 'USDC on Solana' },
           note: 'These are this person\'s own wallets, created for them. Every wallet starts empty: fund it with USDC on the right chain before a live buy, and the mock network needs no funding at all.',
+        });
+        return;
+      }
+
+      // What those wallets hold, read from each chain rather than assumed. A
+      // chain that does not answer says so; it is never reported as a zero.
+      if (method === 'GET' && path === '/v1/stocks/balance') {
+        const person = String(url.searchParams.get('user_ref') ?? '').trim();
+        if (!person) throw new CommerceError('invalid_input', 'pass user_ref so the wallet belongs to someone');
+        const userRefHash = store.userRefHash(person, options.userSalt);
+        const read = async (chain: 'base' | 'solana') => {
+          const symbol = chain === 'base' ? 'ETH' : 'SOL';
+          const signer = chain === 'base' ? stocks.signer : stocks.solana.signer;
+          if (!signer) {
+            return {
+              chain, address: null, native_symbol: symbol, native: null, usdc: null, read_on: 'mainnet' as const,
+              error: `no ${chain} signing wallet is configured on this deployment`,
+            };
+          }
+          try {
+            const wallet = await userWallet({ store, signer, chain, userRefHash, now: now() });
+            return chain === 'base' ? await readBaseBalance(wallet.address) : await readSolanaBalance(wallet.address);
+          } catch (error) {
+            const said = error instanceof Error ? error.message.trim().split('\n')[0] : '';
+            return {
+              chain, address: null, native_symbol: symbol, native: null, usdc: null, read_on: 'mainnet' as const,
+              error: said || 'the wallet could not be read',
+            };
+          }
+        };
+        const [base, solana] = await Promise.all([read('base'), read('solana')]);
+        send(response, 200, {
+          network: rules.network,
+          read_on: 'mainnet',
+          base,
+          solana,
+          note: 'Balances are read on mainnet, where a wallet is funded. The demo network fills mock buys and needs no funds; a real transfer needs NETWORK=mainnet and gas on the chain it leaves.',
+        });
+        return;
+      }
+
+      // One transfer out of the person's own wallet. A model can ask for it, but
+      // the shape is checked here and re-checked by the signer script, and a live
+      // send needs the person to have confirmed it in so many words.
+      if (method === 'POST' && path === '/v1/stocks/send') {
+        const body = await readBody(request);
+        const person = String(body.user_ref ?? '').trim();
+        if (!person) throw new CommerceError('invalid_input', 'pass user_ref so the transfer leaves the right wallet');
+        const chain = chainOf(body.chain);
+        const asset = String(body.asset ?? 'usdc').trim().toLowerCase();
+        if (asset !== 'usdc' && asset !== 'native') throw new CommerceError('invalid_input', 'asset must be usdc or native');
+        const to = String(body.to ?? '').trim();
+        const amount = String(body.amount ?? '').trim();
+        // Address, amount and cap first, so a bad request touches no wallet.
+        validateSend({ chain, asset, to, amount });
+        const userRefHash = store.userRefHash(person, options.userSalt);
+        const symbol = asset === 'usdc' ? 'USDC' : chain === 'base' ? 'ETH' : 'SOL';
+
+        const mockView = (from: string) => ({
+          sent: false,
+          mock: true,
+          chain,
+          asset,
+          to,
+          amount,
+          symbol,
+          from,
+          signature: null,
+          explorer: null,
+          reason: 'the demo network signs nothing, so no funds moved; a real transfer needs NETWORK=mainnet and gas on the chain it leaves',
+        });
+
+        if (chain === 'base') {
+          if (!stocks.signer) throw new CommerceError('rail_unavailable', 'no Base signing wallet is configured on this deployment');
+          const wallet = await userWallet({ store, signer: stocks.signer, chain: 'base', userRefHash, now: now() });
+          if (rules.network !== 'mainnet') {
+            send(response, 200, mockView(wallet.address));
+            return;
+          }
+          if (body.confirm !== true) {
+            throw new CommerceError('approval_required', 'a live transfer needs the person to confirm it first; nothing moved');
+          }
+          const plan = planBaseTransfer({ asset: asset as SendAsset, to, amount });
+          const { hash } = await stocks.signer.send(
+            { to: plan.to, data: plan.data, value: plan.value, chainId: plan.chain_id },
+            wallet.walletId,
+          );
+          send(response, 201, {
+            sent: true, mock: false, chain, asset, to, amount: plan.amount, symbol: plan.symbol, from: wallet.address,
+            signature: hash, explorer: basescanTx('mainnet', hash), cap: plan.cap, reason: null,
+          });
+          return;
+        }
+
+        if (!stocks.solana.signer) throw new CommerceError('rail_unavailable', 'no Solana signing wallet is configured on this deployment');
+        const wallet = await userWallet({ store, signer: stocks.solana.signer, chain: 'solana', userRefHash, now: now() });
+        if (rules.network !== 'mainnet') {
+          send(response, 200, mockView(wallet.address));
+          return;
+        }
+        if (body.confirm !== true) {
+          throw new CommerceError('approval_required', 'a live transfer needs the person to confirm it first; nothing moved');
+        }
+        const blockhash = await latestBlockhash('mainnet');
+        const plan = planSolanaTransfer({ asset: asset as SendAsset, from: wallet.address, to, amount, blockhash });
+        const { signature } = await stocks.solana.signer.sendTransfer(
+          plan.transaction,
+          { to: plan.to, lamports: plan.lamports },
+          wallet.walletId,
+        );
+        send(response, 201, {
+          sent: true, mock: false, chain, asset, to: plan.to, amount: plan.amount, symbol: plan.symbol, from: wallet.address,
+          signature, explorer: solscanTx(signature), cap: plan.cap, reason: null,
         });
         return;
       }

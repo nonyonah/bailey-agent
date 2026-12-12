@@ -48,6 +48,16 @@ export interface SolanaSigner {
     expected: { inputMint: string; outputMint: string },
     walletId: string,
   ): Promise<{ signature: string }>;
+  /**
+   * Sign and send one SOL transfer from one person's wallet. The recipient and
+   * the amount travel with the request so the signer can check the transaction
+   * pays that address and nothing else.
+   */
+  sendTransfer(
+    transaction: string,
+    expected: { to: string; lamports: bigint },
+    walletId: string,
+  ): Promise<{ signature: string }>;
 }
 
 export interface LiquidityGate {

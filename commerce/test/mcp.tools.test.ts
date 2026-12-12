@@ -18,6 +18,20 @@ function recorder() {
       seen.push({ tool: 'stockWallets', userRef });
       return { network: 'sepolia' as const, base: { configured: true, address: `0x${'11'.repeat(20)}`, reason: null, asset: 'USDC on Base' }, solana: { configured: true, address: 'So1anaWa11etAddre55', reason: null, asset: 'USDC on Solana' }, note: '' };
     },
+    async stockBalance(userRef: string) {
+      seen.push({ tool: 'stockBalance', userRef });
+      return {
+        network: 'sepolia' as const,
+        read_on: 'mainnet' as const,
+        base: { chain: 'base' as const, address: `0x${'11'.repeat(20)}`, native_symbol: 'ETH', native: '0', usdc: '0', read_on: 'mainnet' as const, error: null },
+        solana: { chain: 'solana' as const, address: 'So1anaWa11etAddre55', native_symbol: 'SOL', native: '0', usdc: '0', read_on: 'mainnet' as const, error: null },
+        note: '',
+      };
+    },
+    async sendStock(input: { userRef: string; chain: string; asset: string; to: string; amount: string; confirm?: boolean }) {
+      seen.push({ tool: 'sendStock', userRef: input.userRef });
+      return { sent: false, mock: true, chain: input.chain, asset: input.asset, to: input.to, amount: input.amount, symbol: 'USDC', from: `0x${'11'.repeat(20)}`, signature: null, explorer: null, reason: 'the demo network signs nothing' };
+    },
     async stockPortfolio(userRef: string) {
       seen.push({ tool: 'stockPortfolio', userRef });
       return { positions: [], total_cost: '0.00', total_value: null, unrealized_pnl: null, unrealized_pct: null, week: { spent: '0.00', limit: '10.00', remaining: '10.00' }, summary: '' };
@@ -52,6 +66,28 @@ describe('a stock tool asked by a signed-in caller', async () => {
     assert.equal(result.isError, true);
     assert.match((text(result as never) as { message?: string }).message ?? '', /signed-in person/);
     assert.deepEqual(seen, [], 'nothing is asked of the API without a person');
+  });
+
+  it('reads what the wallets hold for the signed-in person', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const result = await handlers.stockBalance({});
+    assert.deepEqual(seen, [{ tool: 'stockBalance', userRef: 'person-7' }]);
+    assert.equal((text(result) as { read_on: string }).read_on, 'mainnet');
+  });
+
+  it('sends only when there is a person to send for, and says when nothing moved', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const result = await handlers.stockSend({ chain: 'base', asset: 'usdc', to: `0x${'b7'.repeat(20)}`, amount: '2', confirm: true });
+    assert.equal((result as { isError?: boolean }).isError, undefined);
+    assert.deepEqual(seen, [{ tool: 'sendStock', userRef: 'person-7' }]);
+    assert.equal((text(result) as { sent: boolean }).sent, false);
+
+    const anonymous = createToolHandlers({ client });
+    const refused = (await anonymous.stockSend({ chain: 'base', asset: 'usdc', to: `0x${'b7'.repeat(20)}`, amount: '2' })) as { isError?: boolean };
+    assert.equal(refused.isError, true);
+    assert.equal(seen.length, 1, 'no send is attempted without a person');
   });
 
   it('treats every person tool the same way, so none of them asks twice', async () => {

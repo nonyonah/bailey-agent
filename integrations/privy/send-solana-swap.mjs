@@ -16,6 +16,8 @@ const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const TRANSACTION = /^[A-Za-z0-9+/=]{100,20000}$/;
 const MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const WALLET_ID = /^[A-Za-z0-9]{8,64}$/;
+// A SOL transfer this script will sign is small by construction.
+const SEND_LAMPORTS_CAP = 50_000_000n;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,64}$/;
 const BASE58_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 // Jupiter's aggregator, the router this service builds every stock swap through.
@@ -121,6 +123,37 @@ try {
       const routes = [...ROUTER_PROGRAMS].map(decodeBase58).filter((key) => key && key.length === 32);
       if (routes.length === 0) fail('No swap router is configured');
       if (!routes.some((key) => bytes.includes(key))) fail('That transaction does not call a swap router this service uses');
+
+      const result = await privy.wallets().solana().signAndSendTransaction(walletId(request), {
+        caip2: SOLANA_MAINNET,
+        transaction: request.transaction,
+        ...authContext(),
+      });
+      if (result.caip2 !== SOLANA_MAINNET || typeof result.hash !== 'string' || result.hash === '') {
+        fail('Unexpected Privy response');
+      }
+      process.stdout.write(JSON.stringify({ signature: result.hash }));
+    } else if (request.kind === 'transfer') {
+      if (typeof request.transaction !== 'string' || !TRANSACTION.test(request.transaction)) fail('Invalid transaction');
+      if (typeof request.to !== 'string' || !BASE58_ADDRESS.test(request.to)) fail('Invalid recipient');
+      if (typeof request.lamports !== 'string' || !/^[1-9]\d{0,15}$/.test(request.lamports)) fail('Invalid amount');
+      if (BigInt(request.lamports) > SEND_LAMPORTS_CAP) fail('That transfer is over the cap');
+
+      const bytes = Buffer.from(request.transaction, 'base64');
+      if (bytes.length < 100) fail('Invalid transaction');
+
+      const owner = decodeBase58(wallet.address);
+      if (!owner || owner.length !== 32) fail('The wallet address did not decode');
+      if (!bytes.includes(owner)) fail('The transaction does not pay out of this wallet');
+
+      const recipient = decodeBase58(request.to);
+      if (!recipient || recipient.length !== 32) fail('The recipient address did not decode');
+      if (!bytes.includes(recipient)) fail('The transaction does not pay the recipient');
+
+      // A transfer may not call a swap router, which is how a swap-shaped
+      // transaction cannot be smuggled through this branch.
+      const routes = [...ROUTER_PROGRAMS].map(decodeBase58).filter((key) => key && key.length === 32);
+      if (routes.some((key) => bytes.includes(key))) fail('A transfer may not call a swap router');
 
       const result = await privy.wallets().solana().signAndSendTransaction(walletId(request), {
         caip2: SOLANA_MAINNET,
