@@ -110,6 +110,30 @@ export interface StockCatalogueView {
   };
 }
 
+export interface BalanceRead {
+  chain: 'base' | 'solana';
+  address: string | null;
+  native_symbol: string;
+  native: string | null;
+  usdc: string | null;
+  read_on: 'mainnet';
+  error: string | null;
+}
+
+export interface StockSendView {
+  sent: boolean;
+  mock: boolean;
+  chain: 'base' | 'solana';
+  asset: 'usdc' | 'native';
+  to: string;
+  amount: string;
+  symbol: string;
+  from: string;
+  signature: string | null;
+  explorer: string | null;
+  reason: string | null;
+}
+
 export interface StockBuyView {
   readonly buy: {
     readonly id: string;
@@ -342,6 +366,39 @@ export class CommerceClient {
       solana: { configured: boolean; address: string | null; reason: string | null; asset: string };
       note: string;
     }>(userRef ? `/v1/stocks/wallets?user_ref=${encodeURIComponent(userRef)}` : '/v1/stocks/wallets');
+  }
+
+  /** What this person's two wallets hold right now, read from each chain. */
+  stockBalance(userRef: string) {
+    return this.#call<{
+      network: 'sepolia' | 'mainnet';
+      read_on: 'mainnet';
+      base: BalanceRead;
+      solana: BalanceRead;
+      note: string;
+    }>(`/v1/stocks/balance?user_ref=${encodeURIComponent(userRef)}`);
+  }
+
+  /** One transfer out of the person's own wallet. Mock on Sepolia, signed on mainnet. */
+  sendStock(input: {
+    userRef: string;
+    chain: 'base' | 'solana';
+    asset: 'usdc' | 'native';
+    to: string;
+    amount: string;
+    confirm?: boolean;
+  }) {
+    return this.#call<StockSendView>('/v1/stocks/send', {
+      method: 'POST',
+      body: JSON.stringify({
+        user_ref: input.userRef,
+        chain: input.chain,
+        asset: input.asset,
+        to: input.to,
+        amount: input.amount,
+        confirm: input.confirm === true,
+      }),
+    });
   }
 
   /** One buy. On mainnet the API requires the person's signed approval for it. */

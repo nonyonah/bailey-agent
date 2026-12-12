@@ -367,6 +367,7 @@ describe('a buy on the mock network', async () => {
         address: async () => TAKER,
         walletFor: async () => ({ walletId: 'swallet-1', address: TAKER }),
         sendTransaction: async () => ({ signature: SIGNATURE }),
+        sendTransfer: async () => ({ signature: SIGNATURE }),
       };
       const stock = await stocks.find('AAPLx');
       const userRefHash = store.userRefHash('person-3', SALT);

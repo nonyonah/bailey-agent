@@ -58,6 +58,41 @@ export class PrivySolanaSigner implements SolanaSigner {
     return { walletId: parsed.wallet_id, address: parsed.address };
   }
 
+  async sendTransfer(
+    transaction: string,
+    expected: { to: string; lamports: bigint },
+    walletId: string,
+  ): Promise<{ signature: string }> {
+    if (!BASE64.test(transaction)) {
+      throw new CommerceError('invalid_input', 'a base64 transaction is required');
+    }
+    if (!MINT.test(expected.to)) {
+      throw new CommerceError('invalid_input', 'a Solana recipient is required');
+    }
+    if (expected.lamports <= 0n) {
+      throw new CommerceError('invalid_input', 'a transfer needs a positive amount');
+    }
+    if (!WALLET_ID.test(walletId)) {
+      throw new CommerceError('invalid_input', 'a wallet id is required to sign a transfer');
+    }
+    const out = await runSignerScript(
+      this.#options.script,
+      JSON.stringify({
+        kind: 'transfer',
+        wallet_id: walletId,
+        transaction,
+        to: expected.to,
+        lamports: expected.lamports.toString(),
+      }),
+      this.#options.timeoutMs ?? 90_000,
+    );
+    const parsed = JSON.parse(out) as { signature?: string };
+    if (typeof parsed.signature !== 'string' || !SIGNATURE.test(parsed.signature)) {
+      throw new CommerceError('payment_failed', 'the signer returned an unexpected signature');
+    }
+    return { signature: parsed.signature };
+  }
+
   async sendTransaction(
     transaction: string,
     expected: { inputMint: string; outputMint: string },
