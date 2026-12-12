@@ -5,7 +5,7 @@
  * numbers and posts them back. What lives here is the part only the server can
  * do: mint a URL that proves which person it names, and check one that arrives.
  */
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
 /** A week, so a link sent in a chat still works when the person gets to it. */
 export const LIMITS_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -57,6 +57,76 @@ export function readLimitsLink(input: {
   const b = Buffer.from(expected, 'hex');
   if (a.length !== b.length || !timingSafeEqual(a, b)) {
     return { ok: false, reason: 'This link was not made here. Ask Bailey for a fresh one.' };
+  }
+  return { ok: true, userRefHash };
+}
+
+/** The page that runs the passkey ceremony for one exact transfer. */
+const APPROVE_TTL_SECONDS = 15 * 60;
+
+function approveSignature(secret: string, userRefHash: string, expiresAt: number, subject: string): string {
+  return createHmac('sha256', secret)
+    .update(`approve.${userRefHash}.${expiresAt}.${subject}`)
+    .digest('hex')
+    .slice(0, 40);
+}
+
+export function approveLink(input: {
+  secret: string;
+  origin: string;
+  userRefHash: string;
+  terms: { chain: string; asset: string; to: string; amount: string };
+  now?: number;
+}): { url: string; expires_at: string } {
+  const at = input.now ?? Date.now();
+  const expiresAt = Math.floor(at / 1000) + APPROVE_TTL_SECONDS;
+  const subject = termsDigest(input.terms);
+  const sig = approveSignature(input.secret, input.userRefHash, expiresAt, subject);
+  const query = new URLSearchParams({
+    u: input.userRefHash,
+    until: String(expiresAt),
+    sig,
+    chain: input.terms.chain,
+    asset: input.terms.asset,
+    to: input.terms.to,
+    amount: input.terms.amount,
+  });
+  return {
+    url: `${input.origin.replace(/\/$/, '')}/approve?${query.toString()}`,
+    expires_at: new Date(expiresAt * 1000).toISOString(),
+  };
+}
+
+/** The digest the link is signed over, so a page cannot be shown other terms. */
+export function termsDigest(terms: { chain: string; asset: string; to: string; amount: string }): string {
+  const to = terms.chain === 'base' ? terms.to.toLowerCase() : terms.to;
+  return createHash('sha256')
+    .update(JSON.stringify({ chain: terms.chain, asset: terms.asset, to, amount: terms.amount }))
+    .digest('hex');
+}
+
+export function readApproveLink(input: {
+  secret: string;
+  userRefHash: string | null;
+  until: string | null;
+  sig: string | null;
+  terms: { chain: string; asset: string; to: string; amount: string };
+  now?: number;
+}): { ok: true; userRefHash: string } | { ok: false; reason: string } {
+  const userRefHash = String(input.userRefHash ?? '');
+  if (!HASH.test(userRefHash)) return { ok: false, reason: 'This link is missing who it is for.' };
+  const expiresAt = Number(input.until ?? '');
+  if (!Number.isSafeInteger(expiresAt)) return { ok: false, reason: 'This link is malformed.' };
+  if (expiresAt * 1000 <= (input.now ?? Date.now())) {
+    return { ok: false, reason: 'This link has expired. Ask Bailey for a fresh one.' };
+  }
+  const presented = String(input.sig ?? '');
+  if (!/^[0-9a-f]{40}$/.test(presented)) return { ok: false, reason: 'This link is malformed.' };
+  const expected = approveSignature(input.secret, userRefHash, expiresAt, termsDigest(input.terms));
+  const a = Buffer.from(presented, 'hex');
+  const b = Buffer.from(expected, 'hex');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { ok: false, reason: 'This link was not made here, or the transfer changed since it was made.' };
   }
   return { ok: true, userRefHash };
 }

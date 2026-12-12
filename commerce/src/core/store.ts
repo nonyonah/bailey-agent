@@ -110,6 +110,15 @@ CREATE TABLE IF NOT EXISTS stock_wallets (
 CREATE TABLE IF NOT EXISTS stock_positions (
   user_ref_hash TEXT NOT NULL, symbol TEXT NOT NULL, tokens_atomic TEXT NOT NULL, updated_at BIGINT NOT NULL,
   PRIMARY KEY(user_ref_hash, symbol));
+CREATE TABLE IF NOT EXISTS stock_passkeys (
+  user_ref_hash TEXT PRIMARY KEY, credential_id TEXT NOT NULL, public_key BYTEA NOT NULL,
+  counter BIGINT NOT NULL, transports TEXT NOT NULL, created_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS stock_challenges (
+  id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, kind TEXT NOT NULL, challenge TEXT NOT NULL,
+  subject TEXT, expires_at BIGINT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS stock_send_approvals (
+  user_ref_hash TEXT NOT NULL, terms_hash TEXT NOT NULL, approved_at BIGINT NOT NULL, used_at BIGINT,
+  PRIMARY KEY(user_ref_hash, terms_hash));
 CREATE TABLE IF NOT EXISTS stock_limits (
   user_ref_hash TEXT PRIMARY KEY, buy_per_usd TEXT NOT NULL, buy_weekly_usd TEXT NOT NULL,
   send_usdc TEXT NOT NULL, send_eth TEXT NOT NULL, send_sol TEXT NOT NULL, updated_at BIGINT NOT NULL);
@@ -179,6 +188,14 @@ export interface StockPlan {
 }
 
 /** One buy, kept whether it worked or was refused, so a person can always ask why. */
+export interface StoredPasskey {
+  credentialId: string;
+  publicKey: Buffer;
+  counter: number;
+  transports: string[];
+  createdAt: number;
+}
+
 export interface StoredStockLimits {
   buy_per_usd: string;
   buy_weekly_usd: string;
@@ -1082,7 +1099,112 @@ export class Store {
     return { walletId: row?.wallet_id ?? input.walletId, address: row?.address ?? input.address };
   }
 
-  /** The limits a person set for themselves, or null while they are still the defaults. */
+  /** The passkey a person enrolled for approving transfers, if any. */
+  async stockPasskey(userRefHash: string): Promise<StoredPasskey | null> {
+    const row = await this.#one<{
+      credential_id: string;
+      public_key: Uint8Array | string;
+      counter: string | number;
+      transports: string;
+      created_at: string | number;
+    }>('SELECT credential_id,public_key,counter,transports,created_at FROM stock_passkeys WHERE user_ref_hash=$1', [userRefHash]);
+    if (!row) return null;
+    const key = typeof row.public_key === 'string' ? Buffer.from(row.public_key, 'base64') : Buffer.from(row.public_key);
+    return {
+      credentialId: row.credential_id,
+      publicKey: key,
+      counter: num(row.counter),
+      transports: row.transports.split(',').filter((entry) => entry !== ''),
+      createdAt: num(row.created_at),
+    };
+  }
+
+  async saveStockPasskey(input: {
+    userRefHash: string;
+    credentialId: string;
+    publicKey: Uint8Array;
+    counter: number;
+    transports: readonly string[];
+    now?: number;
+  }): Promise<void> {
+    await this.#all(
+      `INSERT INTO stock_passkeys(user_ref_hash,credential_id,public_key,counter,transports,created_at)
+       VALUES($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (user_ref_hash) DO UPDATE SET credential_id=$2,public_key=$3,counter=$4,transports=$5,created_at=$6`,
+      [
+        input.userRefHash,
+        input.credentialId,
+        Buffer.from(input.publicKey),
+        input.counter,
+        input.transports.join(','),
+        input.now ?? Date.now(),
+      ],
+    );
+  }
+
+  /** Keep the counter a passkey reports, so a replayed assertion is refused. */
+  async bumpStockPasskey(userRefHash: string, counter: number): Promise<void> {
+    await this.#all('UPDATE stock_passkeys SET counter=$2 WHERE user_ref_hash=$1', [userRefHash, counter]);
+  }
+
+  /** One ceremony in flight, valid for a couple of minutes. */
+  async saveStockChallenge(input: {
+    id: string;
+    userRefHash: string;
+    kind: 'register' | 'approve';
+    challenge: string;
+    subject: string | null;
+    expiresAt: number;
+  }): Promise<void> {
+    await this.#all(
+      `INSERT INTO stock_challenges(id,user_ref_hash,kind,challenge,subject,expires_at,used) VALUES($1,$2,$3,$4,$5,$6,0)`,
+      [input.id, input.userRefHash, input.kind, input.challenge, input.subject, input.expiresAt],
+    );
+  }
+
+  /** Consume a challenge once: an assertion that arrives twice is refused. */
+  async takeStockChallenge(
+    id: string,
+    userRefHash: string,
+    now = Date.now(),
+  ): Promise<{ kind: string; challenge: string; subject: string | null } | null> {
+    const row = await this.#one<{ kind: string; challenge: string; subject: string | null; expires_at: string | number; used: string | number }>(
+      'SELECT kind,challenge,subject,expires_at,used FROM stock_challenges WHERE id=$1 AND user_ref_hash=$2',
+      [id, userRefHash],
+    );
+    if (!row || num(row.used) !== 0 || num(row.expires_at) <= now) return null;
+    await this.#all('UPDATE stock_challenges SET used=1 WHERE id=$1', [id]);
+    return { kind: row.kind, challenge: row.challenge, subject: row.subject };
+  }
+
+  /** A passkey approval of one exact transfer, waiting for the send to claim it. */
+  async saveSendApproval(userRefHash: string, termsHash: string, now = Date.now()): Promise<void> {
+    await this.#all(
+      `INSERT INTO stock_send_approvals(user_ref_hash,terms_hash,approved_at,used_at) VALUES($1,$2,$3,NULL)
+       ON CONFLICT (user_ref_hash, terms_hash) DO UPDATE SET approved_at=$3, used_at=NULL`,
+      [userRefHash, termsHash, now],
+    );
+  }
+
+  /**
+   * Claim an approval for this exact transfer. It is spent on the first send, so
+   * holding the URL lets nobody replay it, and it only lives for the window the
+   * person saw on the page.
+   */
+  async claimSendApproval(userRefHash: string, termsHash: string, windowMs: number, now = Date.now()): Promise<boolean> {
+    const row = await this.#one<{ approved_at: string | number }>(
+      'SELECT approved_at FROM stock_send_approvals WHERE user_ref_hash=$1 AND terms_hash=$2 AND used_at IS NULL',
+      [userRefHash, termsHash],
+    );
+    if (!row || num(row.approved_at) + windowMs <= now) return false;
+    await this.#all(
+      'UPDATE stock_send_approvals SET used_at=$3 WHERE user_ref_hash=$1 AND terms_hash=$2 AND used_at IS NULL',
+      [userRefHash, termsHash, now],
+    );
+    return true;
+  }
+
+  /** The passkey a person enrolled for approving transfers, if any. */
   async stockLimits(userRefHash: string): Promise<StoredStockLimits | null> {
     const row = await this.#one<{
       buy_per_usd: string;

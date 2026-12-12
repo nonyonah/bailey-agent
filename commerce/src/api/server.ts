@@ -41,7 +41,9 @@ import {
   rulesForPerson,
   sendCaps,
 } from '../stocks/personlimits.ts';
-import { limitsLink, readLimitsLink } from './limitslink.ts';
+import { approveLink, limitsLink, readApproveLink, readLimitsLink } from './limitslink.ts';
+import { APPROVAL_WINDOW_MS, Passkeys, passkeyOrigin } from '../stocks/passkeys.ts';
+import { normaliseTerms, termsHash, type SendTerms } from '../stocks/sendterms.ts';
 import { webAppAt, type WebApp } from './web.ts';
 import { buildSolTransfer } from '../swaps/transfer.ts';
 import type { OrderStatus } from '../core/order.ts';
@@ -471,6 +473,22 @@ export function createApiServer(options: ApiOptions) {
 
   const web = options.web ?? null;
 
+  // Links a person opens must point at the public origin. A tool calls this API
+  // over loopback, so the request's own host is only the fallback.
+  const originOf = (request: IncomingMessage): string => {
+    if (options.publicUrl) {
+      try {
+        return new URL(options.publicUrl).origin;
+      } catch {
+        // A malformed public URL falls back to the request's own host.
+      }
+    }
+    const host = String(request.headers.host ?? 'localhost');
+    const forwarded = String(request.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim();
+    const proto = forwarded || (/^(localhost|127\.|\[::1\])/.test(host) ? 'http' : 'https');
+    return `${proto}://${host}`;
+  };
+
   const sendShell = async (response: ServerResponse) => {
     const html = web ? await web.index() : null;
     if (!web || !html) {
@@ -590,8 +608,83 @@ export function createApiServer(options: ApiOptions) {
     // the person by hash and nothing else, and it expires after a week.
     // The limits page is the React app; these two routes are everything it
     // needs. The link is the credential, so neither asks for an API key.
-    if ((path === '/' || path === '/limits') && method === 'GET') {
+    if ((path === '/' || path === '/limits' || path === '/approve') && method === 'GET') {
       return sendShell(response);
+    }
+
+    // A transfer's approval page: the person's own passkey, on a link signed
+    // over the exact terms, so nothing a model writes can stand in for it.
+    if (options.stocks && path.startsWith('/approve/')) {
+      const web0 = options.stocks;
+      const body = method === 'POST' ? await readBody(request) : {};
+      const pick = (name: 'u' | 'until' | 'sig' | 'chain' | 'asset' | 'to' | 'amount'): string => {
+        const fromQuery = url.searchParams.get(name);
+        if (fromQuery !== null) return fromQuery;
+        const fromBody = body[name];
+        return typeof fromBody === 'string' ? fromBody : '';
+      };
+      const chain = pick('chain');
+      const asset = pick('asset');
+      if (chain !== 'base' && chain !== 'solana') {
+        throw new CommerceError('invalid_input', 'a transfer needs a chain of base or solana');
+      }
+      if (asset !== 'usdc' && asset !== 'native') {
+        throw new CommerceError('invalid_input', 'a transfer needs an asset of usdc or native');
+      }
+      const terms: SendTerms = normaliseTerms({ chain, asset, to: pick('to'), amount: pick('amount') });
+      const link = readApproveLink({
+        secret: options.approvalSecret,
+        userRefHash: pick('u'),
+        until: pick('until'),
+        sig: pick('sig'),
+        terms,
+        now: at,
+      });
+      if (!link.ok) {
+        send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
+        return;
+      }
+      let keys: Passkeys;
+      try {
+        keys = new Passkeys({ store, origin: passkeyOrigin(originOf(request)) });
+      } catch (error) {
+        throw new CommerceError('rail_unavailable', (error as Error).message);
+      }
+      if (method === 'GET' && path === '/approve/data') {
+        const passkey = await store.stockPasskey(link.userRefHash);
+        send(response, 200, {
+          terms,
+          terms_hash: termsHash(terms),
+          enrolled: passkey !== null,
+          enrolled_at: passkey?.createdAt ?? null,
+          window_minutes: Math.round(APPROVAL_WINDOW_MS / 60_000),
+        });
+        return;
+      }
+      if (method === 'POST' && path === '/approve/passkey/options') {
+        const kind = body.kind === 'register' ? 'register' : 'approve';
+        const options = kind === 'register'
+          ? await keys.registrationOptions(link.userRefHash)
+          : await keys.approvalOptions(link.userRefHash, terms);
+        send(response, 200, { kind, ...options });
+        return;
+      }
+      if (method === 'POST' && path === '/approve/passkey/verify') {
+        const challengeId = String(body.challenge_id ?? '');
+        const answer = body.response as Record<string, unknown> | undefined;
+        if (!challengeId || !answer) throw new CommerceError('invalid_input', 'a challenge and its answer are required');
+        const kind = body.kind === 'register' ? 'register' : 'approve';
+        if (kind === 'register') {
+          await keys.verifyRegistration(link.userRefHash, challengeId, answer as never);
+          send(response, 201, { enrolled: true });
+          return;
+        }
+        await keys.verifyApproval(link.userRefHash, challengeId, answer as never, terms);
+        send(response, 200, { approved: true, terms_hash: termsHash(terms) });
+        return;
+      }
+      send(response, 404, { error: 'not_found', message: 'no such route', status: 404 });
+      return;
     }
 
     if (options.stocks && (path === '/limits/data' || (path === '/limits' && method === 'POST'))) {
@@ -926,20 +1019,27 @@ export function createApiServer(options: ApiOptions) {
       const stocks = options.stocks;
       const { rules } = stocks;
 
-      // Where a person's own pages live. A tool calls this API over loopback, so
-      // the address it sees is never the one to put in a link a person opens.
-      const publicOrigin = () => {
-        if (options.publicUrl) {
-          try {
-            return new URL(options.publicUrl).origin;
-          } catch {
-            // A malformed public URL falls back to the request's own host.
-          }
-        }
-        const host = String(request.headers.host ?? 'localhost');
-        const forwarded = String(request.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim();
-        const proto = forwarded || (/^(localhost|127\.|\[::1\])/.test(host) ? 'http' : 'https');
-        return `${proto}://${host}`;
+      /**
+       * A live transfer is only signed when the person's own authenticator
+       * approved these exact terms in the last few minutes. Without that, the
+       * answer is the page where they can give it.
+       */
+      const requirePasskey = async (userRefHash: string, terms: SendTerms) => {
+        const wanted = normaliseTerms(terms);
+        const approved = await store.claimSendApproval(userRefHash, termsHash(wanted), APPROVAL_WINDOW_MS, at);
+        if (approved) return;
+        const link = approveLink({
+          secret: options.approvalSecret,
+          origin: originOf(request),
+          userRefHash,
+          terms: wanted,
+          now: at,
+        });
+        throw new CommerceError(
+          'approval_required',
+          "this transfer needs the person's passkey first; nothing moved. Open the approval link and ask them to approve it, then retry the same transfer",
+          { approval_url: link.url, expires_at: link.expires_at },
+        );
       };
 
       // The numbers that govern one person: theirs when they set any, the
@@ -1103,7 +1203,7 @@ export function createApiServer(options: ApiOptions) {
         const userRefHash = store.userRefHash(person, options.userSalt);
         const stored = await store.stockLimits(userRefHash);
         const limits = stored ?? defaultPersonLimits(rules);
-        const link = limitsLink({ secret: options.approvalSecret, origin: publicOrigin(), userRefHash, now: at });
+        const link = limitsLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
         send(response, 200, {
           limits,
           fields: limitFields(rules),
@@ -1153,10 +1253,8 @@ export function createApiServer(options: ApiOptions) {
             send(response, 200, mockView(wallet.address));
             return;
           }
-          if (body.confirm !== true) {
-            throw new CommerceError('approval_required', 'a live transfer needs the person to confirm it first; nothing moved');
-          }
           const plan = planBaseTransfer({ asset: asset as SendAsset, to, amount }, theirs.caps);
+          await requirePasskey(userRefHash, { chain: 'base', asset: asset as SendAsset, to, amount: plan.amount });
           const { hash } = await stocks.signer.send(
             { to: plan.to, data: plan.data, value: plan.value, chainId: plan.chain_id },
             wallet.walletId,
@@ -1174,11 +1272,9 @@ export function createApiServer(options: ApiOptions) {
           send(response, 200, mockView(wallet.address));
           return;
         }
-        if (body.confirm !== true) {
-          throw new CommerceError('approval_required', 'a live transfer needs the person to confirm it first; nothing moved');
-        }
         const blockhash = await latestBlockhash('mainnet');
         const plan = planSolanaTransfer({ asset: asset as SendAsset, from: wallet.address, to, amount, blockhash }, theirs.caps);
+        await requirePasskey(userRefHash, { chain: 'solana', asset: asset as SendAsset, to, amount: plan.amount });
         const { signature } = await stocks.solana.signer.sendTransfer(
           plan.transaction,
           { to: plan.to, lamports: plan.lamports },
