@@ -292,7 +292,9 @@ export function createToolHandlers(options: {
 
     async stockWallets(input: { user_ref?: string }): Promise<ToolResult> {
       try {
-        return ok(await options.client.stockWallets(input.user_ref ? who(input.user_ref) : undefined));
+        // Same fallback as every other stock tool: a signed-in caller is this
+        // person, so asking for their wallets must not demand they name themselves.
+        return ok(await options.client.stockWallets(who(input.user_ref)));
       } catch (error) {
         return fail(error);
       }

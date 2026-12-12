@@ -8,7 +8,7 @@
 // swap router. A transaction that calls anything else is refused, so a bug or a
 // compromise on the caller's side cannot turn this into a general-purpose signer.
 import { PrivyClient } from '@privy-io/node';
-import { authContext } from './authorization.mjs';
+import { authContext, signerFailure } from './authorization.mjs';
 import { readFileSync } from 'node:fs';
 
 const SOLANA_MAINNET = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
@@ -77,7 +77,10 @@ function walletId(request) {
 async function createWallet(privy, request) {
   const key = request.idempotency_key;
   if (typeof key !== 'string' || !IDEMPOTENCY_KEY.test(key)) fail('An idempotency key is required');
-  const wallet = await privy.wallets().create({ chain_type: 'solana', idempotency_key: key, ...authContext() });
+  // Creating a wallet is the app's own act, not the wallet's: Privy authenticates
+  // it with the app credentials alone, and sending an authorization with it is a
+  // 400 rather than a stricter check.
+  const wallet = await privy.wallets().create({ chain_type: 'solana', idempotency_key: key });
   if (wallet.chain_type !== 'solana' || typeof wallet.id !== 'string' || !BASE58_ADDRESS.test(wallet.address)) {
     fail('Privy returned an unexpected wallet');
   }
@@ -132,7 +135,7 @@ try {
       fail('Unknown request kind');
     }
   }
-} catch {
+} catch (error) {
   // Never echo provider errors: they can carry credential-bearing request details.
-  fail('The signer could not complete the request');
+  fail(signerFailure(error));
 }
