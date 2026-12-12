@@ -1,5 +1,6 @@
 import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
 import { useCallback, useEffect, useState } from "react";
+import { ChainMark } from "@/components/chain-mark";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 
@@ -216,7 +217,10 @@ export function ApprovePage() {
         {terms ? (
           <dl className="mt-11 grid gap-y-4 border-t border-[color:var(--border)] pt-8 text-[0.9375rem]">
             <Row name="Amount">{`${terms.amount} ${symbolOf(terms)}`}</Row>
-            <Row name="Chain">{chainOf(terms)}</Row>
+            <Row name="Chain">
+              <ChainMark chain={terms.chain} className="mr-2 -mt-px inline-block size-[1.05em] align-[-0.16em]" />
+              {chainOf(terms)}
+            </Row>
             <Row name="To">
               <span className="break-all font-mono text-[0.8125rem]">{terms.to}</span>
             </Row>
