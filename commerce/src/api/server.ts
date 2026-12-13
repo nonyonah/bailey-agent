@@ -44,7 +44,11 @@ import {
 import { approveLink, limitsLink, readApproveLink, readLimitsLink } from './limitslink.ts';
 import { AGENT_PROFILE_PATH, agentProfile } from '../merchants/ucp/profile.ts';
 import { StoreResolver } from '../merchants/resolver.ts';
+import { buyAtUcpStore } from '../merchants/ucp/buy.ts';
 import { quotePage } from '../merchants/browser/quote.ts';
+import { readDeliveryAddress } from '../core/address.ts';
+import type { UcpPurchases } from '../payments/sapiom.ts';
+import { randomUUID } from 'node:crypto';
 import type { BrowserProvider } from '../browser/session.ts';
 import { APPROVAL_WINDOW_MS, Passkeys, passkeyOrigin } from '../stocks/passkeys.ts';
 import { normaliseTerms, termsHash, type SendTerms } from '../stocks/sendterms.ts';
@@ -87,6 +91,8 @@ export interface ApiOptions {
   readonly queue?: MerchantQueue;
   /** The card rail, when the operator turned one on. */
   readonly vault?: CardVault;
+  /** The leg that can buy from a store speaking UCP, when the operator set a vault key. */
+  readonly payments?: UcpPurchases;
   /** Overrides the env-built Privy Solana signer; tests pass a fake, production leaves it unset. */
   readonly privy?: { address(): Promise<string>; signAndSend(transaction: string, caip2?: string): Promise<{ signature: string; transactionId: string | null }> } | null;
   /** Which processor settles an order. Defaults to the processors themselves. */
@@ -1049,6 +1055,93 @@ export function createApiServer(options: ApiOptions) {
       return;
     }
 
+    // Buying one thing from a store that speaks UCP. The store names the item
+    // and the price; the vault opens and drives that checkout and pays it with
+    // the person's saved card. The address travels with this request, is handed
+    // to the checkout through the vault, and is never kept here.
+    if (method === 'POST' && path === '/v1/stores/buy') {
+      const body = await readBody(request);
+      const payments = options.payments;
+      if (!payments) throw new CommerceError('rail_unavailable', 'this deployment has no card vault, so nothing can be bought here');
+      const asked = String(body.store ?? '').trim();
+      if (!asked) throw new CommerceError('invalid_input', 'pass store= a name or a link');
+      const address = readDeliveryAddress(body.address);
+      const reached = await resolver.resolve(asked);
+      if (reached.tier !== 'ucp' || !reached.ucp) {
+        throw new CommerceError(
+          'merchant_unsupported',
+          `${reached.host} has no UCP checkout, so there is nothing to buy through the protocol yet`,
+          { tier: reached.tier, ...(reached.reason ? { reason: reached.reason } : {}) },
+        );
+      }
+      const named = Array.isArray(body.items)
+        ? (body.items as Record<string, unknown>[])
+            .filter((item) => item && typeof item === 'object')
+            .map((item) => ({ id: String(item.id ?? ''), quantity: Number(item.quantity ?? 1) }))
+            .filter((item) => item.id !== '' && Number.isInteger(item.quantity) && item.quantity > 0)
+        : [];
+      const query = typeof body.query === 'string' && body.query.trim() !== '' ? body.query.trim() : undefined;
+      const countryCode = typeof body.country === 'string' && /^[A-Za-z]{2}$/.test(body.country.trim())
+        ? body.country.trim().toUpperCase()
+        : address.country;
+      const merchantName = typeof body.merchant_name === 'string' && body.merchant_name.trim() !== '' ? body.merchant_name.trim() : reached.host;
+      // The same key retries one purchase; a new one is a second purchase.
+      const idempotencyKey = String(request.headers['idempotency-key'] ?? '').trim() || randomUUID();
+      let bought;
+      try {
+        bought = await buyAtUcpStore(
+          { payments },
+          {
+            origin: reached.origin,
+            profile: reached.ucp,
+            address,
+            agentProfile: `${originOf(request)}${AGENT_PROFILE_PATH}`,
+            idempotencyKey,
+            merchantName,
+            countryCode,
+            ...(query ? { query } : {}),
+            ...(named.length > 0 ? { items: named } : {}),
+          },
+        );
+      } catch (error) {
+        // No card the vault can pay with, or one still waiting on its setup page:
+        // one link fixes it, and nothing was charged, so this is an approval and
+        // not a failure. A retry with the same idempotency key is the same buy.
+        if (error instanceof CommerceError && error.code === 'approval_required' && error.details.vault === 'sapiom') {
+          const link = await payments.setupLink({ ...(address.email ? { email: address.email } : {}) });
+          throw new CommerceError(
+            'approval_required',
+            `${error.message}. Nothing was charged. Open the setup link with the person, let them add a card and a budget, then send the same request again`,
+            { ...error.details, setup_url: link.url },
+          );
+        }
+        throw error;
+      }
+      const placed = bought.transaction.order?.outcome === 'confirmed';
+      send(response, placed ? 201 : 200, {
+        store: bought.store,
+        items: bought.items,
+        currency: bought.currency,
+        idempotency_key: idempotencyKey,
+        transaction: {
+          id: bought.transaction.transactionId,
+          step: bought.transaction.step,
+          next_action: bought.transaction.nextAction,
+          ...(bought.transaction.approvalUrl ? { approval_url: bought.transaction.approvalUrl } : {}),
+          ...(bought.transaction.order ? { order: bought.transaction.order } : {}),
+          ...(bought.transaction.total ? { total: bought.transaction.total } : {}),
+        },
+        next_step: placed
+          ? 'the store confirmed the order in its own words; that is the purchase'
+          : bought.transaction.step === 'approval'
+            ? 'the person approves this purchase on the link before anything is charged'
+            : bought.transaction.step === 'security_code'
+              ? 'the vault needs the security code of the card on file from the person'
+              : 'the vault is still working on the checkout; ask it for the transaction rather than sending the purchase again',
+      });
+      return;
+    }
+
     if (method === 'GET' && path === '/v1/usage/summary') {
       send(response, 200, {
         active_developers: await store.activeDevelopers(30, at),
@@ -1723,6 +1816,48 @@ export function createApiServer(options: ApiOptions) {
       send(response, 201, {
         ...orderView(stored),
         approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${stored.id}&terms=${encodeURIComponent(termsHash)}&sig=${approvalSignature(options.approvalSecret, stored.id, termsHash)}`,
+      });
+      return;
+    }
+
+    // The one page where a person adds a card and its budget. Nothing buys until
+    // this has been through, so the answer is a link and not an error.
+    if (path === '/v1/cards/setup-link' && method === 'POST') {
+      const body = await readBody(request);
+      const payments = options.payments;
+      if (!payments) throw new CommerceError('rail_unavailable', 'this deployment has no card vault, so no card can be added');
+      const email = typeof body.email === 'string' && body.email.trim() !== '' ? body.email.trim() : undefined;
+      const minutes = typeof body.minutes === 'number' && Number.isFinite(body.minutes) ? body.minutes : undefined;
+      const budget = body.budget as Record<string, unknown> | undefined;
+      const value = typeof budget?.value === 'string' ? budget.value : undefined;
+      const currency = typeof budget?.currency === 'string' ? budget.currency : undefined;
+      if ((value === undefined) !== (currency === undefined)) {
+        throw new CommerceError('invalid_input', 'a budget is an amount and a currency together');
+      }
+      const link = await payments.setupLink({
+        ...(email ? { email } : {}),
+        ...(minutes !== undefined ? { minutes } : {}),
+        ...(value !== undefined && currency !== undefined ? { budget: { value, currency } } : {}),
+      });
+      send(response, 201, { setup_url: link.url, expires_in_minutes: minutes ?? 30 });
+      return;
+    }
+
+    const transactionMatch = /^\/v1\/purchases\/([0-9a-zA-Z_-]{4,64})$/.exec(path);
+    if (transactionMatch && method === 'GET') {
+      const payments = options.payments;
+      if (!payments) throw new CommerceError('rail_unavailable', 'this deployment has no card vault, so there is no purchase to read');
+      const found = await payments.transaction(transactionMatch[1] as string);
+      send(response, 200, {
+        transaction: {
+          id: found.transactionId,
+          step: found.step,
+          next_action: found.nextAction,
+          ...(found.approvalUrl ? { approval_url: found.approvalUrl } : {}),
+          ...(found.order ? { order: found.order } : {}),
+          ...(found.total ? { total: found.total } : {}),
+        },
+        placed: found.order?.outcome === 'confirmed',
       });
       return;
     }

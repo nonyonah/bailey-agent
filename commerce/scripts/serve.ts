@@ -76,6 +76,7 @@ const server = createApiServer({
   webhooks: config.webhooks,
   queue: config.queue,
   vault: config.vault,
+  ...(config.payments ? { payments: config.payments } : {}),
   stocks: config.stocks,
   signup: config.signup,
   ...(publicUrl ? { publicUrl } : {}),
