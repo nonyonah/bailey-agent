@@ -34,6 +34,10 @@ proposal is wrong.
 | 15 MCP tools over the same client | `mcp/server.ts`, `mcp/tools.ts` | Live |
 | Web app: landing, limits, approve | `frontend/` (Coss UI) | Live at `bailey.riftlabs.xyz` |
 | Jumia search, quote, order, card link, console | `commerce/adapters/jumia*` | Works, but only while the operator's machine is on |
+| UCP client: profile discovery, catalogue search, checkout pricing | `merchants/ucp` | Live against Supermart.ng: real prices, a real ₦12,200 checkout |
+| A store resolver answering UCP, adapter, browser or no | `merchants/resolver.ts`, `GET /v1/stores/resolve` | Live |
+| A page quote for a store with no adapter | `merchants/browser/quote.ts`, `GET /v1/stores/quote` | Live: JSON-LD, then OpenGraph, microdata, visible text |
+| Buying at a UCP store through the vault | `payments/sapiom.ts`, `merchants/ucp/buy.ts`, `POST /v1/stores/buy` | Built and tested; waits on a saved card |
 
 Everything above is one job done well: buy tokenized stock, safely, with a human
 in the loop. The rest of this plan turns that into a general commerce tool.
@@ -89,7 +93,10 @@ wallet, so the ordering differs from a US-first build.
   spending rules are surfaced on our limits page, so a person learns one concept
   rather than two.
 - **An address book**, with delivery points and estates, because a checkout that
-  collects neither fails at the last step.
+  collects neither fails at the last step. For a UCP merchant the address never
+  goes to the store from us: it travels with the purchase and the vault fills it
+  into the checkout, which is why a store that ignores an agent's destination
+  still receives one.
 
 ### 4. The SDK as the product
 
@@ -139,6 +146,15 @@ service IDs the account has, and on generating `request_id` in Africa/Lagos time
 A UCP store fetches the agent's profile before it accepts a call, so the API
 publishes one at `/.well-known/agent.json`: the version it speaks and the
 capabilities it consumes, and nothing else.
+
+A UCP store takes payment through a handler it advertises, and for a Shopify
+storefront that is Shopify's own card handler, which wants a token Shopify issues;
+the alternatives are Google Pay and Shop Pay. So a card we hold cannot be posted
+to a UCP checkout. The vault's UCP leg is how one is paid instead: we send the
+store's own checkout — currency and line items, no payment data — and the vault
+opens it, fills the address and contact, relays the card at the processor, and
+answers with the merchant's confirmation as `order.outcome`. Only `confirmed` is
+an order.
 3. **The browser** — the generic path: read the product page's structured data,
    drive the checkout, let Sapiom fill the card.
 4. **Unsupported** — said before the intent is accepted, never after.
@@ -183,7 +199,9 @@ later.
 - Paystack or Flutterwave first for Nigerian payments; both keys are configured.
 - Whether the AgentCard credentials replace Sapiom or sit alongside it. Sapiom is
   the card layer; AgentCard matters only if opencommerce's API tier opens.
-- Whether `SAPIOM_USER_KEY` is a sandbox key on a real account.
+- `SAPIOM_USER_KEY` reaches a live account: the merchant check answers, and a
+  real purchase at Supermart refuses with `no_saved_card`. Nothing about that
+  needs code; it needs a card on the vault's setup page.
 
 ## Non-goals
 
