@@ -135,6 +135,10 @@ service IDs the account has, and on generating `request_id` in Africa/Lagos time
    storefront that switches UCP on joins the same tier.
 2. **A typed adapter** — Jumia today, where precision, affiliates and menus are
    worth code.
+
+A UCP store fetches the agent's profile before it accepts a call, so the API
+publishes one at `/.well-known/agent.json`: the version it speaks and the
+capabilities it consumes, and nothing else.
 3. **The browser** — the generic path: read the product page's structured data,
    drive the checkout, let Sapiom fill the card.
 4. **Unsupported** — said before the intent is accepted, never after.
