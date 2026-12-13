@@ -8,7 +8,7 @@
  *
  *   node --experimental-strip-types --no-warnings scripts/ucp-smoke.ts https://www.supermart.ng "milk"
  */
-import { discoverUcp, UcpMerchant } from '../src/merchants/ucp/client.ts';
+import { discoverUcp, minorToAmount, UcpMerchant } from '../src/merchants/ucp/client.ts';
 
 const origin = process.argv[2] ?? 'https://www.supermart.ng';
 const query = process.argv[3] ?? 'milk';
@@ -29,14 +29,34 @@ const store = new UcpMerchant({
 const tools = await store.tools();
 console.log(`tools: ${tools.map((tool) => tool.name).join(', ')}`);
 
-const found = (await store.search(query, { country: 'NG', currency: 'NGN' })) as {
-  products?: { id?: string; title?: string; price?: { amount?: number; currency?: string } }[];
-};
+interface UcpProduct {
+  id?: string;
+  title?: string;
+  url?: string;
+  price_range?: { min?: { amount: number; currency: string } };
+  variants?: { id?: string; price?: { amount: number; currency: string }; availability?: { available?: boolean } }[];
+}
+
+const found = (await store.search(query, { country: 'NG', currency: 'NGN' })) as { products?: UcpProduct[] };
 const products = found?.products ?? [];
 console.log(`search "${query}": ${products.length} result(s)`);
 for (const product of products.slice(0, 5)) {
-  const price = product.price
-    ? `${(product.price.amount ?? 0) / 100} ${product.price.currency ?? ''}`.trim()
-    : 'no price';
-  console.log(`  ${product.title ?? product.id} — ${price}`);
+  const price = product.price_range?.min;
+  const variant = product.variants?.[0];
+  const shown = price ? `${minorToAmount(price)} ${price.currency}` : 'price at checkout';
+  const stock = variant?.availability?.available === false ? 'out of stock' : 'in stock';
+  console.log(`  ${product.title ?? product.id} — ${shown} — ${stock}`);
+}
+
+// A cart is real state on the store but places no order, and it expires on its
+// own, so it is safe to prove the next step with. Off unless asked for.
+if (process.argv.includes('--cart')) {
+  const variant = products[0]?.variants?.[0]?.id;
+  if (!variant) {
+    console.log('no variant to put in a cart');
+    process.exit(0);
+  }
+  const cart = (await store.cart([{ id: variant, quantity: 1 }])) as { id?: string; currency?: string; line_items?: unknown[]; continue_url?: string };
+  console.log(`cart ${cart.id}: ${cart.line_items?.length ?? 0} line(s) in ${cart.currency ?? '?'}`);
+  console.log(`continue at ${cart.continue_url ?? '(no link)'}`);
 }
