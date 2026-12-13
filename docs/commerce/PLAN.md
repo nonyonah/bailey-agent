@@ -42,17 +42,24 @@ in the loop. The rest of this plan turns that into a general commerce tool.
 
 ### 1. Runtime independence
 
-The blocker. The shopping rail spawns a local browser and keeps sessions on
-local disk, so the API only works on the owner's laptop.
+The blocker. The shopping rail spawns a local browser, so the API only did
+shopping work on the owner's laptop.
 
-- A `BrowserProvider` interface; the local Playwright implementation becomes the
-  development one, and a remote implementation connects over CDP to a hosted
-  browser. Start on Browserbase, which Sapiom Browser Pay supports.
-- Sessions move into Postgres, encrypted, per person and per merchant domain,
-  injected into whichever browser we connect to.
-- **Done when** a Jumia search, quote and order run with the owner's machine off.
+- ~~Sessions in Postgres.~~ Done: `SqlSessionStore` keeps the same AES-256-GCM
+  envelope in a `browser_sessions` row, so any instance can resume a login and a
+  dump of the table is not a set of logins. Keyed per person today, which is
+  enough while Jumia is the only merchant and changes when there is a second.
+- A hostable browser. `PlaywrightProvider` takes a `remote` browser now: any
+  `COMMERCE_BROWSER_CDP_URL`, or a Browserbase session opened per run and
+  released when the run ends.
+- **Done when** a Jumia search, quote and order run with the owner's machine off,
+  against a hosted browser, with the session resumed from the database.
 
 ### 2. Buy anything, Nigeria first
+
+Order of work inside this phase: the UCP client first, because a Nigerian grocery
+store already answers on it and it is the shortest path to a real purchase; then
+the URL path and the browser, which cover every store that does not speak UCP.
 
 - **URL in, price out.** Fetch a product page, read its structured data
   (schema.org `Product`, OpenGraph), return price, stock and a delivery
@@ -115,6 +122,57 @@ NON-1.
 
 Airtime and data: the same verb, a bill instead of a cart. Blocked on which
 service IDs the account has, and on generating `request_id` in Africa/Lagos time.
+
+## Merchants we can reach, and how
+
+`supports(store)` answers with one of four tiers, cheapest and most reliable first:
+
+1. **UCP over MCP** — the merchant publishes the Universal Commerce Protocol.
+   Supermart.ng does today: `https://www.supermart.ng/.well-known/ucp` advertises
+   `2026-08-25` with checkout and fulfilment, and `https://www.supermart.ng/api/ucp/mcp`
+   exposes `search_catalog`, `get_product`, `create_cart`, `create_checkout`,
+   `complete_checkout`, `get_order`. No browser, no scraping, and every Shopify
+   storefront that switches UCP on joins the same tier.
+2. **A typed adapter** — Jumia today, where precision, affiliates and menus are
+   worth code.
+3. **The browser** — the generic path: read the product page's structured data,
+   drive the checkout, let Sapiom fill the card.
+4. **Unsupported** — said before the intent is accepted, never after.
+
+### Flights (Duffel)
+
+Amadeus's self-service portal was decommissioned on 17 July; only the enterprise
+portal remains, so it is not a path for us. Duffel is: free test mode, 300+
+airlines across NDC, GDS and low-cost, and the whole lifecycle — search, book,
+change, cancel, seats, bags — with ticketing riding their accreditation.
+
+The open question is Nigerian carrier content: Air Peace, Ibom Air and the
+domestic low-cost carriers are not reliably in GDS/NDC feeds, so test a
+Lagos-Abuja search before promising domestic flights.
+
+### Food and groceries
+
+- **Chowdeck** has a real API at `api.chowdeck.com/merchant`: menus, orders,
+  create, retrieve, **track**, discounts, wallet. It is merchant-side, so consumer
+  ordering on someone's behalf may need a partner arrangement; confirm before
+  building against it.
+- **Glovo** has a partner API that needs an agreement, not just a key.
+- **Jumia Food and Bolt Food have both left Nigeria**, so neither is a rail.
+
+## Tracking every purchase
+
+One status machine for every rail, in one place:
+
+`quoted -> approved -> paid -> placed -> dispatched -> delivered`, with
+`failed`, `cancelled` and `refunded` as terminal branches, and `unknown` as a
+state that stops and asks a person instead of guessing.
+
+Three sources feed it: webhooks where the merchant has them (Chowdeck, UCP
+checkouts, Paycrest), polling where they do not (flight status through
+AeroDataBox or AviationStack, courier tracking), and our own attempt ledger for
+everything we did ourselves. Notifications follow the channel the person used —
+the chat for an order the agent started, email for a delivery that lands hours
+later.
 
 ## Decisions open
 
