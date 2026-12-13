@@ -77,6 +77,7 @@ const server = createApiServer({
   queue: config.queue,
   vault: config.vault,
   ...(config.payments ? { payments: config.payments } : {}),
+  ...(config.payout ? { payout: config.payout } : {}),
   stocks: config.stocks,
   signup: config.signup,
   ...(publicUrl ? { publicUrl } : {}),
