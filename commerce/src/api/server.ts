@@ -44,6 +44,8 @@ import {
 import { approveLink, limitsLink, readApproveLink, readLimitsLink } from './limitslink.ts';
 import { AGENT_PROFILE_PATH, agentProfile } from '../merchants/ucp/profile.ts';
 import { StoreResolver } from '../merchants/resolver.ts';
+import { quotePage } from '../merchants/browser/quote.ts';
+import type { BrowserProvider } from '../browser/session.ts';
 import { APPROVAL_WINDOW_MS, Passkeys, passkeyOrigin } from '../stocks/passkeys.ts';
 import { normaliseTerms, termsHash, type SendTerms } from '../stocks/sendterms.ts';
 import { webAppAt, type WebApp } from './web.ts';
@@ -91,6 +93,8 @@ export interface ApiOptions {
   readonly rail?: (id: 'paystack' | 'flutterwave') => ProcessorRail | null;
   /** Tokenized-stock DCA, when the operator turned it on. */
   readonly stocks?: StockRuntime;
+  /** The browser, when this deployment can quote a store it has no adapter for. */
+  readonly provider?: BrowserProvider;
   /** The remote MCP endpoint, when a browser client should be able to reach it. */
   readonly mcpHttp?: { handle(request: IncomingMessage, response: ServerResponse): Promise<boolean> };
   /**
@@ -1019,6 +1023,28 @@ export function createApiServer(options: ApiOptions) {
         ...(reached.ucp ? { ucp: { version: reached.ucp.version, capabilities: reached.ucp.capabilities } } : {}),
         ...(reached.adapter ? { adapter: reached.adapter.id } : {}),
         ...(reached.reason ? { reason: reached.reason } : {}),
+      });
+      return;
+    }
+
+    // What a page costs, for a store we have no adapter for. Reading a page is
+    // safe before anyone has agreed to anything, so this is a quote and not an
+    // order: it never adds to a cart or signs.
+    if (method === 'GET' && path === '/v1/stores/quote') {
+      if (!options.provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to read a page with');
+      const asked = String(url.searchParams.get('url') ?? '').trim();
+      if (!asked) throw new CommerceError('invalid_input', 'pass url= the product page to read');
+      const quote = await quotePage({
+        provider: options.provider,
+        url: asked,
+        userId: developer.id,
+        city: String(url.searchParams.get('city') ?? 'Lagos'),
+      });
+      send(response, 200, {
+        store: { url: quote.url, title: quote.title, image: quote.image },
+        price: quote.price,
+        availability: quote.availability,
+        source: quote.source,
       });
       return;
     }

@@ -68,6 +68,7 @@ const webDir = (process.env.COMMERCE_WEB_DIR ?? '').trim() || new URL('../../fro
 const server = createApiServer({
   store: config.store,
   registry: config.registry,
+  provider: config.provider,
   userSalt: config.userSalt,
   approvalSecret: config.approvalSecret,
   reviewBaseUrl: config.reviewBaseUrl,

@@ -35,6 +35,8 @@ import { gateFromEnv, type LiquidityGate, type SolanaSigner } from './stocks/sol
 export interface RuntimeConfig {
   readonly store: Store;
   readonly registry: AdapterRegistry;
+  /** The browser every adapter and the page quote share. */
+  readonly provider: PlaywrightProvider;
   readonly queue: MerchantQueue;
   readonly webhooks: WebhookSender;
   /** Salt for end-user references. Never logged, never in the database. */
@@ -270,6 +272,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
 
   return {
     store,
+    provider,
     registry,
     queue: new MerchantQueue({
       concurrency: Number(env.COMMERCE_QUEUE_CONCURRENCY ?? 2),
