@@ -43,6 +43,7 @@ import {
 } from '../stocks/personlimits.ts';
 import { approveLink, limitsLink, readApproveLink, readLimitsLink } from './limitslink.ts';
 import { AGENT_PROFILE_PATH, agentProfile } from '../merchants/ucp/profile.ts';
+import { StoreResolver } from '../merchants/resolver.ts';
 import { APPROVAL_WINDOW_MS, Passkeys, passkeyOrigin } from '../stocks/passkeys.ts';
 import { normaliseTerms, termsHash, type SendTerms } from '../stocks/sendterms.ts';
 import { webAppAt, type WebApp } from './web.ts';
@@ -196,6 +197,8 @@ async function solBalances(address: string, fetchImpl: typeof fetch = fetch): Pr
 export function createApiServer(options: ApiOptions) {
   const { store } = options;
   const now = () => options.now?.() ?? Date.now();
+
+  const resolver = new StoreResolver({ ...(options.registry ? { adapters: options.registry } : {}) });
 
   const send = (response: ServerResponse, status: number, body: unknown) => {
     const raw = JSON.stringify(body);
@@ -1003,6 +1006,22 @@ export function createApiServer(options: ApiOptions) {
     const client = clientOf(request);
     const caps = options.caps(developer.id);
     assertCaps(caps);
+
+    // How a store can be reached, asked before an intent is accepted so a
+    // purchase either has a way to happen or says why it does not.
+    if (method === 'GET' && path === '/v1/stores/resolve') {
+      const asked = String(url.searchParams.get('store') ?? url.searchParams.get('url') ?? '').trim();
+      if (!asked) throw new CommerceError('invalid_input', 'pass store= a name or a link');
+      const reached = await resolver.resolve(asked);
+      send(response, 200, {
+        tier: reached.tier,
+        store: { host: reached.host, origin: reached.origin, ...(reached.url ? { url: reached.url } : {}) },
+        ...(reached.ucp ? { ucp: { version: reached.ucp.version, capabilities: reached.ucp.capabilities } } : {}),
+        ...(reached.adapter ? { adapter: reached.adapter.id } : {}),
+        ...(reached.reason ? { reason: reached.reason } : {}),
+      });
+      return;
+    }
 
     if (method === 'GET' && path === '/v1/usage/summary') {
       send(response, 200, {
