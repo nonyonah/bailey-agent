@@ -42,6 +42,7 @@ import {
   sendCaps,
 } from '../stocks/personlimits.ts';
 import { approveLink, limitsLink, readApproveLink, readLimitsLink } from './limitslink.ts';
+import { AGENT_PROFILE_PATH, agentProfile } from '../merchants/ucp/profile.ts';
 import { APPROVAL_WINDOW_MS, Passkeys, passkeyOrigin } from '../stocks/passkeys.ts';
 import { normaliseTerms, termsHash, type SendTerms } from '../stocks/sendterms.ts';
 import { webAppAt, type WebApp } from './web.ts';
@@ -527,6 +528,13 @@ export function createApiServer(options: ApiOptions) {
         'cache-control': 'public, max-age=31536000, immutable',
       });
       response.end(bytes);
+      return;
+    }
+
+    // A store that speaks UCP fetches this before it will take a call. It says
+    // which version we speak and what we consume, and carries nothing else.
+    if (method === 'GET' && path === AGENT_PROFILE_PATH) {
+      send(response, 200, agentProfile());
       return;
     }
 
