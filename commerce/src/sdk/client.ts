@@ -9,6 +9,8 @@ export interface ApiErrorBody {
   readonly error: string;
   readonly message: string;
   readonly status: number;
+  /** Whatever the API sends beside the message, such as an approval_url. */
+  readonly [extra: string]: unknown;
 }
 
 export class ApiError extends Error {
@@ -21,7 +23,7 @@ export class ApiError extends Error {
     this.name = 'ApiError';
     this.code = body.error;
     this.status = body.status;
-    const { error: _error, message: _message, status: _status, ...rest } = body as Record<string, unknown>;
+    const { error: _error, message: _message, status: _status, ...rest } = body;
     this.details = rest;
   }
 }
