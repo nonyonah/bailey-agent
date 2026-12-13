@@ -532,9 +532,19 @@ export function createApiServer(options: ApiOptions) {
     }
 
     // A store that speaks UCP fetches this before it will take a call. It says
-    // which version we speak and what we consume, and carries nothing else.
+    // which version we speak and what we consume, and carries nothing else. A
+    // storefront refuses the profile when the cache directives are missing, so
+    // they are part of the contract rather than a hint.
     if (method === 'GET' && path === AGENT_PROFILE_PATH) {
-      send(response, 200, agentProfile());
+      const raw = JSON.stringify(agentProfile());
+      response.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': Buffer.byteLength(raw),
+        'cache-control': 'public, max-age=300',
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer',
+      });
+      response.end(raw);
       return;
     }
 
