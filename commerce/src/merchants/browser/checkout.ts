@@ -12,6 +12,7 @@
  * and a card form submitted is a purchase.
  */
 import { CommerceError } from '../../core/errors.ts';
+import { parseMoney, type Money } from '../../core/money.ts';
 import type { DeliveryAddress } from '../../core/address.ts';
 import type { Run } from '../../browser/session.ts';
 import { injectAddress } from '../../browser/address.ts';
@@ -342,5 +343,146 @@ export async function reachCardForm(run: Run, options: ReachOptions): Promise<Re
     url: run.page.url(),
     steps,
     reason: `the checkout still shows a ${last.stage} step after ${limit} moves`,
+  };
+}
+
+/** What a store offers to pay with, as the page states it. */
+export interface PaymentOption {
+  readonly label: string;
+  readonly kind: 'transfer' | 'card' | 'other';
+}
+
+export interface TransferInstruction {
+  readonly kind: 'transfer';
+  /** The store's own label for the option, such as `Bank Transfer`. */
+  readonly method: string;
+  readonly bank: string;
+  readonly accountName: string;
+  readonly accountNumber: string;
+  /** The amount the checkout states, which is what the account is due. */
+  readonly amount: { readonly units: number; readonly currency: string };
+}
+
+export interface CardInstruction {
+  readonly kind: 'card';
+  readonly method: string;
+  /** The store's card step sits behind the control that pays, so it needs a person's yes first. */
+  readonly needs: 'approval';
+}
+
+export type PaymentInstruction = TransferInstruction | CardInstruction;
+
+const TRANSFER_WORDS = /bank transfer|instant transfer|transfer|pay by transfer/i;
+const CARD_WORDS = /paystack|flutterwave|monnify|opay|card|credit|debit/i;
+
+/** Every option the store offers, in the order it shows them. */
+export async function paymentOptions(run: Run): Promise<PaymentOption[]> {
+  const labels = await run.page
+    .locator('label:visible, [role="radio"]:visible')
+    .evaluateAll((nodes) => nodes.map((node) => (node.textContent ?? '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 30))
+    .catch(() => []);
+  const options: PaymentOption[] = [];
+  for (const label of labels) {
+    if (label.length > 80) continue;
+    const kind = TRANSFER_WORDS.test(label) ? 'transfer' : CARD_WORDS.test(label) ? 'card' : 'other';
+    if (kind === 'other' && !/discount|gift card/i.test(label)) continue;
+    if (options.some((option) => option.label === label)) continue;
+    options.push({ label: label.slice(0, 60), kind });
+  }
+  return options;
+}
+
+/** The money on the page, read from the control that would spend it. */
+async function statedTotal(run: Run, fallback: Money): Promise<Money> {
+  const label = await run.page
+    .locator('button:has-text("Pay now"), button:has-text("Complete order")')
+    .first()
+    .textContent()
+    .catch(() => null);
+  const amount = label ? MONEY_ONLY.exec(String(label)) : null;
+  if (!amount) return fallback;
+  try {
+    return parseMoney(String(amount[1]).replaceAll(',', ''), fallback.currency);
+  } catch {
+    return fallback;
+  }
+}
+
+const MONEY_ONLY = /([0-9][0-9,]*\.?[0-9]{0,2})/;
+
+/**
+ * Read the transfer instruction a checkout states, which is a labelled block of
+ * text rather than markup: an account name, a number and a bank, in whatever
+ * order and wording the store chose.
+ */
+function instructionFrom(text: string): { bank: string; accountName: string; accountNumber: string } | null {
+  // A label and its value, colon and all: "Bank Transfer" is an option's name, not
+  // a bank, and only the line that states one is read.
+  const labelled = (pattern: RegExp): string => {
+    const found = pattern.exec(text);
+    return found ? String(found[1]).replace(/\s+/g, ' ').trim() : '';
+  };
+  const accountNumber = labelled(/account\s*(?:number|no\.?)\s*[:\-]\s*([^\n]{4,24})/i).replace(/[^0-9]/g, '');
+  if (!/^\d{6,14}$/.test(accountNumber)) return null;
+  return {
+    bank: labelled(/\bbank\s*(?:name)?\s*[:\-]\s*([^\n]{1,40})/i),
+    accountName: labelled(/account\s*(?:name|holder)\s*[:\-]\s*([^\n]{2,60})/i),
+    accountNumber,
+  };
+}
+
+/**
+ * Choose how this checkout is paid, and say what that choice needs. A transfer
+ * choice states its account on the spot, so the answer is an instruction the
+ * caller can hand to the person; a card choice states nothing until somebody
+ * presses the control that pays, which is a decision this module does not make.
+ */
+export async function choosePayment(
+  run: Run,
+  options: { readonly amount: Money; readonly prefer?: 'transfer' | 'card' },
+): Promise<PaymentInstruction> {
+  const offered = await paymentOptions(run);
+  const transfer = offered.find((option) => option.kind === 'transfer');
+  const card = offered.find((option) => option.kind === 'card');
+  const wanted = options.prefer === 'card' ? card : (transfer ?? card);
+  if (!wanted) {
+    throw new CommerceError('merchant_unsupported', 'this checkout offers no payment option we can read', {
+      options: offered.map((option) => option.label),
+    });
+  }
+
+  const control = run.page
+    .locator(`label:has-text("${wanted.label}"), [role="radio"]:has-text("${wanted.label}")`)
+    .first();
+  await control.click({ timeout: 6_000 }).catch(async () => {
+    await run.page.locator(`input[type="radio"][value*="${wanted.label.split(' ')[0]}" i]`).first().click({ timeout: 4_000 }).catch(() => undefined);
+  });
+  await run.page.waitForTimeout(2_500);
+  await run.audit('payment_chosen', { method: wanted.label, kind: wanted.kind });
+
+  if (wanted.kind === 'card') {
+    return { kind: 'card', method: wanted.label, needs: 'approval' };
+  }
+
+  // The instruction appears with the choice, before anything is pressed: reading
+  // it costs nothing and commits to nothing.
+  let text = await run.page.locator('body').innerText().catch(() => '');
+  let found = instructionFrom(text);
+  if (!found) {
+    // Some themes reveal it only once the order is finalised; that press is the
+    // caller's to make, so the answer says what is missing instead.
+    throw new CommerceError('merchant_unsupported', `${wanted.label} states no account number on the checkout`, {
+      method: wanted.label,
+    });
+  }
+  const amount = await statedTotal(run, options.amount);
+  await run.audit('transfer_instruction_read', { method: wanted.label, bank: found.bank.slice(0, 20), amount: amount.units });
+  return {
+    kind: 'transfer',
+    method: wanted.label,
+    bank: found.bank,
+    accountName: found.accountName,
+    accountNumber: found.accountNumber,
+    amount: { units: amount.units, currency: amount.currency },
   };
 }
