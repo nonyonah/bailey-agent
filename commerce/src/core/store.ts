@@ -122,6 +122,10 @@ CREATE TABLE IF NOT EXISTS stock_send_approvals (
 CREATE TABLE IF NOT EXISTS stock_limits (
   user_ref_hash TEXT PRIMARY KEY, buy_per_usd TEXT NOT NULL, buy_weekly_usd TEXT NOT NULL,
   send_usdc TEXT NOT NULL, send_eth TEXT NOT NULL, send_sol TEXT NOT NULL, updated_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS browser_sessions (
+  user_id TEXT PRIMARY KEY, city TEXT NOT NULL, device TEXT NOT NULL,
+  iv TEXT NOT NULL, tag TEXT NOT NULL, data TEXT NOT NULL,
+  saved_at BIGINT NOT NULL, expires_at BIGINT NOT NULL);
 `;
 
 const ROW_ORDER =
@@ -1202,6 +1206,78 @@ export class Store {
       [userRefHash, termsHash, now],
     );
     return true;
+  }
+
+  /**
+   * A browser session a person established, encrypted before it reaches here.
+   * The row holds ciphertext only: the key lives in the environment, so a dump
+   * of this table is not a set of logins.
+   */
+  async saveBrowserSession(
+    session: {
+      userId: string;
+      city: string;
+      device: string;
+      iv: string;
+      tag: string;
+      data: string;
+      savedAt: number;
+      expiresAt: number;
+    },
+  ): Promise<void> {
+    await this.#all(
+      `INSERT INTO browser_sessions(user_id,city,device,iv,tag,data,saved_at,expires_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+       ON CONFLICT (user_id) DO UPDATE SET city=$2, device=$3, iv=$4, tag=$5, data=$6, saved_at=$7, expires_at=$8`,
+      [session.userId, session.city, session.device, session.iv, session.tag, session.data, session.savedAt, session.expiresAt],
+    );
+  }
+
+  async browserSession(userId: string): Promise<{
+    city: string;
+    device: string;
+    iv: string;
+    tag: string;
+    data: string;
+    savedAt: number;
+    expiresAt: number;
+  } | null> {
+    const row = await this.#one<{
+      city: string;
+      device: string;
+      iv: string;
+      tag: string;
+      data: string;
+      saved_at: string | number;
+      expires_at: string | number;
+    }>('SELECT city,device,iv,tag,data,saved_at,expires_at FROM browser_sessions WHERE user_id=$1', [userId]);
+    if (!row) return null;
+    return {
+      city: row.city,
+      device: row.device,
+      iv: row.iv,
+      tag: row.tag,
+      data: row.data,
+      savedAt: num(row.saved_at),
+      expiresAt: num(row.expires_at),
+    };
+  }
+
+  async deleteBrowserSession(userId: string): Promise<boolean> {
+    const row = await this.#one<{ user_id: string }>(
+      'DELETE FROM browser_sessions WHERE user_id=$1 RETURNING user_id',
+      [userId],
+    );
+    return row !== undefined;
+  }
+
+  /** Drop every session that has run out, so a lapsed login leaves nothing behind. */
+  async purgeBrowserSessions(now = Date.now()): Promise<number> {
+    const rows = await this.#all<{ user_id: string }>(
+      'DELETE FROM browser_sessions WHERE expires_at<=$1 RETURNING user_id',
+      [now],
+    );
+    return rows.length;
   }
 
   /** The passkey a person enrolled for approving transfers, if any. */

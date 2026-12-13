@@ -15,7 +15,8 @@ import { Store } from './core/store.ts';
 import { CommerceError } from './core/errors.ts';
 import { MerchantQueue } from './jobs/queue.ts';
 import { WebhookSender } from './api/webhooks.ts';
-import { PlaywrightProvider, SessionStore, sessionKeyFromEnv } from './browser/session.ts';
+import { PlaywrightProvider, SqlSessionStore, sessionKeyFromEnv } from './browser/session.ts';
+import { browserFromEnv } from './browser/remote.ts';
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
 import { vaultFromEnv, type CardVault } from './payments/vault.ts';
@@ -226,17 +227,20 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
 
   const root = path.dirname(dbPath !== '' ? dbPath : path.join(process.cwd(), 'commerce.db'));
   const auditDir = env.COMMERCE_AUDIT_DIR ?? path.join(root, 'audit');
-  const sessionsDir = env.COMMERCE_SESSIONS_DIR ?? path.join(root, 'sessions');
   mkdirSync(auditDir, { recursive: true, mode: 0o700 });
-  mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
 
   const store = new Store(target);
+  // Set, and the browser runs somewhere that stays up when this box does not.
+  const remote = browserFromEnv(env);
   const provider = new PlaywrightProvider({
     auditDir,
-    store: new SessionStore(sessionsDir, sessionKeyFromEnv(env)),
+    // Sessions live beside everything else, so any instance can serve any person
+    // and a restart does not log everyone out.
+    store: new SqlSessionStore({ store, key: sessionKeyFromEnv(env) }),
     headless: env.COMMERCE_HEADLESS !== 'false',
     // A merchant fixture store is a test concern, never a production default.
     allowLocalhttp: env.COMMERCE_ALLOW_LOCAL_HTTP === 'true',
+    ...(remote ? { remote } : {}),
   });
 
   const affiliate = jforceFromEnv(env);
