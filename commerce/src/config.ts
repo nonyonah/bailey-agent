@@ -240,6 +240,8 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     headless: env.COMMERCE_HEADLESS !== 'false',
     // A merchant fixture store is a test concern, never a production default.
     allowLocalhttp: env.COMMERCE_ALLOW_LOCAL_HTTP === 'true',
+    // Shops that refuse an obviously automated browser get the real Chrome.
+    stealth: env.COMMERCE_BROWSER_STEALTH !== 'false',
     ...(remote ? { remote } : {}),
   });
 
