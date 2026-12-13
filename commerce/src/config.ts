@@ -21,6 +21,7 @@ import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
 import { vaultFromEnv, type CardVault } from './payments/vault.ts';
 import { purchasesFromEnv, type UcpPurchases } from './payments/sapiom.ts';
+import { payoutFromEnv, type PayoutRail } from './payments/rails.ts';
 import { StockCatalogue } from './stocks/api.ts';
 import { BaseChain, type ChainReader } from './stocks/chain.ts';
 import { dexFromEnv, type StockDex } from './stocks/dex.ts';
@@ -53,6 +54,8 @@ export interface RuntimeConfig {
   readonly vault: CardVault;
   /** Buying at a store that speaks UCP, when the operator set a vault user key. */
   readonly payments: UcpPurchases | null;
+  /** Paying a merchant's transfer instruction, when the operator set a payout rail. */
+  readonly payout: PayoutRail | null;
   /** Tokenized-stock DCA: the rules, the catalogue and the two transports it needs. */
   readonly stocks: StockRuntime;
   /** The remote MCP endpoint, when a browser client should reach it by URL. */
@@ -292,6 +295,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     affiliate,
     vault: vaultFromEnv(env),
     payments: purchasesFromEnv(env),
+    payout: payoutFromEnv(env),
     mcpHttp: mcpHttpFromEnv(env),
     signup: signupFromEnv(env, stockRules.network),
     stocks: {
