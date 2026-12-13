@@ -10,7 +10,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { discoverUcp, minorToAmount, UcpMerchant } from '../src/merchants/ucp/client.ts';
+import { discoverUcp, minorToAmount, readTotals, UcpMerchant } from '../src/merchants/ucp/client.ts';
 import { CommerceError } from '../src/core/errors.ts';
 
 const AGENT = 'https://bailey.example/.well-known/agent.json';
@@ -154,6 +154,43 @@ describe('talking to a UCP store', () => {
     });
   });
 
+  it('asks for a checkout with the lines themselves, and reads the totals by name', async () => {
+    await withFixture(
+      {
+        rpc: () => ({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            structuredContent: {
+              id: 'checkout-1',
+              status: 'incomplete',
+              currency: 'NGN',
+              totals: [
+                { type: 'subtotal', amount: 1_220_000 },
+                { type: 'delivery', amount: 150_000 },
+                { type: 'total', amount: 1_370_000 },
+              ],
+              messages: [{ code: 'delivery_address_required', content: 'A destination address is required.', severity: 'recoverable' }],
+            },
+          },
+        }),
+      },
+      async ({ origin, calls }) => {
+        const profile = await discoverUcp(origin);
+        assert.ok(profile);
+        const store = new UcpMerchant({ profile, agentProfile: AGENT });
+        const checkout = await store.checkout({ items: [{ id: 'variant-1', quantity: 2 }], email: 'shopper@gmail.com' });
+        const sent = (calls[0]?.args.checkout ?? {}) as { line_items?: { item?: { id?: string }; quantity?: number }[]; buyer?: { email?: string }; cart_id?: string };
+        assert.deepEqual(sent.line_items, [{ item: { id: 'variant-1' }, quantity: 2 }]);
+        assert.equal(sent.buyer?.email, 'shopper@gmail.com');
+        assert.equal(sent.cart_id, undefined, 'a store wants the lines, not a cart id');
+        assert.equal(checkout.totals?.subtotal?.amount, 1_220_000);
+        assert.equal(checkout.totals?.delivery?.amount, 150_000);
+        assert.equal(checkout.messages?.[0]?.code, 'delivery_address_required');
+      },
+    );
+  });
+
   it('sends the caller’s idempotency key on a completion, not one of its own', async () => {
     await withFixture({}, async ({ origin, calls }) => {
       const profile = await discoverUcp(origin);
@@ -189,6 +226,25 @@ describe('talking to a UCP store', () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+});
+
+describe('reading totals', () => {
+  it('turns the store’s list of typed lines into a record', () => {
+    const totals = readTotals([
+      { type: 'subtotal', amount: 1_220_000, currency: 'NGN' },
+      { type: 'total', amount: 1_220_000, currency: 'NGN' },
+    ]);
+    assert.deepEqual(totals, {
+      subtotal: { amount: 1_220_000, currency: 'NGN' },
+      total: { amount: 1_220_000, currency: 'NGN' },
+    });
+  });
+
+  it('accepts a record when a store sends one, and nothing when it sends neither', () => {
+    assert.deepEqual(readTotals({ total: { amount: 5, currency: 'NGN' } }), { total: { amount: 5, currency: 'NGN' } });
+    assert.deepEqual(readTotals(null), {});
+    assert.deepEqual(readTotals(undefined), {});
   });
 });
 

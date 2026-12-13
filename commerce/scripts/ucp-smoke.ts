@@ -48,6 +48,22 @@ for (const product of products.slice(0, 5)) {
   console.log(`  ${product.title ?? product.id} — ${shown} — ${stock}`);
 }
 
+// A checkout prices the order and says what the store still needs — an address,
+// a payment instrument — without placing anything. Real state, no order.
+if (process.argv.includes('--checkout')) {
+  const variant = products[0]?.variants?.[0]?.id;
+  if (!variant) {
+    console.log('no variant to price');
+    process.exit(0);
+  }
+  const checkout = await store.checkout({ items: [{ id: variant, quantity: 1 }], email: 'shopper.demo@gmail.com' });
+  console.log(`checkout ${checkout.status ?? '?'} ${String(checkout.id ?? '').slice(0, 48)}`);
+  for (const [name, money] of Object.entries(checkout.totals ?? {})) {
+    console.log(`  ${name}: ${minorToAmount(money)} ${money.currency}`);
+  }
+  for (const message of checkout.messages ?? []) console.log(`  needs: ${message.code} — ${message.content ?? ''}`);
+}
+
 // A cart is real state on the store but places no order, and it expires on its
 // own, so it is safe to prove the next step with. Off unless asked for.
 if (process.argv.includes('--cart')) {

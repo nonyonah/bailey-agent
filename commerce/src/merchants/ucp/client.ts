@@ -39,6 +39,31 @@ export interface UcpMoney {
   readonly currency: string;
 }
 
+export interface UcpMoneyTotal {
+  readonly amount: number;
+  readonly currency: string;
+}
+
+/** A store's own words about what it still needs, or what it decided. */
+export interface UcpMessage {
+  readonly type?: string;
+  readonly code?: string;
+  readonly content?: string;
+  readonly severity?: string;
+  readonly path?: string;
+}
+
+export interface UcpCheckout {
+  readonly id?: string;
+  readonly status?: string;
+  readonly currency?: string;
+  /** Subtotal, delivery, tax and total, by the store's own labels. */
+  readonly totals?: Readonly<Record<string, UcpMoneyTotal>>;
+  readonly messages?: readonly UcpMessage[];
+  readonly payment?: { readonly instruments?: readonly unknown[] };
+  readonly continue_url?: string;
+}
+
 export interface UcpClientOptions {
   readonly profile: UcpProfile;
   /** The agent's own profile URI, sent on every call so the store knows who asked. */
@@ -239,9 +264,42 @@ export class UcpMerchant {
     return unwrap(result);
   }
 
-  async checkout(cartId: string): Promise<unknown> {
-    const result = await this.call<{ content?: { text?: string }[] }>('create_checkout', { checkout: { cart_id: cartId } });
-    return unwrap(result);
+  /**
+   * Turn items into a checkout the store can price. A store wants the lines
+   * themselves, not a cart id, and answers with totals plus whatever it still
+   * needs — an address, a payment instrument — in `messages`.
+   */
+  async checkout(input: {
+    items: { id: string; quantity: number }[];
+    email?: string;
+    phone?: string;
+    fulfillment?: Record<string, unknown>;
+  }): Promise<UcpCheckout> {
+    const checkout: Record<string, unknown> = {
+      line_items: input.items.map((item) => ({ item: { id: item.id }, quantity: item.quantity })),
+    };
+    if (input.email || input.phone) {
+      checkout.buyer = {
+        ...(input.email ? { email: input.email } : {}),
+        ...(input.phone ? { phone_number: input.phone } : {}),
+      };
+    }
+    if (input.fulfillment) checkout.fulfillment = input.fulfillment;
+    const result = await this.call<{ structuredContent?: UcpCheckout; content?: { text?: string }[] }>('create_checkout', { checkout });
+    const found = (result.structuredContent ?? unwrap(result)) as UcpCheckout;
+    // A store often states the currency once, on the checkout, and leaves it off
+    // each line; a caller should not have to know that.
+    const currency = found.currency ?? '';
+    const totals = Object.fromEntries(
+      Object.entries(readTotals(found.totals)).map(([name, money]) => [name, { ...money, currency: money.currency || currency }]),
+    );
+    return { ...found, totals };
+  }
+
+  /** What the store has to be told before it will take payment. */
+  async missing(checkoutId: string): Promise<UcpMessage[]> {
+    const result = await this.call<{ structuredContent?: { messages?: UcpMessage[] } }>('get_checkout', { id: checkoutId });
+    return result.structuredContent?.messages ?? [];
   }
 
   /**
@@ -322,6 +380,23 @@ function unwrap(result: unknown): unknown {
   } catch {
     return { text };
   }
+}
+
+/**
+ * Totals arrive as a list of typed lines — `subtotal`, `delivery`, `tax`,
+ * `total` — and a chat wants to read them by name.
+ */
+export function readTotals(raw: unknown): Record<string, UcpMoneyTotal> {
+  if (!Array.isArray(raw)) {
+    return raw && typeof raw === 'object' ? (raw as Record<string, UcpMoneyTotal>) : {};
+  }
+  const totals: Record<string, UcpMoneyTotal> = {};
+  for (const line of raw) {
+    const entry = line as { type?: unknown; amount?: unknown; currency?: unknown };
+    if (typeof entry.type !== 'string' || typeof entry.amount !== 'number') continue;
+    totals[entry.type] = { amount: entry.amount, currency: typeof entry.currency === 'string' ? entry.currency : '' };
+  }
+  return totals;
 }
 
 /** A price in minor units, read as a string the money helpers accept. */
