@@ -11,6 +11,7 @@ import { appendFile, chmod, mkdir, readFile, readdir, unlink, writeFile } from '
 import path from 'node:path';
 import type { Store } from '../core/store.ts';
 import { isAllowlisted, type Coordinates, type LinkedSession } from '../core/merchant.ts';
+import { launchStealth, STEALTH_INIT } from './stealth.ts';
 import { CommerceError } from '../core/errors.ts';
 
 export type Device = 'desktop' | 'mobile';
@@ -316,6 +317,12 @@ export interface PlaywrightProviderOptions {
   readonly allowLocalhttp?: boolean;
   /** Tests only: reuse one browser across runs, which the caller closes itself. */
   readonly launch?: () => Promise<Browser>;
+  /**
+   * Launch the real Chrome with the automation flags removed, for shops that
+   * refuse an obviously automated browser. Slower and less predictable than the
+   * bundled build, so it is opt-in rather than the default.
+   */
+  readonly stealth?: boolean;
 }
 
 export class PlaywrightProvider implements BrowserProvider {
@@ -356,7 +363,13 @@ export class PlaywrightProvider implements BrowserProvider {
   async run<T>(context: RunContext, work: (run: Run) => Promise<T>): Promise<T> {
     const shared = this.#options.launch;
     const remote = this.#options.remote;
-    const browser = shared ? await shared() : remote ? await remote() : await chromium.launch({ headless: this.#options.headless ?? true });
+    const browser = shared
+      ? await shared()
+      : remote
+        ? await remote()
+        : this.#options.stealth
+          ? await launchStealth({ headless: this.#options.headless ?? true })
+          : await chromium.launch({ headless: this.#options.headless ?? true });
     let browserContext: BrowserContext | undefined;
     try {
       const saved = this.#options.store && context.saveSession ? await this.#options.store.load(context.userId) : null;
@@ -373,6 +386,7 @@ export class PlaywrightProvider implements BrowserProvider {
           : {}),
         ...(usable ? { storageState: usable.state as never } : {}),
       });
+      if (this.#options.stealth) await browserContext.addInitScript(STEALTH_INIT);
       const page = await browserContext.newPage();
       let blocked = false;
       await browserContext.route('**/*', async (route) => {
