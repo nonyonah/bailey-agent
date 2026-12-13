@@ -12,11 +12,14 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { launchStealth } from '../src/browser/stealth.ts';
 import { injectAddress, ADDRESS_SELECTORS } from '../src/browser/address.ts';
-import { reachCardForm } from '../src/merchants/browser/checkout.ts';
+import { choosePayment, paymentOptions, reachCardForm } from '../src/merchants/browser/checkout.ts';
 import { CommerceError } from '../src/core/errors.ts';
 import { readDeliveryAddress } from '../src/core/address.ts';
+import { parseMoney } from '../src/core/money.ts';
 import type { Browser, BrowserContext, Page } from 'playwright';
 import type { Run } from '../src/browser/session.ts';
+
+const parseNaira = (value: string) => parseMoney(value, 'NGN');
 
 const ADDRESS = readDeliveryAddress({
   name: 'Nonso Onah',
@@ -58,10 +61,18 @@ const CHECKOUT = `<!doctype html><html><body>
   <input type="tel" autocomplete="tel" name="phone" placeholder="Phone">
   <button type="button" id="continue" onclick="document.getElementById('pay-step').style.display='block'">Continue to payment</button>
   <div id="pay-step" style="display:none">
+    <label><input type="radio" name="payment" value="paystack" id="opt-card"> Paystack</label>
+    <label><input type="radio" name="payment" value="transfer" id="opt-transfer" onchange="document.getElementById('pay').textContent='Complete order ₦16,699.00'; document.getElementById('instruction').style.display='block'"> Bank Transfer</label>
+    <div id="instruction" style="display:none">
+      Use the Instant Transfer option to pay the total amount due to:
+      Account Name: S.E.S.LTD - WALLET CREDITS
+      Account Number: 0153912558
+      Bank: GTB
+    </div>
     <input autocomplete="cc-number" name="cardnumber" placeholder="Card number">
     <input autocomplete="cc-exp" name="expiry" placeholder="MM/YY">
     <input autocomplete="cc-csc" name="cvc" placeholder="CVC">
-    <button type="button" name="pay" onclick="fetch('/paid')">Pay ₦16,699.00</button>
+    <button type="button" name="pay" id="pay" onclick="fetch('/paid')">Pay now ₦16,699.00</button>
   </div>
 </form>
 </body></html>`;
@@ -192,6 +203,51 @@ describe('filling an address into a checkout', () => {
     await page.setContent('<html><body><h1>Nothing to fill</h1></body></html>');
     await assert.rejects(
       () => injectAddress(runOf(page, []), ADDRESS, { selectors: ADDRESS_SELECTORS }),
+      (error: unknown) => error instanceof CommerceError && error.code === 'merchant_unsupported',
+    );
+  });
+});
+
+describe('choosing how a checkout is paid', () => {
+  it('reads the transfer account the store states, without pressing anything', async () => {
+    await page.goto(`${store.origin}/checkouts/1`, { waitUntil: 'domcontentloaded' });
+    await page.locator('#continue').click();
+    const paidBefore = paidRequests;
+    const instruction = await choosePayment(runOf(page, []), { amount: parseNaira('16699.00') });
+    assert.equal(instruction.kind, 'transfer');
+    if (instruction.kind !== 'transfer') return;
+    assert.equal(instruction.method, 'Bank Transfer');
+    assert.equal(instruction.accountNumber, '0153912558');
+    assert.equal(instruction.bank, 'GTB');
+    assert.match(instruction.accountName, /WALLET CREDITS/);
+    // The amount is the store's own, read from the control that would spend it.
+    assert.deepEqual(instruction.amount, { units: 1_669_900, currency: 'NGN' });
+    assert.equal(paidRequests, paidBefore);
+  });
+
+  it('answers a card choice with what it needs instead of pressing pay', async () => {
+    await page.goto(`${store.origin}/checkouts/1`, { waitUntil: 'domcontentloaded' });
+    await page.locator('#continue').click();
+    const paidBefore = paidRequests;
+    const instruction = await choosePayment(runOf(page, []), { amount: parseNaira('16699.00'), prefer: 'card' });
+    assert.equal(instruction.kind, 'card');
+    if (instruction.kind !== 'card') return;
+    assert.equal(instruction.needs, 'approval');
+    assert.match(instruction.method, /paystack/i);
+    assert.equal(paidRequests, paidBefore);
+  });
+
+  it('states every option the store offers, in its order', async () => {
+    await page.goto(`${store.origin}/checkouts/1`, { waitUntil: 'domcontentloaded' });
+    await page.locator('#continue').click();
+    const options = await paymentOptions(runOf(page, []));
+    assert.deepEqual(options.map((option) => option.kind), ['card', 'transfer']);
+  });
+
+  it('refuses a checkout that offers nothing it can read', async () => {
+    await page.setContent('<html><body><h1>No payment here</h1></body></html>');
+    await assert.rejects(
+      () => choosePayment(runOf(page, []), { amount: parseNaira('16699.00') }),
       (error: unknown) => error instanceof CommerceError && error.code === 'merchant_unsupported',
     );
   });

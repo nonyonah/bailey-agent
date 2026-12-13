@@ -39,6 +39,7 @@ proposal is wrong.
 | A page quote for a store with no adapter | `merchants/browser/quote.ts`, `GET /v1/stores/quote` | Live: JSON-LD, then OpenGraph, microdata, visible text |
 | Buying at a UCP store through the vault | `payments/sapiom.ts`, `merchants/ucp/buy.ts`, `POST /v1/stores/buy` | Built and tested; waits on a saved card |
 | Driving a store's own checkout to its payment step | `merchants/browser/checkout.ts`, `browser/address.ts` | Live at Supermart: real checkout, address in, ₦16,699 with shipping, stops at Paystack / Bank transfer |
+| Reading a store's transfer instruction | `merchants/browser/checkout.ts` (`choosePayment`) | Live at Supermart: GTB / 0153912558 / ₦16,699, nothing ordered |
 
 Everything above is one job done well: buy tokenized stock, safely, with a human
 in the loop. The rest of this plan turns that into a general commerce tool.
