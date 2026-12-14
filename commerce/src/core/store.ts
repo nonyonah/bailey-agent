@@ -136,6 +136,14 @@ CREATE TABLE IF NOT EXISTS vault_users (
   linked_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS webhook_events (
   id TEXT PRIMARY KEY, source TEXT NOT NULL, received_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS spend_limits (
+  user_ref_hash TEXT NOT NULL, currency TEXT NOT NULL,
+  per_order_units BIGINT NOT NULL, daily_units BIGINT NOT NULL, weekly_units BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL, PRIMARY KEY(user_ref_hash, currency));
+CREATE TABLE IF NOT EXISTS spend_attempts (
+  id BIGSERIAL PRIMARY KEY, user_ref_hash TEXT NOT NULL, currency TEXT NOT NULL, units BIGINT NOT NULL,
+  status TEXT NOT NULL, merchant TEXT, at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS spend_attempts_window ON spend_attempts(user_ref_hash, currency, at);
 `;
 
 const ROW_ORDER =
@@ -1416,6 +1424,60 @@ export class Store {
     );
     if (!row) return null;
     return { userId: row.user_id, testMode: Number(row.test_mode) === 1, linkedAt: num(row.linked_at) };
+  }
+
+  async spendLimits(userRefHash: string, currency: string): Promise<{
+    perOrder: number; daily: number; weekly: number; updatedAt: number;
+  } | null> {
+    const row = await this.#one<{
+      per_order_units: string | number; daily_units: string | number;
+      weekly_units: string | number; updated_at: string | number;
+    }>('SELECT per_order_units,daily_units,weekly_units,updated_at FROM spend_limits WHERE user_ref_hash=$1 AND currency=$2', [userRefHash, currency]);
+    if (!row) return null;
+    return {
+      perOrder: num(row.per_order_units),
+      daily: num(row.daily_units),
+      weekly: num(row.weekly_units),
+      updatedAt: num(row.updated_at),
+    };
+  }
+
+  /** Replace a person's numbers in one statement, so no half-set row is ever read. */
+  async saveSpendLimits(input: {
+    userRefHash: string; currency: string; perOrder: number; daily: number; weekly: number; at?: number;
+  }): Promise<void> {
+    await this.#all(
+      `INSERT INTO spend_limits(user_ref_hash,currency,per_order_units,daily_units,weekly_units,updated_at)
+       VALUES($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (user_ref_hash,currency) DO UPDATE SET per_order_units=$3,daily_units=$4,weekly_units=$5,updated_at=$6`,
+      [input.userRefHash, input.currency, input.perOrder, input.daily, input.weekly, input.at ?? Date.now()],
+    );
+  }
+
+  /** Everything this person has spent or has in flight since a moment, in that currency. */
+  async spentSince(userRefHash: string, currency: string, since: number): Promise<number> {
+    const row = await this.#one<{ units: string | number | null }>(
+      "SELECT COALESCE(SUM(units),0) AS units FROM spend_attempts WHERE user_ref_hash=$1 AND currency=$2 AND at>=$3 AND status IN ('pending','paid','unknown')",
+      [userRefHash, currency, since],
+    );
+    return num(row?.units);
+  }
+
+  /** One row per attempt, opened before the money can move and closed with what happened. */
+  async openSpendAttempt(input: { userRefHash: string; currency: string; units: number; merchant?: string | null; at?: number }): Promise<number> {
+    const rows = await this.#all<{ id: string | number }>(
+      'INSERT INTO spend_attempts(user_ref_hash,currency,units,status,merchant,at) VALUES($1,$2,$3,$4,$5,$6) RETURNING id',
+      [input.userRefHash, input.currency, input.units, 'pending', input.merchant ?? null, input.at ?? Date.now()],
+    );
+    return num(rows[0]?.id);
+  }
+
+  async closeSpendAttempt(id: number, input: { units?: number; status: string }): Promise<void> {
+    if (input.units === undefined) {
+      await this.#all('UPDATE spend_attempts SET status=$2 WHERE id=$1', [id, input.status]);
+      return;
+    }
+    await this.#all('UPDATE spend_attempts SET status=$2, units=$3 WHERE id=$1', [id, input.status, input.units]);
   }
 
   /** Deliveries are at least once, so a repeat is recognised before it is acted on. */

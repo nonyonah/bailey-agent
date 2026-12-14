@@ -11,12 +11,15 @@ import { CommerceError, asCommerceError } from '../core/errors.ts';
 import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '../core/merchant.ts';
 import { processorRail, type PayoutRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
-import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
+import { formatMoney, isCurrency, parseMoney, type Currency, type Money } from '../core/money.ts';
 import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import type { CardVault } from '../payments/vault.ts';
 import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
+import {
+  assertSpendWithin, defaultSpendLimits, limitsFromUnits, readSpendLimits, spendCurrency, spendFields, unitsOf,
+} from '../payments/spendlimits.ts';
 import { buyStock } from '../stocks/buy.ts';
 import { userWallet } from '../stocks/walletstore.ts';
 import {
@@ -371,6 +374,31 @@ export function createApiServer(options: ApiOptions) {
   const clientOf = (request: IncomingMessage) => {
     const header = String(request.headers['x-client'] ?? 'rest').toLowerCase();
     return (CLIENT_SOURCES.has(header) ? header : 'rest') as 'bailey' | 'mcp' | 'sdk' | 'rest';
+  };
+
+  /**
+   * The person's own numbers, or the deployment's defaults on the first purchase.
+   * Throws `spend_cap` naming the ceiling, so the answer quotes their limit rather
+   * than a policy nobody can see.
+   */
+  const assertAffordable = async (userRefHash: string, amount: Money, now: number) => {
+    const currency = spendCurrency(amount.currency);
+    if (!currency) {
+      throw new CommerceError('spend_cap', `no ceiling is written for ${amount.currency}, so nothing is bought in it`);
+    }
+    const stored = await store.spendLimits(userRefHash, currency);
+    const limits = stored ? limitsFromUnits(currency, stored) : defaultSpendLimits(currency);
+    const dayStart = now - (now % 86_400_000);
+    const [today, week] = await Promise.all([
+      store.spentSince(userRefHash, currency, dayStart),
+      store.spentSince(userRefHash, currency, now - 7 * 86_400_000),
+    ]);
+    assertSpendWithin({
+      currency, amount, limits,
+      spentToday: { currency, units: today },
+      spentWeek: { currency, units: week },
+    });
+    return limits;
   };
 
   const userRefOf = (body: Record<string, unknown>, required: boolean): string | null => {
@@ -1143,10 +1171,27 @@ export function createApiServer(options: ApiOptions) {
       const merchantName = typeof body.merchant_name === 'string' && body.merchant_name.trim() !== '' ? body.merchant_name.trim() : reached.host;
       // The same key retries one purchase; a new one is a second purchase.
       const idempotencyKey = String(request.headers['idempotency-key'] ?? '').trim() || randomUUID();
+      const personHash = store.userRefHash(
+        userRefOf(body, false) ?? developer.id,
+        options.userSalt,
+      );
+      let attempt: number | null = null;
+      const openAttempt = async (amount: Money) => {
+        attempt = await store.openSpendAttempt({
+          userRefHash: personHash, currency: amount.currency, units: amount.units, merchant: reached.origin, at,
+        });
+      };
       let bought;
       try {
         bought = await buyAtUcpStore(
-          { payments },
+          {
+            payments,
+            // Asked with the store's own price before anything exists to pay.
+            beforeSpend: async ({ amount }) => {
+              await assertAffordable(personHash, amount, at);
+              await openAttempt(amount);
+            },
+          },
           {
             origin: reached.origin,
             profile: reached.ucp,
@@ -1174,6 +1219,28 @@ export function createApiServer(options: ApiOptions) {
         throw error;
       }
       const placed = bought.transaction.order?.outcome === 'confirmed';
+      // The vault's total is the one with shipping inside it, so the ceiling is
+      // checked again on it: a store priced under the limit can still land above.
+      const stated = bought.transaction.total;
+      const total = stated && isCurrency(stated.currency) ? (() => {
+        try { return parseMoney(stated.amount, stated.currency as Currency); } catch { return null; }
+      })() : null;
+      if (total) {
+        try {
+          await assertAffordable(personHash, total, at);
+        } catch (error) {
+          // The checkout is open but nothing is charged until the person approves
+          // in the vault, so the attempt counts against the window while it stands.
+          if (attempt !== null) await store.closeSpendAttempt(attempt, { status: 'unknown' });
+          throw error;
+        }
+        const opened = attempt ?? await store.openSpendAttempt({
+          userRefHash: personHash, currency: total.currency, units: total.units, merchant: reached.origin, at,
+        });
+        await store.closeSpendAttempt(opened, { units: total.units, status: placed ? 'paid' : 'pending' });
+      } else if (attempt !== null) {
+        await store.closeSpendAttempt(attempt, { status: placed ? 'paid' : 'pending' });
+      }
       send(response, placed ? 201 : 200, {
         store: bought.store,
         items: bought.items,
@@ -1194,6 +1261,49 @@ export function createApiServer(options: ApiOptions) {
             : bought.transaction.step === 'security_code'
               ? 'the vault needs the security code of the card on file from the person'
               : 'the vault is still working on the checkout; ask it for the transaction rather than sending the purchase again',
+      });
+      return;
+    }
+
+    // What this person lets Bailey spend, per currency. The stock limits page reads
+    // its own route; this is the same idea for money that leaves through a shop.
+    if (path === '/v1/spend-limits' && (method === 'GET' || method === 'PUT')) {
+      const body = method === 'PUT' ? await readBody(request) : {};
+      const ref = method === 'PUT'
+        ? userRefOf(body, true) as string
+        : String(url.searchParams.get('user_ref') ?? '').trim();
+      if (ref === '') throw new CommerceError('invalid_input', "pass user_ref= to read a person's limits");
+      const asked = String((method === 'PUT' ? body.currency : url.searchParams.get('currency')) ?? 'NGN').trim().toUpperCase();
+      const currency = spendCurrency(asked);
+      if (!currency) throw new CommerceError('invalid_input', `no limits are written for ${asked}; NGN and USD have them`);
+      const userRefHash = store.userRefHash(ref, options.userSalt);
+      if (method === 'PUT') {
+        const wanted = readSpendLimits(body, currency);
+        await store.saveSpendLimits({
+          userRefHash, currency,
+          perOrder: unitsOf(currency, wanted.per_order),
+          daily: unitsOf(currency, wanted.daily),
+          weekly: unitsOf(currency, wanted.weekly),
+          at,
+        });
+      }
+      const stored = await store.spendLimits(userRefHash, currency);
+      const limits = stored ? limitsFromUnits(currency, stored) : defaultSpendLimits(currency);
+      const [today, week] = await Promise.all([
+        store.spentSince(userRefHash, currency, at - (at % 86_400_000)),
+        store.spentSince(userRefHash, currency, at - 7 * 86_400_000),
+      ]);
+      send(response, 200, {
+        currency,
+        limits,
+        fields: spendFields(currency),
+        spent: {
+          today: formatMoney({ currency, units: today }),
+          week: formatMoney({ currency, units: week }),
+        },
+        next_step: stored
+          ? 'these are the numbers the person set; a purchase above one is refused with spend_cap'
+          : 'these are the deployment defaults; a person who sets their own replaces them',
       });
       return;
     }
@@ -2022,6 +2132,7 @@ export function createApiServer(options: ApiOptions) {
       if (order.approval === null) {
         throw new CommerceError('approval_required', 'the person has not approved this order yet');
       }
+      await assertAffordable(order.userRefHash, order.total, at);
       const adapter = options.registry.get(order.merchant);
       if (!adapter.payByCard) {
         throw new CommerceError('merchant_unsupported', `${order.merchant} cannot be paid by card`);
@@ -2040,12 +2151,17 @@ export function createApiServer(options: ApiOptions) {
       } catch {
         item = undefined;
       }
+      const attempt = await store.openSpendAttempt({
+        userRefHash: order.userRefHash, currency: order.total.currency, units: order.total.units,
+        merchant: order.merchant, at,
+      });
       const result = await adapter.payByCard(
         order,
         { userId: order.userRefHash, city: order.city, device: order.device },
         vault,
         item,
       );
+      await store.closeSpendAttempt(attempt, { status: result.kind === 'paid' ? 'paid' : result.kind === 'failed' ? 'failed' : 'pending' });
       if (result.kind === 'paid') {
         const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
           now: at,
@@ -2099,6 +2215,11 @@ export function createApiServer(options: ApiOptions) {
       if (order.status === 'paid') {
         throw new CommerceError('conflict', 'this order is already paid; a payout would be a second one');
       }
+      await assertAffordable(order.userRefHash, order.total, at);
+      const attempt = await store.openSpendAttempt({
+        userRefHash: order.userRefHash, currency: order.total.currency, units: order.total.units,
+        merchant: order.merchant, at,
+      });
       const account_name = typeof body.account_name === 'string' && body.account_name.trim() !== '' ? body.account_name.trim() : undefined;
       const result = await payout.pay({
         bank: bank_code,
@@ -2108,6 +2229,7 @@ export function createApiServer(options: ApiOptions) {
         reference: `payout_${id}`,
         reason: `${order.merchant} ${order.title}`.slice(0, 100),
       });
+      await store.closeSpendAttempt(attempt, { status: result.status === 'paid' ? 'paid' : result.status === 'failed' ? 'failed' : 'pending' });
       if (result.status === 'paid') {
         const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
           now: at,

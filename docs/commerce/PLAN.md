@@ -42,6 +42,7 @@ proposal is wrong.
 | Reading a store's transfer instruction | `merchants/browser/checkout.ts` (`choosePayment`) | Live at Supermart: GTB / 0153912558 / ₦16,699, nothing ordered |
 | The person's own card, stored once with a passkey | `payments/vaultsession.ts`, `POST /v1/vault/session` | Live: one link per person; Agentcard keeps the card, we keep the user id |
 | A card that arrives without polling | `payments/vaultwebhook.ts`, `POST /agentcard/webhooks` | Built: signed deliveries, five-minute window, one row per person |
+| Ceilings a person sets on what may be bought | `payments/spendlimits.ts`, `GET/PUT /v1/spend-limits` | Built: a purchase above them answers `402 spend_cap` naming their own number |
 
 Everything above is one job done well: buy tokenized stock, safely, with a human
 in the loop. The rest of this plan turns that into a general commerce tool.
