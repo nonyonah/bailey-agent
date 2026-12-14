@@ -12,7 +12,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { launchStealth } from '../src/browser/stealth.ts';
 import { injectAddress, ADDRESS_SELECTORS } from '../src/browser/address.ts';
-import { choosePayment, paymentOptions, reachCardForm } from '../src/merchants/browser/checkout.ts';
+import { choosePayment, completeTransferOrder, paymentOptions, reachCardForm } from '../src/merchants/browser/checkout.ts';
 import { CommerceError } from '../src/core/errors.ts';
 import { readDeliveryAddress } from '../src/core/address.ts';
 import { parseMoney } from '../src/core/money.ts';
@@ -72,7 +72,7 @@ const CHECKOUT = `<!doctype html><html><body>
     <input autocomplete="cc-number" name="cardnumber" placeholder="Card number">
     <input autocomplete="cc-exp" name="expiry" placeholder="MM/YY">
     <input autocomplete="cc-csc" name="cvc" placeholder="CVC">
-    <button type="button" name="pay" id="pay" onclick="fetch('/paid')">Pay now ₦16,699.00</button>
+    <button type="button" name="pay" id="pay" onclick="document.getElementById('pay').textContent.startsWith('Complete order') ? fetch('/placed', {method:'POST'}).then(() => { location.href = '/thank-you'; }) : fetch('/paid')">Pay now ₦16,699.00</button>
   </div>
 </form>
 </body></html>`;
@@ -81,6 +81,7 @@ let browser: Browser;
 let store: { origin: string; close(): Promise<void> };
 let strict: { origin: string; close(): Promise<void> };
 let paidRequests = 0;
+let placedRequests = 0;
 let context: BrowserContext;
 let page: Page;
 
@@ -107,6 +108,16 @@ async function shop(options: { cart: boolean }): Promise<{ origin: string; close
     if (url === '/paid') {
       paidRequests += 1;
       response.writeHead(200).end('{}');
+      return;
+    }
+    if (url === '/placed') {
+      placedRequests += 1;
+      response.writeHead(200).end('{}');
+      return;
+    }
+    if (url === '/thank-you') {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end('<!doctype html><html><body><h1>Thank you</h1><p>Your order number is #1008. Pay it from your own bank with that reference.</p></body></html>');
       return;
     }
     response.writeHead(404).end('not found');
@@ -250,5 +261,34 @@ describe('choosing how a checkout is paid', () => {
       () => choosePayment(runOf(page, []), { amount: parseNaira('16699.00') }),
       (error: unknown) => error instanceof CommerceError && error.code === 'merchant_unsupported',
     );
+  });
+});
+
+describe('placing the transfer order for a person to pay', () => {
+  it('presses the store\'s own order control and reads the number it confirms', async () => {
+    await page.goto(`${store.origin}/checkouts/1`, { waitUntil: 'domcontentloaded' });
+    await page.locator('#continue').click();
+    const instruction = await choosePayment(runOf(page, []), { amount: parseNaira('16699.00') });
+    assert.equal(instruction.kind, 'transfer');
+
+    const audits: { action: string; fields: unknown }[] = [];
+    const before = placedRequests;
+    const placed = await completeTransferOrder(runOf(page, audits));
+    assert.equal(placedRequests, before + 1, 'the store was asked to place exactly one order');
+    assert.equal(placed.confirmed, true);
+    assert.equal(placed.orderNumber, '#1008');
+    assert.match(placed.url, /thank-you/);
+    // Placing the order is not paying it.
+    assert.equal(paidRequests, 0);
+    assert.ok(audits.some((entry) => entry.action === 'transfer_order_placed'));
+  });
+
+  it('refuses a checkout whose only control pays, rather than pressing it', async () => {
+    await page.setContent('<html><body><h1>Checkout</h1><button>Pay now ₦16,699.00</button></body></html>');
+    await assert.rejects(
+      () => completeTransferOrder(runOf(page, [])),
+      (error: unknown) => error instanceof CommerceError && error.code === 'merchant_unsupported',
+    );
+    assert.equal(paidRequests, 0);
   });
 });
