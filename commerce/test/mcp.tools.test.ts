@@ -42,6 +42,10 @@ function recorder() {
       seen.push({ tool: 'sendStock', userRef: input.userRef });
       return { sent: false, mock: true, chain: input.chain, asset: input.asset, to: input.to, amount: input.amount, symbol: 'USDC', from: `0x${'11'.repeat(20)}`, signature: null, explorer: null, reason: 'the demo network signs nothing' };
     },
+    async passkeyLink(userRef: string) {
+      seen.push({ tool: 'passkeyLink', userRef });
+      return { url: 'https://bailey.test/passkey?u=u_x&until=1&sig=' + 'a'.repeat(40), expires_at: '2026-12-19T00:00:00.000Z', enrolled: false, enrolled_at: null, note: '' };
+    },
     async vaultLink(userRef?: string) {
       seen.push({ tool: 'vaultLink', userRef: userRef ?? '' });
       return { id: 'vs_test', url: 'https://vault.agentcard.test/v?vs=test', poll_interval: 3, expires_at: '2026-12-19T00:00:00.000Z', test_mode: true, instruction: '' };
@@ -328,5 +332,18 @@ describe('the card vault, asked from a signed-in client', async () => {
     const result = await handlers.vaultStatus({});
     assert.equal((result as { isError?: boolean }).isError, true);
     assert.match(text(result).message as string, /signed-in person or an explicit user_ref/);
+  });
+});
+
+
+describe('the passkey link, asked from a signed-in client', async () => {
+  it('hands the person a link to their own ceremony', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const body = text(await handlers.passkeyLink({}));
+    assert.equal(seen[0]?.tool, 'passkeyLink');
+    assert.equal(seen[0]?.userRef, 'person-7');
+    assert.match(String(body.url), /\/passkey\?/);
+    assert.equal(body.enrolled, false);
   });
 });

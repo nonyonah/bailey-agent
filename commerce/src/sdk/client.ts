@@ -531,6 +531,17 @@ export class CommerceClient {
     }>(userRef ? `/v1/stocks/wallets?user_ref=${encodeURIComponent(userRef)}` : '/v1/stocks/wallets');
   }
 
+  /** The link a person opens to create their passkey, and whether they have one. */
+  passkeyLink(userRef: string) {
+    return this.#call<{
+      url: string;
+      expires_at: string;
+      enrolled: boolean;
+      enrolled_at: number | null;
+      note: string;
+    }>(`/v1/passkeys/link?user_ref=${encodeURIComponent(userRef)}`);
+  }
+
   /**
    * A link where the person stores their own card, once, with their passkey.
    * The card never reaches this process: only their Agentcard user id does.

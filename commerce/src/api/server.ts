@@ -8,6 +8,7 @@
  */
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { CommerceError, asCommerceError } from '../core/errors.ts';
+import { searchSupermart } from '../merchants/supermart/search.ts';
 import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '../core/merchant.ts';
 import { processorRail, type PayoutRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
@@ -42,7 +43,7 @@ import {
   rulesForPerson,
   sendCaps,
 } from '../stocks/personlimits.ts';
-import { approveLink, limitsLink, readApproveLink, readLimitsLink } from './limitslink.ts';
+import { approveLink, limitsLink, passkeyLink, readApproveLink, readLimitsLink } from './limitslink.ts';
 import { AGENT_PROFILE_PATH, agentProfile } from '../merchants/ucp/profile.ts';
 import { StoreResolver } from '../merchants/resolver.ts';
 import { buyAtUcpStore } from '../merchants/ucp/buy.ts';
@@ -1531,6 +1532,25 @@ export function createApiServer(options: ApiOptions) {
         return;
       }
 
+      // The link a person opens to create their passkey, before any transfer
+      // exists. Enrolment is theirs alone: this mints the link and reports whether
+      // one is already saved, and never creates a credential itself.
+      if (method === 'GET' && path === '/v1/passkeys/link') {
+        const person = String(url.searchParams.get('user_ref') ?? '').trim();
+        if (!person) throw new CommerceError('invalid_input', 'pass user_ref so the passkey belongs to someone');
+        const userRefHash = store.userRefHash(person, options.userSalt);
+        const passkey = await store.stockPasskey(userRefHash);
+        const link = passkeyLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash });
+        send(response, 200, {
+          url: link.url,
+          expires_at: link.expires_at,
+          enrolled: passkey !== null,
+          enrolled_at: passkey?.createdAt ?? null,
+          note: 'Open this link to create the passkey. It is what approves transfers; the model never holds it.',
+        });
+        return;
+      }
+
       // One transfer out of the person's own wallet. A model can ask for it, but
       // the shape is checked here and re-checked by the signer script, and a live
       // send needs the person to have confirmed it in so many words.
@@ -1882,8 +1902,28 @@ export function createApiServer(options: ApiOptions) {
       const body = await readBody(request);
       const query = typeof body.query === 'string' ? body.query.trim() : '';
       if (query.length === 0 || query.length > 200) throw new CommerceError('invalid_input', 'query is required');
-      const merchant = typeof body.merchant === 'string' ? body.merchant : 'jumia';
+      const asked = typeof body.merchant === 'string' && body.merchant.trim() !== '' ? body.merchant.trim() : '';
+      // Which shop answers a plain search. Supermart is the default while Jumia's
+      // bot wall is unsolved: it publishes a catalogue a request can read, and it
+      // is the store the checkout path already drives.
+      const preferred = (process.env.SEARCH_MERCHANT ?? '').trim() || 'supermart';
+      const merchant = asked || preferred;
+      if (merchant === 'jumia' && process.env.JUMIA_ENABLED !== 'true') {
+        throw new CommerceError('merchant_blocked', 'Jumia is switched off on this deployment while its bot wall is solved; searching Supermart instead', { merchant: 'supermart' });
+      }
       const ref = userRefOf(body, false);
+      if (merchant === 'supermart') {
+        const result = await searchSupermart(query, typeof body.limit === 'number' ? body.limit : 10);
+        if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
+        send(response, 200, {
+          items: result.items.map((item) => ({
+            id: item.id, merchant: item.merchant, title: item.title,
+            price: asAmount(item.price), image: item.image, url: item.url,
+          })),
+          cached: result.cached,
+        });
+        return;
+      }
       const result = await viaQueue(merchant, () => options.registry.get(merchant).search(
         { query, category: typeof body.category === 'string' ? body.category : undefined, limit: typeof body.limit === 'number' ? body.limit : 10 },
         contextOf(developer.id, ref),
@@ -2502,8 +2542,6 @@ export function createApiServer(options: ApiOptions) {
   return createHttpServer((request, response) => {
     route(request, response).catch((error: unknown) => {
       const failure = asCommerceError(error);
-      // The reason is in the response now; the stack behind it belongs in the log.
-      if (failure.code === 'internal' && error instanceof Error) console.error('[commerce] unexpected failure', error);
       if (!response.headersSent) send(response, failure.status, failure.toJSON());
       else response.destroy();
     });

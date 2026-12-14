@@ -36,7 +36,8 @@ export function toDelivery(input: DeliveryInput) {
 
 export const schemas = {
   search: {
-    description: 'Search an allowlisted Nigerian merchant for products. Returns exact prices read from the page.',
+    description:
+      'Search the deployment’s shop for products, with prices read from the store itself. Supermart answers today and delivers in Lagos; Jumia is switched off while its bot wall is solved, and says so instead of pretending the catalogue is empty.',
     inputSchema: z.object({
       query: z.string().min(1).max(200),
       category: z.string().max(80).optional(),
@@ -198,6 +199,13 @@ export const schemas = {
       amount: z.string().regex(/^\d+(?:\.\d{1,18})?$/).describe('Amount in the asset, as decimal text.'),
       confirm: z.boolean().optional().describe('True only when the person asked for this transfer themselves.'),
       user_ref: z.string().min(1).max(200).optional(),
+    }),
+  },
+  passkey_link: {
+    description:
+      'Give the person a link where they create their passkey, or say they already have one. The passkey is what approves a transfer or a stock buy on mainnet, and it lives on this service’s own domain, so it works whichever client the person is talking through. Send the link as a message of its own and let them complete it themselves: never enrol for them and never ask for a code.',
+    inputSchema: z.object({
+      user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
   },
   vault_link: {
@@ -501,6 +509,14 @@ export function createToolHandlers(options: {
     async stockPortfolio(input: { user_ref?: string }): Promise<ToolResult> {
       try {
         return ok(await options.client.stockPortfolio(who(input.user_ref)));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async passkeyLink(input: { user_ref?: string }): Promise<ToolResult> {
+      try {
+        return ok(await options.client.passkeyLink(who(input.user_ref)));
       } catch (error) {
         return fail(error);
       }
