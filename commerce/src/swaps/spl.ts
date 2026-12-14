@@ -14,8 +14,8 @@
 import { PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
 import { CommerceError } from '../core/errors.ts';
 
-export const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
-export const ATA_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
+export const SPL_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+export const SPL_ASSOCIATED_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
 /** Circle's USDC, per cluster: the mint is what makes a token account "USDC". */
 export const SOLANA_USDC: Record<'mainnet' | 'devnet', string> = {
   mainnet: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
@@ -29,9 +29,9 @@ const CREATE_IDEMPOTENT = 1;
 
 /** The token account one owner holds for one mint. */
 export function associatedTokenAddress(owner: string, mint: string): string {
-  const program = new PublicKey(ATA_PROGRAM);
+  const program = new PublicKey(SPL_ASSOCIATED_PROGRAM);
   const [address] = PublicKey.findProgramAddressSync(
-    [new PublicKey(owner).toBuffer(), new PublicKey(TOKEN_PROGRAM).toBuffer(), new PublicKey(mint).toBuffer()],
+    [new PublicKey(owner).toBuffer(), new PublicKey(SPL_PROGRAM).toBuffer(), new PublicKey(mint).toBuffer()],
     program,
   );
   return address.toBase58();
@@ -85,14 +85,14 @@ export function buildUsdcTransfer(input: {
   const instructions: TransactionInstruction[] = [];
   if (input.createDestination) {
     instructions.push(new TransactionInstruction({
-      programId: new PublicKey(ATA_PROGRAM),
+      programId: new PublicKey(SPL_ASSOCIATED_PROGRAM),
       keys: [
         { pubkey: payer, isSigner: true, isWritable: true },
         { pubkey: new PublicKey(destinationAta), isSigner: false, isWritable: true },
         { pubkey: new PublicKey(input.to), isSigner: false, isWritable: false },
         { pubkey: new PublicKey(input.mint), isSigner: false, isWritable: false },
         { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
-        { pubkey: new PublicKey(TOKEN_PROGRAM), isSigner: false, isWritable: false },
+        { pubkey: new PublicKey(SPL_PROGRAM), isSigner: false, isWritable: false },
       ],
       data: Buffer.from([CREATE_IDEMPOTENT]),
     }));
@@ -103,7 +103,7 @@ export function buildUsdcTransfer(input: {
   data.writeBigUInt64LE(units, 1);
   data.writeUInt8(USDC_DECIMALS, 9);
   instructions.push(new TransactionInstruction({
-    programId: new PublicKey(TOKEN_PROGRAM),
+    programId: new PublicKey(SPL_PROGRAM),
     keys: [
       { pubkey: new PublicKey(sourceAta), isSigner: false, isWritable: true },
       { pubkey: new PublicKey(input.mint), isSigner: false, isWritable: false },

@@ -19,7 +19,7 @@ import { parseMoney } from '../src/core/money.ts';
 import { stockRulesFromEnv } from '../src/stocks/limits.ts';
 import type { StockRuntime } from '../src/config.ts';
 import { Transaction } from '@solana/web3.js';
-import { SOLANA_USDC, associatedTokenAddress } from '../src/swaps/spl.ts';
+import { SOLANA_USDC, SPL_ASSOCIATED_PROGRAM, SPL_PROGRAM, associatedTokenAddress } from '../src/swaps/spl.ts';
 
 const RECIPIENT = `0x${'b7'.repeat(20)}`;
 const HASH = `0x${'ab'.repeat(32)}`;
@@ -338,10 +338,7 @@ describe('a USDC transfer on devnet', () => {
     assert.equal(call?.amountUnits, 2_500_000n);
     assert.equal(call?.to, RECIPIENT_SOL);
     assert.equal(call?.destinationAta, associatedTokenAddress(RECIPIENT_SOL, SOLANA_USDC.devnet));
-    assert.deepEqual(call?.programs, [
-      'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL',
-      'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
-    ]);
+    assert.deepEqual(call?.programs, [SPL_ASSOCIATED_PROGRAM, SPL_PROGRAM]);
   });
 
   it('still holds the person’s own USDC cap', async () => {

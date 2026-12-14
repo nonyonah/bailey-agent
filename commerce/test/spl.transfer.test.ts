@@ -7,9 +7,9 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { PublicKey, Transaction } from '@solana/web3.js';
 import {
-  ATA_PROGRAM,
+  SPL_ASSOCIATED_PROGRAM,
   SOLANA_USDC,
-  TOKEN_PROGRAM,
+  SPL_PROGRAM,
   associatedTokenAddress,
   buildUsdcTransfer,
   usdcUnits,
@@ -42,7 +42,7 @@ describe('building a USDC transfer', async () => {
   });
 
   it('moves the amount in the mint’s own units and names the mint it checked', () => {
-    const [transfer] = instructions(plan().transaction).filter((instruction) => instruction.program === TOKEN_PROGRAM);
+    const [transfer] = instructions(plan().transaction).filter((instruction) => instruction.program === SPL_PROGRAM);
     assert.ok(transfer);
     assert.equal(transfer.data[0], 12, 'TransferChecked, not the unchecked transfer');
     assert.equal(transfer.data.readBigUInt64LE(1), 500_000n);
@@ -52,7 +52,7 @@ describe('building a USDC transfer', async () => {
 
   it('pays from the sender’s token account to the recipient’s', () => {
     const shape = plan();
-    const transfer = instructions(shape.transaction).find((instruction) => instruction.program === TOKEN_PROGRAM);
+    const transfer = instructions(shape.transaction).find((instruction) => instruction.program === SPL_PROGRAM);
     assert.equal(transfer?.keys[0], shape.source_ata);
     assert.equal(transfer?.keys[2], shape.destination_ata);
     assert.equal(transfer?.keys[3], OWNER, 'the sender is the authority that signs');
@@ -67,12 +67,12 @@ describe('building a USDC transfer', async () => {
     const both = instructions(withCreate.transaction);
     assert.equal(both.length, 2);
     const [create, transfer] = both;
-    assert.equal(create?.program, ATA_PROGRAM);
+    assert.equal(create?.program, SPL_ASSOCIATED_PROGRAM);
     assert.deepEqual([...create!.data], [1], 'CreateIdempotent, so a race is harmless');
     assert.equal(create?.keys[1], withCreate.destination_ata);
     assert.equal(create?.keys[2], RECIPIENT, 'the account belongs to the recipient');
     assert.equal(create?.keys[3], MINT);
-    assert.equal(transfer?.program, TOKEN_PROGRAM, 'the transfer comes second');
+    assert.equal(transfer?.program, SPL_PROGRAM, 'the transfer comes second');
     assert.equal(withCreate.created_destination, true);
   });
 

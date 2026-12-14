@@ -11,7 +11,8 @@ import { checkSplTransfer, SEND_USDC_CAP } from '../../integrations/privy/spl-sh
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { Transaction, TransactionInstruction, PublicKey } from '@solana/web3.js';
-import { SOLANA_USDC, associatedTokenAddress, buildUsdcTransfer } from '../src/swaps/spl.ts';
+import { LIMIT_CEILINGS } from '../src/stocks/personlimits.ts';
+import { SOLANA_USDC, associatedTokenAddress, buildUsdcTransfer, usdcUnits } from '../src/swaps/spl.ts';
 
 const BLOCKHASH = '11111111111111111111111111111111';
 const OWNER = 'DenyS4NrxEpDQKa3VfpJ1Gig6LMhJ2kWSngmzzqDZPEP';
@@ -77,8 +78,11 @@ describe('the guard on a USDC transfer', async () => {
     assert.match(String(check({ owner: RECIPIENT })), /does not come from this wallet’s account/);
   });
 
-  it('holds the same ceiling the service does', () => {
-    assert.equal(SEND_USDC_CAP, 25_000_000n);
+  it('sits above the highest limit a person can set, so it never contradicts one', () => {
+    assert.ok(
+      SEND_USDC_CAP > usdcUnits(LIMIT_CEILINGS.send_usdc),
+      'a backstop under the person ceiling refuses sends the service itself allowed',
+    );
   });
 
   it('derives the destination account from the recipient, never from the caller', () => {

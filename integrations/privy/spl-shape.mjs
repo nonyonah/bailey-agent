@@ -11,8 +11,8 @@
  */
 import { PublicKey, Transaction } from '@solana/web3.js';
 
-export const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
-export const ATA_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
+export const SPL_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+export const SPL_ASSOCIATED_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
 const TRANSFER_CHECKED = 12;
 const CREATE_IDEMPOTENT = 1;
 /**
@@ -25,8 +25,8 @@ export const SEND_USDC_CAP = 1_000_000_000n;
 /** The token account a holder has for a mint: theirs to receive, ours to spend from. */
 function tokenAccount(owner, mint) {
   const [address] = PublicKey.findProgramAddressSync(
-    [new PublicKey(owner).toBuffer(), new PublicKey(TOKEN_PROGRAM).toBuffer(), new PublicKey(mint).toBuffer()],
-    new PublicKey(ATA_PROGRAM),
+    [new PublicKey(owner).toBuffer(), new PublicKey(SPL_PROGRAM).toBuffer(), new PublicKey(mint).toBuffer()],
+    new PublicKey(SPL_ASSOCIATED_PROGRAM),
   );
   return address.toBase58();
 }
@@ -55,7 +55,7 @@ export function checkSplTransfer(input) {
     const program = instruction.programId.toBase58();
     const keys = instruction.keys.map((key) => key.pubkey.toBase58());
 
-    if (program === ATA_PROGRAM) {
+    if (program === SPL_ASSOCIATED_PROGRAM) {
       creates += 1;
       if (creates > 1) return 'a transfer may create one token account';
       if (instruction.data.length !== 1 || instruction.data[0] !== CREATE_IDEMPOTENT) {
@@ -67,7 +67,7 @@ export function checkSplTransfer(input) {
       continue;
     }
 
-    if (program !== TOKEN_PROGRAM) return 'a transfer may only call the token program';
+    if (program !== SPL_PROGRAM) return 'a transfer may only call the token program';
     if (instruction.data.length !== 10 || instruction.data[0] !== TRANSFER_CHECKED) {
       return 'a transfer is TransferChecked and nothing else';
     }
