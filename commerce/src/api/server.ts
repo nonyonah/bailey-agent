@@ -23,6 +23,7 @@ import { userWallet } from '../stocks/walletstore.ts';
 import {
   planBaseTransfer,
   planSolanaTransfer,
+  planSolanaUsdcTransfer,
   readBaseBalance,
   readSolanaBalance,
   validateSend,
@@ -58,6 +59,7 @@ import { APPROVAL_WINDOW_MS, Passkeys, passkeyOrigin } from '../stocks/passkeys.
 import { normaliseTerms, termsHash, type SendTerms } from '../stocks/sendterms.ts';
 import { webAppAt, type WebApp } from './web.ts';
 import { buildSolTransfer } from '../swaps/transfer.ts';
+import { SOLANA_USDC, associatedTokenAddress } from '../swaps/spl.ts';
 import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
 import type { Store, StoredOrder, StoredPayment } from '../core/store.ts';
@@ -105,6 +107,8 @@ export interface ApiOptions {
   readonly payout?: PayoutRail;
   /** Overrides the env-built Privy Solana signer; tests pass a fake, production leaves it unset. */
   readonly privy?: { address(): Promise<string>; signAndSend(transaction: string, caip2?: string): Promise<{ signature: string; transactionId: string | null }> } | null;
+  /** The Solana RPC, when a test needs to answer for the chain instead of reaching it. */
+  readonly solanaFetch?: typeof fetch;
   /** Which processor settles an order. Defaults to the processors themselves. */
   readonly rail?: (id: 'paystack' | 'flutterwave') => ProcessorRail | null;
   /** Tokenized-stock DCA, when the operator turned it on. */
@@ -190,6 +194,19 @@ async function latestBlockhash(network: 'mainnet' | 'devnet', fetchImpl: typeof 
   const blockhash = body.result?.value?.blockhash;
   if (!blockhash) throw new CommerceError('store_unavailable', 'the Solana RPC did not return a blockhash');
   return blockhash;
+}
+
+/** Whether an account exists on chain, read over the same RPC the blockhash comes from. */
+async function accountExists(network: 'mainnet' | 'devnet', address: string, fetchImpl: typeof fetch = fetch): Promise<boolean> {
+  const response = await fetchImpl(SOL_RPC[network]!, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getAccountInfo', params: [address, { encoding: 'base64' }] }),
+    signal: AbortSignal.timeout(6000),
+  });
+  const body = (await response.json()) as { result?: { value?: unknown } };
+  if (body.result === undefined) throw new CommerceError('store_unavailable', 'the Solana RPC did not answer');
+  return body.result.value !== null && body.result.value !== undefined;
 }
 
 /** Reads the agent wallet on both networks so a deposit can be confirmed, not guessed. */
@@ -1568,12 +1585,10 @@ export function createApiServer(options: ApiOptions) {
         if (!person) throw new CommerceError('invalid_input', 'pass user_ref so the transfer leaves the right wallet');
         const chain = chainOf(body.chain);
         const asset = String(body.asset ?? 'usdc').trim().toLowerCase();
-        // Production moves stablecoins, on Base. A test deployment also signs SOL on
-        // devnet so the whole ceremony can be walked before any money is real.
+        // Production moves stablecoins: USDC on Base and, as an SPL token, on Solana.
+        // A test deployment signs native sends too, so the whole ceremony can be
+        // walked on a chain whose money is worthless before any of it is real.
         const testnet = rules.network !== 'mainnet';
-        if (asset === 'usdc' && chain !== 'base') {
-          throw new CommerceError('invalid_input', 'USDC moves on Base here; Solana moves SOL on this deployment');
-        }
         if (asset === 'native' && chain === 'base') {
           throw new CommerceError('invalid_input', 'Base moves USDC here, not ETH; send SOL on Solana to test a native transfer');
         }
@@ -1592,6 +1607,40 @@ export function createApiServer(options: ApiOptions) {
           const theirs = await personOf(userRefHash);
           const cluster = testnet ? 'devnet' : 'mainnet';
           const wallet = await userWallet({ store, signer: solanaSigner, chain: 'solana', userRefHash, now: now() });
+
+          if (asset === 'usdc') {
+            // A stablecoin lives in a token account, so the recipient's is derived
+            // before anything is built: the create rides along only when it is new,
+            // and a wallet holding none of the mint is told so instead of paying a
+            // fee for a transfer that cannot land.
+            const mint = SOLANA_USDC[cluster];
+            const rpc = options.solanaFetch ?? fetch;
+            if (!(await accountExists(cluster, associatedTokenAddress(wallet.address, mint), rpc))) {
+              throw new CommerceError(
+                'invalid_input',
+                `this wallet holds no USDC token account on ${cluster === 'devnet' ? 'devnet' : 'Solana'} yet; fund it with USDC first`,
+              );
+            }
+            const createDestination = !(await accountExists(cluster, associatedTokenAddress(to, mint), rpc));
+            const plan = planSolanaUsdcTransfer(
+              { from: wallet.address, to, amount, cluster, blockhash: await latestBlockhash(cluster, rpc), createDestination },
+              theirs.caps,
+            );
+            if (!testnet) await requirePasskey(userRefHash, { chain: 'solana', asset: 'usdc', to: plan.to, amount: plan.amount });
+            const { signature } = await solanaSigner.sendUsdc(
+              plan.transaction,
+              { to: plan.to, mint, sourceAta: associatedTokenAddress(wallet.address, mint), destinationAta: plan.destination_ata, amountUnits: BigInt(plan.amount_units) },
+              wallet.walletId,
+              { cluster },
+            );
+            send(response, 201, {
+              sent: true, mock: false, network: rules.network, chain: 'solana', asset: 'usdc', to: plan.to, amount: plan.amount,
+              symbol: plan.symbol, from: wallet.address, signature, explorer: solscanTx(signature, cluster),
+              cap: plan.cap, reason: null, destination_ata: plan.destination_ata, created_destination: plan.created_destination,
+            });
+            return;
+          }
+
           const plan = planSolanaTransfer({ asset: 'native', from: wallet.address, to, amount, blockhash: await latestBlockhash(cluster) }, theirs.caps);
           if (!testnet) await requirePasskey(userRefHash, { chain: 'solana', asset: 'native', to: plan.to, amount: plan.amount });
           const { signature } = await solanaSigner.sendTransfer(plan.transaction, { to: plan.to, lamports: plan.lamports }, wallet.walletId, { cluster });

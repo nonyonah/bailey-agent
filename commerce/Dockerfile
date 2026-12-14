@@ -53,9 +53,10 @@ RUN npx playwright install --with-deps chromium \
 COPY integrations/privy/package.json integrations/privy/package-lock.json ./integrations/privy/
 RUN cd integrations/privy && npm ci --omit=dev --no-audit --no-fund
 # Every module those scripts import, not just the ones that run. transfer-shape.mjs
-# is imported by send-stock-swap.mjs, and leaving it out of this list is a transfer
-# that cannot load -- which is how the first real one failed.
+# and spl-shape.mjs are imported by the senders, and leaving one out of this list is
+# a transfer that cannot load -- which is how the first real one failed.
 COPY integrations/privy/authorization.mjs integrations/privy/transfer-shape.mjs \
+     integrations/privy/spl-shape.mjs \
      integrations/privy/send-stock-swap.mjs integrations/privy/send-solana-swap.mjs \
      ./integrations/privy/
 
