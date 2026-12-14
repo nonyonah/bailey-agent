@@ -10,7 +10,6 @@
  * checkout at the vault. Nothing in this module invents either.
  */
 import { CommerceError } from '../../core/errors.ts';
-import { isCurrency, type Currency, type Money } from '../../core/money.ts';
 import type { DeliveryAddress } from '../../core/address.ts';
 import { shippingOf, type UcpPurchase, type UcpPurchases } from '../../payments/sapiom.ts';
 import { UcpMerchant, type UcpProfile } from './client.ts';
@@ -43,12 +42,6 @@ export interface BuyDeps {
   readonly payments: UcpPurchases;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
-  /**
-   * Asked with what the store states, before the vault opens a transaction. A
-   * purchase above the person's own ceiling is refused here, while nothing exists
-   * to pay yet.
-   */
-  readonly beforeSpend?: (input: { readonly amount: Money; readonly merchant: string }) => Promise<void>;
 }
 
 export interface BoughtAtUcpStore {
@@ -120,20 +113,6 @@ export async function buyAtUcpStore(deps: BuyDeps, request: BuyRequest): Promise
 
   // A merchant the vault has no manifest for is one its own UCP checkout would
   // refuse at the payment step, after the checkout was already opened.
-  // The price the store itself states, when it states one for every item. Shipping
-  // and tax only arrive with the vault's total, which is checked again after it.
-  let floor = 0;
-  let everyItemPriced = isCurrency(currency);
-  if (everyItemPriced) {
-    for (const item of found) {
-      if (!item.price || item.price.currency.toUpperCase() !== currency) { everyItemPriced = false; break; }
-      floor += item.price.amount * item.quantity;
-    }
-  }
-  if (everyItemPriced && floor > 0 && deps.beforeSpend) {
-    await deps.beforeSpend({ amount: { currency: currency as Currency, units: floor }, merchant: request.origin });
-  }
-
   const check = await deps.payments.merchant(request.origin);
   if (!check.supported) {
     throw new CommerceError(

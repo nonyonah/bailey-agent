@@ -261,3 +261,74 @@ describe('paying an approved order’s transfer instruction', () => {
     assert.equal(answered.status, 409);
   });
 });
+
+describe('the ceiling on money our own rails move', () => {
+  const salt = 'payout-salt-0123456789abcdef012345';
+  const person = 'capped-buyer';
+  let orders = 0;
+  /** An order for this person, waiting on the approval it already has. */
+  const orderFor = async (total: string): Promise<string> => {
+    const developer = (await store.developerByKey(api.key))!;
+    orders += 1;
+    const created = await store.createOrder({
+      developerId: developer.id,
+      merchant: 'jumia',
+      quoteId: `qte_${'b'.repeat(24)}`,
+      termsHash: 'terms-capped',
+      title: 'Indomie Instant Noodles Chicken 70 g x40',
+      quantity: 1,
+      total: naira(total),
+      maxSpend: naira('50000.00'),
+      userRefHash: store.userRefHash(person, salt),
+      idempotencyKey: `capped-${orders}`,
+    }, CAPS);
+    await store.recordEvent(developer.id, created.id, { type: 'approval_opened', actor: 'system' });
+    await store.recordEvent(developer.id, created.id, { type: 'approval_verified', actor: 'human' }, {
+      approval: { challengeId: 'challenge-2', verifiedAt: Date.now(), termsHash: 'terms-capped' },
+    });
+    return created.id;
+  };
+  const payOrder = (id: string) =>
+    fetch(`${api.base}/v1/orders/${id}/pay-transfer`, {
+      method: 'POST',
+      headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
+      body: JSON.stringify({ bank_code: '090175', account_number: '0690000032', account_name: 'Supermart Ltd' }),
+    });
+  const setLimits = (perOrder: number, daily: number, weekly: number) =>
+    store.saveSpendLimits({
+      userRefHash: store.userRefHash(person, salt), currency: 'NGN', perOrder, daily, weekly,
+    });
+
+  it('refuses a transfer above the person’s own limit before the rail is called', async () => {
+    await setLimits(1_000_000, 1_200_000, 1_200_000); // ₦10,000 a transfer
+    const id = await orderFor('16699.00');
+    const before = payout.paid.length;
+    const answered = await payOrder(id);
+    const body = (await answered.json()) as Record<string, any>;
+    assert.equal(answered.status, 402);
+    assert.equal(body.error, 'spend_cap');
+    assert.match(String(body.message), /per-transfer limit/);
+    assert.equal(payout.paid.length, before, 'no payout was attempted');
+  });
+
+  it('pays once the person moves their own number, and counts what it sent', async () => {
+    await setLimits(2_000_000, 3_000_000, 4_000_000); // ₦20,000 a transfer
+    const id = await orderFor('16699.00');
+    const answered = await payOrder(id);
+    assert.equal(answered.status, 200);
+    assert.equal(((await answered.json()) as Record<string, any>).status, 'paid');
+
+    const spent = await store.spentSince(store.userRefHash(person, salt), 'NGN', Date.now() - 86_400_000);
+    assert.equal(spent, 1_669_900, 'the payout is now in the daily window');
+  });
+
+  it('refuses the second transfer of the day once the day is used up', async () => {
+    await setLimits(2_000_000, 2_000_000, 4_000_000); // ₦20,000 a day, one ₦16,699 already sent
+    const id = await orderFor('16699.00');
+    const answered = await payOrder(id);
+    const body = (await answered.json()) as Record<string, any>;
+    assert.equal(answered.status, 402);
+    assert.equal(body.error, 'spend_cap');
+    assert.match(String(body.message), /daily limit/);
+  });
+});

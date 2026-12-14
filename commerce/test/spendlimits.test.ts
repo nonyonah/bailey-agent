@@ -56,7 +56,7 @@ describe('spend limits', () => {
     assert.deepEqual(limitsFromUnits('NGN', { perOrder: 1_500_000, daily: 2_000_000, weekly: 4_000_000, updatedAt: 7 }).per_order, '15000.00');
   });
 
-  it('names the ceiling a purchase passed, in the money it was priced in', () => {
+  it('names the ceiling a transfer passed, in the money it was priced in', () => {
     const limits = readSpendLimits({ per_order: '15000', daily: '30000', weekly: '60000' }, 'NGN');
     assert.throws(
       () => assertSpendWithin({
@@ -65,14 +65,14 @@ describe('spend limits', () => {
       }),
       (error: Error & { code?: string; details?: Record<string, unknown>; message: string }) => {
         assert.equal(error.code, 'spend_cap');
-        assert.match(error.message, /₦?16,?699\.00, above your/);
+        assert.match(error.message, /^this transfer is 16699\.00, above your 15000\.00 per-transfer limit$/);
         assert.equal(error.details?.limit, 'per_order');
         return true;
       },
     );
   });
 
-  it('counts today and the week, so the second order of the day is measured fairly', () => {
+  it('counts today and the week, so the second transfer of the day is measured fairly', () => {
     const limits = readSpendLimits({ per_order: '20000', daily: '20000', weekly: '50000' }, 'NGN');
     assert.doesNotThrow(() => assertSpendWithin({
       currency: 'NGN', amount: money('12200.00'), limits,

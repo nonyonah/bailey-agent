@@ -1,10 +1,13 @@
 /**
- * What a person lets Bailey spend for them.
+ * What a person lets Bailey move for them when the money is ours to send.
  *
- * The same idea as the stock limits: the deployment ships starting numbers so a
- * first purchase is bounded, the person moves them on one page, and the top of the
- * range is a ceiling in code that no page and no request can raise. A refusal names
- * the number that was hit, in the currency the purchase is priced in.
+ * Card purchases are bounded and approved at the card layer — Agentcard's own
+ * passkey and its cardholder caps — so they are deliberately not measured here.
+ * What is measured is money our own rails pay out: a merchant's transfer
+ * instruction through Paystack or Flutterwave today. The deployment ships starting
+ * numbers so the first transfer is bounded, the person moves them on one page, and
+ * the top of the range is a ceiling in code that no page and no request can raise.
+ * A refusal names the number that was hit, in the currency the transfer is in.
  */
 import { CommerceError } from '../core/errors.ts';
 import { formatMoney, parseMoney, type Money } from '../core/money.ts';
@@ -78,9 +81,9 @@ export function defaultSpendLimits(currency: SpendCurrency): PersonSpendLimits {
 export function spendFields(currency: SpendCurrency): SpendLimitField[] {
   const rules = RULES[currency];
   const labels: Record<SpendLimitKey, { label: string; help: string }> = {
-    per_order: { label: 'One purchase', help: 'The most a single order may cost.' },
-    daily: { label: 'A day', help: 'Everything bought in one day, added up.' },
-    weekly: { label: 'A week', help: 'Everything bought in seven days, added up.' },
+    per_order: { label: 'One transfer', help: 'The most a single transfer we pay for you may cost.' },
+    daily: { label: 'A day', help: 'Everything we transfer for you in one day, added up.' },
+    weekly: { label: 'A week', help: 'Everything we transfer for you in seven days, added up.' },
   };
   return KEYS.map((key) => ({
     key,
@@ -159,8 +162,8 @@ export function assertSpendWithin(input: {
     const price = formatMoney(amount);
     const ceiling = formatMoney(limit);
     const message = key === 'per_order'
-      ? `this purchase is ${price}, above your ${ceiling} per-purchase limit`
-      : `this purchase is ${price}, and with ${formatMoney(spent[key])} already spent it passes your ${ceiling} ${key === 'daily' ? 'daily' : 'weekly'} limit`;
+      ? `this transfer is ${price}, above your ${ceiling} per-transfer limit`
+      : `this transfer is ${price}, and with ${formatMoney(spent[key])} already sent it passes your ${ceiling} ${key === 'daily' ? 'daily' : 'weekly'} limit`;
     throw new CommerceError('spend_cap', message, {
       limit: key,
       ceiling,

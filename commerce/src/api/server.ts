@@ -11,7 +11,7 @@ import { CommerceError, asCommerceError } from '../core/errors.ts';
 import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '../core/merchant.ts';
 import { processorRail, type PayoutRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
-import { formatMoney, isCurrency, parseMoney, type Currency, type Money } from '../core/money.ts';
+import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
 import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import type { CardVault } from '../payments/vault.ts';
@@ -1171,27 +1171,10 @@ export function createApiServer(options: ApiOptions) {
       const merchantName = typeof body.merchant_name === 'string' && body.merchant_name.trim() !== '' ? body.merchant_name.trim() : reached.host;
       // The same key retries one purchase; a new one is a second purchase.
       const idempotencyKey = String(request.headers['idempotency-key'] ?? '').trim() || randomUUID();
-      const personHash = store.userRefHash(
-        userRefOf(body, false) ?? developer.id,
-        options.userSalt,
-      );
-      let attempt: number | null = null;
-      const openAttempt = async (amount: Money) => {
-        attempt = await store.openSpendAttempt({
-          userRefHash: personHash, currency: amount.currency, units: amount.units, merchant: reached.origin, at,
-        });
-      };
       let bought;
       try {
         bought = await buyAtUcpStore(
-          {
-            payments,
-            // Asked with the store's own price before anything exists to pay.
-            beforeSpend: async ({ amount }) => {
-              await assertAffordable(personHash, amount, at);
-              await openAttempt(amount);
-            },
-          },
+          { payments },
           {
             origin: reached.origin,
             profile: reached.ucp,
@@ -1219,28 +1202,6 @@ export function createApiServer(options: ApiOptions) {
         throw error;
       }
       const placed = bought.transaction.order?.outcome === 'confirmed';
-      // The vault's total is the one with shipping inside it, so the ceiling is
-      // checked again on it: a store priced under the limit can still land above.
-      const stated = bought.transaction.total;
-      const total = stated && isCurrency(stated.currency) ? (() => {
-        try { return parseMoney(stated.amount, stated.currency as Currency); } catch { return null; }
-      })() : null;
-      if (total) {
-        try {
-          await assertAffordable(personHash, total, at);
-        } catch (error) {
-          // The checkout is open but nothing is charged until the person approves
-          // in the vault, so the attempt counts against the window while it stands.
-          if (attempt !== null) await store.closeSpendAttempt(attempt, { status: 'unknown' });
-          throw error;
-        }
-        const opened = attempt ?? await store.openSpendAttempt({
-          userRefHash: personHash, currency: total.currency, units: total.units, merchant: reached.origin, at,
-        });
-        await store.closeSpendAttempt(opened, { units: total.units, status: placed ? 'paid' : 'pending' });
-      } else if (attempt !== null) {
-        await store.closeSpendAttempt(attempt, { status: placed ? 'paid' : 'pending' });
-      }
       send(response, placed ? 201 : 200, {
         store: bought.store,
         items: bought.items,
@@ -2132,7 +2093,6 @@ export function createApiServer(options: ApiOptions) {
       if (order.approval === null) {
         throw new CommerceError('approval_required', 'the person has not approved this order yet');
       }
-      await assertAffordable(order.userRefHash, order.total, at);
       const adapter = options.registry.get(order.merchant);
       if (!adapter.payByCard) {
         throw new CommerceError('merchant_unsupported', `${order.merchant} cannot be paid by card`);
@@ -2151,17 +2111,12 @@ export function createApiServer(options: ApiOptions) {
       } catch {
         item = undefined;
       }
-      const attempt = await store.openSpendAttempt({
-        userRefHash: order.userRefHash, currency: order.total.currency, units: order.total.units,
-        merchant: order.merchant, at,
-      });
       const result = await adapter.payByCard(
         order,
         { userId: order.userRefHash, city: order.city, device: order.device },
         vault,
         item,
       );
-      await store.closeSpendAttempt(attempt, { status: result.kind === 'paid' ? 'paid' : result.kind === 'failed' ? 'failed' : 'pending' });
       if (result.kind === 'paid') {
         const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
           now: at,
