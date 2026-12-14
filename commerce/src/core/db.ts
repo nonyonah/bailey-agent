@@ -10,6 +10,8 @@
  * anyone to install a database to run `npm test`.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
 
 export interface Db {
   query<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<T[]>;
@@ -163,5 +165,9 @@ class PGliteDb implements Db {
  * statement to its own namespace, which is what lets test files share a server.
  */
 export function openDb(target: string, schema?: string): Db {
-  return isPostgresUrl(target) ? new PgDb(target, schema) : new PGliteDb(target);
+  if (isPostgresUrl(target)) return new PgDb(target, schema);
+  // PGlite makes its own data directory but not the folders above it, and a nested
+  // local path -- `data/commerce/app.db` -- is the ordinary development shape.
+  mkdirSync(dirname(target), { recursive: true });
+  return new PGliteDb(target);
 }
