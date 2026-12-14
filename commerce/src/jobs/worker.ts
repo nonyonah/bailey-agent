@@ -17,6 +17,8 @@ import { processorRail } from '../payments/rails.ts';
 import type { MerchantQueue } from './queue.ts';
 import { reconcileOrder } from './reconcile.ts';
 import { runDuePlans, type DcaDeps, type DcaReport } from './dca.ts';
+import { observeBrowserOrder } from './observe.ts';
+import type { BrowserProvider } from '../browser/session.ts';
 
 export interface WorkerOptions {
   readonly store: Store;
@@ -39,6 +41,22 @@ export interface WorkerOptions {
   readonly stocks?: DcaDeps;
   /** Called after each tick's stock pass, for an operator log. */
   readonly onStocks?: (report: DcaReport) => void;
+  /**
+   * Orders a person placed in a store still carry a page the store publishes. If
+   * no browser is configured, nothing is read: no page can be watched without one.
+   */
+  readonly browser?: BrowserProvider;
+  /** Called after each tick's observation pass, for an operator log. */
+  readonly onObserve?: (report: ObserveReport) => void;
+}
+
+export interface ObserveReport {
+  /** Pages read this tick. */
+  readonly looked: number;
+  /** Orders whose own page moved a step. */
+  readonly advanced: number;
+  /** Pages that threw, and are retried next tick. */
+  readonly failed: number;
 }
 
 export interface TickReport {
@@ -50,6 +68,8 @@ export interface TickReport {
   readonly delivered: number;
   /** Orders whose look threw; nothing moved for them. */
   readonly failed: number;
+  /** Orders advanced by the store's own page. */
+  readonly observed: number;
 }
 
 export class Worker {
@@ -139,6 +159,8 @@ export class Worker {
       }
     }
 
+    const observed = await this.#observe(batch);
+
     // Stock plans run last: a slow aggregator must never delay a payment reconcile.
     if (this.#options.stocks) {
       try {
@@ -151,9 +173,45 @@ export class Worker {
     }
 
     const attempts = this.#options.webhooks ? await this.#options.webhooks.deliverDue(batch) : [];
-    const report: TickReport = { settled, advanced, delivered: attempts.length, failed };
+    const report: TickReport = { settled, advanced, delivered: attempts.length, failed, observed };
     this.#options.onTick?.(report);
     return report;
+  }
+
+  /**
+   * Reads the store's own page for orders the store still lists, and advances them
+   * by what it says. The page is the only honest source once a person has paid by
+   * transfer outside our rails, so this pass is the one that gets them moving.
+   */
+  async #observe(batch: number): Promise<number> {
+    const provider = this.#options.browser;
+    if (!provider) return 0;
+    const at = this.#now();
+    let looked = 0;
+    let advanced = 0;
+    let failed = 0;
+    for (const due of await this.#options.store.ordersToObserve({ now: at, limit: batch })) {
+      try {
+        const order = await this.#options.store.order(due.developerId, due.orderId);
+        const result = await observeBrowserOrder({
+          store: this.#options.store,
+          provider,
+          developerId: due.developerId,
+          order,
+          now: at,
+        });
+        looked += 1;
+        if (result.advanced.length > 0) {
+          advanced += 1;
+          await this.#notify(result.order);
+        }
+      } catch {
+        // A page that is slow, gone or confusing is read again next tick.
+        failed += 1;
+      }
+    }
+    this.#options.onObserve?.({ looked, advanced, failed });
+    return advanced;
   }
 
   /**
