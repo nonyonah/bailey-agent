@@ -59,6 +59,17 @@ export interface SolanaSigner {
     walletId: string,
     options?: { cluster?: 'mainnet' | 'devnet' },
   ): Promise<{ signature: string }>;
+  /**
+   * Sign and send one SPL token transfer, USDC. Both token accounts and the amount
+   * travel with the request so the signer can rebuild them and refuse a transaction
+   * that pays anybody else.
+   */
+  sendUsdc(
+    transaction: string,
+    expected: { to: string; mint: string; sourceAta: string; destinationAta: string; amountUnits: bigint },
+    walletId: string,
+    options?: { cluster?: 'mainnet' | 'devnet' },
+  ): Promise<{ signature: string }>;
 }
 
 export interface LiquidityGate {

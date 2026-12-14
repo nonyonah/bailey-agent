@@ -15,6 +15,7 @@ import { CommerceError } from '../core/errors.ts';
 import { BASE_USDC, baseChainId, baseRpc, baseUsdc } from './chain.ts';
 import { SOLANA_USDC_MINT } from './solana.ts';
 import { buildSolTransfer } from '../swaps/transfer.ts';
+import { SOLANA_USDC, buildUsdcTransfer, usdcUnits } from '../swaps/spl.ts';
 
 export type StockChain = 'base' | 'solana';
 export type SendAsset = 'usdc' | 'native';
@@ -298,6 +299,18 @@ export function planBaseTransfer(
   };
 }
 
+export interface SolanaUsdcTransferPlan {
+  /** Base64 legacy transaction: an idempotent account create at most, then one TransferChecked. */
+  readonly transaction: string;
+  readonly amount_units: string;
+  readonly amount: string;
+  readonly to: string;
+  readonly destination_ata: string;
+  readonly created_destination: boolean;
+  readonly symbol: string;
+  readonly cap: string;
+}
+
 export interface SolanaTransferPlan {
   /** Base64 legacy transaction: one System transfer, signature slot zeroed. */
   readonly transaction: string;
@@ -309,9 +322,8 @@ export interface SolanaTransferPlan {
 }
 
 /**
- * A SOL transfer. USDC on Solana needs the recipient's token account to exist
- * before a plain transfer can land, so it is refused in words rather than built
- * into a transaction that would fail on chain.
+ * A SOL transfer. USDC travels as its own plan below, because a stablecoin on
+ * Solana lives in a token account the recipient may not have yet.
  */
 export function planSolanaTransfer(
   input: { asset: SendAsset; from: string; to: string; amount: string; blockhash: string },
@@ -335,5 +347,47 @@ export function planSolanaTransfer(
     to: input.to,
     symbol: NATIVE.solana.symbol,
     cap: unitString(caps.solana, 9),
+  };
+}
+
+/**
+ * A USDC transfer on Solana. The token account belongs to the recipient, not to
+ * their wallet address, so both accounts are derived here and the create rides
+ * along only when the recipient has none yet: an idempotent create is a no-op if
+ * they do, which makes the two cases one transaction either way.
+ */
+export function planSolanaUsdcTransfer(
+  input: {
+    from: string;
+    to: string;
+    amount: string;
+    cluster: 'mainnet' | 'devnet';
+    blockhash: string;
+    createDestination: boolean;
+  },
+  caps: SendCaps = DEFAULT_SEND_CAPS,
+): SolanaUsdcTransferPlan {
+  if (!SOLANA_ADDRESS.test(input.to)) throw new CommerceError('invalid_input', 'that is not a Solana address');
+  const units = usdcUnits(input.amount);
+  if (units > caps.usdc) {
+    throw new CommerceError('spend_cap', `one transfer moves at most ${unitString(caps.usdc, 6)} USDC; ${input.amount} was asked for`);
+  }
+  const plan = buildUsdcTransfer({
+    from: input.from,
+    to: input.to,
+    mint: SOLANA_USDC[input.cluster],
+    amount: input.amount,
+    blockhash: input.blockhash,
+    createDestination: input.createDestination,
+  });
+  return {
+    transaction: plan.transaction,
+    amount_units: plan.amount_units,
+    amount: plan.amount,
+    to: input.to,
+    destination_ata: plan.destination_ata,
+    created_destination: plan.created_destination,
+    symbol: plan.symbol,
+    cap: unitString(caps.usdc, 6),
   };
 }
