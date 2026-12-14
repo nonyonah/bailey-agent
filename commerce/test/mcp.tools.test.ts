@@ -243,7 +243,7 @@ describe('the store path tools', () => {
     const bought = text(await handlers.storeBuy({
       store: 'https://supermart.ng', delivery: { address: ADDRESS }, idempotency_key: 'k1', query: 'indomie',
     }));
-    assert.equal(bought.transaction.step, 'approval');
+    assert.equal((bought.transaction as { step: string }).step, 'approval');
     assert.match(String(bought.next_step), /never approve for them/i);
     assert.deepEqual(delivered, ['https://pay.example/a/1']);
     assert.equal((seen[0]?.args as Record<string, any>).userRef, 'photon:+2348000000000');
