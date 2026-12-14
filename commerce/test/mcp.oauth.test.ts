@@ -8,6 +8,7 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { checkSignInApplication, createOAuthFacade } from '../src/mcp/oauth.ts';
 
 const BASE = 'https://bailey.example.test';
@@ -152,14 +153,22 @@ describe('the OAuth facade', async () => {
     const facade = createOAuthFacade({ publicUrl: BASE, issuer: ISSUER, client: { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET }, fetchImpl });
     const registered = await run(facade, '/oauth/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [REDIRECT] }) });
     const clientId = registered.body.client_id as string;
-    const authorize = await run(facade, `/oauth/authorize?${new URLSearchParams({ client_id: clientId, redirect_uri: REDIRECT, response_type: 'code', code_challenge: 'challenge', code_challenge_method: 'S256' })}`);
-    const flow = new URL(authorize.headers.location as string).searchParams.get('state');
+    const verifier = 'the-caller-s-own-verifier-0123456789abcdef';
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const authorize = await run(facade, `/oauth/authorize?${new URLSearchParams({ client_id: clientId, redirect_uri: REDIRECT, response_type: 'code', code_challenge: challenge, code_challenge_method: 'S256' })}`);
+    const up = new URL(authorize.headers.location as string);
+    const flow = up.searchParams.get('state');
+    // The hop to Clerk carries this server's challenge, not the caller's: a hosted
+    // sign-in server that re-derives or ignores the challenge would otherwise
+    // refuse an exchange the person already completed.
+    const upstreamChallenge = up.searchParams.get('code_challenge') as string;
+    assert.notEqual(upstreamChallenge, challenge);
     const back = await run(facade, `/oauth/callback?code=clerk-code&state=${flow}`);
     const code = new URL(back.headers.location as string).searchParams.get('code') as string;
 
     const exchanged = await run(facade, '/oauth/token', {
       method: 'POST',
-      body: form({ grant_type: 'authorization_code', code, code_verifier: 'verifier', client_id: clientId }),
+      body: form({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: clientId }),
     });
     assert.equal(exchanged.status, 200);
     assert.equal(exchanged.body.access_token, 'clerk-access');
@@ -167,17 +176,69 @@ describe('the OAuth facade', async () => {
     assert.equal(upstream.url, `${ISSUER}/oauth/token`);
     const upstreamBody = new URLSearchParams(upstream.body);
     assert.equal(upstreamBody.get('code'), 'clerk-code');
-    assert.equal(upstreamBody.get('code_verifier'), 'verifier');
     assert.equal(upstreamBody.get('redirect_uri'), `${BASE}/oauth/callback`);
+    // The verifier Clerk sees belongs to the challenge Clerk saw.
+    const sent = upstreamBody.get('code_verifier') as string;
+    assert.equal(createHash('sha256').update(sent).digest('base64url'), upstreamChallenge);
 
     // A code is good once.
-    const replay = await run(facade, '/oauth/token', { method: 'POST', body: form({ grant_type: 'authorization_code', code, code_verifier: 'verifier' }) });
+    const replay = await run(facade, '/oauth/token', { method: 'POST', body: form({ grant_type: 'authorization_code', code, code_verifier: verifier }) });
     assert.equal(replay.status, 400);
     assert.equal(replay.body.error, 'invalid_grant');
 
     const refreshed = await run(facade, '/oauth/token', { method: 'POST', body: form({ grant_type: 'refresh_token', refresh_token: 'clerk-refresh' }) });
     assert.equal(refreshed.status, 200);
     assert.equal(refreshed.body.access_token, 'refreshed');
+  });
+
+  it('refuses a caller whose verifier does not match the challenge it registered', async () => {
+    let called = false;
+    const fetchImpl = (async () => {
+      called = true;
+      return new Response(JSON.stringify({ access_token: 'should-not-be-asked' }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const facade = createOAuthFacade({ publicUrl: BASE, issuer: ISSUER, client: { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET }, fetchImpl });
+    const registered = await run(facade, '/oauth/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [REDIRECT] }) });
+    const clientId = registered.body.client_id as string;
+    const verifier = 'the-real-verifier-0123456789abcdefghij';
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const authorize = await run(facade, `/oauth/authorize?${new URLSearchParams({ client_id: clientId, redirect_uri: REDIRECT, response_type: 'code', code_challenge: challenge, code_challenge_method: 'S256' })}`);
+    const flow = new URL(authorize.headers.location as string).searchParams.get('state');
+    const back = await run(facade, `/oauth/callback?code=clerk-code&state=${flow}`);
+    const code = new URL(back.headers.location as string).searchParams.get('code') as string;
+
+    const wrong = await run(facade, '/oauth/token', { method: 'POST', body: form({ grant_type: 'authorization_code', code, code_verifier: 'a-different-value' }) });
+    assert.equal(wrong.status, 400);
+    assert.equal(wrong.body.error, 'invalid_grant');
+    assert.match(String(wrong.body.error_description), /does not match/);
+    assert.equal(called, false);
+  });
+
+  it('asks again without the verifier when the sign-in server never bound the challenge', async () => {
+    const bodies: string[] = [];
+    const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+      bodies.push(String(init?.body ?? ''));
+      if (String(init?.body ?? '').includes('code_verifier=')) {
+        return new Response(JSON.stringify({ error: 'invalid_grant', error_description: 'The PKCE code challenge did not match the code verifier.' }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ access_token: 'clerk-access', token_type: 'Bearer', expires_in: 3600 }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const facade = createOAuthFacade({ publicUrl: BASE, issuer: ISSUER, client: { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET }, fetchImpl });
+    const registered = await run(facade, '/oauth/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [REDIRECT] }) });
+    const clientId = registered.body.client_id as string;
+    const verifier = 'another-real-verifier-0123456789abcdef';
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const authorize = await run(facade, `/oauth/authorize?${new URLSearchParams({ client_id: clientId, redirect_uri: REDIRECT, response_type: 'code', code_challenge: challenge, code_challenge_method: 'S256' })}`);
+    const flow = new URL(authorize.headers.location as string).searchParams.get('state');
+    const back = await run(facade, `/oauth/callback?code=clerk-code&state=${flow}`);
+    const code = new URL(back.headers.location as string).searchParams.get('code') as string;
+
+    const exchanged = await run(facade, '/oauth/token', { method: 'POST', body: form({ grant_type: 'authorization_code', code, code_verifier: verifier }) });
+    assert.equal(exchanged.status, 200);
+    assert.equal(exchanged.body.access_token, 'clerk-access');
+    assert.equal(bodies.length, 2);
+    assert.match(bodies[0] as string, /code_verifier=/);
+    assert.doesNotMatch(bodies[1] as string, /code_verifier=/);
   });
 
   it('passes a refusal from Clerk through instead of pretending it worked', async () => {
