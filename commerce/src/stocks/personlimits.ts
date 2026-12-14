@@ -69,9 +69,13 @@ const ORDER: ReadonlyArray<{
   { key: 'buy_per_usd', label: 'One stock buy', help: 'The most a single buy of tokenized stock may spend.', unit: 'USDC', usd: true },
   { key: 'buy_weekly_usd', label: 'Each week', help: 'Everything stock buying may spend in a rolling seven days.', unit: 'USDC', usd: true },
   { key: 'send_usdc', label: 'One USDC transfer', help: 'The most one transfer may move in USDC, on Base.', unit: 'USDC', usd: true },
-  { key: 'send_eth', label: 'One ETH transfer', help: 'The most one transfer may move in ETH, on Base.', unit: 'ETH', usd: false },
-  { key: 'send_sol', label: 'One SOL transfer', help: 'The most one transfer may move in SOL, on Solana.', unit: 'SOL', usd: false },
 ];
+
+/**
+ * The wallet holds stablecoins, so ETH and SOL are no longer offers: their caps
+ * are carried from what a person already had (or the shipped default) rather than
+ * set on a page, which is why they are not in `limitFields`.
+ */
 
 /**
  * The ceilings this deployment actually offers. A per-buy slider stops at the
@@ -126,9 +130,19 @@ function readField(field: PersonLimitField, value: unknown): string {
 }
 
 /** Read what a page or a client sent, refusing anything outside the sliders. */
-export function readPersonLimits(input: Record<string, unknown>, rules: Pick<StockRules, 'hardCap'>): PersonLimits {
+export function readPersonLimits(
+  input: Record<string, unknown>,
+  rules: Pick<StockRules, 'hardCap'>,
+  current?: PersonLimits,
+): PersonLimits {
   const fields = limitFields(rules);
-  const out: Record<string, string> = {};
+  // The two native caps are carried: a client that still sends them keeps them,
+  // and one that can no longer set them does not wipe them either.
+  const carried = current ?? defaultPersonLimits(rules as StockRules);
+  const out: Record<string, string> = {
+    send_eth: typeof input.send_eth === 'string' ? input.send_eth : carried.send_eth,
+    send_sol: typeof input.send_sol === 'string' ? input.send_sol : carried.send_sol,
+  };
   for (const field of fields) out[field.key] = readField(field, input[field.key]);
   const read = out as unknown as Omit<PersonLimits, 'updated_at'>;
   if (Number(read.buy_weekly_usd) < Number(read.buy_per_usd)) {

@@ -295,19 +295,19 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 999px;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
   overflow: hidden;
+  flex: none;
 }
 
-.flow-mark svg {
+.flow-mark svg,
+.flow-mark img {
   width: 100%;
   height: 100%;
-}
-
-.flow-mark[data-round="false"] {
-  border-radius: 5px;
+  object-fit: contain;
+  display: block;
 }
 
 /* A state that ends the card: the check, then the sentence. */
@@ -318,8 +318,25 @@
   align-items: center;
   justify-content: center;
   gap: 12px;
-  padding: 24px 0 8px;
+  padding: 10px 0 4px;
   text-align: center;
+}
+
+.flow-done-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.flow-done-marks {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.flow-done-marks .flow-mark {
+  width: 20px;
+  height: 20px;
 }
 
 .flow-check {

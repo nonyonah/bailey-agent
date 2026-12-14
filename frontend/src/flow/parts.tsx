@@ -90,17 +90,23 @@ export function FlowProblem({ children }: { children: React.ReactNode }) {
 export function FlowDone({
   title,
   children,
+  marks,
 }: {
   title?: string;
   children?: React.ReactNode;
+  /** The chain and asset, shown with the check so the card never loses them. */
+  marks?: React.ReactNode;
 }) {
   return (
     <div className="flow-done">
-      <span className="flow-check" aria-hidden="true">
+      <div className="flow-done-row">
+        <span className="flow-check" aria-hidden="true">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
           <path d="M20 6 9 17l-5-5" />
         </svg>
-      </span>
+        </span>
+        {marks ? <span className="flow-done-marks">{marks}</span> : null}
+      </div>
       {title ? (
         <p className="flow-value" style={{ fontSize: 16, lineHeight: "20px", fontWeight: 600 }}>
           {title}

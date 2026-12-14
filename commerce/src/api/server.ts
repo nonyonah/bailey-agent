@@ -791,9 +791,12 @@ export function createApiServer(options: ApiOptions) {
       }
       const values = read?.values;
       if (!values || typeof values !== 'object' || Array.isArray(values)) {
-        throw new CommerceError('invalid_input', 'send the five numbers as values');
+        throw new CommerceError('invalid_input', 'send the numbers as values');
       }
-      const wanted = readPersonLimits(values as Record<string, unknown>, stockOptions.rules);
+      // A page now sets three numbers; whatever it no longer sets is carried over
+      // from what this person already had, not reset to the shipped default.
+      const before = (await store.stockLimits(link.userRefHash)) ?? defaultPersonLimits(stockOptions.rules);
+      const wanted = readPersonLimits(values as Record<string, unknown>, stockOptions.rules, before);
       const saved = { userRefHash: link.userRefHash, ...wanted, updated_at: at };
       await store.saveStockLimits(saved);
       send(response, 200, { limits: { ...wanted, updated_at: at }, saved: true });
@@ -1537,7 +1540,14 @@ export function createApiServer(options: ApiOptions) {
         if (!person) throw new CommerceError('invalid_input', 'pass user_ref so the transfer leaves the right wallet');
         const chain = chainOf(body.chain);
         const asset = String(body.asset ?? 'usdc').trim().toLowerCase();
-        if (asset !== 'usdc' && asset !== 'native') throw new CommerceError('invalid_input', 'asset must be usdc or native');
+        // This wallet holds stablecoins. ETH and SOL are not offered, and a request
+        // that names one is refused here rather than halfway to a chain.
+        if (asset !== 'usdc') {
+          throw new CommerceError('invalid_input', 'this wallet moves stablecoins only, so send USDC');
+        }
+        if (chain !== 'base') {
+          throw new CommerceError('invalid_input', 'USDC moves on Base here; the Solana wallet is not wired for transfers');
+        }
         const to = String(body.to ?? '').trim();
         const amount = String(body.amount ?? '').trim();
         const userRefHash = store.userRefHash(person, options.userSalt);
@@ -1551,42 +1561,19 @@ export function createApiServer(options: ApiOptions) {
         // trusting the same path with their own funds. The caps and the request
         // checks are the same ones a mainnet send answers to; the passkey belongs
         // to money that is worth something, as before.
-        if (chain === 'base') {
-          if (!stocks.signer) throw new CommerceError('rail_unavailable', 'no Base signing wallet is configured on this deployment');
-          const wallet = await userWallet({ store, signer: stocks.signer, chain: 'base', userRefHash, now: now() });
-          const plan = planBaseTransfer({ asset: asset as SendAsset, to, amount }, theirs.caps, rules.network);
-          if (rules.network === 'mainnet') {
-            await requirePasskey(userRefHash, { chain: 'base', asset: asset as SendAsset, to, amount: plan.amount });
-          }
-          const { hash } = await stocks.signer.transfer(
-            { chainId: plan.chain_id, asset: plan.asset, to: plan.recipient, amountUnits: plan.amount_units },
-            wallet.walletId,
-          );
-          send(response, 201, {
-            sent: true, mock: false, network: rules.network, chain, asset, to: plan.recipient, amount: plan.amount,
-            symbol: plan.symbol, from: wallet.address, signature: hash, explorer: basescanTx(rules.network, hash),
-            cap: plan.cap, reason: null,
-          });
-          return;
-        }
-
-        if (!stocks.solana.signer) throw new CommerceError('rail_unavailable', 'no Solana signing wallet is configured on this deployment');
-        const wallet = await userWallet({ store, signer: stocks.solana.signer, chain: 'solana', userRefHash, now: now() });
-        const cluster: 'mainnet' | 'devnet' = rules.network === 'mainnet' ? 'mainnet' : 'devnet';
-        const blockhash = await latestBlockhash(cluster);
-        const plan = planSolanaTransfer({ asset: asset as SendAsset, from: wallet.address, to, amount, blockhash }, theirs.caps);
+        if (!stocks.signer) throw new CommerceError('rail_unavailable', 'no Base signing wallet is configured on this deployment');
+        const wallet = await userWallet({ store, signer: stocks.signer, chain: 'base', userRefHash, now: now() });
+        const plan = planBaseTransfer({ asset, to, amount }, theirs.caps, rules.network);
         if (rules.network === 'mainnet') {
-          await requirePasskey(userRefHash, { chain: 'solana', asset: asset as SendAsset, to, amount: plan.amount });
+          await requirePasskey(userRefHash, { chain: 'base', asset, to, amount: plan.amount });
         }
-        const { signature } = await stocks.solana.signer.sendTransfer(
-          plan.transaction,
-          { to: plan.to, lamports: plan.lamports },
+        const { hash } = await stocks.signer.transfer(
+          { chainId: plan.chain_id, asset: plan.asset, to: plan.recipient, amountUnits: plan.amount_units },
           wallet.walletId,
-          { cluster },
         );
         send(response, 201, {
-          sent: true, mock: false, network: rules.network, chain, asset, to: plan.to, amount: plan.amount,
-          symbol: plan.symbol, from: wallet.address, signature, explorer: solscanTx(signature, cluster),
+          sent: true, mock: false, network: rules.network, chain, asset, to: plan.recipient, amount: plan.amount,
+          symbol: plan.symbol, from: wallet.address, signature: hash, explorer: basescanTx(rules.network, hash),
           cap: plan.cap, reason: null,
         });
         return;

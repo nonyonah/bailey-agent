@@ -134,15 +134,21 @@ describe('a transfer on Base Sepolia', () => {
     assert.equal(call?.amountUnits, '1500000');
   });
 
-  it('moves native ETH as whole wei, to the recipient and not a contract', async () => {
+  it('refuses a native send: this wallet holds stablecoins', async () => {
+    const before = api.calls.length;
     const answered = await send(api, { chain: 'base', asset: 'native', to: RECIPIENT, amount: '0.01' });
     const body = (await answered.json()) as Record<string, any>;
-    assert.equal(answered.status, 201, JSON.stringify(body));
-    assert.equal(body.mock, false);
-    const call = api.calls.at(-1);
-    assert.equal(call?.asset, 'native');
-    assert.equal(call?.to, RECIPIENT);
-    assert.equal(call?.amountUnits, '10000000000000000');
+    assert.equal(answered.status, 400, JSON.stringify(body));
+    assert.equal(body.error, 'invalid_input');
+    assert.match(String(body.message), /stablecoins only/);
+    assert.equal(api.calls.length, before, 'nothing was signed');
+  });
+
+  it('refuses a chain the stablecoin wallet does not move on', async () => {
+    const answered = await send(api, { chain: 'solana', asset: 'usdc', to: '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM', amount: '1' });
+    const body = (await answered.json()) as Record<string, any>;
+    assert.equal(answered.status, 400, JSON.stringify(body));
+    assert.match(String(body.message), /Base only|moves on Base/);
   });
 
   it('still refuses an amount over the person’s cap, touching no wallet', async () => {

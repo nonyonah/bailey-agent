@@ -218,7 +218,7 @@ export function ApprovePage() {
 
       {stage === "approved" && terms && data ? (
         <FlowCard title="Transaction approved">
-          <FlowDone>
+          <FlowDone marks={<FlowMarks chain={terms.chain} asset={terms.asset} />}>
             {`The assistant can send ${terms.amount} ${symbolOf(terms)} on ${chainOf(terms)} now — once, within ${data.window_minutes} minutes.`}
           </FlowDone>
           <FlowButtons>

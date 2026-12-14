@@ -26,16 +26,14 @@ type State =
   | { kind: "ready"; fields: LimitFieldView[]; updatedAt: number | null };
 
 /** Which section a key belongs to, in the order the sections are shown. */
-const GROUPS: Array<{ id: string; title: string; keys: LimitKey[]; lead: LimitKey | null; unit?: string }> = [
-  { id: "move", title: "Move stablecoins", keys: ["send_usdc", "send_eth", "send_sol"], lead: "send_usdc" },
-  { id: "buy", title: "Buy tokenized stocks", keys: ["buy_per_usd", "buy_weekly_usd"], lead: "buy_per_usd" },
+const GROUPS: Array<{ id: string; title: string; keys: LimitKey[] }> = [
+  { id: "move", title: "Move stablecoins", keys: ["send_usdc"] },
+  { id: "buy", title: "Buy tokenized stocks", keys: ["buy_per_usd", "buy_weekly_usd"] },
 ];
 
 /** Four words for what a field caps, in the words the card shows under it. */
 const CAPTION: Partial<Record<LimitKey, string>> = {
   send_usdc: "Max per transfer",
-  send_eth: "Max per transfer",
-  send_sol: "Max per transfer",
   buy_per_usd: "Max per order",
   buy_weekly_usd: "Max per week",
 };
@@ -169,7 +167,7 @@ export function LimitsPage() {
         .filter((field): field is LimitFieldView => field !== undefined),
     })).filter((group) => group.fields.length > 0);
     const rest = state.fields.filter((field) => !known.has(field.key));
-    return rest.length > 0 ? [...groups, { id: "other", title: "Also yours", keys: [], lead: null, fields: rest }] : groups;
+    return rest.length > 0 ? [...groups, { id: "other", title: "Also yours", keys: [] as LimitKey[], fields: rest }] : groups;
   }, [state]);
 
   if (state.kind === "loading") {
@@ -233,44 +231,17 @@ export function LimitsPage() {
             <h2 className="flow-value" style={{ fontSize: 16, lineHeight: "20px", fontWeight: 600 }}>
               {group.title}
             </h2>
-            {group.fields
-              .filter((field) => field.key === group.lead || group.lead === null)
-              .map((field) => (
-                <LimitInput
-                  key={field.key}
-                  field={field}
-                  value={values?.[field.key] ?? "0"}
-                  disabled={saving}
-                  onChange={(next) =>
-                    setValues((current) => (current ? { ...current, [field.key]: next } : current))
-                  }
-                />
-              ))}
-            {group.fields.filter((field) => field.key !== group.lead && group.lead !== null).length > 0 ? (
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns:
-                    group.fields.filter((field) => field.key !== group.lead).length > 1 ? "1fr 1fr" : "1fr",
-                  gap: 12,
-                  paddingTop: 4,
-                }}
-              >
-                {group.fields
-                  .filter((field) => field.key !== group.lead)
-                  .map((field) => (
-                    <LimitInput
-                      key={field.key}
-                      field={field}
-                      value={values?.[field.key] ?? "0"}
-                      disabled={saving}
-                      onChange={(next) =>
-                        setValues((current) => (current ? { ...current, [field.key]: next } : current))
-                      }
-                    />
-                  ))}
-              </div>
-            ) : null}
+            {group.fields.map((field) => (
+              <LimitInput
+                key={field.key}
+                field={field}
+                value={values?.[field.key] ?? "0"}
+                disabled={saving}
+                onChange={(next) =>
+                  setValues((current) => (current ? { ...current, [field.key]: next } : current))
+                }
+              />
+            ))}
           </div>
         ))}
         <FlowButtons>
