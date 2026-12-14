@@ -9,6 +9,7 @@ local/
 
 .venv-payments/
 node_modules/
+node_modules
 .env.*
 *-recovery-file.json
 *.pem
