@@ -1,17 +1,23 @@
 import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
 import { useCallback, useEffect, useState } from "react";
-import { ChainMark } from "@/components/chain-mark";
-import { Alert } from "@/components/ui/alert";
-import { Button } from "@/components/ui/button";
+import {
+  FlowButton,
+  FlowButtons,
+  FlowCard,
+  FlowDetail,
+  FlowDone,
+  FlowMarks,
+  FlowProblem,
+} from "@/flow/parts";
 
 /**
- * The page a person opens to approve one transfer with their own passkey.
+ * The card a person opens to approve one transfer with their own passkey.
  *
- * The terms come from a link signed over exactly them, so what this page shows
- * is what the API will sign. Enrolling happens once; approving is a single
- * assertion, good for the next few minutes and for nothing else.
+ * Two decisions live here, in the order they happen: set a passkey up (once per
+ * person, once per device), then approve this exact set of terms. What the card
+ * shows is what the signed link promised, so the API signs the same numbers.
  */
-type Stage = "loading" | "closed" | "ready" | "working" | "approved";
+type Stage = "loading" | "closed" | "need-passkey" | "ready" | "working" | "approved" | "cancelled";
 
 interface Terms {
   chain: "base" | "solana";
@@ -20,25 +26,47 @@ interface Terms {
   amount: string;
 }
 
+interface GasView {
+  sponsored: boolean;
+  estimated: { amount: string; symbol: string } | null;
+}
+
 interface PageData {
   terms: Terms;
   terms_hash: string;
   enrolled: boolean;
   enrolled_at: number | null;
   window_minutes: number;
+  gas?: GasView;
 }
 
 const symbolOf = (terms: Terms) => (terms.asset === "usdc" ? "USDC" : terms.chain === "base" ? "ETH" : "SOL");
 const chainOf = (terms: Terms) => (terms.chain === "base" ? "Base" : "Solana");
+const shortAddress = (address: string) => (address.length > 16 ? `${address.slice(0, 6)}…${address.slice(-6)}` : address);
+
+const linkParams = (query: string) => {
+  const params = new URLSearchParams(query);
+  const terms = {
+    u: params.get("u"),
+    until: params.get("until"),
+    sig: params.get("sig"),
+    chain: params.get("chain"),
+    asset: params.get("asset"),
+    to: params.get("to"),
+    amount: params.get("amount"),
+  };
+  return terms;
+};
 
 export function ApprovePage() {
   const [stage, setStage] = useState<Stage>("loading");
   const [data, setData] = useState<PageData | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  const [passkeyJustSet, setPasskeyJustSet] = useState(false);
   const query = window.location.search;
 
   useEffect(() => {
-    document.title = "Approve a transfer";
+    document.title = "Approve this transaction";
     const robots = document.createElement("meta");
     robots.name = "robots";
     robots.content = "noindex";
@@ -59,7 +87,7 @@ export function ApprovePage() {
           return;
         }
         setData(body);
-        setStage("ready");
+        setStage(body.enrolled ? "ready" : "need-passkey");
       } catch {
         if (live) {
           setProblem("Bailey could not be reached. Try again in a moment.");
@@ -72,206 +100,189 @@ export function ApprovePage() {
     };
   }, [query]);
 
-  const enroll = useCallback(async () => {
-    setStage("working");
-    setProblem(null);
-    try {
-      const params = new URLSearchParams(query);
-      const asked = await fetch("/approve/passkey/options", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          kind: "register",
-          u: params.get("u"),
-          until: params.get("until"),
-          sig: params.get("sig"),
-          chain: params.get("chain"),
-          asset: params.get("asset"),
-          to: params.get("to"),
-          amount: params.get("amount"),
-        }),
-      });
-      const body = (await asked.json()) as { challengeId?: string; options?: never; message?: string };
-      if (!asked.ok || !body.challengeId || !body.options) {
-        setProblem(body.message ?? "The passkey setup could not start.");
-        setStage("ready");
-        return;
+  const passkey = useCallback(
+    async (kind: "register" | "approve") => {
+      setStage("working");
+      setProblem(null);
+      try {
+        const asked = await fetch("/approve/passkey/options", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind, ...linkParams(query) }),
+        });
+        const body = (await asked.json()) as { challengeId?: string; options?: never; message?: string };
+        if (!asked.ok || !body.challengeId || !body.options) {
+          setProblem(body.message ?? "The passkey request could not start.");
+          setStage(kind === "register" ? "need-passkey" : "ready");
+          return;
+        }
+        const response =
+          kind === "register"
+            ? await startRegistration({ optionsJSON: body.options })
+            : await startAuthentication({ optionsJSON: body.options });
+        const verified = await fetch("/approve/passkey/verify", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind, challenge_id: body.challengeId, response, ...linkParams(query) }),
+        });
+        const answer = (await verified.json()) as { enrolled?: boolean; approved?: boolean; message?: string };
+        if (!verified.ok) {
+          setProblem(answer.message ?? "That did not go through.");
+          setStage(kind === "register" ? "need-passkey" : "ready");
+          return;
+        }
+        if (kind === "register") {
+          setData((current) => (current ? { ...current, enrolled: true } : current));
+          setPasskeyJustSet(true);
+          setStage("ready");
+          return;
+        }
+        setStage("approved");
+      } catch (error) {
+        const dismissed = error instanceof Error && error.name === "NotAllowedError";
+        setProblem(dismissed ? "The passkey prompt was dismissed." : "The passkey could not be used.");
+        setStage(kind === "register" ? "need-passkey" : "ready");
       }
-      const response = await startRegistration({ optionsJSON: body.options });
-      const verified = await fetch("/approve/passkey/verify", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          kind: "register",
-          challenge_id: body.challengeId,
-          response,
-          u: params.get("u"),
-          until: params.get("until"),
-          sig: params.get("sig"),
-          chain: params.get("chain"),
-          asset: params.get("asset"),
-          to: params.get("to"),
-          amount: params.get("amount"),
-        }),
-      });
-      const answer = (await verified.json()) as { enrolled?: boolean; message?: string };
-      if (!verified.ok) {
-        setProblem(answer.message ?? "The passkey could not be saved.");
-        setStage("ready");
-        return;
-      }
-      setData((current) => (current ? { ...current, enrolled: true } : current));
-      setStage("ready");
-    } catch (error) {
-      setProblem(error instanceof Error && error.name === "NotAllowedError" ? "The passkey prompt was dismissed." : "The passkey could not be set up.");
-      setStage("ready");
-    }
-  }, [query]);
+    },
+    [query],
+  );
 
-  const approve = useCallback(async () => {
-    setStage("working");
-    setProblem(null);
-    try {
-      const params = new URLSearchParams(query);
-      const asked = await fetch("/approve/passkey/options", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          kind: "approve",
-          u: params.get("u"),
-          until: params.get("until"),
-          sig: params.get("sig"),
-          chain: params.get("chain"),
-          asset: params.get("asset"),
-          to: params.get("to"),
-          amount: params.get("amount"),
-        }),
-      });
-      const body = (await asked.json()) as { challengeId?: string; options?: never; message?: string };
-      if (!asked.ok || !body.challengeId || !body.options) {
-        setProblem(body.message ?? "The approval could not start.");
-        setStage("ready");
-        return;
-      }
-      const response = await startAuthentication({ optionsJSON: body.options });
-      const verified = await fetch("/approve/passkey/verify", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          kind: "approve",
-          challenge_id: body.challengeId,
-          response,
-          u: params.get("u"),
-          until: params.get("until"),
-          sig: params.get("sig"),
-          chain: params.get("chain"),
-          asset: params.get("asset"),
-          to: params.get("to"),
-          amount: params.get("amount"),
-        }),
-      });
-      const answer = (await verified.json()) as { approved?: boolean; message?: string };
-      if (!verified.ok || !answer.approved) {
-        setProblem(answer.message ?? "The approval did not verify, so nothing was approved.");
-        setStage("ready");
-        return;
-      }
-      setStage("approved");
-    } catch (error) {
-      setProblem(error instanceof Error && error.name === "NotAllowedError" ? "The passkey prompt was dismissed." : "The approval could not be completed.");
-      setStage("ready");
-    }
-  }, [query]);
-
-  const terms = data?.terms;
+  const terms = data?.terms ?? null;
+  const gas = data?.gas ?? null;
 
   return (
-    <div className="mx-auto w-full max-w-[620px] px-6 pb-14">
-      <header className="pt-8">
-        <span className="inline-flex items-center gap-2.5">
-          <span className="relative size-[22px] overflow-hidden rounded-[6px] bg-[color:var(--ring)]" aria-hidden="true">
-            <span className="absolute inset-[5px] rotate-[-45deg] rounded-[2px] border-[1.5px] border-[color:var(--background)] border-r-transparent border-b-transparent" />
-          </span>
-          <span className="type-wordmark">Bailey</span>
-        </span>
-      </header>
+    <div className="flow">
+      {stage === "loading" ? <FlowCard title="Approve this transaction" lede="Reading the transfer…" /> : null}
 
-      <main>
-        <h1 className="type-title mt-16">Approve a transfer</h1>
-        <p className="type-lede">
-          {stage === "approved"
-            ? "Approved. The assistant can send it now, once, within the next few minutes."
-            : "Your passkey is what moves this, not a message in a chat. Check the details below, then approve them."}
-        </p>
+      {stage === "closed" ? (
+        <FlowCard title="This link is closed" lede={problem ?? "Open a fresh link from your assistant."} />
+      ) : null}
 
-        {problem ? (
-          <Alert variant="error" role="status" className="banner-in mt-8 text-[0.9375rem]">
-            {problem}
-          </Alert>
-        ) : null}
+      {stage === "need-passkey" && (!terms || !data?.enrolled) ? (
+        passkeyJustSet ? (
+          <FlowCard title="Passkey is ready" lede="Your fingerprint, Face ID or screen lock now approves transfers on this device.">
+            <FlowButtons>
+              <FlowButton onClick={() => void passkey("approve")}>Continue to approval</FlowButton>
+              <FlowButton variant="quiet" onClick={() => setPasskeyJustSet(false)}>
+                Review the details again
+              </FlowButton>
+            </FlowButtons>
+          </FlowCard>
+        ) : (
+          <FlowCard
+            title="Setup a passkey"
+            lede="Set up a passkey with your fingerprint, Face ID or screen lock. No password needed."
+          >
+            {problem ? <FlowProblem>{problem}</FlowProblem> : null}
+            {terms && data ? <TermsPanel terms={terms} windowMinutes={data.window_minutes} gas={gas} /> : null}
+            <FlowButtons>
+              <FlowButton onClick={() => void passkey("register")}>Continue</FlowButton>
+              <FlowButton variant="quiet" onClick={() => setStage("ready")}>
+                Maybe later
+              </FlowButton>
+            </FlowButtons>
+          </FlowCard>
+        )
+      ) : null}
 
-        {stage === "loading" ? (
-          <p className="mt-14 text-[0.9375rem] text-[color:var(--muted-foreground)]">Reading the transfer…</p>
-        ) : null}
-
-        {terms ? (
-          <dl className="mt-11 grid gap-y-4 border-t border-[color:var(--border)] pt-8 text-[0.9375rem]">
-            <Row name="Amount">{`${terms.amount} ${symbolOf(terms)}`}</Row>
-            <Row name="Chain">
-              <ChainMark chain={terms.chain} className="mr-2 -mt-px inline-block size-[1.05em] align-[-0.16em]" />
-              {chainOf(terms)}
-            </Row>
-            <Row name="To">
-              <span className="break-all font-mono text-[0.8125rem]">{terms.to}</span>
-            </Row>
-            {data ? <Row name="Good for">{`${data.window_minutes} minutes after you approve`}</Row> : null}
-          </dl>
-        ) : null}
-
-        {stage === "ready" && terms ? (
-          <div className="mt-8 flex flex-wrap items-center gap-4">
-            {data?.enrolled ? (
-              <Button size="xl" onClick={() => void approve()}>
-                Approve with my passkey
-              </Button>
+      {stage === "ready" && terms && data ? (
+        <FlowCard
+          title="Approve this transaction"
+          lede="Review the transaction details, then verify with your passkey."
+        >
+          {problem ? <FlowProblem>{problem}</FlowProblem> : null}
+          {passkeyJustSet ? <p className="flow-help">Passkey added — approve the transfer below.</p> : null}
+          <TermsPanel terms={terms} windowMinutes={data.window_minutes} gas={gas} />
+          <FlowButtons>
+            {data.enrolled ? (
+              <FlowButton onClick={() => void passkey("approve")}>Approve transaction</FlowButton>
             ) : (
-              <Button size="xl" onClick={() => void enroll()}>
-                Set up a passkey
-              </Button>
+              <FlowButton onClick={() => void passkey("register")}>Set up a passkey</FlowButton>
             )}
-            <span className="text-[0.875rem] text-[color:var(--muted-foreground)]">
-              {data?.enrolled ? "Face ID, Touch ID, Windows Hello or a security key." : "One time, on this device."}
-            </span>
-          </div>
-        ) : null}
+            <FlowButton variant="danger" onClick={() => setStage("cancelled")}>
+              Cancel
+            </FlowButton>
+          </FlowButtons>
+        </FlowCard>
+      ) : null}
 
-        {stage === "working" ? (
-          <p className="mt-8 text-[0.9375rem] text-[color:var(--muted-foreground)]">Waiting for your passkey…</p>
-        ) : null}
+      {stage === "working" ? (
+        <FlowCard title="Waiting for your passkey" lede="Confirm with your fingerprint, face or screen lock.">
+          <FlowButtons>
+            <FlowButton busy disabled>
+              Verifying
+            </FlowButton>
+          </FlowButtons>
+        </FlowCard>
+      ) : null}
 
-        {stage === "approved" ? (
-          <Alert role="status" className="banner-in mt-8 border-[color:var(--border)] bg-[color:var(--card)] text-[0.9375rem] text-[color:var(--muted-foreground)]">
-            <span>
-              <span className="checked text-[color:var(--foreground)]">Approved</span> — go back to the chat and ask it to
-              send the same transfer.
-            </span>
-          </Alert>
-        ) : null}
-      </main>
+      {stage === "approved" && terms && data ? (
+        <FlowCard title="Transaction approved">
+          <FlowDone>
+            {`The assistant can send ${terms.amount} ${symbolOf(terms)} on ${chainOf(terms)} now — once, within ${data.window_minutes} minutes.`}
+          </FlowDone>
+          <FlowButtons>
+            <FlowButton variant="quiet" onClick={() => window.close()}>
+              Close this page
+            </FlowButton>
+          </FlowButtons>
+        </FlowCard>
+      ) : null}
 
-      <footer className="mt-11 flex flex-wrap justify-between gap-x-6 gap-y-2 border-t border-[color:var(--border)] pt-6 text-[0.8125rem] text-[color:var(--muted-foreground)]">
-        <span>Nothing is signed until you approve.</span>
-        {data?.enrolled_at ? <span>Passkey added {new Date(data.enrolled_at).toLocaleDateString("en-GB", { dateStyle: "medium" })}</span> : null}
-      </footer>
+      {stage === "cancelled" ? (
+        <FlowCard title="Nothing was approved" lede="This transfer cannot go through unless you open the link again.">
+          <FlowButtons>
+            <FlowButton onClick={() => setStage("ready")}>Go back</FlowButton>
+          </FlowButtons>
+        </FlowCard>
+      ) : null}
     </div>
   );
 }
 
-function Row({ name, children }: { name: string; children: React.ReactNode }) {
+/**
+ * What is being sent, to whom, on which chain — and what the gas costs, in the
+ * one shape that is true right now: sponsored, estimated, or paid from the wallet.
+ */
+function TermsPanel({
+  terms,
+  windowMinutes,
+  gas,
+}: {
+  terms: Terms;
+  windowMinutes: number;
+  gas: GasView | null;
+}) {
+  // A stablecoin total is money and reads as money; a native amount keeps its unit.
+  const total = terms.asset === "usdc" ? `$${Number(terms.amount).toFixed(2)}` : `${terms.amount} ${symbolOf(terms)}`;
   return (
-    <div className="grid grid-cols-[92px_1fr] items-baseline gap-4">
-      <dt className="text-[color:var(--muted-foreground)]">{name}</dt>
-      <dd className="m-0 tabular-nums">{children}</dd>
-    </div>
+    <>
+      <FlowDetail
+        aside={
+          <div className="flow-detail-row">
+            <span>{gas?.sponsored ? "Gas" : "Gas fee"}</span>
+            <span className="flow-detail-value" style={{ fontWeight: 500 }}>
+              {gas?.sponsored
+                ? "Sponsored — you pay none"
+                : gas?.estimated
+                  ? `≈ ${gas.estimated.amount} ${gas.estimated.symbol}`
+                  : "Paid from your wallet"}
+            </span>
+          </div>
+        }
+      >
+        <span className="flow-label">Sending</span>
+        <span className="flow-value" style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+          <FlowMarks chain={terms.chain} asset={terms.asset} />
+          <span style={{ fontFamily: "var(--font-mono)", fontSize: 13, lineHeight: "16px" }}>{shortAddress(terms.to)}</span>
+        </span>
+        <span className="flow-label">Total</span>
+        <span className="flow-total">{total}</span>
+        <span className="flow-help">
+          {terms.amount} {symbolOf(terms)} on {chainOf(terms)}
+        </span>
+      </FlowDetail>
+      <p className="flow-help">Approval is good for {windowMinutes} minutes, and for this transfer only.</p>
+    </>
   );
 }

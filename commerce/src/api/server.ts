@@ -666,13 +666,28 @@ export function createApiServer(options: ApiOptions) {
     // the person by hash and nothing else, and it expires after a week.
     // The limits page is the React app; these two routes are everything it
     // needs. The link is the credential, so neither asks for an API key.
-    if ((path === '/' || path === '/limits' || path === '/approve') && method === 'GET') {
+    if ((path === '/' || path === '/limits' || path === '/approve' || path === '/passkey') && method === 'GET') {
       return sendShell(response);
     }
 
     // A transfer's approval page: the person's own passkey, on a link signed
     // over the exact terms, so nothing a model writes can stand in for it.
     if (options.stocks && path.startsWith('/approve/')) {
+      /**
+       * What gas will look like for this transfer. The operator says whether the
+       * deployment sponsors it and, when it does not, what one costs; with neither
+       * the page says the fee comes from the wallet instead of inventing a number.
+       */
+      const gasView = (chain: 'base' | 'solana') => {
+        const sponsored = ['1', 'true', 'yes', 'on'].includes(String(process.env.STOCKS_GAS_SPONSORED ?? '').trim().toLowerCase());
+        const estimate = String(process.env.STOCKS_GAS_ESTIMATE ?? '').trim();
+        return {
+          sponsored,
+          estimated: /^\d+(?:\.\d{1,8})?$/.test(estimate)
+            ? { amount: estimate, symbol: chain === 'base' ? 'ETH' : 'SOL' }
+            : null,
+        };
+      };
       const web0 = options.stocks;
       const body = method === 'POST' ? await readBody(request) : {};
       const pick = (name: 'u' | 'until' | 'sig' | 'chain' | 'asset' | 'to' | 'amount'): string => {
@@ -716,6 +731,7 @@ export function createApiServer(options: ApiOptions) {
           enrolled: passkey !== null,
           enrolled_at: passkey?.createdAt ?? null,
           window_minutes: Math.round(APPROVAL_WINDOW_MS / 60_000),
+          gas: gasView(terms.chain),
         });
         return;
       }
