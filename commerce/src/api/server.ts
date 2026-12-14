@@ -47,7 +47,7 @@ import { AGENT_PROFILE_PATH, agentProfile } from '../merchants/ucp/profile.ts';
 import { StoreResolver } from '../merchants/resolver.ts';
 import { buyAtUcpStore } from '../merchants/ucp/buy.ts';
 import { choosePayment, completeTransferOrder, reachCardForm } from '../merchants/browser/checkout.ts';
-import { observeOrderPage } from '../merchants/browser/order-status.ts';
+import { observeBrowserOrder } from '../jobs/observe.ts';
 import { quotePage } from '../merchants/browser/quote.ts';
 import { readDeliveryAddress } from '../core/address.ts';
 import type { UcpPurchases } from '../payments/sapiom.ts';
@@ -2310,8 +2310,11 @@ export function createApiServer(options: ApiOptions) {
       const observedAt = Number(body.observed_at ?? at);
       const signature = String(request.headers['x-worker-signature'] ?? '');
       const assertion = JSON.stringify({ order_id: id, scope: 'observe', observed_at: observedAt });
-      if (!verify(options.approvalSecret, assertion, signature, at, APPROVAL_WINDOW_SECONDS)) {
-        throw new CommerceError('unauthorized', 'worker assertion is missing or not valid');
+      // The worker has no API key and proves itself with a signature; a developer
+      // reaching this line is already authenticated. A signature that is present
+      // and does not verify is still refused, so neither path is a way in.
+      if (signature && !verify(options.approvalSecret, assertion, signature, at, APPROVAL_WINDOW_SECONDS)) {
+        throw new CommerceError('unauthorized', 'worker assertion is not valid');
       }
       const order = await store.order(developer.id, id);
       // A placed or shipped order stays observable: watching it is how the store's
@@ -2327,36 +2330,30 @@ export function createApiServer(options: ApiOptions) {
       if (order.statusUrl) {
         const provider = options.provider;
         if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to read an order page with');
-        const { observed } = await observeOrderPage({
-          provider, url: order.statusUrl, userId: order.userRefHash, city: order.city, device: order.device,
+        // The same reader the worker's schedule uses, so a caller's look and a
+        // tick agree — and both stamp the order, so neither is read again for free.
+        const found = await observeBrowserOrder({
+          store,
+          provider,
+          developerId: developer.id,
+          order,
+          now: observedAt,
         });
-        let current = order;
-        const steps: string[] = [];
-        if ((observed.paid || observed.shipped || observed.delivered) && current.status === 'awaiting_user') {
-          current = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'merchant' }, { now: at });
-          steps.push('paid');
-        }
-        if ((observed.placed || observed.shipped || observed.delivered) && current.status === 'paid') {
-          current = await store.recordEvent(developer.id, id, { type: 'merchant_confirmed', actor: 'merchant' }, { now: at });
-          steps.push('placed');
-        }
-        if ((observed.shipped || observed.delivered) && current.status === 'placed') {
-          current = await store.recordEvent(developer.id, id, { type: 'shipment_confirmed', actor: 'merchant' }, {
-            now: at,
-            ...(observed.tracking ? { receipt: observed.tracking } : {}),
-          });
-          steps.push('shipped');
-        }
-        if (steps.length > 0) notify(current);
+        if (found.advanced.length > 0) notify(found.order);
         send(response, 200, {
-          ...orderView(current),
-          merchant_order_ref: current.merchantOrderRef,
-          status_url: current.statusUrl,
+          ...orderView(found.order),
+          merchant_order_ref: found.order.merchantOrderRef,
+          status_url: found.order.statusUrl,
           observed: {
-            paid: observed.paid, placed: observed.placed, shipped: observed.shipped, delivered: observed.delivered,
-            tracking: observed.tracking, carrier: observed.carrier, evidence: observed.evidence,
+            paid: found.observed.paid,
+            placed: found.observed.placed,
+            shipped: found.observed.shipped,
+            delivered: found.observed.delivered,
+            tracking: found.observed.tracking,
+            carrier: found.observed.carrier,
+            evidence: found.observed.evidence,
           },
-          advanced: steps,
+          advanced: found.advanced,
         });
         return;
       }

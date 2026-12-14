@@ -115,9 +115,12 @@ async function shop(): Promise<{ origin: string; close(): Promise<void> }> {
     }
     if (url === '/orders/token123') {
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      response.end(statusPage === 'shipped'
-        ? '<!doctype html><html><body><h1>Order #1008</h1><p>Paid. Fulfilled.</p><p>Tracking number: GIG123456789</p><p>GIG logistics</p></body></html>'
-        : '<!doctype html><html><body><h1>Order #1008</h1><p>Order received. Awaiting payment confirmation.</p></body></html>');
+      const pages: Record<string, string> = {
+        shipped: '<!doctype html><html><body><h1>Order #1008</h1><p>Paid. Fulfilled.</p><p>Tracking number: GIG123456789</p><p>GIG logistics</p></body></html>',
+        paid: '<!doctype html><html><body><h1>Order #1008</h1><p>Paid. Payment received in full.</p></body></html>',
+        quiet: '<!doctype html><html><body><h1>Order #1008</h1><p>Waiting to hear from the store.</p></body></html>',
+      };
+      response.end(pages[statusPage] ?? pages.quiet!);
       return;
     }
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(CART);
@@ -319,6 +322,51 @@ describe("reading a store's own order page", () => {
     assert.equal(body.observed.carrier, 'GIG');
     // The store's own words are kept, so the claim can be checked.
     assert.match(String(body.observed.evidence), /Fulfilled/);
+  });
+
+  it('answers a developer who has only their API key', async () => {
+    const created = (await (await createOrder({})).json()) as Record<string, any>;
+    const id = String(created.order_id);
+    await approve(id, 'challenge-observe-2');
+    await placeTransfer(id);
+    statusPage = 'paid';
+
+    const answered = await fetch(`${api.base}/v1/orders/${id}/observe`, {
+      method: 'POST',
+      headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    const body = (await answered.json()) as Record<string, any>;
+    assert.equal(answered.status, 200, JSON.stringify(body));
+    assert.deepEqual(body.advanced, ['paid']);
+    assert.equal(body.status, 'paid');
+  });
+
+  it('still refuses a worker signature that does not verify', async () => {
+    const created = (await (await createOrder({})).json()) as Record<string, any>;
+    const id = String(created.order_id);
+    await approve(id, 'challenge-observe-3');
+    await placeTransfer(id);
+
+    const answered = await fetch(`${api.base}/v1/orders/${id}/observe`, {
+      method: 'POST',
+      headers: { 'x-api-key': api.key, 'content-type': 'application/json', 'x-worker-signature': 'not-a-signature' },
+      body: '{}',
+    });
+    assert.equal(answered.status, 401);
+  });
+
+  it('stamps the look, so the schedule does not read the page again for free', async () => {
+    const created = (await (await createOrder({})).json()) as Record<string, any>;
+    const id = String(created.order_id);
+    await approve(id, 'challenge-observe-4');
+    await placeTransfer(id);
+    statusPage = 'quiet';
+
+    const answered = await observe(id);
+    assert.equal(answered.status, 200);
+    const due = await apiStore.ordersToObserve({ now: Date.now() });
+    assert.equal(due.some((entry: { orderId: string }) => entry.orderId === id), false);
   });
 
   it('is idempotent: a second read of a shipped order advances nothing', async () => {

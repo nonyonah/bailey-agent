@@ -36,6 +36,7 @@ export function createMcpServer(options: McpOptions): McpServer {
   server.registerTool('store_buy', schemas.store_buy, async (input) => handlers.storeBuy(input));
   server.registerTool('store_checkout', schemas.store_checkout, async (input) => handlers.storeCheckout(input));
   server.registerTool('place_transfer', schemas.place_transfer, async (input) => handlers.placeTransfer(input));
+  server.registerTool('observe_order', schemas.observe_order, async (input) => handlers.observeOrder(input));
   server.registerTool('list_stocks', schemas.list_stocks, async (input) => handlers.listStocks(input));
   server.registerTool('buy_stock', schemas.buy_stock, async (input) => handlers.buyStock(input));
   server.registerTool('create_dca_plan', schemas.create_dca_plan, async (input) => handlers.createPlan(input));
