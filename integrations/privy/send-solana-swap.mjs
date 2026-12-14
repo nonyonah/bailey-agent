@@ -12,6 +12,9 @@ import { authContext, signerFailure } from './authorization.mjs';
 import { readFileSync } from 'node:fs';
 
 const SOLANA_MAINNET = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
+/** CAIP-2 for Solana devnet, where a transfer can be watched for free. */
+const SOLANA_DEVNET = 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1';
+const CLUSTERS = { mainnet: SOLANA_MAINNET, devnet: SOLANA_DEVNET };
 const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const TRANSACTION = /^[A-Za-z0-9+/=]{100,20000}$/;
 const MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -124,12 +127,14 @@ try {
       if (routes.length === 0) fail('No swap router is configured');
       if (!routes.some((key) => bytes.includes(key))) fail('That transaction does not call a swap router this service uses');
 
+      const cluster = CLUSTERS[request.cluster ?? 'mainnet'];
+      if (!cluster) fail('Unknown Solana cluster');
       const result = await privy.wallets().solana().signAndSendTransaction(walletId(request), {
-        caip2: SOLANA_MAINNET,
+        caip2: cluster,
         transaction: request.transaction,
         ...authContext(),
       });
-      if (result.caip2 !== SOLANA_MAINNET || typeof result.hash !== 'string' || result.hash === '') {
+      if (result.caip2 !== cluster || typeof result.hash !== 'string' || result.hash === '') {
         fail('Unexpected Privy response');
       }
       process.stdout.write(JSON.stringify({ signature: result.hash }));

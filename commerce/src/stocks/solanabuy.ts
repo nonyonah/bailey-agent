@@ -57,6 +57,7 @@ export interface SolanaSigner {
     transaction: string,
     expected: { to: string; lamports: bigint },
     walletId: string,
+    options?: { cluster?: 'mainnet' | 'devnet' },
   ): Promise<{ signature: string }>;
 }
 

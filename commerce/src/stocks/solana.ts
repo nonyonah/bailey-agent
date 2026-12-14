@@ -15,8 +15,15 @@ export const JUPITER_PROGRAM = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4';
 
 const DEFAULT_RPC = 'https://api.mainnet-beta.solana.com';
 
-export function solscanTx(signature: string): string {
-  return `https://solscan.io/tx/${signature}`;
+/**
+ * Where a signature can be watched. Solscan indexes mainnet only, so a devnet
+ * transfer points at Solana's own explorer with the cluster named, which is the
+ * one place it will actually show up.
+ */
+export function solscanTx(signature: string, cluster: 'mainnet' | 'devnet' = 'mainnet'): string {
+  return cluster === 'mainnet'
+    ? `https://solscan.io/tx/${signature}`
+    : `https://explorer.solana.com/tx/${signature}?cluster=devnet`;
 }
 
 export interface SolanaOutcome {
