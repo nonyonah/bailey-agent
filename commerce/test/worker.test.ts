@@ -380,7 +380,7 @@ describe('the transfer route', async () => {
       user_ref: 'user-transfers',
     });
     assert.equal(created.status, 201, JSON.stringify(created.body));
-    const termsHash = decodeURIComponent((new URL(`https://x.test/${created.body.approval_url}`).hash.split('terms=')[1] ?? ''));
+    const termsHash = new URL(created.body.approval_url).searchParams.get('terms') ?? '';
     const approval = {
       order_id: created.body.order_id,
       terms_hash: termsHash,
