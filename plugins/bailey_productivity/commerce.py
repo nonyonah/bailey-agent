@@ -313,12 +313,12 @@ def dispatch(args, client=None):
     api = client or _client()
     # Storing a card needs no sender identity: the person proves it themselves with their passkey.
     if action == 'vault_link':
-        handoff = api.vault_link()
+        handoff = api.vault_link(tester_identity())
         return {**handoff, 'instruction': ('Send this link to the person as a message of its own and tell them to store '
                                            'the card there themselves with their passkey. Never ask for a card number, '
                                            'expiry or CVC in chat.')}
     if action == 'vault_status':
-        return api.vault_session(args['session_id']) if args.get('session_id') else api.vault_card()
+        return api.vault_session(args['session_id']) if args.get('session_id') else api.vault_card(tester_identity())
     if action == 'wallet':
         details = api.swap_wallet()
         balances = {network: (None if value is None else float(value))

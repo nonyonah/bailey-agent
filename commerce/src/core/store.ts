@@ -126,6 +126,16 @@ CREATE TABLE IF NOT EXISTS browser_sessions (
   user_id TEXT PRIMARY KEY, city TEXT NOT NULL, device TEXT NOT NULL,
   iv TEXT NOT NULL, tag TEXT NOT NULL, data TEXT NOT NULL,
   saved_at BIGINT NOT NULL, expires_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS vault_sessions (
+  id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, status TEXT NOT NULL,
+  test_mode INTEGER NOT NULL DEFAULT 0, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL,
+  linked_at BIGINT, user_id TEXT);
+CREATE INDEX IF NOT EXISTS vault_sessions_owner ON vault_sessions(user_ref_hash, created_at);
+CREATE TABLE IF NOT EXISTS vault_users (
+  user_ref_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, test_mode INTEGER NOT NULL DEFAULT 0,
+  linked_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS webhook_events (
+  id TEXT PRIMARY KEY, source TEXT NOT NULL, received_at BIGINT NOT NULL);
 `;
 
 const ROW_ORDER =
@@ -1343,6 +1353,81 @@ export class Store {
       [userRefHash],
     );
     return rows.map((row) => ({ symbol: row.symbol, tokensAtomic: row.tokens_atomic, updatedAt: num(row.updated_at) }));
+  }
+
+  /**
+   * Remember a vault session against the person who asked for it. Agentcard's
+   * webhook names only the session, so this row is how the event finds its person.
+   */
+  async rememberVaultSession(input: {
+    id: string;
+    userRefHash: string;
+    status: string;
+    testMode: boolean;
+    createdAt: number;
+    expiresAt: number;
+  }): Promise<void> {
+    await this.#all(
+      `INSERT INTO vault_sessions(id,user_ref_hash,status,test_mode,created_at,expires_at)
+       VALUES($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (id) DO UPDATE SET status=excluded.status`,
+      [input.id, input.userRefHash, input.status, input.testMode ? 1 : 0, input.createdAt, input.expiresAt],
+    );
+  }
+
+  async vaultSession(id: string): Promise<{
+    userRefHash: string; status: string; testMode: boolean; expiresAt: number;
+    userId: string | null; linkedAt: number | null;
+  } | null> {
+    const row = await this.#one<{
+      user_ref_hash: string; status: string; test_mode: number; expires_at: string | number;
+      user_id: string | null; linked_at: string | number | null;
+    }>('SELECT user_ref_hash,status,test_mode,expires_at,user_id,linked_at FROM vault_sessions WHERE id=$1', [id]);
+    if (!row) return null;
+    return {
+      userRefHash: row.user_ref_hash,
+      status: row.status,
+      testMode: Number(row.test_mode) === 1,
+      expiresAt: num(row.expires_at),
+      userId: row.user_id,
+      linkedAt: row.linked_at === null ? null : num(row.linked_at),
+    };
+  }
+
+  /** The session keeps the user id it was given, so a link known from a webhook needs no second call. */
+  async markVaultSessionLinked(id: string, userId: string, now = Date.now()): Promise<void> {
+    await this.#all("UPDATE vault_sessions SET status='linked', user_id=$2, linked_at=$3 WHERE id=$1", [id, userId, now]);
+  }
+
+  /** One stored card per person: storing another replaces it, never adds a second. */
+  async linkVaultUser(input: { userRefHash: string; userId: string; testMode: boolean; at?: number }): Promise<void> {
+    const at = input.at ?? Date.now();
+    await this.#all(
+      `INSERT INTO vault_users(user_ref_hash,user_id,test_mode,linked_at) VALUES($1,$2,$3,$4)
+       ON CONFLICT (user_ref_hash) DO UPDATE SET user_id=excluded.user_id,test_mode=excluded.test_mode,linked_at=excluded.linked_at`,
+      [input.userRefHash, input.userId, input.testMode ? 1 : 0, at],
+    );
+  }
+
+  async vaultUser(userRefHash: string): Promise<{ userId: string; testMode: boolean; linkedAt: number } | null> {
+    const row = await this.#one<{ user_id: string; test_mode: number; linked_at: string | number }>(
+      'SELECT user_id,test_mode,linked_at FROM vault_users WHERE user_ref_hash=$1',
+      [userRefHash],
+    );
+    if (!row) return null;
+    return { userId: row.user_id, testMode: Number(row.test_mode) === 1, linkedAt: num(row.linked_at) };
+  }
+
+  /** Deliveries are at least once, so a repeat is recognised before it is acted on. */
+  async webhookEventSeen(id: string): Promise<boolean> {
+    return Boolean(await this.#one<{ id: string }>('SELECT id FROM webhook_events WHERE id=$1', [id]));
+  }
+
+  async recordWebhookEvent(id: string, source: string, now = Date.now()): Promise<void> {
+    await this.#all(
+      'INSERT INTO webhook_events(id,source,received_at) VALUES($1,$2,$3) ON CONFLICT (id) DO NOTHING',
+      [id, source, now],
+    );
   }
 }
 

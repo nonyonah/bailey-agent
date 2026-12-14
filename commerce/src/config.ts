@@ -19,7 +19,7 @@ import { PlaywrightProvider, SqlSessionStore, sessionKeyFromEnv } from './browse
 import { browserFromEnv } from './browser/remote.ts';
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
-import { AgentcardVaultSessions, VaultUserStore, vaultSessionsFromEnv } from './payments/vaultsession.ts';
+import { AgentcardVaultSessions, vaultSessionsFromEnv } from './payments/vaultsession.ts';
 import { vaultFromEnv, type CardVault } from './payments/vault.ts';
 import { purchasesFromEnv, type UcpPurchases } from './payments/sapiom.ts';
 import { payoutFromEnv, type PayoutRail } from './payments/rails.ts';
@@ -55,8 +55,8 @@ export interface RuntimeConfig {
   readonly vault: CardVault;
   /** Agentcard Vault sessions: the person's own card, stored once. Null without credentials. */
   readonly vaultSessions: AgentcardVaultSessions | null;
-  /** Where the linked Agentcard user id lives. */
-  readonly vaultUsers: VaultUserStore;
+  /** Agentcard's webhook signing secret, when the operator registered an endpoint. */
+  readonly vaultWebhook: { readonly secret: string; readonly clientId: string | null } | null;
   /** Buying at a store that speaks UCP, when the operator set a vault user key. */
   readonly payments: UcpPurchases | null;
   /** Paying a merchant's transfer instruction, when the operator set a payout rail. */
@@ -240,10 +240,6 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
 
   const root = path.dirname(dbPath !== '' ? dbPath : path.join(process.cwd(), 'commerce.db'));
   const auditDir = env.COMMERCE_AUDIT_DIR ?? path.join(root, 'audit');
-  // The Agentcard user id is the one thing the vault leaves behind, and it is
-  // kept beside the audit trail rather than in the database: it is a fact about
-  // this deployment's card, not about an order.
-  const vaultUsersDir = env.COMMERCE_VAULT_USERS_DIR ?? path.join(root, 'vault-users');
   mkdirSync(auditDir, { recursive: true, mode: 0o700 });
 
   const store = new Store(target);
@@ -304,7 +300,9 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     affiliate,
     vault: vaultFromEnv(env),
     vaultSessions: vaultSessionsFromEnv(env),
-    vaultUsers: new VaultUserStore(vaultUsersDir),
+    vaultWebhook: env.AGENTCARD_WEBHOOK_SECRET
+      ? { secret: env.AGENTCARD_WEBHOOK_SECRET, clientId: env.AGENTCARD_CLIENT_ID ?? null }
+      : null,
     payments: purchasesFromEnv(env),
     payout: payoutFromEnv(env),
     mcpHttp: mcpHttpFromEnv(env),
