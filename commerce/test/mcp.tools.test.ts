@@ -128,6 +128,8 @@ describe('a stock tool asked by a signed-in caller', async () => {
 describe('the store path tools', () => {
   const ADDRESS = { name: 'Nonso Onah', phone: '+2348012345678', street: '12 Admiralty Way', city: 'Lekki', state: 'Lagos' };
 
+  let observed: { advanced: string[] } = { advanced: [] };
+
   function storeRecorder() {
     const seen: Array<{ tool: string; args: unknown }> = [];
     const client = {
@@ -155,6 +157,25 @@ describe('the store path tools', () => {
           approval_required: true, approved: false, receipt: null, updated_at: '2026-12-14T00:00:00.000Z',
           approval_url: 'https://review.bailey.test/approve?order=ord_000000000000000000000001',
           checkout_url: input.url, next_step: 'approve this ceiling',
+        };
+      },
+      async observeOrder(orderId: string) {
+        seen.push({ tool: 'observeOrder', args: orderId });
+        return {
+          order_id: orderId,
+          status: observed.advanced.length > 0 ? 'shipped' : 'awaiting_user',
+          merchant_order_ref: '#1008',
+          status_url: 'https://supermart.ng/orders/token123',
+          observed: {
+            paid: observed.advanced.length > 0,
+            placed: observed.advanced.length > 0,
+            shipped: observed.advanced.includes('shipped'),
+            delivered: false,
+            tracking: observed.advanced.includes('shipped') ? 'GIG123456789' : null,
+            carrier: observed.advanced.includes('shipped') ? 'GIG' : null,
+            evidence: 'Order #1008',
+          },
+          advanced: observed.advanced,
         };
       },
       async placeTransfer(orderId: string, delivery: Record<string, unknown>) {
@@ -231,6 +252,27 @@ describe('the store path tools', () => {
     assert.match(String(placed.next_step), /never moves the money/i);
     const sent = seen[0]?.args as Record<string, any>;
     assert.equal(sent.orderId, 'ord_000000000000000000000001');
+  });
+
+  it('reads the store page and passes on the waybill without overclaiming', async () => {
+    observed = { advanced: ['paid', 'placed', 'shipped'] };
+    const { client, seen } = storeRecorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'photon:+2348000000000' });
+    const found = text(await handlers.observeOrder({ order_id: 'ord_000000000000000000000001' }));
+    assert.equal(found.status, 'shipped');
+    assert.deepEqual(found.advanced, ['paid', 'placed', 'shipped']);
+    assert.equal((found.observed as Record<string, unknown>).tracking, 'GIG123456789');
+    assert.match(String(found.next_step), /pass on any waybill verbatim/i);
+    assert.equal(seen[0]?.args, 'ord_000000000000000000000001');
+  });
+
+  it('says a quiet page changed nothing, and forbids inventing a date', async () => {
+    observed = { advanced: [] };
+    const { client } = storeRecorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'photon:+2348000000000' });
+    const found = text(await handlers.observeOrder({ order_id: 'ord_000000000000000000000001' }));
+    assert.deepEqual(found.advanced, []);
+    assert.match(String(found.next_step), /do not promise a delivery date/i);
   });
 
   it('buys at a UCP store and delivers the vault approval link', async () => {

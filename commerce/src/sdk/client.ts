@@ -431,6 +431,26 @@ export class CommerceClient {
     });
   }
 
+  /** Ask the store's own page what happened, now, rather than at the next tick. */
+  observeOrder(orderId: string) {
+    return this.#call<{
+      order_id: string;
+      status: string;
+      merchant_order_ref: string | null;
+      status_url: string | null;
+      observed: {
+        paid: boolean;
+        placed: boolean;
+        shipped: boolean;
+        delivered: boolean;
+        tracking: string | null;
+        carrier: string | null;
+        evidence: string;
+      };
+      advanced: string[];
+    }>(`/v1/orders/${encodeURIComponent(orderId)}/observe`, { method: 'POST', body: '{}' });
+  }
+
   createOrder(input: {
     quoteId: string;
     mode: 'handoff' | 'browser';

@@ -116,6 +116,11 @@ export const schemas = {
       delivery: deliverySchema,
     }),
   },
+  observe_order: {
+    description:
+      'Look at the store’s own order page now, without waiting for the schedule, and advance the order when the page says so: paid, placed, shipped, with the carrier waybill. Reading presses no control and moves no money. The worker also watches on its own, every half hour while the person may still be paying and hourly after.',
+    inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
+  },
   status: {
     description: 'Read one order’s status. Status is quoted, awaiting_user, paid, placed, shipped, failed or cancelled.',
     inputSchema: z.object({ order_id: z.string().min(1) }),
@@ -347,6 +352,21 @@ export function createToolHandlers(options: {
           ...placed,
           next_step:
             'Hand the person the bank, the account number, the amount and the order number. They pay it from their own bank app with that number as the reference. This service never moves the money and must not claim the order is paid.',
+        });
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async observeOrder(input: { order_id: string }): Promise<ToolResult> {
+      try {
+        const found = await options.client.observeOrder(input.order_id);
+        return ok({
+          ...found,
+          next_step:
+            found.advanced.length > 0
+              ? `The store’s own page moved this order to ${found.status}. Tell the person what changed, and pass on any waybill verbatim.`
+              : 'The store’s page said nothing new. The order stands where it was; do not read silence as a change and do not promise a delivery date it did not give.',
         });
       } catch (error) {
         return fail(error);
