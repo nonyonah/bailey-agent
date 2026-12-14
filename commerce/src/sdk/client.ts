@@ -249,12 +249,17 @@ export interface LinkedSessionView {
   readonly removed?: boolean;
 }
 
+export interface StreetAddress {
+  readonly name: string;
+  readonly phone: string;
+  readonly street: string;
+  readonly city: string;
+  readonly state: string;
+}
+
 export type Delivery =
   | { readonly type: 'coordinates'; readonly latitude: number; readonly longitude: number }
-  | {
-      readonly type: 'address';
-      readonly address: { readonly name: string; readonly phone: string; readonly street: string; readonly city: string; readonly state: string };
-    };
+  | { readonly type: 'address'; readonly address: StreetAddress };
 
 export class CommerceClient {
   readonly #options: ClientOptions;
@@ -310,6 +315,119 @@ export class CommerceClient {
     return this.#call<QuoteView>('/v1/quote', {
       method: 'POST',
       body: JSON.stringify({ item_id: itemId, delivery, ...options, user_ref: options.userRef }),
+    });
+  }
+
+  /**
+   * The link-driven path: a store the person named, not one we integrated. Each
+   * answer says what the API decided, and nothing here approves or pays anything.
+   */
+  resolveStore(store: string) {
+    return this.#call<{
+      tier: 'ucp' | 'adapter' | 'browser' | 'unsupported';
+      host: string;
+      origin?: string;
+      protocol?: string;
+      reason?: string;
+    }>(`/v1/stores/resolve?store=${encodeURIComponent(store)}`);
+  }
+
+  quoteStore(url: string, options: { city?: string } = {}) {
+    const query = new URLSearchParams({ url, ...(options.city ? { city: options.city } : {}) });
+    return this.#call<{
+      store: { url: string; title: string; image: string };
+      price: Money;
+      availability: 'in_stock' | 'out_of_stock' | null;
+      source: 'json-ld' | 'opengraph' | 'microdata' | 'visible';
+    }>(`/v1/stores/quote?${query.toString()}`);
+  }
+
+  /** Buy from a store that speaks UCP, through the card vault. */
+  buyAtStore(input: {
+    store: string;
+    delivery: StreetAddress;
+    userRef: string;
+    idempotencyKey: string;
+    query?: string;
+    items?: readonly { readonly id: string; readonly quantity: number }[];
+    country?: string;
+  }) {
+    return this.#call<{
+      store: { origin: string; name?: string };
+      currency: string;
+      idempotency_key: string;
+      transaction: {
+        id: string;
+        step: string;
+        next_action: string;
+        approval_url?: string;
+        order?: { outcome: string; label?: string };
+        total?: { amount: string; currency: string };
+      };
+      next_step: string;
+    }>('/v1/stores/buy', {
+      method: 'POST',
+      headers: { 'idempotency-key': input.idempotencyKey },
+      body: JSON.stringify({
+        store: input.store,
+        address: input.delivery,
+        user_ref: input.userRef,
+        ...(input.country ? { country: input.country } : {}),
+        ...(input.query ? { query: input.query } : {}),
+        ...(input.items ? { items: input.items } : {}),
+      }),
+    });
+  }
+
+  /** Order from a store with no adapter: the order and its ceiling come first. */
+  checkoutStore(input: {
+    url: string;
+    variantId: string;
+    price: Money;
+    delivery: StreetAddress;
+    userRef: string;
+    idempotencyKey: string;
+    title?: string;
+    quantity?: number;
+    maxSpend?: Money;
+  }) {
+    return this.#call<OrderView & { checkout_url: string; next_step: string }>('/v1/stores/checkout', {
+      method: 'POST',
+      headers: { 'idempotency-key': input.idempotencyKey },
+      body: JSON.stringify({
+        url: input.url,
+        variant_id: input.variantId,
+        price: input.price,
+        address: input.delivery,
+        user_ref: input.userRef,
+        ...(input.title ? { title: input.title } : {}),
+        ...(input.quantity ? { quantity: input.quantity } : {}),
+        ...(input.maxSpend ? { max_spend: input.maxSpend } : {}),
+      }),
+    });
+  }
+
+  /** After the person approves: place the order and read the account to pay by hand. */
+  placeTransfer(orderId: string, delivery: StreetAddress) {
+    return this.#call<{
+      order_id: string;
+      status: string;
+      merchant_order_ref: string | null;
+      status_url?: string | null;
+      confirmed: boolean;
+      already?: boolean;
+      instruction?: {
+        kind: 'transfer';
+        method: string;
+        bank: string;
+        accountName: string;
+        accountNumber: string;
+        amount: { units: number; currency: string };
+      };
+      next_step: string;
+    }>(`/v1/orders/${encodeURIComponent(orderId)}/place-transfer`, {
+      method: 'POST',
+      body: JSON.stringify({ address: delivery }),
     });
   }
 

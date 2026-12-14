@@ -118,3 +118,134 @@ describe('a stock tool asked by a signed-in caller', async () => {
     assert.deepEqual(seen.map((call) => call.userRef), ['person-7', 'person-7']);
   });
 });
+
+/**
+ * The link path over MCP: a store the person named rather than one we integrated.
+ * The rules are the same as everywhere else — the person is the signed-in caller,
+ * the approval link is the only thing handed back, and placing an order is not
+ * paying it.
+ */
+describe('the store path tools', () => {
+  const ADDRESS = { name: 'Nonso Onah', phone: '+2348012345678', street: '12 Admiralty Way', city: 'Lekki', state: 'Lagos' };
+
+  function storeRecorder() {
+    const seen: Array<{ tool: string; args: unknown }> = [];
+    const client = {
+      async resolveStore(store: string) {
+        seen.push({ tool: 'resolveStore', args: store });
+        return { tier: 'browser' as const, host: 'supermart.ng', reason: 'no ucp checkout' };
+      },
+      async quoteStore(url: string, options: { city?: string }) {
+        seen.push({ tool: 'quoteStore', args: { url, options } });
+        return { store: { url, title: 'Indomie', image: '' }, price: { amount: '12200.00', currency: 'NGN' }, availability: 'in_stock' as const, source: 'json-ld' as const };
+      },
+      async buyAtStore(input: Record<string, unknown>) {
+        seen.push({ tool: 'buyAtStore', args: input });
+        return {
+          store: { origin: 'https://supermart.ng' }, currency: 'NGN', idempotency_key: 'k1',
+          transaction: { id: 'tx_1', step: 'approval', next_action: 'approval', approval_url: 'https://pay.example/a/1' },
+          next_step: 'the vault is waiting',
+        };
+      },
+      async checkoutStore(input: Record<string, unknown>) {
+        seen.push({ tool: 'checkoutStore', args: input });
+        return {
+          order_id: 'ord_000000000000000000000001', status: 'awaiting_user', merchant: 'supermart.ng',
+          title: 'Indomie', quantity: 1, total: { amount: '12200.00', currency: 'NGN' },
+          approval_required: true, approved: false, receipt: null, updated_at: '2026-12-14T00:00:00.000Z',
+          approval_url: 'https://review.bailey.test/approve?order=ord_000000000000000000000001',
+          checkout_url: input.url, next_step: 'approve this ceiling',
+        };
+      },
+      async placeTransfer(orderId: string, delivery: Record<string, unknown>) {
+        seen.push({ tool: 'placeTransfer', args: { orderId, delivery } });
+        return {
+          order_id: orderId, status: 'awaiting_payment', merchant_order_ref: '#1008', confirmed: true,
+          instruction: { kind: 'transfer' as const, method: 'Bank Transfer', bank: 'GTB', accountName: 'S.E.S.LTD', accountNumber: '0153912558', amount: { units: 1_669_900, currency: 'NGN' } },
+          next_step: 'hand the person the account',
+        };
+      },
+    };
+    return { client: client as unknown as CommerceClient, seen };
+  }
+
+  it('resolves and quotes a link without needing a person', async () => {
+    const { client, seen } = storeRecorder();
+    const handlers = createToolHandlers({ client });
+    const resolved = text(await handlers.storeResolve({ store: 'supermart.ng' }));
+    assert.equal(resolved.tier, 'browser');
+    const quoted = text(await handlers.storeQuote({ url: 'https://supermart.ng/products/indomie' }));
+    assert.deepEqual(quoted.price, { amount: '12200.00', currency: 'NGN' });
+    assert.deepEqual(seen.map((entry) => entry.tool), ['resolveStore', 'quoteStore']);
+  });
+
+  it('creates a store order for the signed-in person and hands back the approval link', async () => {
+    const { client, seen } = storeRecorder();
+    const delivered: string[] = [];
+    const handlers = createToolHandlers({
+      client,
+      defaultUserRef: 'photon:+2348000000000',
+      deliverLink: (link) => { delivered.push(link.url); },
+    });
+    const result = text(await handlers.storeCheckout({
+      url: 'https://supermart.ng/products/indomie', variant_id: '45490349506857',
+      price: { amount: '12200.00', currency: 'NGN' }, delivery: { address: ADDRESS }, idempotency_key: 'k1',
+    }));
+    assert.match(String(result.next_step), /only after they approve/i);
+    assert.deepEqual(delivered, ['https://review.bailey.test/approve?order=ord_000000000000000000000001']);
+
+    const sent = seen[0]?.args as Record<string, any>;
+    assert.equal(sent.userRef, 'photon:+2348000000000');
+    assert.deepEqual(sent.price, { amount: '12200.00', currency: 'NGN' });
+    assert.equal(sent.delivery.street, '12 Admiralty Way');
+  });
+
+  it('refuses to create an order for nobody', async () => {
+    const { client, seen } = storeRecorder();
+    const handlers = createToolHandlers({ client });
+    const refused = (await handlers.storeCheckout({
+      url: 'https://supermart.ng/products/indomie', variant_id: '1',
+      price: { amount: '12200.00', currency: 'NGN' }, delivery: { address: ADDRESS }, idempotency_key: 'k1',
+    })) as { isError?: boolean };
+    assert.equal(refused.isError, true);
+    assert.deepEqual(seen, []);
+  });
+
+  it('refuses coordinates where a checkout has to be filled', async () => {
+    const { client } = storeRecorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'photon:+2348000000000' });
+    const refused = (await handlers.storeCheckout({
+      url: 'https://supermart.ng/products/indomie', variant_id: '1',
+      price: { amount: '12200.00', currency: 'NGN' },
+      delivery: { latitude: 6.43, longitude: 3.42 }, idempotency_key: 'k1',
+    })) as { isError?: boolean };
+    assert.equal(refused.isError, true);
+  });
+
+  it('places the transfer and never claims the money moved', async () => {
+    const { client, seen } = storeRecorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'photon:+2348000000000' });
+    const placed = text(await handlers.placeTransfer({ order_id: 'ord_000000000000000000000001', delivery: { address: ADDRESS } }));
+    assert.equal(placed.merchant_order_ref, '#1008');
+    assert.match(String(placed.next_step), /pay it from their own bank/i);
+    assert.match(String(placed.next_step), /never moves the money/i);
+    const sent = seen[0]?.args as Record<string, any>;
+    assert.equal(sent.orderId, 'ord_000000000000000000000001');
+  });
+
+  it('buys at a UCP store and delivers the vault approval link', async () => {
+    const { client, seen } = storeRecorder();
+    const delivered: string[] = [];
+    const handlers = createToolHandlers({
+      client, defaultUserRef: 'photon:+2348000000000',
+      deliverLink: (link) => { delivered.push(link.url); },
+    });
+    const bought = text(await handlers.storeBuy({
+      store: 'https://supermart.ng', delivery: { address: ADDRESS }, idempotency_key: 'k1', query: 'indomie',
+    }));
+    assert.equal(bought.transaction.step, 'approval');
+    assert.match(String(bought.next_step), /never approve for them/i);
+    assert.deepEqual(delivered, ['https://pay.example/a/1']);
+    assert.equal((seen[0]?.args as Record<string, any>).userRef, 'photon:+2348000000000');
+  });
+});
