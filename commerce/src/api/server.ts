@@ -2502,6 +2502,8 @@ export function createApiServer(options: ApiOptions) {
   return createHttpServer((request, response) => {
     route(request, response).catch((error: unknown) => {
       const failure = asCommerceError(error);
+      // The reason is in the response now; the stack behind it belongs in the log.
+      if (failure.code === 'internal' && error instanceof Error) console.error('[commerce] unexpected failure', error);
       if (!response.headersSent) send(response, failure.status, failure.toJSON());
       else response.destroy();
     });
