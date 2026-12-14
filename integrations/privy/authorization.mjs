@@ -63,9 +63,29 @@ export function authContext(env = process.env) {
  * What went wrong, in words that carry no request detail. Privy's own message can
  * quote the body it refused, so only its status and short code travel.
  */
+/** The short codes Privy uses, in words a person can act on. */
+const REASONS = {
+  transaction_broadcast_failure: 'the chain refused it — a wallet with no gas cannot pay its own fee',
+  wallet_not_found: 'the wallet this deployment signed with does not exist',
+  invalid_request: 'the request shape was not one Privy accepts',
+  insufficient_funds: 'the wallet does not hold enough to pay for this',
+};
+
+/** Privy's own code, which arrives inside a JSON body rather than on the error. */
+function providerCode(error) {
+  const direct = typeof error?.code === 'string' && /^[a-z_]{1,64}$/i.test(error.code) ? error.code : null;
+  if (direct) return direct;
+  const body = error?.error;
+  const text = typeof body === 'string' ? body : '';
+  // The message is "400 {\"error\":\"…\",\"code\":\"…\"}", so the code is in the JSON it embeds.
+  const match = /"code"\s*:\s*"([a-z_]{1,64})"/i.exec(text);
+  return match ? match[1] : null;
+}
+
 export function signerFailure(error) {
   const status = typeof error?.status === 'number' ? error.status : null;
-  const code = typeof error?.code === 'string' && /^[a-z_]{1,64}$/i.test(error.code) ? error.code : null;
+  const code = providerCode(error);
+  if (code && REASONS[code]) return `Privy refused the request (${status ?? 'error'} ${code}): ${REASONS[code]}`;
   if (status && code) return `Privy refused the request (${status} ${code})`;
   if (status) return `Privy refused the request (${status})`;
   if (error?.name === 'TypeError' || /fetch failed|ENOTFOUND|ECONN|ETIMEDOUT/i.test(String(error?.message ?? ''))) {

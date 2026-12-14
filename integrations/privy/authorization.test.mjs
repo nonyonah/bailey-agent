@@ -36,8 +36,19 @@ test('a value Privy could not use is treated as absent, so it cannot break a rai
 });
 
 test('a failure is described without quoting the request Privy refused', () => {
-  assert.equal(signerFailure({ status: 400, code: 'invalid_request' }), 'Privy refused the request (400 invalid_request)');
+  assert.equal(signerFailure({ status: 400, code: 'invalid_request' }), 'Privy refused the request (400 invalid_request): the request shape was not one Privy accepts');
   assert.equal(signerFailure({ status: 401 }), 'Privy refused the request (401)');
   assert.equal(signerFailure(new TypeError('fetch failed')), 'Privy could not be reached');
   assert.equal(signerFailure({ message: 'secret-bearing detail' }), 'The signer could not complete the request');
+
+  // The SDK puts the code, and the refused body, inside the error. The code is worth
+  // reading; the body is not, and never travels.
+  const embedded = {
+    status: 400,
+    error: '400 {"error":"broadcast failed","code":"transaction_broadcast_failure","data":{"transaction":"' + 'Q'.repeat(300) + '"}}',
+  };
+  const described = signerFailure(embedded);
+  assert.match(described, /400 transaction_broadcast_failure/);
+  assert.match(described, /no gas/);
+  assert.doesNotMatch(described, /QQQQ/);
 });
