@@ -1,0 +1,258 @@
+/**
+ * A person-paid transfer, end to end through the API.
+ *
+ * The order is created and approved before any storefront is touched, then one
+ * call drives the store's own checkout, reads the account it states, places the
+ * order so it has a number, and answers with that number. Placing an order pays
+ * nothing: the person sends the money from their own bank, and the store's pay
+ * control is never pressed.
+ */
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { Browser } from 'playwright';
+import { launchStealth } from '../src/browser/stealth.ts';
+import { PlaywrightProvider } from '../src/browser/session.ts';
+import { createApiServer } from '../src/api/server.ts';
+import { AdapterRegistry } from '../src/core/merchant.ts';
+import { Store } from '../src/core/store.ts';
+import { readDeliveryAddress } from '../src/core/address.ts';
+import { parseMoney } from '../src/core/money.ts';
+
+const ADDRESS = readDeliveryAddress({
+  name: 'Nonso Onah',
+  phone: '+2348012345678',
+  street: '12 Admiralty Way',
+  city: 'Lekki',
+  state: 'Lagos',
+  postal_code: '106104',
+  email: 'shopper@example.com',
+});
+
+const CART = `<!doctype html><html><body>
+<div class="modal" role="dialog"><h2>DISCOUNT</h2><button aria-label="Close" onclick="this.closest('.modal').remove()">×</button></div>
+<div class="cart"><h1>Your cart</h1>
+  <p>Indomie Instant Noodles Chicken 70 g x40 — ₦12,200.00</p>
+  <button name="checkout" onclick="location.href='/checkouts/1'">Checkout</button></div>
+<style>.modal { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: flex; align-items: center;
+  justify-content: center; z-index: 90; }</style>
+</body></html>`;
+
+const CHECKOUT = `<!doctype html><html><body>
+<h1>Checkout</h1>
+<form>
+  <input type="email" autocomplete="email" placeholder="Your email">
+  <input autocomplete="given-name" name="first-name" placeholder="First name">
+  <input autocomplete="family-name" name="last-name" placeholder="Last name">
+  <input autocomplete="address-line1" name="address1" placeholder="Address">
+  <input autocomplete="address-level2" name="city" placeholder="City">
+  <select autocomplete="address-level1" name="state"><option>Lagos</option><option>Abuja</option></select>
+  <input autocomplete="postal-code" name="zip" placeholder="Postal code">
+  <input type="tel" autocomplete="tel" name="phone" placeholder="Phone">
+  <button type="button" id="continue" onclick="document.getElementById('pay-step').style.display='block'">Continue to payment</button>
+  <div id="pay-step" style="display:none">
+    <label><input type="radio" name="payment" value="paystack" id="opt-card"> Paystack</label>
+    <label><input type="radio" name="payment" value="transfer" id="opt-transfer" onchange="document.getElementById('pay').textContent='Complete order ₦16,699.00'; document.getElementById('instruction').style.display='block'"> Bank Transfer</label>
+    <div id="instruction" style="display:none">
+      Use the Instant Transfer option to pay the total amount due to:
+      Account Name: S.E.S.LTD - WALLET CREDITS
+      Account Number: 0153912558
+      Bank: GTB
+    </div>
+    <input autocomplete="cc-number" name="cardnumber" placeholder="Card number">
+    <input autocomplete="cc-exp" name="expiry" placeholder="MM/YY">
+    <input autocomplete="cc-csc" name="cvc" placeholder="CVC">
+    <button type="button" name="pay" id="pay" onclick="document.getElementById('pay').textContent.startsWith('Complete order') ? fetch('/placed', {method:'POST'}).then(() => { location.href = '/thank-you'; }) : fetch('/paid')">Pay now ₦16,699.00</button>
+  </div>
+</form>
+</body></html>`;
+
+let browser: Browser;
+let store: { origin: string; close(): Promise<void> };
+let paidRequests = 0;
+let placedRequests = 0;
+let api: { base: string; key: string; close(): Promise<void> };
+let apiStore: Store;
+
+async function shop(): Promise<{ origin: string; close(): Promise<void> }> {
+  const server: Server = createServer((request, response) => {
+    const url = request.url ?? '/';
+    if (url === '/cart/add.js') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ items: [{ id: 4_549_034_950_6857, quantity: 1 }] }));
+      return;
+    }
+    if (url === '/cart') {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(CART);
+      return;
+    }
+    if (url === '/checkouts/1') {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(CHECKOUT);
+      return;
+    }
+    if (url === '/paid') {
+      paidRequests += 1;
+      response.writeHead(200).end('{}');
+      return;
+    }
+    if (url === '/placed') {
+      placedRequests += 1;
+      response.writeHead(200).end('{}');
+      return;
+    }
+    if (url === '/thank-you') {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end('<!doctype html><html><body><h1>Thank you</h1><p>Your order number is #1008. Pay it from your own bank with that reference.</p></body></html>');
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(CART);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+const naira = (value: string) => parseMoney(value, 'NGN');
+
+before(async () => {
+  browser = await launchStealth({ headless: true });
+  store = await shop();
+  const directory = await mkdtemp(path.join(tmpdir(), 'bailey-transfer-'));
+  apiStore = new Store(path.join(directory, 'transfer.db'));
+  const developer = await apiStore.registerDeveloper({ name: 'transfer', testMode: true });
+  const provider = new PlaywrightProvider({
+    auditDir: path.join(directory, 'audit'),
+    allowLocalhttp: true,
+    launch: async () => browser,
+  });
+  const server = createApiServer({
+    store: apiStore,
+    registry: new AdapterRegistry(),
+    provider,
+    userSalt: 'transfer-salt-0123456789abcdef0123',
+    approvalSecret: 'a'.repeat(40),
+    reviewBaseUrl: 'https://review.bailey.test/approve',
+    caps: () => ({ perOrder: naira('50000.00'), daily: naira('200000.00'), weekly: naira('1000000.00'), monthly: naira('2000000.00') }),
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  api = {
+    base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    key: developer.apiKey,
+    async close() {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await apiStore.close();
+      await rm(directory, { recursive: true, force: true });
+    },
+  };
+});
+
+after(async () => {
+  await api.close();
+  await store.close();
+  await browser.close();
+});
+
+const createOrder = (body: Record<string, unknown>) =>
+  fetch(`${api.base}/v1/stores/checkout`, {
+    method: 'POST',
+    headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      url: `${store.origin}/products/indomie`, variant_id: '45490349506857',
+      price: { amount: '12200.00', currency: 'NGN' },
+      // The page states the item price; shipping appears at the checkout, so the
+      // approval is a ceiling above it.
+      max_spend: { amount: '20000.00', currency: 'NGN' },
+      address: ADDRESS, user_ref: 'buyer-1', ...body,
+    }),
+  });
+
+const placeTransfer = (id: string, body: Record<string, unknown> = { address: ADDRESS }) =>
+  fetch(`${api.base}/v1/orders/${id}/place-transfer`, {
+    method: 'POST',
+    headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+/**
+ * The person's approval, as the review page would record it: the order's own
+ * terms hash, so the approval is for exactly what the order says.
+ */
+async function approve(orderId: string, challengeId: string): Promise<void> {
+  const developer = (await apiStore.developerByKey(api.key))!;
+  const order = await apiStore.order(developer.id, orderId);
+  await apiStore.recordEvent(developer.id, orderId, { type: 'approval_verified', actor: 'human' }, {
+    approval: { challengeId, verifiedAt: Date.now(), termsHash: order.termsHash },
+  });
+}
+
+describe('a transfer order the person pays themselves', () => {
+  let orderId: string;
+
+  it('creates an order with a ceiling and an approval link, before touching the store', async () => {
+    const answered = await createOrder({});
+    const body = (await answered.json()) as Record<string, any>;
+    assert.equal(answered.status, 201, JSON.stringify(body));
+    orderId = String(body.order_id);
+    assert.match(orderId, /^ord_/);
+    assert.equal(body.total?.currency ?? body.total_currency ?? 'NGN', 'NGN');
+    assert.match(String(body.approval_url), /\/approve\?order=ord_/);
+    // Nothing at the store has been touched yet.
+    assert.equal(placedRequests, 0);
+    assert.equal(paidRequests, 0);
+  });
+
+  it('refuses to drive the store before the person approved the order', async () => {
+    const answered = await placeTransfer(orderId);
+    assert.equal(answered.status, 409);
+    assert.equal(((await answered.json()) as Record<string, unknown>).error, 'approval_required');
+    assert.equal(placedRequests, 0);
+  });
+
+  it('places the order once approved and hands back the account and its number', async () => {
+    await approve(orderId, 'challenge-1');
+    const answered = await placeTransfer(orderId);
+    const body = (await answered.json()) as Record<string, any>;
+    assert.equal(answered.status, 200, JSON.stringify(body));
+    assert.equal(body.status, 'awaiting_payment');
+    assert.equal(body.merchant_order_ref, '#1008');
+    assert.equal(body.confirmed, true);
+    assert.equal(body.instruction.kind, 'transfer');
+    assert.equal(body.instruction.accountNumber, '0153912558');
+    assert.equal(body.instruction.bank, 'GTB');
+    assert.match(String(body.instruction.accountName), /WALLET CREDITS/);
+    assert.deepEqual(body.instruction.amount, { units: 1_669_900, currency: 'NGN' });
+    // The store placed the order; nothing was paid.
+    assert.equal(placedRequests, 1);
+    assert.equal(paidRequests, 0);
+  });
+
+  it('answers the same order number instead of placing a second order', async () => {
+    const answered = await placeTransfer(orderId);
+    const body = (await answered.json()) as Record<string, any>;
+    assert.equal(answered.status, 200);
+    assert.equal(body.already, true);
+    assert.equal(body.merchant_order_ref, '#1008');
+    assert.equal(placedRequests, 1, 'the store was asked once, not twice');
+  });
+
+  it('refuses a checkout that grew past the approved ceiling', async () => {
+    const created = await createOrder({
+      price: { amount: '12200.00', currency: 'NGN' },
+      max_spend: { amount: '13000.00', currency: 'NGN' },
+    });
+    const body = (await created.json()) as Record<string, any>;
+    await approve(String(body.order_id), 'challenge-2');
+    const refused = await placeTransfer(String(body.order_id));
+    const answered = (await refused.json()) as Record<string, any>;
+    assert.equal(refused.status, 402, JSON.stringify(answered));
+    assert.equal(answered.error, 'spend_cap');
+    assert.match(String(answered.message), /above the 13000\.00 the person approved/);
+    assert.equal(placedRequests, 1, 'nothing more was placed');
+  });
+});

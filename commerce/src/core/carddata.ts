@@ -12,6 +12,13 @@ import { CommerceError } from './errors.ts';
 const CARD_KEY = /^(card|card_?number|cardnumber|pan|cvv|cvc|security_?code|expir(y|ation)|exp_?month|exp_?year)$/i;
 /** A card number: 12 to 19 digits, optionally spaced or dashed, that passes Luhn. */
 const CARD_SHAPED = /^\d{12,19}$/;
+/**
+ * Field names that mean an identifier. A store's variant id is a long number that
+ * sometimes passes Luhn by chance (`45490349506857` does), and refusing it would
+ * make a real shop unbuyable. An id is not a card: it is never typed into a
+ * payment form, and a PAN sent under one of these names reaches nothing.
+ */
+const ID_KEY = /^(id|variant_?id|item_?id|product_?id|order_?id|sku)$/i;
 
 function luhn(digits: string): boolean {
   let sum = 0;
@@ -33,10 +40,10 @@ function looksLikeCard(value: string): boolean {
   return CARD_SHAPED.test(digits) && luhn(digits);
 }
 
-function walk(value: unknown, path: string): void {
+function walk(value: unknown, path: string, key?: string): void {
   if (value === null || value === undefined) return;
   if (typeof value === 'string') {
-    if (looksLikeCard(value)) {
+    if (!(key && ID_KEY.test(key)) && looksLikeCard(value)) {
       throw new CommerceError('invalid_input', 'card data is never accepted over the API; the vault injects it into the page', {
         at: path,
       });
@@ -45,7 +52,7 @@ function walk(value: unknown, path: string): void {
   }
   if (typeof value === 'number') return;
   if (Array.isArray(value)) {
-    value.forEach((entry, index) => walk(entry, `${path}[${index}]`));
+    value.forEach((entry, index) => walk(entry, `${path}[${index}]`, key));
     return;
   }
   if (typeof value !== 'object') return;
@@ -60,7 +67,7 @@ function walk(value: unknown, path: string): void {
         });
       }
     }
-    walk(child, here);
+    walk(child, here, key);
   }
 }
 

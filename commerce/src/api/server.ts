@@ -46,6 +46,7 @@ import { approveLink, limitsLink, readApproveLink, readLimitsLink } from './limi
 import { AGENT_PROFILE_PATH, agentProfile } from '../merchants/ucp/profile.ts';
 import { StoreResolver } from '../merchants/resolver.ts';
 import { buyAtUcpStore } from '../merchants/ucp/buy.ts';
+import { choosePayment, completeTransferOrder, reachCardForm } from '../merchants/browser/checkout.ts';
 import { quotePage } from '../merchants/browser/quote.ts';
 import { readDeliveryAddress } from '../core/address.ts';
 import type { UcpPurchases } from '../payments/sapiom.ts';
@@ -1198,6 +1199,90 @@ export function createApiServer(options: ApiOptions) {
       return;
     }
 
+    // A store with no adapter and no UCP checkout: the browser path. The order and
+    // its ceiling are created here, so the person can approve a number before any
+    // storefront is driven. The page itself is placed on the next call.
+    if (method === 'POST' && path === '/v1/stores/checkout') {
+      const body = await readBody(request);
+      if (!options.provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to drive a store with');
+      const productUrl = String(body.url ?? '').trim();
+      if (!/^https?:\/\//.test(productUrl)) throw new CommerceError('invalid_input', 'pass url: the product page to buy from');
+      const variantId = String(body.variant_id ?? '').trim();
+      if (variantId === '') throw new CommerceError('invalid_input', 'pass variant_id: the id the store’s own cart takes');
+      const quantity = Number.isInteger(body.quantity) ? Number(body.quantity) : 1;
+      if (quantity < 1 || quantity > 10) throw new CommerceError('invalid_input', 'a quantity is 1 to 10');
+      const price = body.price as Record<string, unknown> | undefined;
+      if (!price || typeof price.amount !== 'string' || typeof price.currency !== 'string') {
+        throw new CommerceError('invalid_input', 'price { amount, currency } is required, as the page stated it');
+      }
+      const unitPrice = parseMoney(price.amount, price.currency as Currency);
+      const title = typeof body.title === 'string' && body.title.trim() !== ''
+        ? body.title.trim().slice(0, 200)
+        : new URL(productUrl).hostname;
+      const address = readDeliveryAddress(body.address);
+      const ref = userRefOf(body, true) as string;
+      const subtotal = { currency: unitPrice.currency, units: unitPrice.units * quantity };
+      const maxSpendRaw = body.max_spend as Record<string, unknown> | undefined;
+      const maxSpend = maxSpendRaw && typeof maxSpendRaw.amount === 'string' && typeof maxSpendRaw.currency === 'string'
+        ? parseMoney(maxSpendRaw.amount, maxSpendRaw.currency as Currency)
+        : subtotal;
+      if (maxSpend.currency !== subtotal.currency) {
+        throw new CommerceError('invalid_input', 'max_spend must be in the currency the page priced');
+      }
+      if (maxSpend.units < subtotal.units) {
+        throw new CommerceError('invalid_input', 'max_spend is below the price the page states, so nothing could be bought');
+      }
+      const nothing = { currency: unitPrice.currency, units: 0 };
+      const terms: QuoteTerms = {
+        merchant: new URL(productUrl).host,
+        itemId: variantId,
+        title,
+        quantity,
+        unitPrice,
+        subtotal,
+        fees: { delivery: nothing, service: nothing, other: [] },
+        total: subtotal,
+        // Shipping and tax only appear at the store's own checkout, so this is a ceiling.
+        totalIsFinal: false,
+        paymentMethod: 'bank_transfer',
+        mode: 'browser',
+        delivery: { summary: `${address.city}, ${address.state}`, targetHash: hashTerms(address) },
+        createdAt: at,
+        expiresAt: at + 30 * 60_000,
+      };
+      const quoteId = `qte_${randomUUID().replaceAll('-', '')}`;
+      await store.rememberQuote(developer.id, quoteId, terms, at);
+      const created = await store.createOrder({
+        developerId: developer.id,
+        merchant: terms.merchant,
+        quoteId,
+        termsHash: hashTerms(terms),
+        title,
+        quantity,
+        total: subtotal,
+        maxSpend,
+        userRefHash: store.userRefHash(ref, options.userSalt),
+        // The same key retries one order; a new one is a second order.
+        idempotencyKey: String(body.idempotency_key ?? request.headers['idempotency-key'] ?? '').trim() || randomUUID(),
+        city: address.city,
+        device: body.device === 'mobile' ? 'mobile' : 'desktop',
+      }, caps, at);
+      const stored = created.status === 'quoted'
+        ? await store.recordEvent(developer.id, created.id, { type: 'approval_opened', actor: 'system' }, { now: at })
+        : created;
+      // Where to drive later, and the item the cart takes.
+      await store.setCheckoutUrl(stored.id, productUrl);
+      report(developer.id, client, ref, 'order_created', stored.merchant, stored.total, stored.id);
+      notify(stored);
+      send(response, 201, {
+        ...orderView(stored),
+        checkout_url: productUrl,
+        approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${stored.id}&terms=${encodeURIComponent(hashTerms(terms))}&sig=${approvalSignature(options.approvalSecret, stored.id, hashTerms(terms))}`,
+        next_step: 'The person approves this ceiling on the link. Then POST /v1/orders/:id/place-transfer drives the store, places the order and hands back the account and order number to pay from their own bank.',
+      });
+      return;
+    }
+
     if (method === 'GET' && path === '/v1/usage/summary') {
       send(response, 200, {
         active_developers: await store.activeDevelopers(30, at),
@@ -2129,6 +2214,74 @@ export function createApiServer(options: ApiOptions) {
           needs_otp: result.needsOtp,
           ...(result.message ? { message: result.message } : {}),
         },
+      });
+      return;
+    }
+
+    // The last step of a person-paid transfer: drive the store's own checkout to its
+    // transfer step, place the order so it has a number, and hand that number back.
+    // Placing an order pays nothing; the person sends the money from their own bank.
+    const placeTransferMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/place-transfer$/.exec(path);
+    if (placeTransferMatch && method === 'POST') {
+      const id = placeTransferMatch[1] as string;
+      const body = await readBody(request);
+      const order = await store.order(developer.id, id);
+      if (order.approval === null) {
+        throw new CommerceError('approval_required', 'the person has not approved this order yet');
+      }
+      if (order.merchantOrderRef) {
+        send(response, 200, {
+          order_id: id, status: 'awaiting_payment', merchant_order_ref: order.merchantOrderRef,
+          already: true, next_step: 'This order is already placed at the store; the same number pays it.',
+        });
+        return;
+      }
+      const provider = options.provider;
+      if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to drive a store with');
+      if (!order.checkoutUrl) throw new CommerceError('merchant_unsupported', 'this order has no store page to drive');
+      const terms = await store.quote(developer.id, order.quoteId);
+      if (terms.mode !== 'browser') throw new CommerceError('merchant_unsupported', 'this order is not a browser order');
+      const address = readDeliveryAddress(body.address);
+      const origin = new URL(order.checkoutUrl).origin;
+      const driven = await provider.run(
+        {
+          userId: order.userRefHash, city: order.city, device: order.device,
+          allowlist: [new URL(order.checkoutUrl).hostname],
+          saveSession: true,
+        },
+        async (run) => {
+          const reached = await reachCardForm(run, {
+            origin, variantId: terms.itemId, address, quantity: order.quantity,
+            ...(address.email ? { email: address.email } : {}),
+          });
+          if (reached.ready !== 'card_form' && reached.ready !== 'payment_choice') {
+            throw new CommerceError('store_unavailable', `the checkout stopped at its ${reached.ready} step: ${'reason' in reached ? reached.reason : 'no payment step'}`);
+          }
+          const instruction = await choosePayment(run, { amount: order.total, prefer: 'transfer' });
+          if (instruction.kind !== 'transfer') {
+            throw new CommerceError('merchant_unsupported', `${instruction.method} needs a card, so nothing was placed`, { method: instruction.method });
+          }
+          // The approved ceiling is the person's number: a checkout that grew past
+          // it is refused before the store is asked to place anything.
+          if (instruction.amount.units > order.maxSpend.units) {
+            throw new CommerceError('spend_cap', `the checkout wants ${formatMoney({ currency: order.total.currency, units: instruction.amount.units })}, above the ${formatMoney(order.maxSpend)} the person approved`, {
+              amount: formatMoney({ currency: order.total.currency, units: instruction.amount.units }),
+              ceiling: formatMoney(order.maxSpend),
+            });
+          }
+          const placed = await completeTransferOrder(run);
+          return { instruction, placed };
+        },
+      );
+      const orderNumber = driven.placed.orderNumber;
+      if (orderNumber) await store.setMerchantOrderRef(id, orderNumber, at);
+      send(response, 200, {
+        order_id: id,
+        status: 'awaiting_payment',
+        merchant_order_ref: orderNumber,
+        confirmed: driven.placed.confirmed,
+        instruction: driven.instruction,
+        next_step: 'Hand the person the bank, the account number, the amount and this order number. They pay it from their own bank app with that reference; this service never moves the money.',
       });
       return;
     }
