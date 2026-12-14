@@ -486,3 +486,60 @@ export async function choosePayment(
     amount: { units: amount.units, currency: amount.currency },
   };
 }
+
+const ORDER_NUMBER = /order\s*(?:number|no\.?|#|id)[^0-9#]{0,12}(#?[0-9][0-9A-Za-z-]{1,19})/i;
+const CONFIRMED = /thank you|order\s*(?:received|placed|confirmed|complete)|we(?:'ve| have)\s+received|successfully\s+(?:placed|received)/i;
+const PLACES_ORDER = /complete\s+order|place\s+order|confirm\s+order|complete\s+purchase|submit\s+order/i;
+const PAYS_NOW = /\bpay\s+now\b|pay\s+₦|pay\s+\$/i;
+
+/** What a store said after its order was placed. */
+export interface PlacedTransfer {
+  /** The store's own words confirmed something. */
+  readonly confirmed: boolean;
+  /** The order number it named, when it named one. */
+  readonly orderNumber: string | null;
+  readonly url: string;
+}
+
+/**
+ * Press the store's own control that finalises a bank-transfer order, and read
+ * what it confirms.
+ *
+ * This creates the order and its number; it pays nothing. The only reason to
+ * press it is to get that number so the person can pay it from their own bank,
+ * which means the caller may only run this after a person approved the order —
+ * this function never runs on its own, and it refuses any control whose label
+ * says it pays.
+ */
+export async function completeTransferOrder(run: Run): Promise<PlacedTransfer> {
+  const page = run.page;
+  const control = page
+    .locator('button:visible, input[type="submit"]:visible, a:visible')
+    .filter({ hasText: PLACES_ORDER })
+    .first();
+  if ((await control.count().catch(() => 0)) === 0) {
+    throw new CommerceError('merchant_unsupported', 'this checkout shows no control that places the order without paying');
+  }
+  const label = (await control.textContent().catch(() => '')) ?? '';
+  if (PAYS_NOW.test(label)) {
+    throw new CommerceError('merchant_unsupported', 'the only control offered pays, so nothing was pressed');
+  }
+
+  const before = page.url();
+  await control.click({ timeout: 10_000 });
+  await page.waitForLoadState('domcontentloaded', { timeout: 30_000 }).catch(() => undefined);
+  await page.waitForTimeout(2_000);
+  const text = await page.locator('body').innerText().catch(() => '');
+  const found = ORDER_NUMBER.exec(text);
+  const placed: PlacedTransfer = {
+    confirmed: CONFIRMED.test(text),
+    orderNumber: found ? String(found[1]) : null,
+    url: page.url(),
+  };
+  await run.audit('transfer_order_placed', {
+    confirmed: placed.confirmed,
+    order_number: placed.orderNumber,
+    changed: before !== placed.url,
+  });
+  return placed;
+}
