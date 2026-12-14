@@ -97,6 +97,37 @@ export function approveLink(input: {
   };
 }
 
+/**
+ * A link where the person creates their passkey, before any transfer exists.
+ *
+ * The ceremony needs a signed link to prove who it is for, and it needs terms only
+ * because the approval page does; enrolment itself ignores them. So this mints a
+ * link over a placeholder that names nothing of anybody's — the person's own
+ * transfers are signed separately, one each.
+ */
+export function passkeyLink(input: {
+  secret: string;
+  origin: string;
+  userRefHash: string;
+  now?: number;
+  ttlSeconds?: number;
+}): { url: string; expires_at: string } {
+  const at = input.now ?? Date.now();
+  const expiresAt = Math.floor(at / 1000) + (input.ttlSeconds ?? LIMITS_TTL_SECONDS);
+  const terms = { chain: 'base', asset: 'usdc', to: `0x${'0'.repeat(40)}`, amount: '0.00' };
+  const sig = approveSignature(input.secret, input.userRefHash, expiresAt, termsDigest(terms));
+  const query = new URLSearchParams({
+    u: input.userRefHash,
+    until: String(expiresAt),
+    sig,
+    ...terms,
+  });
+  return {
+    url: `${input.origin.replace(/\/$/, '')}/passkey?${query.toString()}`,
+    expires_at: new Date(expiresAt * 1000).toISOString(),
+  };
+}
+
 /** The digest the link is signed over, so a page cannot be shown other terms. */
 export function termsDigest(terms: { chain: string; asset: string; to: string; amount: string }): string {
   const to = terms.chain === 'base' ? terms.to.toLowerCase() : terms.to;
