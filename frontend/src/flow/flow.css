@@ -376,26 +376,25 @@
   color: var(--flow-muted);
 }
 
-/* Marks: the chain a transfer settles on, and the asset it moves. */
-.flow-marks {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+/* A mark never leaves the word it belongs to at the end of a line. */
+.flow-keep {
+  white-space: nowrap;
 }
 
-.flow-mark {
+/* The mark itself, text height, on the baseline, with a little air. */
+.flow-inline-mark {
   display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 5px;
+  width: 15px;
+  height: 15px;
+  margin: 0 3px;
+  vertical-align: -3px;
+  border-radius: 4px;
   overflow: hidden;
   flex: none;
 }
 
-.flow-mark svg,
-.flow-mark img {
+.flow-inline-mark img,
+.flow-inline-mark svg {
   width: 100%;
   height: 100%;
   object-fit: contain;
@@ -424,11 +423,6 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-
-.flow-done-marks .flow-mark {
-  width: 20px;
-  height: 20px;
 }
 
 .flow-check {

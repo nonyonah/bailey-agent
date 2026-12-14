@@ -6,9 +6,9 @@ import {
   FlowCard,
   FlowDetail,
   FlowDone,
-  FlowMarks,
   FlowProblem,
 } from "@/flow/parts";
+import { InlineMark } from "@/flow/marks";
 import { FlowShell } from "@/flow/shell";
 
 /**
@@ -197,7 +197,6 @@ export function ApprovePage() {
         >
           {problem ? <FlowProblem>{problem}</FlowProblem> : null}
           {passkeyJustSet ? <p className="flow-help">Passkey added — approve the transfer below.</p> : null}
-          <FlowMarks chain={terms.chain} asset={terms.asset} />
           <TermsPanel terms={terms} windowMinutes={data.window_minutes} gas={gas} />
           <FlowButtons>
             {data.enrolled ? (
@@ -223,10 +222,20 @@ export function ApprovePage() {
       ) : null}
 
       {stage === "approved" && terms && data ? (
-        <FlowCard title="Transaction approved">
-          <FlowMarks chain={terms.chain} asset={terms.asset} />
+        <FlowCard title="Transaction approved" lede="Nothing else to do here.">
           <FlowDone>
-            {`The assistant can send ${money(terms)} now — once, within ${data.window_minutes} minutes.`}
+            <>
+              The assistant can send{" "}
+              <span className="flow-keep">
+                {money(terms)}
+                <InlineMark kind="asset" chain={terms.chain} asset={terms.asset} />
+              </span>{" "}
+              <span className="flow-keep">
+                on
+                <InlineMark kind="chain" chain={terms.chain} asset={terms.asset} />
+              </span>{" "}
+              now — once, within {data.window_minutes} minutes.
+            </>
           </FlowDone>
           <FlowButtons>
             <FlowButton variant="quiet" onClick={() => window.close()}>
@@ -283,6 +292,16 @@ function TermsPanel({
         </span>
         <span className="flow-label">Total</span>
         <span className="flow-total">{total}</span>
+        <span className="flow-help">
+          <span className="flow-keep">
+            {terms.amount}
+            <InlineMark kind="asset" chain={terms.chain} asset={terms.asset} />
+          </span>{" "}
+          <span className="flow-keep">
+            on
+            <InlineMark kind="chain" chain={terms.chain} asset={terms.asset} />
+          </span>
+        </span>
       </FlowDetail>
       <p className="flow-help">Approval is good for {windowMinutes} minutes, and for this transfer only.</p>
     </>

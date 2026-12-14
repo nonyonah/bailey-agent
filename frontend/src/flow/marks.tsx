@@ -35,6 +35,36 @@ export function AssetMark({
   return chain === "base" ? <EtherMark className={className} /> : <SolMark className={className} />;
 }
 
+/**
+ * The same marks, sized to sit inside a line of text, so a sentence can say
+ * "$48.00 in [USDC] on [Base]" without spelling either name out.
+ */
+export function InlineMark({
+  kind,
+  chain,
+  asset,
+}: {
+  kind: "chain" | "asset";
+  chain: "base" | "solana";
+  asset: "usdc" | "native";
+}) {
+  return (
+    <span className="flow-inline-mark" role="img" aria-label={markName(kind, chain, asset)}>
+      {kind === "chain" ? (
+        <ChainMark chain={chain} className="size-full" />
+      ) : (
+        <AssetMark chain={chain} asset={asset} className="size-full" />
+      )}
+    </span>
+  );
+}
+
+/** What a screen reader says for a mark, since the artwork cannot speak. */
+function markName(kind: "chain" | "asset", chain: "base" | "solana", asset: "usdc" | "native") {
+  if (kind === "chain") return chain === "base" ? "Base" : "Solana";
+  return asset === "usdc" ? "USDC" : chain === "base" ? "Ether" : "Sol";
+}
+
 /** Inline, because the wallet no longer offers a native send: these are fallbacks. */
 function SolanaMark({ className }: { className?: string }) {
   return (

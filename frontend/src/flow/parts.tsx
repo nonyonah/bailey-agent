@@ -1,4 +1,3 @@
-import { AssetMark, ChainMark } from "@/flow/marks";
 
 /**
  * The pieces the three flow cards are built from: the card, its buttons, the
@@ -115,15 +114,3 @@ export function FlowDone({
   );
 }
 
-export function FlowMarks({ chain, asset }: { chain: "base" | "solana"; asset: "usdc" | "native" }) {
-  return (
-    <span className="flow-marks">
-      <span className="flow-mark">
-        <ChainMark chain={chain} className="size-full" />
-      </span>
-      <span className="flow-mark">
-        <AssetMark chain={chain} asset={asset} className="size-full" />
-      </span>
-    </span>
-  );
-}
