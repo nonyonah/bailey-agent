@@ -25,6 +25,7 @@ export function nextRunAt(frequency: Frequency, from: number): number {
 export interface PlanView {
   readonly id: string;
   readonly symbol: string;
+  readonly chain: 'base' | 'solana';
   readonly amount: string;
   readonly frequency: Frequency;
   /** "every run" or "only 3% under its 7-day average". */
@@ -40,6 +41,7 @@ export function planView(plan: StockPlan): PlanView {
   return {
     id: plan.id,
     symbol: plan.symbol,
+    chain: plan.chain,
     amount: formatMoney(moneyFromUnits(plan.usdcUnits, 'USD')),
     frequency: plan.frequency,
     rule: describeRule(rule),
@@ -57,6 +59,7 @@ export interface AttemptView {
   readonly outcome: StockAttempt['outcome'];
   readonly reason: string;
   readonly network: StockAttempt['network'];
+  readonly chain: StockAttempt['chain'];
   readonly tx_hash: string | null;
   readonly at: string;
 }
@@ -69,6 +72,7 @@ export function attemptView(attempt: StockAttempt): AttemptView {
     outcome: attempt.outcome,
     reason: attempt.reason,
     network: attempt.network,
+    chain: attempt.chain,
     tx_hash: attempt.txHash,
     at: new Date(attempt.at).toISOString(),
   };
@@ -81,7 +85,8 @@ export function describePlans(plans: readonly StockPlan[]): string {
     .map((plan) => {
       const state = plan.active ? 'on' : 'paused';
       const when = new Date(plan.nextRunAt).toISOString().slice(0, 16).replace('T', ' ');
-      return `${plan.id} — ${formatMoney(moneyFromUnits(plan.usdcUnits, 'USD'))} of ${plan.symbol} ${plan.frequency}, ${describeRule(storedRule(plan.rule))} (${state}, next ${when} UTC)`;
+      const where = plan.chain === 'solana' ? ' on Solana' : '';
+      return `${plan.id} — ${formatMoney(moneyFromUnits(plan.usdcUnits, 'USD'))} of ${plan.symbol}${where} ${plan.frequency}, ${describeRule(storedRule(plan.rule))} (${state}, next ${when} UTC)`;
     })
     .join('\n');
 }

@@ -1,0 +1,187 @@
+/**
+ * The limits a person sets for themselves.
+ *
+ * The deployment ships default numbers so a first run has bounds, but they are
+ * starting points, not policy: once someone opens their limits page and moves a
+ * slider, their own numbers are what the API enforces. The one thing they cannot
+ * raise past is the top of the slider, which is the most this deployment will
+ * move — that ceiling lives in code so no page can talk its way around it.
+ */
+import { CommerceError } from '../core/errors.ts';
+import { formatMoney, parseMoney } from '../core/money.ts';
+import type { StockRules } from './limits.ts';
+import { SEND_CAP, parseUnits, unitString, type SendCaps } from './walletops.ts';
+
+export interface PersonLimitField {
+  readonly key: 'buy_per_usd' | 'buy_weekly_usd' | 'send_usdc' | 'send_eth' | 'send_sol';
+  /** What a slider calls it. */
+  readonly label: string;
+  /** One line under the slider, in the person's language. */
+  readonly help: string;
+  readonly floor: string;
+  readonly ceiling: string;
+  readonly step: string;
+  readonly unit: string;
+  readonly usd: boolean;
+}
+
+/** What one person's limits are, as exact decimal text. */
+export type PersonLimits = { readonly [K in PersonLimitField['key']]: string } & {
+  /** When the person last saved them; null while they are still the defaults. */
+  readonly updated_at: number | null;
+};
+
+/**
+ * The most this deployment will move, per field. A slider cannot go past it, and
+ * a request that names a larger number is refused.
+ */
+export const LIMIT_CEILINGS = {
+  buy_per_usd: '250',
+  buy_weekly_usd: '500',
+  send_usdc: '250',
+  send_eth: '0.25',
+  send_sol: '2',
+} as const;
+
+export const LIMIT_FLOORS = {
+  buy_per_usd: '0.5',
+  buy_weekly_usd: '1',
+  send_usdc: '1',
+  send_eth: '0.001',
+  send_sol: '0.01',
+} as const;
+
+export const LIMIT_STEPS = {
+  buy_per_usd: '0.5',
+  buy_weekly_usd: '1',
+  send_usdc: '1',
+  send_eth: '0.001',
+  send_sol: '0.01',
+} as const;
+
+const ORDER: ReadonlyArray<{
+  key: PersonLimitField['key'];
+  label: string;
+  help: string;
+  unit: string;
+  usd: boolean;
+}> = [
+  { key: 'buy_per_usd', label: 'One stock buy', help: 'The most a single buy of tokenized stock may spend.', unit: 'USDC', usd: true },
+  { key: 'buy_weekly_usd', label: 'Each week', help: 'Everything stock buying may spend in a rolling seven days.', unit: 'USDC', usd: true },
+  { key: 'send_usdc', label: 'One USDC transfer', help: 'The most one transfer may move in USDC, on Base.', unit: 'USDC', usd: true },
+  { key: 'send_eth', label: 'One ETH transfer', help: 'The most one transfer may move in ETH, on Base.', unit: 'ETH', usd: false },
+  { key: 'send_sol', label: 'One SOL transfer', help: 'The most one transfer may move in SOL, on Solana.', unit: 'SOL', usd: false },
+];
+
+/**
+ * The ceilings this deployment actually offers. A per-buy slider stops at the
+ * operator's own ceiling when that is lower, so a person is never offered a
+ * number the API would then refuse.
+ */
+export function limitFields(rules: Pick<StockRules, 'hardCap'>): PersonLimitField[] {
+  const hardCap = formatMoney(rules.hardCap);
+  const buyCeiling = Number(hardCap) < Number(LIMIT_CEILINGS.buy_per_usd) ? hardCap : LIMIT_CEILINGS.buy_per_usd;
+  const buyCeilingNumber = Number(buyCeiling);
+  // A weekly slider that spans fifty buys would put every sensible number in its
+  // first few pixels, so it tops out at ten buys — never below fifty USDC, never
+  // above the absolute ceiling.
+  const weeklyCeiling = String(
+    Math.min(Number(LIMIT_CEILINGS.buy_weekly_usd), Math.max(50, buyCeilingNumber * 10, Math.ceil(buyCeilingNumber))),
+  );
+  return ORDER.map((field) => ({
+    ...field,
+    floor: LIMIT_FLOORS[field.key],
+    ceiling:
+      field.key === 'buy_per_usd'
+        ? buyCeiling
+        : field.key === 'buy_weekly_usd'
+          ? weeklyCeiling
+          : LIMIT_CEILINGS[field.key],
+    step: LIMIT_STEPS[field.key],
+  }));
+}
+
+const PLAIN = /^(0|[1-9]\d{0,8})(?:\.(\d{1,9}))?$/;
+
+/** One field's text, checked against its own floor and ceiling. */
+function readField(field: PersonLimitField, value: unknown): string {
+  if (typeof value !== 'string' || !PLAIN.test(value.trim())) {
+    throw new CommerceError('invalid_input', `${field.label} needs a plain number, such as ${field.floor}`);
+  }
+  const text = value.trim();
+  if (field.usd && /\.\d{3,}$/.test(text)) {
+    throw new CommerceError('invalid_input', `${field.label} carries at most two decimal places`);
+  }
+  const units = Number(text);
+  if (!Number.isFinite(units) || units <= 0) {
+    throw new CommerceError('invalid_input', `${field.label} needs a number above zero`);
+  }
+  if (units < Number(field.floor)) {
+    throw new CommerceError('invalid_input', `${field.label} cannot be lower than ${field.floor} ${field.unit}`);
+  }
+  if (units > Number(field.ceiling)) {
+    throw new CommerceError('invalid_input', `${field.label} cannot be higher than ${field.ceiling} ${field.unit} on this deployment`);
+  }
+  return field.usd ? formatMoney(parseMoney(text, 'USD')) : text;
+}
+
+/** Read what a page or a client sent, refusing anything outside the sliders. */
+export function readPersonLimits(input: Record<string, unknown>, rules: Pick<StockRules, 'hardCap'>): PersonLimits {
+  const fields = limitFields(rules);
+  const out: Record<string, string> = {};
+  for (const field of fields) out[field.key] = readField(field, input[field.key]);
+  const read = out as unknown as Omit<PersonLimits, 'updated_at'>;
+  if (Number(read.buy_weekly_usd) < Number(read.buy_per_usd)) {
+    throw new CommerceError('invalid_input', 'the weekly limit cannot be lower than one buy, or no buy would ever fit');
+  }
+  return { ...read, updated_at: null };
+}
+
+/** Where a person starts: the deployment's defaults, until they say otherwise. */
+export function defaultPersonLimits(rules: StockRules): PersonLimits {
+  const fields = limitFields(rules);
+  const ceiling = (key: PersonLimitField['key']) => fields.find((field) => field.key === key)?.ceiling ?? LIMIT_CEILINGS[key];
+  const clamp = (value: string, key: PersonLimitField['key']) =>
+    Number(value) > Number(ceiling(key)) ? ceiling(key) : value;
+  return {
+    buy_per_usd: clamp(formatMoney(rules.limits.perBuy), 'buy_per_usd'),
+    buy_weekly_usd: clamp(formatMoney(rules.limits.weekly), 'buy_weekly_usd'),
+    send_usdc: clamp(unitString(SEND_CAP.usdc, 6), 'send_usdc'),
+    send_eth: clamp(unitString(SEND_CAP.native.base, 18), 'send_eth'),
+    send_sol: clamp(unitString(SEND_CAP.native.solana, 9), 'send_sol'),
+    updated_at: null,
+  };
+}
+
+/** Stored text into what the rules layer wants, refusing a row nobody could have set legitimately. */
+export function rulesForPerson(rules: StockRules, limits: PersonLimits): StockRules {
+  const perBuy = parseMoneyWithin(limits.buy_per_usd, 'the per-buy limit');
+  const weekly = parseMoneyWithin(limits.buy_weekly_usd, 'the weekly limit');
+  return { ...rules, limits: { ...rules.limits, perBuy, weekly } };
+}
+
+function parseMoneyWithin(text: string, what: string) {
+  try {
+    return parseMoney(text, 'USD');
+  } catch (error) {
+    throw new CommerceError('invalid_input', `${what} is unreadable: ${(error as Error).message}`);
+  }
+}
+
+export function sendCaps(limits: PersonLimits): SendCaps {
+  try {
+    return {
+      usdc: parseUnits(limits.send_usdc, 6),
+      base: parseUnits(limits.send_eth, 18),
+      solana: parseUnits(limits.send_sol, 9),
+    };
+  } catch (error) {
+    throw new CommerceError('invalid_input', `a transfer limit is unreadable: ${(error as Error).message}`);
+  }
+}
+
+/** The per-transfer cap for one asset, as text, for the answer that names it. */
+export function sendCapText(caps: SendCaps, asset: 'usdc' | 'native', chain: 'base' | 'solana'): string {
+  if (asset === 'usdc') return unitString(caps.usdc, 6);
+  return chain === 'base' ? unitString(caps.base, 18) : unitString(caps.solana, 9);
+}

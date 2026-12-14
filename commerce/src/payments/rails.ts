@@ -493,3 +493,208 @@ export function processorRail(id: string, options: ProcessorOptions = {}): Proce
   if (id === 'flutterwave') return new FlutterwaveRail(options);
   return null;
 }
+
+// -------------------------------------------------------------- payout rails
+
+/**
+ * Paying a merchant's account, which is the other direction from a charge.
+ *
+ * A Nigerian checkout that takes a bank transfer states an account number, a
+ * bank and an amount; paying it means a transfer out of the platform's balance
+ * to that account. The stance is the same as the collecting rails: test keys
+ * only, the amount the order was approved for, and a reference that makes a
+ * retry the same payout instead of a second one.
+ */
+export interface PayoutRequest {
+  /** The processor's own bank code, as the processor lists banks. */
+  readonly bank: string;
+  readonly accountNumber: string;
+  readonly accountName?: string;
+  readonly amount: Money;
+  /** One payout per instruction: a retry keeps this, a new instruction gets a new one. */
+  readonly reference: string;
+  readonly reason?: string;
+}
+
+export type PayoutOutcome = PaymentOutcome;
+
+export interface PayoutResult {
+  readonly rail: 'paystack' | 'flutterwave';
+  readonly reference: string;
+  /** The processor's own id for the transfer, when it stated one. */
+  readonly id: string | null;
+  readonly status: PayoutOutcome;
+  /** True when the processor holds the transfer until somebody gives a code. */
+  readonly needsOtp: boolean;
+  readonly message?: string;
+}
+
+export interface PayoutRail {
+  readonly id: 'paystack' | 'flutterwave';
+  pay(request: PayoutRequest): Promise<PayoutResult>;
+  /** What became of a payout, asked by the id the processor gave it. */
+  status(id: string): Promise<PayoutOutcome>;
+}
+
+function tenDigitsOrRefuse(accountNumber: string, processor: string): string {
+  const digits = digitsOnly(accountNumber);
+  if (!/^\d{10}$/.test(digits)) {
+    throw new CommerceError('invalid_input', `a Nigerian account number is ten digits; ${processor} was given ${digits.length}`);
+  }
+  return digits;
+}
+
+function bankCodeOrRefuse(bank: string, processor: string): string {
+  const code = bank.trim();
+  if (!/^\d{3,6}$/.test(code)) {
+    throw new CommerceError('merchant_unsupported', `${processor} pays to a bank code, and the checkout named no code`, { bank });
+  }
+  return code;
+}
+
+export class PaystackPayout implements PayoutRail {
+  readonly id = 'paystack' as const;
+  readonly #options: ProcessorOptions;
+
+  constructor(options: ProcessorOptions = {}) {
+    this.#options = options;
+  }
+
+  #http(): HttpRequest {
+    return this.#options.http ?? defaultHttp;
+  }
+
+  #key(): string {
+    return readKey(this.#options, 'PAYSTACK_SECRET_KEY', 'sk_test_', 'sk_live_');
+  }
+
+  async pay(request: PayoutRequest): Promise<PayoutResult> {
+    assertNaira(request.amount, 'paystack');
+    const accountNumber = tenDigitsOrRefuse(request.accountNumber, 'paystack');
+    const bank = bankCodeOrRefuse(request.bank, 'paystack');
+    const key = this.#key();
+    // A recipient is the processor's own record of who gets paid; transfers name it.
+    const recipient = await this.#http()('https://api.paystack.co/transferrecipient', { authorization: `Bearer ${key}` }, {
+      type: 'nuban',
+      name: request.accountName ?? `Merchant ${accountNumber.slice(-4)}`,
+      account_number: accountNumber,
+      bank_code: bank,
+      currency: request.amount.currency,
+    });
+    const recipientCode = recipient.body?.data?.recipient_code;
+    if (recipient.status !== 200 || recipient.body?.status !== true || typeof recipientCode !== 'string') {
+      throw new CommerceError(
+        'rail_unavailable',
+        `paystack refused the recipient: ${String(recipient.body?.message ?? recipient.text).slice(0, 200)}`,
+        { processor: 'paystack', status: recipient.status },
+      );
+    }
+    const transfer = await this.#http()('https://api.paystack.co/transfer', { authorization: `Bearer ${key}` }, {
+      source: 'balance',
+      amount: request.amount.units,
+      recipient: recipientCode,
+      reason: request.reason ?? 'Merchant order',
+      reference: request.reference,
+      currency: request.amount.currency,
+    });
+    const data = transfer.body?.data ?? {};
+    const status = String(data.status ?? '');
+    if (transfer.status !== 200 && transfer.status !== 201) {
+      throw new CommerceError(
+        'rail_unavailable',
+        `paystack refused the transfer: ${String(transfer.body?.message ?? transfer.text).slice(0, 200)}`,
+        { processor: 'paystack', status: transfer.status },
+      );
+    }
+    // Paystack answers 200 while it holds the transfer for a one-time code, and
+    // that is a pending payout rather than a paid one.
+    const held = status === 'otp' || status === 'send_otp';
+    return {
+      rail: 'paystack',
+      reference: String(data.reference ?? request.reference),
+      id: data.id === undefined || data.id === null ? null : String(data.id),
+      status: held ? 'pending' : outcomeOf(status),
+      needsOtp: held,
+      ...(transfer.body?.status === false ? { message: String(transfer.body.message ?? '').slice(0, 200) } : {}),
+    };
+  }
+
+  async status(id: string): Promise<PayoutOutcome> {
+    const response = await this.#http()(`https://api.paystack.co/transfer/${encodeURIComponent(id)}`, { authorization: `Bearer ${this.#key()}` });
+    if (response.status !== 200 || !response.body?.data) return 'unknown';
+    return outcomeOf(String(response.body.data.status ?? ''));
+  }
+}
+
+export class FlutterwavePayout implements PayoutRail {
+  readonly id = 'flutterwave' as const;
+  readonly #options: ProcessorOptions;
+
+  constructor(options: ProcessorOptions = {}) {
+    this.#options = options;
+  }
+
+  #http(): HttpRequest {
+    return this.#options.http ?? defaultHttp;
+  }
+
+  #key(): string {
+    return readKey(this.#options, 'FLUTTERWAVE_SECRET_KEY', 'FLWSECK_TEST', 'FLWSECK-');
+  }
+
+  async pay(request: PayoutRequest): Promise<PayoutResult> {
+    assertNaira(request.amount, 'flutterwave');
+    const accountNumber = tenDigitsOrRefuse(request.accountNumber, 'flutterwave');
+    const bank = bankCodeOrRefuse(request.bank, 'flutterwave');
+    const response = await this.#http()('https://api.flutterwave.com/v3/transfers', { authorization: `Bearer ${this.#key()}` }, {
+      account_bank: bank,
+      account_number: accountNumber,
+      amount: formatMoney(request.amount),
+      narration: request.reason ?? 'Merchant order',
+      currency: request.amount.currency,
+      reference: request.reference,
+    });
+    const data = response.body?.data ?? {};
+    const status = String(data.status ?? '');
+    if (response.status !== 200 && response.status !== 201) {
+      throw new CommerceError(
+        'rail_unavailable',
+        `flutterwave refused the transfer: ${String(response.body?.message ?? response.text).slice(0, 200)}`,
+        { processor: 'flutterwave', status: response.status },
+      );
+    }
+    return {
+      rail: 'flutterwave',
+      reference: String(data.reference ?? request.reference),
+      id: data.id === undefined || data.id === null ? null : String(data.id),
+      status: outcomeOf(status),
+      needsOtp: false,
+      ...(response.body?.status !== 'success' ? { message: String(response.body?.message ?? '').slice(0, 200) } : {}),
+    };
+  }
+
+  async status(id: string): Promise<PayoutOutcome> {
+    const response = await this.#http()(`https://api.flutterwave.com/v3/transfers/${encodeURIComponent(id)}`, { authorization: `Bearer ${this.#key()}` });
+    if (response.status !== 200 || !response.body?.data) return 'unknown';
+    return outcomeOf(String(response.body.data.status ?? ''));
+  }
+}
+
+/**
+ * The payout rail an operator configured, or none. Payouts are a separate
+ * choice from collecting: a deployment may collect with one processor and pay
+ * merchants with the other.
+ */
+export function payoutFromEnv(
+  env: Record<string, string | undefined> = process.env,
+  options: ProcessorOptions = {},
+): PayoutRail | null {
+  const wanted = String(env.COMMERCE_PAYOUT_RAIL ?? '').trim().toLowerCase();
+  const merged: ProcessorOptions = { ...options, env };
+  if (wanted === 'paystack') return new PaystackPayout(merged);
+  if (wanted === 'flutterwave') return new FlutterwavePayout(merged);
+  if (wanted !== '') return null;
+  if (env.FLUTTERWAVE_SECRET_KEY) return new FlutterwavePayout(merged);
+  if (env.PAYSTACK_SECRET_KEY) return new PaystackPayout(merged);
+  return null;
+}

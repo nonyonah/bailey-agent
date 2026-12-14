@@ -168,7 +168,7 @@ describe('the remote MCP endpoint', async () => {
       });
       assert.equal(list.status, 200);
       const listing = await list.text();
-      for (const tool of ['list_stocks', 'buy_stock', 'create_dca_plan', 'stock_portfolio']) {
+      for (const tool of ['list_stocks', 'buy_stock', 'create_dca_plan', 'stock_portfolio', 'stock_wallets']) {
         assert.ok(listing.includes(tool), `${tool} is served over HTTP`);
       }
     } finally {

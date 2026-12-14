@@ -13,6 +13,7 @@ export type ErrorCode =
   | 'merchant_unsupported'
   | 'merchant_blocked'
   | 'store_unavailable'
+  | 'rate_limited'
   | 'rail_unavailable'
   | 'payment_failed'
   | 'outcome_unknown'
@@ -31,6 +32,7 @@ const STATUS: Record<ErrorCode, number> = {
   merchant_unsupported: 422,
   merchant_blocked: 403,
   store_unavailable: 503,
+  rate_limited: 429,
   rail_unavailable: 503,
   payment_failed: 402,
   outcome_unknown: 202,

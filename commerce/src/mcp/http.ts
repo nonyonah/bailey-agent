@@ -13,6 +13,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { CommerceError } from '../core/errors.ts';
 import { ClerkVerifier, protectedResourceMetadata, unauthorizedResponse, type ClerkConfig } from './clerk.ts';
+import { createOAuthFacade, type ClerkOAuthClient, type OAuthFacade } from './oauth.ts';
 import { createMcpServer } from './server.ts';
 
 export interface McpHttpOptions {
@@ -22,6 +23,14 @@ export interface McpHttpOptions {
   readonly apiUrl: string;
   readonly apiKey: string;
   readonly clerk: ClerkConfig;
+  /**
+   * The Clerk OAuth application the server registered once. When present, this
+   * server advertises itself as the authorization server and registers clients
+   * on demand, so a person never pastes a client id and secret to connect.
+   */
+  readonly oauthClient?: ClerkOAuthClient | null;
+  /** Guest sessions, when the deployment is a sandbox: connect without an account. */
+  readonly guest?: { readonly secret: string; readonly ttlSeconds?: number } | null;
   readonly path?: string;
   readonly now?: () => number;
 }
@@ -67,18 +76,35 @@ export function createMcpHttp(options: McpHttpOptions): McpHttp {
   const resource = `${base}${path}`;
   const metadataPath = resourceMetadataPath(path);
   const legacyMetadataPath = resourceMetadataPath('');
-  const verifier = new ClerkVerifier(
-    { ...options.clerk, ...(options.clerk.audience ? {} : { audience: resource }) },
-    options.now ?? Date.now,
-  );
+  // Clerk's tokens are checked for issuer and signature; `aud` is only checked when
+  // the operator names the value Clerk stamps there, because a guessed audience
+  // rejects every token a person actually signs in with.
+  const verifier = new ClerkVerifier({ ...options.clerk }, options.now ?? Date.now);
+
+  // With the facade on, this server is the authorization server a client talks to;
+  // Clerk is where the person actually signs in, one hop behind.
+  // A facade exists when it can do something for a caller: register a client for
+  // Clerk, or hand out a guest session when there is no sign-in to send anyone to.
+  const facade: OAuthFacade | null = options.oauthClient || options.guest
+    ? createOAuthFacade({
+        publicUrl: base,
+        issuer: verifier.issuer,
+        client: options.oauthClient ?? null,
+        ...(options.guest ? { guest: options.guest } : {}),
+        ...(options.now ? { now: options.now } : {}),
+      })
+    : null;
 
   const metadata = () =>
-    protectedResourceMetadata({ resource, authorizationServer: verifier.issuer });
+    protectedResourceMetadata({ resource, authorizationServer: facade ? base : verifier.issuer });
 
   return {
     async handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
       const url = new URL(req.url ?? '/', base);
       const route = url.pathname.replace(/\/$/, '') || '/';
+
+      // Registration and the sign-in dance come before any authorization check.
+      if (facade && (await facade.handle(req, res))) return true;
 
       if (route === metadataPath || route === legacyMetadataPath) {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -109,7 +135,10 @@ export function createMcpHttp(options: McpHttpOptions): McpHttp {
 
       let caller;
       try {
-        caller = await verifier.verify(token);
+        // A guest token was minted by this server a moment ago, so it is checked
+        // here; everything else is Clerk's and is checked against Clerk's keys.
+        const guest = facade?.guestOf(token) ?? null;
+        caller = guest ?? (await verifier.verify(token));
       } catch (error) {
         unauthorized(error instanceof Error ? error.message : 'the access token was not accepted');
         return true;

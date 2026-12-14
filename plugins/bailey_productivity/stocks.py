@@ -15,6 +15,8 @@ from bailey.commerce.client import CommerceClient, CommerceError, from_env
 MAX_BUY_USD = Decimal('5')
 FREQUENCIES = ('daily', 'weekly')
 RULES = ('always', 'dip')
+# base is Coinbase's tokenized stocks; solana is Jupiter's routing over CoinGecko's catalogue.
+CHAINS = ('base', 'solana')
 CAPABILITIES = {
     'market': 'Base mainnet (8453) for real buys, Base Sepolia for the mock',
     'asset': 'Coinbase tokenized stocks, bought with USDC',
@@ -58,12 +60,14 @@ SCHEMA = {
             'amount': {'type': 'string', 'maxLength': 12,
                        'description': 'USDC amount as decimal text: per buy, or per run for a plan.'},
             'frequency': {'type': 'string', 'enum': list(FREQUENCIES)},
+            'chain': {'type': 'string', 'enum': CHAINS,
+                      'description': 'base fills through Coinbase’s tokenized stocks; solana fills through Jupiter, with CoinGecko pricing and a liquidity gate.'},
             'plan_id': {'type': 'string', 'maxLength': 32},
             'request_key': {'type': 'string', 'maxLength': 100,
                             'description': 'Reuse for a retry of the same request; change it for a new one.'}},
         'required': ['action']}}
 
-ALLOWED_KEYS = {'action', 'symbol', 'amount', 'frequency', 'rule', 'dip_pct', 'window_days', 'plan_id', 'request_key'}
+ALLOWED_KEYS = {'action', 'symbol', 'amount', 'frequency', 'rule', 'dip_pct', 'window_days', 'plan_id', 'request_key', 'chain'}
 
 
 def _client():
@@ -116,8 +120,12 @@ def dispatch(args, client=None):
         return dict(CAPABILITIES)
     api = client or _client()
     if action == 'list':
-        catalogue = api.stocks()
+        chain = (args.get('chain') or '').strip().lower() or None
+        catalogue = api.stocks(chain)
         limits = catalogue.get('limits') or {}
+        solana = (catalogue.get('solana') or {}).get('stocks') or []
+        base = catalogue.get('stocks') or []
+        rows = solana if chain == 'solana' else base
         return {
             'network': catalogue.get('network'),
             'enabled': catalogue.get('enabled'),
@@ -126,8 +134,11 @@ def dispatch(args, client=None):
                 'weekly': (limits.get('weekly') or {}).get('amount'),
                 'symbols': limits.get('symbols') or [],
             },
-            'stocks': catalogue.get('stocks') or [],
-            'summary': '\n'.join(f"{row['symbol']} — {row['name']}" for row in (catalogue.get('stocks') or [])[:25]),
+            'stocks': rows,
+            'solana': catalogue.get('solana') or None,
+            'summary': '\n'.join(
+                f"{row['symbol']} — {row['name']}" + (f" (${row['price_usd']:.2f})" if row.get('price_usd') else '')
+                for row in rows[:25]),
             'instruction': ('Name only stocks on this list. The caps are in USDC and enforced by the service. '
                             'Say which network it is: a mock fill on Sepolia buys nothing real.'),
         }
@@ -136,7 +147,7 @@ def dispatch(args, client=None):
         symbol = (args.get('symbol') or '').strip()
         if not symbol:
             raise ValueError('which stock? give a symbol such as AAPLc')
-        result = api.buy_stock(symbol, _usd(args.get('amount')), identity)
+        result = api.buy_stock(symbol, _usd(args.get('amount')), identity, chain=args.get('chain'))
         buy = result.get('buy') or {}
         return {**result, 'summary': (f"{buy.get('spent')} USDC → {buy.get('received')} {buy.get('symbol')}"
                                       if buy else 'no buy reported'),
@@ -148,7 +159,8 @@ def dispatch(args, client=None):
             raise ValueError('which stock? give a symbol such as AAPLc')
         if frequency not in FREQUENCIES:
             raise ValueError('a plan repeats daily or weekly')
-        result = api.create_stock_plan(symbol, _usd(args.get('amount')), frequency, identity, rule=_rule(args))
+        result = api.create_stock_plan(symbol, _usd(args.get('amount')), frequency, identity, rule=_rule(args),
+                                       chain=args.get('chain'))
         return {**result,
                 'instruction': ('Send the summary, then say plainly that each run spends on its own inside the limits. '
                                 'On mainnet, creating the plan needs your passkey on the review site first.')}

@@ -1,0 +1,188 @@
+/**
+ * The person's passkey, and the two ceremonies it takes to use one.
+ *
+ * A transfer is approved by the person's own authenticator — Touch ID, Hello,
+ * a security key — on a page this API serves. Nothing about the approval can be
+ * typed by a model: it exists only after the authenticator signs a challenge
+ * that this process minted, and it is bound to the exact terms the page showed.
+ */
+import {
+  generateAuthenticationOptions,
+  generateRegistrationOptions,
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+} from '@simplewebauthn/server';
+import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
+import { createHash, randomUUID } from 'node:crypto';
+import { CommerceError } from '../core/errors.ts';
+import type { Store } from '../core/store.ts';
+import { termsHash, type SendTerms } from './sendterms.ts';
+
+/** A challenge is good for ninety seconds; an approval, for the page's session. */
+const CHALLENGE_MS = 90_000;
+/** How long an approved transfer waits for the send that claims it. */
+export const APPROVAL_WINDOW_MS = 5 * 60_000;
+
+export interface PasskeyOrigin {
+  /** The bare origin the page is served from, e.g. https://bailey.riftlabs.xyz */
+  readonly origin: string;
+}
+
+export function passkeyOrigin(origin: string): PasskeyOrigin {
+  const parsed = new URL(origin);
+  if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') {
+    throw new Error('a passkey origin must be a bare origin');
+  }
+  if (parsed.protocol !== 'https:' && parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
+    throw new Error('a passkey origin must be https, or localhost for development');
+  }
+  return { origin: parsed.origin };
+}
+
+export class Passkeys {
+  readonly #store: Store;
+  readonly #origin: PasskeyOrigin;
+  readonly #rpName: string;
+  readonly #now: () => number;
+
+  constructor(options: { store: Store; origin: PasskeyOrigin; rpName?: string; now?: () => number }) {
+    this.#store = options.store;
+    this.#origin = options.origin;
+    this.#rpName = options.rpName ?? 'Bailey';
+    this.#now = options.now ?? Date.now;
+  }
+
+  get #rpID(): string {
+    return new URL(this.#origin.origin).hostname;
+  }
+
+  async #challenge(userRefHash: string, kind: 'register' | 'approve', subject: string | null, challenge: string) {
+    await this.#store.saveStockChallenge({
+      id: randomUUID(),
+      userRefHash,
+      kind,
+      challenge,
+      subject,
+      expiresAt: this.#now() + CHALLENGE_MS,
+    });
+    return challenge;
+  }
+
+  /** The options the page hands to `navigator.credentials.create`. */
+  async registrationOptions(userRefHash: string): Promise<{ challengeId: string; options: unknown }> {
+    if (await this.#store.stockPasskey(userRefHash)) {
+      throw new CommerceError('conflict', 'this person already has a passkey; an operator can replace it');
+    }
+    const options = await generateRegistrationOptions({
+      rpName: this.#rpName,
+      rpID: this.#rpID,
+      userID: createHash('sha256').update(userRefHash).digest().subarray(0, 32),
+      userName: 'Bailey wallet',
+      userDisplayName: 'Bailey wallet',
+      attestationType: 'none',
+      authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
+    });
+    const id = randomUUID();
+    await this.#store.saveStockChallenge({
+      id,
+      userRefHash,
+      kind: 'register',
+      challenge: options.challenge,
+      subject: null,
+      expiresAt: this.#now() + CHALLENGE_MS,
+    });
+    return { challengeId: id, options };
+  }
+
+  async verifyRegistration(userRefHash: string, challengeId: string, response: RegistrationResponseJSON): Promise<void> {
+    const stored = await this.#store.takeStockChallenge(challengeId, userRefHash, this.#now());
+    if (!stored || stored.kind !== 'register') {
+      throw new CommerceError('approval_required', 'that enrollment expired; open the page again');
+    }
+    const verified = await verifyRegistrationResponse({
+      response,
+      expectedChallenge: stored.challenge,
+      expectedOrigin: this.#origin.origin,
+      expectedRPID: this.#rpID,
+      requireUserVerification: true,
+    });
+    if (!verified.verified || !verified.registrationInfo) {
+      throw new CommerceError('approval_required', 'the passkey could not be verified; nothing was enrolled');
+    }
+    await this.#store.saveStockPasskey({
+      userRefHash,
+      credentialId: verified.registrationInfo.credential.id,
+      publicKey: verified.registrationInfo.credential.publicKey,
+      counter: verified.registrationInfo.credential.counter,
+      transports: response.response.transports ?? [],
+      now: this.#now(),
+    });
+  }
+
+  /** The options the page hands to `navigator.credentials.get`. */
+  async approvalOptions(userRefHash: string, terms: SendTerms): Promise<{ challengeId: string; options: unknown }> {
+    const passkey = await this.#store.stockPasskey(userRefHash);
+    if (!passkey) {
+      throw new CommerceError('approval_required', 'this person has no passkey yet; open the page to enroll one');
+    }
+    const options = await generateAuthenticationOptions({
+      rpID: this.#rpID,
+      allowCredentials: [{ id: passkey.credentialId, transports: passkey.transports as never }],
+      userVerification: 'required',
+    });
+    const id = randomUUID();
+    await this.#store.saveStockChallenge({
+      id,
+      userRefHash,
+      kind: 'approve',
+      challenge: options.challenge,
+      subject: termsHash(terms),
+      expiresAt: this.#now() + CHALLENGE_MS,
+    });
+    return { challengeId: id, options };
+  }
+
+  /**
+   * Verify one assertion and, only then, record the approval. The subject check
+   * is what keeps a page that was showing different terms from approving these.
+   */
+  async verifyApproval(
+    userRefHash: string,
+    challengeId: string,
+    response: AuthenticationResponseJSON,
+    terms: SendTerms,
+  ): Promise<void> {
+    const stored = await this.#store.takeStockChallenge(challengeId, userRefHash, this.#now());
+    if (!stored || stored.kind !== 'approve') {
+      throw new CommerceError('approval_required', 'that approval expired; open the page again');
+    }
+    if (stored.subject !== termsHash(terms)) {
+      throw new CommerceError('approval_changed', 'the transfer changed since the page was opened; nothing was approved');
+    }
+    const passkey = await this.#store.stockPasskey(userRefHash);
+    if (!passkey) throw new CommerceError('approval_required', 'this person has no passkey');
+    const verified = await verifyAuthenticationResponse({
+      response,
+      expectedChallenge: stored.challenge,
+      expectedOrigin: this.#origin.origin,
+      expectedRPID: this.#rpID,
+      requireUserVerification: true,
+      credential: {
+        id: passkey.credentialId,
+        publicKey: new Uint8Array(passkey.publicKey),
+        counter: passkey.counter,
+        transports: passkey.transports as never,
+      },
+    });
+    if (!verified.verified) {
+      throw new CommerceError('approval_required', 'the passkey did not verify; nothing was approved');
+    }
+    await this.#store.bumpStockPasskey(userRefHash, verified.authenticationInfo.newCounter);
+    await this.#store.saveSendApproval(userRefHash, termsHash(terms), this.#now());
+  }
+
+  /** Whether this person has enrolled a passkey. */
+  async enrolled(userRefHash: string): Promise<boolean> {
+    return (await this.#store.stockPasskey(userRefHash)) !== null;
+  }
+}

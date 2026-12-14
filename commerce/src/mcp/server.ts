@@ -38,6 +38,10 @@ export function createMcpServer(options: McpOptions): McpServer {
   server.registerTool('cancel_dca_plan', schemas.cancel_dca_plan, async (input) => handlers.cancelPlan(input));
   server.registerTool('stock_portfolio', schemas.stock_portfolio, async (input) => handlers.stockPortfolio(input));
   server.registerTool('stock_activity', schemas.stock_activity, async (input) => handlers.activity(input));
+  server.registerTool('stock_wallets', schemas.stock_wallets, async (input) => handlers.stockWallets(input));
+  server.registerTool('stock_balance', schemas.stock_balance, async (input) => handlers.stockBalance(input));
+  server.registerTool('stock_send', schemas.stock_send, async (input) => handlers.stockSend(input));
+  server.registerTool('stock_limits', schemas.stock_limits, async (input) => handlers.stockLimits(input));
 
   return server;
 }

@@ -10,7 +10,8 @@ server, and chat commands in iMessage.
 - Reads the live tokenized-stock catalogue from Coinbase (keyless, ten-minute
   cache, every page) and Base's registry addresses.
 - Buys one stock with USDC: `mainnet` swaps through an aggregator from the agent's
-  Privy wallet; `sepolia` is a mock that writes a fake fill and signs nothing.
+  Privy wallet that belongs to the person buying; `sepolia` is a mock that writes a
+  fake fill and signs nothing.
 - Runs DCA plans (`daily` / `weekly`) from the commerce worker's existing tick.
 - A plan carries a rule. `always` buys every run; `dip` buys only when the token
   is under its own trailing average by a set percentage, judged against a price
@@ -45,14 +46,72 @@ held-back run.
 | Ceiling | Source | Default |
 | --- | --- | --- |
 | Global kill switch | `STOCKS_ENABLED` | off |
-| Hard cap per buy | `MAX_MAINNET_USD_PER_BUY` | 5.00 USDC |
-| Per-buy limit | `STOCKS_PER_BUY_USD` | 2.00 USDC |
-| Rolling weekly limit | `STOCKS_WEEKLY_USD` | 10.00 USDC |
+| Top of the per-buy slider | `MAX_MAINNET_USD_PER_BUY` | 5.00 USDC |
+| Where a person starts: per buy | `STOCKS_PER_BUY_USD` | 2.00 USDC |
+| Where a person starts: each week | `STOCKS_WEEKLY_USD` | 10.00 USDC |
 | Symbol allowlist | `STOCKS_SYMBOLS` (empty = any listed stock) | empty |
 | Slippage | `STOCKS_SLIPPAGE_BPS` | 100 |
 
-The hard cap wins over the per-buy limit, so no account configuration can raise
-it. `NETWORK` chooses `sepolia` (mock) or `mainnet`. A scheduled run inside the
+The environment numbers are starting points, not policy. A person opens their own
+limits page and moves the sliders; their numbers are what a buy and a transfer are
+measured against from then on. The one number they cannot pass is the top of the
+slider, and that top is `MAX_MAINNET_USD_PER_BUY` for a buy and a code ceiling for
+a transfer (250 USDC, 0.25 ETH, 2 SOL).
+
+## Who sets the limits
+
+A person sets them, on a page they open from a signed link — no API key, no model
+in the middle:
+
+```
+GET  /limits?u=<salted hash>&until=<unix>&sig=<hmac>   ← the React page
+GET  /limits/data?…                                    ← its numbers and bounds
+POST /limits                                           ← the page saves
+GET  /v1/stocks/limits?user_ref=…                      ← the numbers and the link
+```
+
+The page is the web app in `frontend/` (React, Tailwind v4, Coss UI components),
+compiled to static files and served by this API. `npm run dev` in `frontend/`
+serves the page on Vite's port and sends `/v1`, `/limits/data` and the save to an
+API at `BAILEY_API_ORIGIN` (default `http://127.0.0.1:8080`).
+
+`GET /v1/stocks/limits` mints the link (seven days), so a chat client asks for the
+limits and gets both the current numbers and a URL to hand over. The `stock_limits`
+MCP tool is that call. The link's `u` is the same salted hash orders and wallets
+use, and a tampered or expired signature answers 410 and changes nothing.
+
+Sliders: one stock buy (0.50 → the operator's ceiling, step 0.50), each week
+(1 → ten buys, at most 500 USDC), one USDC transfer (1 → 250), one ETH transfer (0.001 → 0.25), one
+SOL transfer (0.01 → 2). Every value is re-checked server-side against the same
+floor and top, and a week lower than one buy is refused because no buy would fit.
+
+Transfers obey the same numbers: `POST /v1/stocks/send` measures USDC, ETH and SOL
+against the person's own per-transfer limits, and the signer scripts keep their own
+absolute ceilings behind that (25 USDC, 0.05 ETH, 0.05 SOL) so a bug here cannot
+become a large transfer. Change those two ceilings together if you need a bigger
+demo transfer.
+
+## Who approves a transfer
+
+A live transfer is signed only after the person's own authenticator approves it.
+The first call answers `approval_required` with an `approval_url` signed over that
+exact chain, asset, recipient and amount:
+
+```
+POST /v1/stocks/send        → 409 approval_required, approval_url
+GET  /approve?u=…&sig=…     → the page: the terms, and the passkey prompt
+GET  /approve/data          → enrolled?, the terms, the window
+POST /approve/passkey/options  → registration or assertion options
+POST /approve/passkey/verify   → verify, then store the approval
+POST /v1/stocks/send        → the same arguments, now signed
+```
+
+WebAuthn happens in the browser (`@simplewebauthn/browser`), verification in the
+API (`@simplewebauthn/server`), and the credential lives beside the person's
+wallets. An approval is bound to the hash of the terms, can be spent once, and
+expires after five minutes; a page showing different terms cannot approve these.
+A chat client never sees an approval it could reuse: the link is the only thing
+that travels, and only an authenticator can act on it. `NETWORK` chooses `sepolia` (mock) or `mainnet`. A scheduled run inside the
 limits buys without asking; anything outside them is refused and the plan
 advances anyway, so a broken plan cannot spin a buy every tick.
 
@@ -113,48 +172,55 @@ node --experimental-strip-types src/mcp/server.ts
 
 Tools: `list_stocks`, `buy_stock`, `create_dca_plan` (with `rule`, `dip_pct`,
 `window_days`), `list_dca_plans`, `cancel_dca_plan`, `stock_portfolio`,
-`stock_activity` — alongside the existing shopping tools.
+`stock_activity`, `stock_wallets`, `stock_balance`, `stock_send`, `stock_limits`
+— alongside the existing shopping tools.
+`stock_wallets` answers "what is your address" with that person's own wallet on
+each rail, created for them the first time they ask and reused after that, which
+is where their USDC has to reach.
 Point any MCP client at it over stdio. The tool descriptions carry the limits, so
 a calling model sees the ceilings without reading this file.
 
 ## Use it from claude.ai (remote MCP with Clerk)
 
-The stdio server needs something on the machine; claude.ai cannot spawn one. The
-commerce API also serves the same tools over HTTPS at `/mcp`, with Clerk as the
-sign-in, so a browser client — and any judge with a Clerk account — connects with
-a URL.
+Clerk signs the person in, but it publishes no `registration_endpoint`, so a
+client cannot register itself against Clerk — and without that, every person
+adding the connector would have to paste a client id and secret. The MCP endpoint
+therefore serves a small OAuth facade of its own: it advertises itself as the
+authorization server, hands out client ids on `POST /oauth/register`, forwards the
+person to Clerk's sign-in, and exchanges the code with Clerk using one
+application the operator created. Tokens are still Clerk's, signed by Clerk.
 
-```sh
-export COMMERCE_MCP_PUBLIC_URL=https://mcp.example.com   # where /mcp is reachable, https
-export CLERK_ISSUER=https://your-instance.clerk.accounts.dev
-export CLERK_MCP_AUDIENCE=https://mcp.example.com/mcp    # optional; defaults to the endpoint
-export COMMERCE_MCP_API_KEY=<a developer key this server calls itself with, 20+ chars>
-cd commerce && node --experimental-strip-types scripts/serve.ts
-```
+Set up once, by the operator:
 
-What the endpoint does:
+1. In the Clerk dashboard → **OAuth applications → Create**, with
+   `https://<host>/oauth/callback` as the redirect URI and the `openid`,
+   `profile` and `email` scopes.
+2. On the server: `CLERK_ISSUER`, `COMMERCE_MCP_PUBLIC_URL`,
+   `COMMERCE_MCP_API_KEY`, `CLERK_OAUTH_CLIENT_ID`, `CLERK_OAUTH_CLIENT_SECRET`.
+3. In claude.ai, add a custom connector pointing at `https://<host>/mcp`. It
+   registers itself, opens Clerk, and the person signs in. Nothing is pasted.
 
-- `GET /.well-known/oauth-protected-resource/mcp` (and the bare path) publishes
-  the resource document RFC 9728 asks for, naming Clerk as the authorization
-  server, so a client can start the sign-in instead of failing.
-- `POST /mcp` without a token answers `401` with
-  `WWW-Authenticate: Bearer resource_metadata="…"` — the signal OAuth clients
-  need.
-- A bearer token is verified against Clerk's published keys, its issuer and its
-  audience. The token's subject becomes the person's reference (`clerk:<sub>`),
-  so every plan, buy and portfolio belongs to the person who signed in and the
-  tools never ask them to identify themselves. An explicit `user_ref` still wins
-  when a client acts for someone else.
+Without the two `CLERK_OAUTH_CLIENT_ID`/`CLERK_OAUTH_CLIENT_SECRET` values the
+endpoint still works, but each person has to bring their own client id and secret
+— which is exactly what the facade exists to avoid.
 
-In Clerk: create the application, then **Agents → MCP servers → Add MCP server**
-with the full endpoint (`https://mcp.example.com/mcp`). Clerk turns on audience
-claims and client-metadata registration for that server; leave "allow public
-clients to connect" on unless the connector you use supports client metadata
-documents.
+### Guest sessions: connecting without an account
 
-In claude.ai: **Settings → Connectors → Add custom connector**, paste the same
-URL, and sign in through Clerk when it prompts. The eleven tools then appear in
-a chat.
+On a sandbox (`NETWORK=sepolia`), `COMMERCE_MCP_GUEST` defaults to on. The facade
+then skips Clerk entirely: `authorize` returns a code at once, `token` mints a
+token this server signs itself, and the person is connected as `guest_<id>` with
+no sign-up and no consent screen. The token is a distinct issuer
+(`<host>/oauth/guest`) verified here rather than by Clerk, it expires in twelve
+hours, and it can only reach what the caps already allow — every live rail still
+refuses a test-mode deployment. Set `COMMERCE_MCP_GUEST=off` to require a real
+Clerk account, and it is off by default the moment `NETWORK=mainnet`.
+
+### The MCP server's own key
+
+The tools call the API over loopback with `COMMERCE_MCP_API_KEY`. That key has to
+belong to a developer, so the service provisions a test-mode developer for it at
+boot — whichever value the operator set. Without this, a deployment could come up
+with an MCP endpoint that answers every tool call with `401`.
 
 ### Hosting it
 
@@ -208,7 +274,12 @@ approval: a timestamped HMAC over the canonical request, sent as
 `x-approval-signature`, the same shape the order approval flow uses. The mock
 network deliberately skips it so a first run needs no wallet.
 
-## Not built yet
+## Both rails in one place
+
+`chain` is the only difference: `base` fills through Coinbase's tokens, `solana`
+through Jupiter with CoinGecko's catalogue and gate. Every response says which
+one ran — `buy.chain`, `plan.chain`, `attempt.chain` — so a client feeding both
+never has to remember what it asked for.
 
 - The review-site page that mints that approval for stocks (the passkey ceremony
   itself already exists in `bailey/payment_service/passkeys.py`; wiring a

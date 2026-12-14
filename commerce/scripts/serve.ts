@@ -9,7 +9,9 @@
  */
 import { loadRuntimeConfig } from '../src/config.ts';
 import { createApiServer } from '../src/api/server.ts';
+import { webAppAt } from '../src/api/web.ts';
 import { createMcpHttp } from '../src/mcp/http.ts';
+import { checkSignInApplication } from '../src/mcp/oauth.ts';
 
 const config = loadRuntimeConfig();
 
@@ -21,18 +23,52 @@ const mcpKey = process.env.COMMERCE_MCP_API_KEY ?? '';
 if (config.mcpHttp && mcpKey.length < 20) {
   throw new Error('COMMERCE_MCP_API_KEY must be set (20+ characters) when the remote MCP endpoint is on');
 }
+if (config.mcpHttp && mcpKey !== '') {
+  // The tools call this API with that key, so the key has to belong to somebody:
+  // provision it rather than leave a deployment where every tool call is a 401.
+  const server = await config.store.ensureDeveloperKey(mcpKey, 'mcp server');
+  process.stdout.write(`mcp server key belongs to ${server.id}\n`);
+}
 const mcpHttp = config.mcpHttp
   ? createMcpHttp({
       publicUrl: config.mcpHttp.publicUrl,
       apiUrl: `http://${config.host}:${config.port}`,
       apiKey: mcpKey,
       clerk: config.mcpHttp.clerk,
+      oauthClient: config.mcpHttp.oauthClient,
+      guest: config.mcpHttp.guest,
     })
   : undefined;
+
+// A sign-in application from another Clerk instance fails only when a person tries
+// to connect, so this says it at boot instead of leaving it to be discovered.
+const signIn = config.mcpHttp
+  ? await checkSignInApplication({
+      issuer: config.mcpHttp.clerk.issuer,
+      publicUrl: config.mcpHttp.publicUrl,
+      client: config.mcpHttp.oauthClient,
+    })
+  : undefined;
+if (signIn === 'unregistered') {
+  process.stdout.write(
+    `sign-in is misconfigured: CLERK_OAUTH_CLIENT_ID is not registered with ${config.mcpHttp?.clerk.issuer}, so a person connecting an agent gets invalid_client\n`,
+  );
+} else if (signIn) {
+  process.stdout.write(`sign-in: ${signIn} against ${config.mcpHttp?.clerk.issuer}\n`);
+}
+
+// Links a person opens (their limits) must point at the public origin, not at
+// the loopback address an MCP tool calls in on.
+const publicUrl = (process.env.COMMERCE_PUBLIC_URL ?? '').trim() || config.mcpHttp?.publicUrl || '';
+
+// The compiled web app. It is built from frontend/ into frontend/dist in a
+// checkout, and copied to /app/web in the image.
+const webDir = (process.env.COMMERCE_WEB_DIR ?? '').trim() || new URL('../../frontend/dist/', import.meta.url).pathname;
 
 const server = createApiServer({
   store: config.store,
   registry: config.registry,
+  provider: config.provider,
   userSalt: config.userSalt,
   approvalSecret: config.approvalSecret,
   reviewBaseUrl: config.reviewBaseUrl,
@@ -42,8 +78,14 @@ const server = createApiServer({
   vault: config.vault,
   vaultSessions: config.vaultSessions,
   vaultUsers: config.vaultUsers,
+  ...(config.payments ? { payments: config.payments } : {}),
+  ...(config.payout ? { payout: config.payout } : {}),
   stocks: config.stocks,
+  signup: config.signup,
+  ...(publicUrl ? { publicUrl } : {}),
+  web: webAppAt(webDir),
   ...(mcpHttp ? { mcpHttp } : {}),
+  ...(signIn ? { signIn } : {}),
 });
 
 server.listen(config.port, config.host, () => {

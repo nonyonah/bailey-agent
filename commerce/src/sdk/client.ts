@@ -9,16 +9,22 @@ export interface ApiErrorBody {
   readonly error: string;
   readonly message: string;
   readonly status: number;
+  /** Whatever the API sends beside the message, such as an approval_url. */
+  readonly [extra: string]: unknown;
 }
 
 export class ApiError extends Error {
   readonly code: string;
   readonly status: number;
+  /** Whatever else the API sent with the refusal, such as an approval_url. */
+  readonly details: Record<string, unknown>;
   constructor(body: ApiErrorBody) {
     super(body.message);
     this.name = 'ApiError';
     this.code = body.error;
     this.status = body.status;
+    const { error: _error, message: _message, status: _status, ...rest } = body;
+    this.details = rest;
   }
 }
 
@@ -80,8 +86,77 @@ export interface StockCatalogueView {
     readonly symbols: readonly string[];
     readonly slippage_bps: number;
   };
-  readonly chain: Record<string, unknown> | null;
-  readonly stocks: ReadonlyArray<{ readonly symbol: string; readonly name: string; readonly address: string; readonly decimals: number }>;
+  /** Coinbase's own Base registry, when that rail was listed. */
+  readonly chain?: Record<string, unknown> | null;
+  readonly stocks?: ReadonlyArray<{
+    readonly symbol: string;
+    readonly name: string;
+    readonly address: string;
+    readonly decimals: number;
+    readonly chain: 'base';
+  }>;
+  /** The Solana rail: CoinGecko's catalogue, its mints and the gate a buy has to pass. */
+  readonly solana?: {
+    readonly source: 'coingecko';
+    readonly gate: { readonly min_pool_usd: number; readonly max_impact_pct: number };
+    /** Present when CoinGecko could not be read, so an empty list is never mistaken for "no stocks". */
+    readonly error?: string;
+    readonly stocks: ReadonlyArray<{
+      readonly id: string;
+      readonly symbol: string;
+      readonly name: string;
+      readonly mint: string;
+      readonly price_usd: number | null;
+      readonly market_cap_usd: number | null;
+      readonly volume_24h_usd: number | null;
+      readonly ath_usd: number | null;
+      readonly ath_change_pct: number | null;
+      readonly chain: 'solana';
+    }>;
+  };
+}
+
+export interface PersonLimitsView {
+  buy_per_usd: string;
+  buy_weekly_usd: string;
+  send_usdc: string;
+  send_eth: string;
+  send_sol: string;
+  updated_at: number | null;
+}
+
+export interface LimitFieldView {
+  key: keyof PersonLimitsView;
+  label: string;
+  help: string;
+  floor: string;
+  ceiling: string;
+  step: string;
+  unit: string;
+}
+
+export interface BalanceRead {
+  chain: 'base' | 'solana';
+  address: string | null;
+  native_symbol: string;
+  native: string | null;
+  usdc: string | null;
+  read_on: 'mainnet';
+  error: string | null;
+}
+
+export interface StockSendView {
+  sent: boolean;
+  mock: boolean;
+  chain: 'base' | 'solana';
+  asset: 'usdc' | 'native';
+  to: string;
+  amount: string;
+  symbol: string;
+  from: string;
+  signature: string | null;
+  explorer: string | null;
+  reason: string | null;
 }
 
 export interface StockBuyView {
@@ -89,6 +164,7 @@ export interface StockBuyView {
     readonly id: string;
     readonly symbol: string;
     readonly network: 'sepolia' | 'mainnet';
+    readonly chain?: 'base' | 'solana';
     readonly spent: string;
     readonly received: string;
     readonly txHash: string;
@@ -301,20 +377,87 @@ export class CommerceClient {
     return this.#call<{ events: Array<Record<string, unknown>> }>('/v1/usage/events');
   }
 
-  /** The tokenized stocks this deployment can buy, and the limits it enforces. */
-  stocks() {
-    return this.#call<StockCatalogueView>('/v1/stocks');
+  /** The tokenized stocks this deployment can buy, on either rail, and the limits it enforces. */
+  stocks(chain?: 'base' | 'solana' | 'all') {
+    const query = chain ? `?chain=${encodeURIComponent(chain)}` : '';
+    return this.#call<StockCatalogueView>(`/v1/stocks${query}`);
   }
 
-  /** One buy. On mainnet the API requires the person's signed approval for it. */
-  buyStock(input: { symbol: string; amount: string; userRef: string }) {
-    return this.#call<StockBuyView>('/v1/stocks/buy', {
+  /** This person's own wallet on each rail, created for them and reused. */
+  stockWallets(userRef?: string) {
+    return this.#call<{
+      network: 'sepolia' | 'mainnet';
+      base: { configured: boolean; address: string | null; reason: string | null; asset: string };
+      solana: { configured: boolean; address: string | null; reason: string | null; asset: string };
+      note: string;
+    }>(userRef ? `/v1/stocks/wallets?user_ref=${encodeURIComponent(userRef)}` : '/v1/stocks/wallets');
+  }
+
+  /** The limits this person set, and the page where they change them. */
+  stockLimits(userRef: string) {
+    return this.#call<{
+      limits: PersonLimitsView;
+      fields: LimitFieldView[];
+      url: string;
+      expires_at: string;
+      note: string;
+    }>(`/v1/stocks/limits?user_ref=${encodeURIComponent(userRef)}`);
+  }
+
+  /** What this person's two wallets hold right now, read from each chain. */
+  stockBalance(userRef: string) {
+    return this.#call<{
+      network: 'sepolia' | 'mainnet';
+      read_on: 'mainnet';
+      base: BalanceRead;
+      solana: BalanceRead;
+      note: string;
+    }>(`/v1/stocks/balance?user_ref=${encodeURIComponent(userRef)}`);
+  }
+
+  /** One transfer out of the person's own wallet. Mock on Sepolia, signed on mainnet. */
+  sendStock(input: {
+    userRef: string;
+    chain: 'base' | 'solana';
+    asset: 'usdc' | 'native';
+    to: string;
+    amount: string;
+    confirm?: boolean;
+  }) {
+    return this.#call<StockSendView>('/v1/stocks/send', {
       method: 'POST',
-      body: JSON.stringify({ symbol: input.symbol, amount: input.amount, user_ref: input.userRef }),
+      body: JSON.stringify({
+        user_ref: input.userRef,
+        chain: input.chain,
+        asset: input.asset,
+        to: input.to,
+        amount: input.amount,
+        confirm: input.confirm === true,
+      }),
     });
   }
 
-  createStockPlan(input: { symbol: string; amount: string; frequency: 'daily' | 'weekly'; userRef: string; rule?: unknown }) {
+  /** One buy. On mainnet the API requires the person's signed approval for it. */
+  buyStock(input: { symbol: string; amount: string; userRef: string; chain?: 'base' | 'solana' }) {
+    return this.#call<StockBuyView>('/v1/stocks/buy', {
+      method: 'POST',
+      body: JSON.stringify({
+        symbol: input.symbol,
+        amount: input.amount,
+        user_ref: input.userRef,
+        ...(input.chain === undefined ? {} : { chain: input.chain }),
+      }),
+    });
+  }
+
+  createStockPlan(input: {
+    symbol: string;
+    amount: string;
+    frequency: 'daily' | 'weekly';
+    userRef: string;
+    rule?: unknown;
+    chain?: 'base' | 'solana';
+  }) {
     return this.#call<{ plan: StockPlanView; summary: string; next_step: string }>('/v1/stocks/plans', {
       method: 'POST',
       body: JSON.stringify({
@@ -323,6 +466,7 @@ export class CommerceClient {
         frequency: input.frequency,
         user_ref: input.userRef,
         ...(input.rule === undefined ? {} : { rule: input.rule }),
+        ...(input.chain === undefined ? {} : { chain: input.chain }),
       }),
     });
   }

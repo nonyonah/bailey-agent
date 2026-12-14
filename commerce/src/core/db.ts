@@ -23,32 +23,67 @@ export function isPostgresUrl(target: string): boolean {
 }
 
 class PgDb implements Db {
-  readonly #pool: import('pg').Pool;
+  readonly #pool: Promise<import('pg').Pool>;
   readonly #client = new AsyncLocalStorage<import('pg').PoolClient>();
+  readonly #schema: string | null;
 
-  constructor(url: string) {
+  /**
+   * A schema per store keeps parallel test files apart on one shared server: every
+   * connection lands in it, and it is dropped when the store closes.
+   */
+  constructor(url: string, schema?: string) {
+    this.#schema = schema ?? null;
     // Imported lazily so a development checkout that only uses the local file
     // never pays for a pool it does not open.
-    const { Pool } = require('pg') as typeof import('pg');
-    this.#pool = new Pool({ connectionString: url, max: 8 });
+    this.#pool = (async () => {
+      const pg = await import('pg');
+      const Pool = pg.default?.Pool ?? (pg as unknown as { Pool: typeof import('pg').Pool }).Pool;
+      return new Pool({
+        connectionString: url,
+        max: 8,
+        ...(schema ? { options: `-c search_path=${schema}` } : {}),
+      });
+    })();
+  }
+
+  #schemaReady: Promise<void> | null = null;
+
+  /** The schema has to exist before a connection's search_path can find it. */
+  #ensure(): Promise<void> {
+    if (!this.#schema) return Promise.resolve();
+    if (!this.#schemaReady) {
+      this.#schemaReady = (async () => {
+        const pool = await this.#pool;
+        const client = await pool.connect();
+        try {
+          await client.query(`CREATE SCHEMA IF NOT EXISTS ${this.#schema}`);
+        } finally {
+          client.release();
+        }
+      })();
+    }
+    return this.#schemaReady;
   }
 
   async query<T>(sql: string, params: readonly unknown[] = []): Promise<T[]> {
+    await this.#ensure();
     const client = this.#client.getStore();
-    const result = client ? await client.query(sql, params as unknown[]) : await this.#pool.query(sql, params as unknown[]);
+    const result = client ? await client.query(sql, params as unknown[]) : await (await this.#pool).query(sql, params as unknown[]);
     return result.rows as T[];
   }
 
   async exec(sql: string): Promise<void> {
+    await this.#ensure();
     const client = this.#client.getStore();
     if (client) await client.query(sql);
-    else await this.#pool.query(sql);
+    else await (await this.#pool).query(sql);
   }
 
   async transaction<T>(work: () => Promise<T>): Promise<T> {
+    await this.#ensure();
     // A nested call joins the transaction already open on this request.
     if (this.#client.getStore()) return work();
-    const client = await this.#pool.connect();
+    const client = await (await this.#pool).connect();
     try {
       await client.query('BEGIN');
       const value = await this.#client.run(client, work);
@@ -63,7 +98,9 @@ class PgDb implements Db {
   }
 
   async close(): Promise<void> {
-    await this.#pool.end();
+    const pool = await this.#pool;
+    if (this.#schema) await pool.query(`DROP SCHEMA IF EXISTS ${this.#schema} CASCADE`).catch(() => undefined);
+    await pool.end();
   }
 }
 
@@ -121,7 +158,10 @@ class PGliteDb implements Db {
   }
 }
 
-/** A Postgres URL, or a path for the local WebAssembly copy. */
-export function openDb(target: string): Db {
-  return isPostgresUrl(target) ? new PgDb(target) : new PGliteDb(target);
+/**
+ * A Postgres URL, or a path for the local WebAssembly copy. `schema` scopes every
+ * statement to its own namespace, which is what lets test files share a server.
+ */
+export function openDb(target: string, schema?: string): Db {
+  return isPostgresUrl(target) ? new PgDb(target, schema) : new PGliteDb(target);
 }

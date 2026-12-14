@@ -1,7 +1,7 @@
 /**
- * The Sepolia mock, end to end, in one command:
+ * The Base rail end to end, in one command:
  *
- *   node scripts/stocks-demo.ts
+ *   node scripts/stocks-base-demo.ts
  *
  * It reads the real Coinbase catalogue, then runs the whole stock path against a
  * throwaway database with the mock network: one immediate buy, one plan, and a

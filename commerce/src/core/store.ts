@@ -93,20 +93,39 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE TABLE IF NOT EXISTS stock_plans (
   id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, symbol TEXT NOT NULL, usdc_units BIGINT NOT NULL,
   frequency TEXT NOT NULL, next_run_at BIGINT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
-  rule TEXT NOT NULL DEFAULT '{"kind":"always"}',
+  rule TEXT NOT NULL DEFAULT '{"kind":"always"}', chain TEXT NOT NULL DEFAULT 'base',
   created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS stock_plans_due ON stock_plans(active, next_run_at);
 CREATE TABLE IF NOT EXISTS stock_attempts (
   id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, plan_id TEXT, symbol TEXT NOT NULL, usdc_units BIGINT NOT NULL,
-  network TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL, tx_hash TEXT, tokens_atomic TEXT,
-  at BIGINT NOT NULL);
+  network TEXT NOT NULL, chain TEXT NOT NULL DEFAULT 'base', outcome TEXT NOT NULL, reason TEXT NOT NULL,
+  tx_hash TEXT, tokens_atomic TEXT, at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS stock_attempts_user ON stock_attempts(user_ref_hash, at);
 CREATE TABLE IF NOT EXISTS stock_quotes (
   symbol TEXT NOT NULL, price_micros BIGINT NOT NULL, at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS stock_quotes_symbol ON stock_quotes(symbol, at);
+CREATE TABLE IF NOT EXISTS stock_wallets (
+  user_ref_hash TEXT NOT NULL, chain TEXT NOT NULL, wallet_id TEXT NOT NULL, address TEXT NOT NULL,
+  created_at BIGINT NOT NULL, PRIMARY KEY(user_ref_hash, chain));
 CREATE TABLE IF NOT EXISTS stock_positions (
   user_ref_hash TEXT NOT NULL, symbol TEXT NOT NULL, tokens_atomic TEXT NOT NULL, updated_at BIGINT NOT NULL,
   PRIMARY KEY(user_ref_hash, symbol));
+CREATE TABLE IF NOT EXISTS stock_passkeys (
+  user_ref_hash TEXT PRIMARY KEY, credential_id TEXT NOT NULL, public_key BYTEA NOT NULL,
+  counter BIGINT NOT NULL, transports TEXT NOT NULL, created_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS stock_challenges (
+  id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, kind TEXT NOT NULL, challenge TEXT NOT NULL,
+  subject TEXT, expires_at BIGINT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS stock_send_approvals (
+  user_ref_hash TEXT NOT NULL, terms_hash TEXT NOT NULL, approved_at BIGINT NOT NULL, used_at BIGINT,
+  PRIMARY KEY(user_ref_hash, terms_hash));
+CREATE TABLE IF NOT EXISTS stock_limits (
+  user_ref_hash TEXT PRIMARY KEY, buy_per_usd TEXT NOT NULL, buy_weekly_usd TEXT NOT NULL,
+  send_usdc TEXT NOT NULL, send_eth TEXT NOT NULL, send_sol TEXT NOT NULL, updated_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS browser_sessions (
+  user_id TEXT PRIMARY KEY, city TEXT NOT NULL, device TEXT NOT NULL,
+  iv TEXT NOT NULL, tag TEXT NOT NULL, data TEXT NOT NULL,
+  saved_at BIGINT NOT NULL, expires_at BIGINT NOT NULL);
 `;
 
 const ROW_ORDER =
@@ -151,6 +170,9 @@ export interface StoredOrder extends Order {
   readonly checkoutUrl: string | null;
 }
 
+/** The two chains a stock buy can settle on. */
+export type StockChain = 'base' | 'solana';
+
 /** A repeating buy. `next_run_at` is the only thing the scheduler reads. */
 export interface StockPlan {
   readonly id: string;
@@ -161,6 +183,8 @@ export interface StockPlan {
   readonly frequency: 'daily' | 'weekly';
   /** When the plan is willing to buy, kept as opaque text the signal reader parses. */
   readonly rule: string;
+  /** Which rail fills it: Coinbase's tokens on Base, or Jupiter's on Solana. */
+  readonly chain: StockChain;
   readonly nextRunAt: number;
   readonly active: boolean;
   readonly createdAt: number;
@@ -168,6 +192,23 @@ export interface StockPlan {
 }
 
 /** One buy, kept whether it worked or was refused, so a person can always ask why. */
+export interface StoredPasskey {
+  credentialId: string;
+  publicKey: Buffer;
+  counter: number;
+  transports: string[];
+  createdAt: number;
+}
+
+export interface StoredStockLimits {
+  buy_per_usd: string;
+  buy_weekly_usd: string;
+  send_usdc: string;
+  send_eth: string;
+  send_sol: string;
+  updated_at: number;
+}
+
 export interface StockAttempt {
   readonly id: string;
   readonly userRefHash: string;
@@ -175,6 +216,7 @@ export interface StockAttempt {
   readonly symbol: string;
   readonly usdcUnits: number;
   readonly network: 'sepolia' | 'mainnet';
+  readonly chain: StockChain;
   readonly outcome: 'bought' | 'refused' | 'failed' | 'skipped';
   readonly reason: string;
   readonly txHash: string | null;
@@ -189,6 +231,7 @@ interface StockPlanRow {
   usdc_units: string | number;
   frequency: string;
   rule: string | null;
+  chain: string | null;
   next_run_at: string | number;
   active: number;
   created_at: string | number;
@@ -202,6 +245,7 @@ interface StockAttemptRow {
   symbol: string;
   usdc_units: string | number;
   network: string;
+  chain: string | null;
   outcome: string;
   reason: string;
   tx_hash: string | null;
@@ -229,6 +273,7 @@ function toStockPlan(row: StockPlanRow): StockPlan {
     usdcUnits: num(row.usdc_units),
     frequency: row.frequency === 'daily' ? 'daily' : 'weekly',
     rule: row.rule ?? '{"kind":"always"}',
+    chain: row.chain === 'solana' ? 'solana' : 'base',
     nextRunAt: num(row.next_run_at),
     active: num(row.active) === 1,
     createdAt: num(row.created_at),
@@ -245,6 +290,7 @@ function toStockAttempt(row: StockAttemptRow): StockAttempt {
     symbol: row.symbol,
     usdcUnits: num(row.usdc_units),
     network: row.network === 'mainnet' ? 'mainnet' : 'sepolia',
+    chain: row.chain === 'solana' ? 'solana' : 'base',
     outcome,
     reason: row.reason,
     txHash: row.tx_hash,
@@ -286,9 +332,15 @@ export class Store {
   readonly #db: Db;
   readonly #ready: Promise<void>;
 
-  /** A `postgres://` URL for the real thing; any other string is a local file. */
+  /**
+   * A `postgres://` URL for the real thing; any other string is a local file.
+   * `COMMERCE_TEST_DATABASE_URL` points every test at a real server instead of the
+   * WebAssembly copy — minutes instead of an hour — with each store in its own
+   * schema so test files can run in parallel.
+   */
   constructor(target: string) {
-    this.#db = openDb(target);
+    const override = (process.env.COMMERCE_TEST_DATABASE_URL ?? '').trim();
+    this.#db = openDb(override === '' ? target : override, override === '' ? undefined : `t_${randomBytes(6).toString('hex')}`);
     this.#ready = this.#init();
   }
 
@@ -301,6 +353,8 @@ export class Store {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS device TEXT NOT NULL DEFAULT 'desktop';
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS checkout_url TEXT;
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS rule TEXT NOT NULL DEFAULT '{"kind":"always"}';
+      ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
+      ALTER TABLE stock_attempts ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
     `);
   }
 
@@ -352,6 +406,32 @@ export class Store {
       testMode: input.testMode !== false,
       apiKey,
     };
+  }
+
+  /**
+   * A developer row for a key the operator already holds — the one the MCP server
+   * calls the API with. Registering creates a key the operator did not choose, so
+   * a deployment that has both halves configured could still come up with a key
+   * that belongs to nobody; this makes the row exist for whichever key was set.
+   */
+  async ensureDeveloperKey(rawKey: string, name: string, now = Date.now()): Promise<Developer> {
+    if (typeof rawKey !== 'string' || rawKey.length < 20) {
+      throw new CommerceError('invalid_input', 'a server key must be at least 20 characters');
+    }
+    const existing = await this.developerByKey(rawKey);
+    if (existing) return existing;
+    const id = newId('dev');
+    // Test mode: a server key exists so tools can be called, not so money can move.
+    await this.#all(
+      'INSERT INTO developers(id,name,key_hash,key_prefix,webhook_url,webhook_secret_id,test_mode,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',
+      [id, name, hashKey(rawKey), rawKey.slice(0, 14), null, null, 1, now],
+    );
+    const row = await this.#one<{ id: string; name: string; webhook_url: string | null; webhook_secret_id: string | null; test_mode: number }>(
+      'SELECT id,name,webhook_url,webhook_secret_id,test_mode FROM developers WHERE id=$1',
+      [id],
+    );
+    if (!row) throw new CommerceError('store_unavailable', 'the server key could not be recorded');
+    return { id: row.id, name: row.name, webhookUrl: row.webhook_url, webhookSecretId: row.webhook_secret_id, testMode: num(row.test_mode) === 1 };
   }
 
   async developerByKey(rawKey: string): Promise<Developer | null> {
@@ -854,6 +934,7 @@ export class Store {
     usdcUnits: number;
     frequency: 'daily' | 'weekly';
     rule?: string;
+    chain?: StockChain;
     nextRunAt: number;
     approved?: boolean;
     now?: number;
@@ -864,10 +945,10 @@ export class Store {
     const at = input.now ?? Date.now();
     const id = newId('pln');
     await this.#all(
-      `INSERT INTO stock_plans(id,user_ref_hash,symbol,usdc_units,frequency,rule,next_run_at,active,created_at,updated_at)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      `INSERT INTO stock_plans(id,user_ref_hash,symbol,usdc_units,frequency,rule,chain,next_run_at,active,created_at,updated_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
       [id, input.userRefHash, input.symbol, input.usdcUnits, input.frequency,
-       input.rule ?? '{"kind":"always"}', input.nextRunAt, input.approved === false ? 0 : 1, at, at],
+       input.rule ?? '{"kind":"always"}', input.chain ?? 'base', input.nextRunAt, input.approved === false ? 0 : 1, at, at],
     );
     const row = await this.#one<StockPlanRow>('SELECT * FROM stock_plans WHERE id=$1', [id]);
     return toStockPlan(row as StockPlanRow);
@@ -895,27 +976,30 @@ export class Store {
     return rows.map(toStockPlan);
   }
 
-  async updateStockPlan(id: string, change: { nextRunAt?: number; active?: boolean; symbol?: string; usdcUnits?: number; frequency?: 'daily' | 'weekly'; rule?: string }, now = Date.now()): Promise<StockPlan> {
+  async updateStockPlan(id: string, change: { nextRunAt?: number; active?: boolean; symbol?: string; usdcUnits?: number; frequency?: 'daily' | 'weekly'; rule?: string; chain?: StockChain }, now = Date.now()): Promise<StockPlan> {
     const plan = await this.stockPlan(id);
     const next = {
       symbol: change.symbol ?? plan.symbol,
       usdcUnits: change.usdcUnits ?? plan.usdcUnits,
       frequency: change.frequency ?? plan.frequency,
       rule: change.rule ?? plan.rule,
+      chain: change.chain ?? plan.chain,
       nextRunAt: change.nextRunAt ?? plan.nextRunAt,
       active: change.active === undefined ? plan.active : change.active,
     };
     await this.#all(
-      'UPDATE stock_plans SET symbol=$1,usdc_units=$2,frequency=$3,rule=$4,next_run_at=$5,active=$6,updated_at=$7 WHERE id=$8',
-      [next.symbol, next.usdcUnits, next.frequency, next.rule, next.nextRunAt, next.active ? 1 : 0, now, id],
+      'UPDATE stock_plans SET symbol=$1,usdc_units=$2,frequency=$3,rule=$4,chain=$5,next_run_at=$6,active=$7,updated_at=$8 WHERE id=$9',
+      [next.symbol, next.usdcUnits, next.frequency, next.rule, next.chain, next.nextRunAt, next.active ? 1 : 0, now, id],
     );
     return this.stockPlan(id);
   }
 
-  /** Every symbol an active plan is watching, so their prices keep a history. */
-  async stockPlanSymbols(): Promise<string[]> {
-    const rows = await this.#all<{ symbol: string }>('SELECT DISTINCT symbol FROM stock_plans WHERE active=1 ORDER BY symbol');
-    return rows.map((row) => row.symbol);
+  /** Every stock an active plan is watching, with the rail that fills it, so each keeps a history. */
+  async stockPlanTargets(): Promise<Array<{ symbol: string; chain: StockChain }>> {
+    const rows = await this.#all<{ symbol: string; chain: string | null }>(
+      'SELECT DISTINCT symbol, chain FROM stock_plans WHERE active=1 ORDER BY symbol',
+    );
+    return rows.map((row) => ({ symbol: row.symbol, chain: row.chain === 'solana' ? 'solana' : 'base' }));
   }
 
   async recordStockQuote(symbol: string, priceMicros: number, now = Date.now()): Promise<void> {
@@ -962,6 +1046,7 @@ export class Store {
     symbol: string;
     usdcUnits: number;
     network: 'sepolia' | 'mainnet';
+    chain?: StockChain;
     outcome: 'bought' | 'refused' | 'failed' | 'skipped';
     reason: string;
     txHash?: string | null;
@@ -971,9 +1056,9 @@ export class Store {
     const id = newId('att');
     const at = input.now ?? Date.now();
     await this.#all(
-      `INSERT INTO stock_attempts(id,user_ref_hash,plan_id,symbol,usdc_units,network,outcome,reason,tx_hash,tokens_atomic,at)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-      [id, input.userRefHash, input.planId ?? null, input.symbol, input.usdcUnits, input.network,
+      `INSERT INTO stock_attempts(id,user_ref_hash,plan_id,symbol,usdc_units,network,chain,outcome,reason,tx_hash,tokens_atomic,at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [id, input.userRefHash, input.planId ?? null, input.symbol, input.usdcUnits, input.network, input.chain ?? 'base',
        input.outcome, input.reason, input.txHash ?? null, input.tokensAtomic ?? null, at],
     );
     const row = await this.#one<StockAttemptRow>('SELECT * FROM stock_attempts WHERE id=$1', [id]);
@@ -989,6 +1074,243 @@ export class Store {
   }
 
   /** What a user has actually bought in the rolling week, refusals excluded. */
+  /** The wallet one person trades from on one rail, once it exists. */
+  async stockWallet(userRefHash: string, chain: StockChain): Promise<{ walletId: string; address: string } | null> {
+    const row = await this.#one<{ wallet_id: string; address: string }>(
+      'SELECT wallet_id,address FROM stock_wallets WHERE user_ref_hash=$1 AND chain=$2',
+      [userRefHash, chain],
+    );
+    return row ? { walletId: row.wallet_id, address: row.address } : null;
+  }
+
+  /** Keep the first wallet a person is given; a later create never replaces it. */
+  async saveStockWallet(input: {
+    userRefHash: string;
+    chain: StockChain;
+    walletId: string;
+    address: string;
+    now?: number;
+  }): Promise<{ walletId: string; address: string }> {
+    await this.#all(
+      `INSERT INTO stock_wallets(user_ref_hash,chain,wallet_id,address,created_at) VALUES($1,$2,$3,$4,$5)
+       ON CONFLICT (user_ref_hash, chain) DO NOTHING`,
+      [input.userRefHash, input.chain, input.walletId, input.address, input.now ?? Date.now()],
+    );
+    const row = await this.#one<{ wallet_id: string; address: string }>(
+      'SELECT wallet_id,address FROM stock_wallets WHERE user_ref_hash=$1 AND chain=$2',
+      [input.userRefHash, input.chain],
+    );
+    return { walletId: row?.wallet_id ?? input.walletId, address: row?.address ?? input.address };
+  }
+
+  /** The passkey a person enrolled for approving transfers, if any. */
+  async stockPasskey(userRefHash: string): Promise<StoredPasskey | null> {
+    const row = await this.#one<{
+      credential_id: string;
+      public_key: Uint8Array | string;
+      counter: string | number;
+      transports: string;
+      created_at: string | number;
+    }>('SELECT credential_id,public_key,counter,transports,created_at FROM stock_passkeys WHERE user_ref_hash=$1', [userRefHash]);
+    if (!row) return null;
+    const key = typeof row.public_key === 'string' ? Buffer.from(row.public_key, 'base64') : Buffer.from(row.public_key);
+    return {
+      credentialId: row.credential_id,
+      publicKey: key,
+      counter: num(row.counter),
+      transports: row.transports.split(',').filter((entry) => entry !== ''),
+      createdAt: num(row.created_at),
+    };
+  }
+
+  async saveStockPasskey(input: {
+    userRefHash: string;
+    credentialId: string;
+    publicKey: Uint8Array;
+    counter: number;
+    transports: readonly string[];
+    now?: number;
+  }): Promise<void> {
+    await this.#all(
+      `INSERT INTO stock_passkeys(user_ref_hash,credential_id,public_key,counter,transports,created_at)
+       VALUES($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (user_ref_hash) DO UPDATE SET credential_id=$2,public_key=$3,counter=$4,transports=$5,created_at=$6`,
+      [
+        input.userRefHash,
+        input.credentialId,
+        Buffer.from(input.publicKey),
+        input.counter,
+        input.transports.join(','),
+        input.now ?? Date.now(),
+      ],
+    );
+  }
+
+  /** Keep the counter a passkey reports, so a replayed assertion is refused. */
+  async bumpStockPasskey(userRefHash: string, counter: number): Promise<void> {
+    await this.#all('UPDATE stock_passkeys SET counter=$2 WHERE user_ref_hash=$1', [userRefHash, counter]);
+  }
+
+  /** One ceremony in flight, valid for a couple of minutes. */
+  async saveStockChallenge(input: {
+    id: string;
+    userRefHash: string;
+    kind: 'register' | 'approve';
+    challenge: string;
+    subject: string | null;
+    expiresAt: number;
+  }): Promise<void> {
+    await this.#all(
+      `INSERT INTO stock_challenges(id,user_ref_hash,kind,challenge,subject,expires_at,used) VALUES($1,$2,$3,$4,$5,$6,0)`,
+      [input.id, input.userRefHash, input.kind, input.challenge, input.subject, input.expiresAt],
+    );
+  }
+
+  /** Consume a challenge once: an assertion that arrives twice is refused. */
+  async takeStockChallenge(
+    id: string,
+    userRefHash: string,
+    now = Date.now(),
+  ): Promise<{ kind: string; challenge: string; subject: string | null } | null> {
+    const row = await this.#one<{ kind: string; challenge: string; subject: string | null; expires_at: string | number; used: string | number }>(
+      'SELECT kind,challenge,subject,expires_at,used FROM stock_challenges WHERE id=$1 AND user_ref_hash=$2',
+      [id, userRefHash],
+    );
+    if (!row || num(row.used) !== 0 || num(row.expires_at) <= now) return null;
+    await this.#all('UPDATE stock_challenges SET used=1 WHERE id=$1', [id]);
+    return { kind: row.kind, challenge: row.challenge, subject: row.subject };
+  }
+
+  /** A passkey approval of one exact transfer, waiting for the send to claim it. */
+  async saveSendApproval(userRefHash: string, termsHash: string, now = Date.now()): Promise<void> {
+    await this.#all(
+      `INSERT INTO stock_send_approvals(user_ref_hash,terms_hash,approved_at,used_at) VALUES($1,$2,$3,NULL)
+       ON CONFLICT (user_ref_hash, terms_hash) DO UPDATE SET approved_at=$3, used_at=NULL`,
+      [userRefHash, termsHash, now],
+    );
+  }
+
+  /**
+   * Claim an approval for this exact transfer. It is spent on the first send, so
+   * holding the URL lets nobody replay it, and it only lives for the window the
+   * person saw on the page.
+   */
+  async claimSendApproval(userRefHash: string, termsHash: string, windowMs: number, now = Date.now()): Promise<boolean> {
+    const row = await this.#one<{ approved_at: string | number }>(
+      'SELECT approved_at FROM stock_send_approvals WHERE user_ref_hash=$1 AND terms_hash=$2 AND used_at IS NULL',
+      [userRefHash, termsHash],
+    );
+    if (!row || num(row.approved_at) + windowMs <= now) return false;
+    await this.#all(
+      'UPDATE stock_send_approvals SET used_at=$3 WHERE user_ref_hash=$1 AND terms_hash=$2 AND used_at IS NULL',
+      [userRefHash, termsHash, now],
+    );
+    return true;
+  }
+
+  /**
+   * A browser session a person established, encrypted before it reaches here.
+   * The row holds ciphertext only: the key lives in the environment, so a dump
+   * of this table is not a set of logins.
+   */
+  async saveBrowserSession(
+    session: {
+      userId: string;
+      city: string;
+      device: string;
+      iv: string;
+      tag: string;
+      data: string;
+      savedAt: number;
+      expiresAt: number;
+    },
+  ): Promise<void> {
+    await this.#all(
+      `INSERT INTO browser_sessions(user_id,city,device,iv,tag,data,saved_at,expires_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+       ON CONFLICT (user_id) DO UPDATE SET city=$2, device=$3, iv=$4, tag=$5, data=$6, saved_at=$7, expires_at=$8`,
+      [session.userId, session.city, session.device, session.iv, session.tag, session.data, session.savedAt, session.expiresAt],
+    );
+  }
+
+  async browserSession(userId: string): Promise<{
+    city: string;
+    device: string;
+    iv: string;
+    tag: string;
+    data: string;
+    savedAt: number;
+    expiresAt: number;
+  } | null> {
+    const row = await this.#one<{
+      city: string;
+      device: string;
+      iv: string;
+      tag: string;
+      data: string;
+      saved_at: string | number;
+      expires_at: string | number;
+    }>('SELECT city,device,iv,tag,data,saved_at,expires_at FROM browser_sessions WHERE user_id=$1', [userId]);
+    if (!row) return null;
+    return {
+      city: row.city,
+      device: row.device,
+      iv: row.iv,
+      tag: row.tag,
+      data: row.data,
+      savedAt: num(row.saved_at),
+      expiresAt: num(row.expires_at),
+    };
+  }
+
+  async deleteBrowserSession(userId: string): Promise<boolean> {
+    const row = await this.#one<{ user_id: string }>(
+      'DELETE FROM browser_sessions WHERE user_id=$1 RETURNING user_id',
+      [userId],
+    );
+    return row !== undefined;
+  }
+
+  /** Drop every session that has run out, so a lapsed login leaves nothing behind. */
+  async purgeBrowserSessions(now = Date.now()): Promise<number> {
+    const rows = await this.#all<{ user_id: string }>(
+      'DELETE FROM browser_sessions WHERE expires_at<=$1 RETURNING user_id',
+      [now],
+    );
+    return rows.length;
+  }
+
+  /** The passkey a person enrolled for approving transfers, if any. */
+  async stockLimits(userRefHash: string): Promise<StoredStockLimits | null> {
+    const row = await this.#one<{
+      buy_per_usd: string;
+      buy_weekly_usd: string;
+      send_usdc: string;
+      send_eth: string;
+      send_sol: string;
+      updated_at: string | number;
+    }>('SELECT buy_per_usd,buy_weekly_usd,send_usdc,send_eth,send_sol,updated_at FROM stock_limits WHERE user_ref_hash=$1', [userRefHash]);
+    if (!row) return null;
+    return {
+      buy_per_usd: row.buy_per_usd,
+      buy_weekly_usd: row.buy_weekly_usd,
+      send_usdc: row.send_usdc,
+      send_eth: row.send_eth,
+      send_sol: row.send_sol,
+      updated_at: num(row.updated_at),
+    };
+  }
+
+  /** Replace a person's limits in one statement, so no half-set row is ever read. */
+  async saveStockLimits(input: StoredStockLimits & { userRefHash: string }): Promise<void> {
+    await this.#all(
+      `INSERT INTO stock_limits(user_ref_hash,buy_per_usd,buy_weekly_usd,send_usdc,send_eth,send_sol,updated_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7)
+       ON CONFLICT (user_ref_hash) DO UPDATE SET buy_per_usd=$2,buy_weekly_usd=$3,send_usdc=$4,send_eth=$5,send_sol=$6,updated_at=$7`,
+      [input.userRefHash, input.buy_per_usd, input.buy_weekly_usd, input.send_usdc, input.send_eth, input.send_sol, input.updated_at],
+    );
+  }
+
   async stockSpentSince(userRefHash: string, since: number): Promise<number> {
     const row = await this.#one<{ units: string | number | null }>(
       "SELECT COALESCE(SUM(usdc_units),0) AS units FROM stock_attempts WHERE user_ref_hash=$1 AND outcome='bought' AND at>=$2",

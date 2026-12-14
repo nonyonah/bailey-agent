@@ -68,6 +68,52 @@ the passkey review site. The tool has no approve, execute or pay action, and it
 holds no card data. Agent wallets, their limits and Paycrest payouts are described
 in [agent wallets](docs/commerce/AGENT_WALLETS.md).
 
+## Stock DCA
+
+Bailey buys tokenized stocks on a schedule, under caps that live in code and not
+in a prompt. Two rails do the buying, and each has its own catalogue, its own
+signing wallet and its own demo script:
+
+|  | Base | Solana |
+| --- | --- | --- |
+| catalogue | Coinbase's tokenized stocks (497 tokens, `AAPLc`) | Coingecko's tokenized-stock categories (107 tokens, `AAPLx`) |
+| venue | KyberSwap or 0x | Jupiter |
+| price | the venue's own quote | Coingecko's pool price |
+| extra gate | — | pool depth and price impact, from Coingecko's onchain data |
+| docs | [docs/stocks/STOCKS_DCA.md](docs/stocks/STOCKS_DCA.md) | [docs/stocks/STOCKS_SOLANA.md](docs/stocks/STOCKS_SOLANA.md) |
+| demo | `node commerce/scripts/stocks-base-demo.ts` | `COINGECKO_API_KEY=… node commerce/scripts/stocks-solana-demo.ts` |
+
+Both rails share one engine: the same caps, the same plans with dip rules, the
+same portfolio, and the same MCP server. Every response names the rail it ran on
+— `buy.chain`, `plan.chain`, `attempt.chain`. The numbers are the person's to
+set: `GET /v1/stocks/limits?user_ref=…` (and the `stock_limits` tool) return their
+limits plus a signed link to a page of sliders, which is where they raise or lower
+what a buy and a transfer may move.
+
+A live transfer is approved by the person's own passkey, not by a flag in a
+request: `POST /v1/stocks/send` answers `approval_required` with a signed link to
+`/approve`, and only a verified WebAuthn assertion for those exact terms lets the
+retry sign.
+
+A wallet belongs to the person: `GET /v1/stocks/wallets?user_ref=…` and the
+`stock_wallets` MCP tool create this person's Base and Solana addresses the first
+time they ask and return the same two everywhere after that, and every buy signs
+from theirs. Connect from ChatGPT, Claude or the API, and the addresses follow the
+account.
+
+A deployment on the mock network opens `POST /v1/signup`, which mints a test-mode
+key so a visitor can try the API without asking anyone:
+
+```sh
+KEY=$(curl -s -X POST https://<host>/v1/signup -H 'content-type: application/json' -d '{"name":"judge"}' | jq -r .api_key)
+curl -s "https://<host>/v1/stocks?chain=solana" -H "x-api-key: $KEY"
+```
+
+It is off on mainnet unless `COMMERCE_SIGNUP=on`, and it hands out three keys an
+hour per address.
+
+Data by Coingecko API.
+
 ## Existing Hermes personal-assistant prototype
 
 Bailey uses **Nous Research Hermes Agent**, hosted on the existing InstaBox Free

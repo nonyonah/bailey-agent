@@ -15,21 +15,31 @@ import { Store } from './core/store.ts';
 import { CommerceError } from './core/errors.ts';
 import { MerchantQueue } from './jobs/queue.ts';
 import { WebhookSender } from './api/webhooks.ts';
-import { PlaywrightProvider, SessionStore, sessionKeyFromEnv } from './browser/session.ts';
+import { PlaywrightProvider, SqlSessionStore, sessionKeyFromEnv } from './browser/session.ts';
+import { browserFromEnv } from './browser/remote.ts';
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
 import { AgentcardVaultSessions, VaultUserStore, vaultSessionsFromEnv } from './payments/vaultsession.ts';
 import { vaultFromEnv, type CardVault } from './payments/vault.ts';
+import { purchasesFromEnv, type UcpPurchases } from './payments/sapiom.ts';
+import { payoutFromEnv, type PayoutRail } from './payments/rails.ts';
 import { StockCatalogue } from './stocks/api.ts';
 import { BaseChain, type ChainReader } from './stocks/chain.ts';
 import { dexFromEnv, type StockDex } from './stocks/dex.ts';
 import { stockRulesFromEnv, type StockRules } from './stocks/limits.ts';
 import { privySignerFromEnv } from './stocks/signer.ts';
 import type { StockSigner } from './stocks/buy.ts';
+import { CoinGeckoStocks, categoriesFromEnv } from './stocks/coingecko.ts';
+import { Jupiter } from './stocks/jupiter.ts';
+import { SolanaCluster } from './stocks/solana.ts';
+import { solanaSignerFromEnv } from './stocks/solanasign.ts';
+import { gateFromEnv, type LiquidityGate, type SolanaSigner } from './stocks/solanabuy.ts';
 
 export interface RuntimeConfig {
   readonly store: Store;
   readonly registry: AdapterRegistry;
+  /** The browser every adapter and the page quote share. */
+  readonly provider: PlaywrightProvider;
   readonly queue: MerchantQueue;
   readonly webhooks: WebhookSender;
   /** Salt for end-user references. Never logged, never in the database. */
@@ -47,10 +57,19 @@ export interface RuntimeConfig {
   readonly vaultSessions: AgentcardVaultSessions | null;
   /** Where the linked Agentcard user id lives. */
   readonly vaultUsers: VaultUserStore;
+  /** Buying at a store that speaks UCP, when the operator set a vault user key. */
+  readonly payments: UcpPurchases | null;
+  /** Paying a merchant's transfer instruction, when the operator set a payout rail. */
+  readonly payout: PayoutRail | null;
   /** Tokenized-stock DCA: the rules, the catalogue and the two transports it needs. */
   readonly stocks: StockRuntime;
   /** The remote MCP endpoint, when a browser client should reach it by URL. */
   readonly mcpHttp: McpHttpRuntime | null;
+  /**
+   * Whether a visitor may mint a test-mode key from the API itself. On by default
+   * only on the mock network, where nothing a key can reach spends money.
+   */
+  readonly signup: boolean;
 }
 
 export interface McpHttpRuntime {
@@ -58,6 +77,17 @@ export interface McpHttpRuntime {
   readonly publicUrl: string;
   /** The Clerk instance that signs people in. */
   readonly clerk: { readonly issuer: string; readonly audience?: string; readonly jwksUrl?: string };
+  /**
+   * One Clerk OAuth application this server owns. With it, the endpoint registers
+   * clients itself and nobody has to paste a client id and secret; without it, the
+   * endpoint still works, but each person has to bring their own.
+   */
+  readonly oauthClient: { readonly clientId: string; readonly clientSecret: string } | null;
+  /**
+   * Guest sessions: a person connects without an account. Only ever on a
+   * deployment where nothing can spend real money.
+   */
+  readonly guest: { readonly secret: string; readonly ttlSeconds?: number } | null;
 }
 
 export interface StockRuntime {
@@ -67,6 +97,17 @@ export interface StockRuntime {
   readonly chain: ChainReader;
   /** Null on the mock network, or when no signing key was configured. */
   readonly signer: StockSigner | null;
+  /** The Solana rail: tokenized stocks from CoinGecko, filled through Jupiter. */
+  readonly solana: SolanaStockRail;
+}
+
+export interface SolanaStockRail {
+  readonly stocks: CoinGeckoStocks;
+  readonly jupiter: Jupiter;
+  readonly cluster: SolanaCluster;
+  /** Null when no Solana key was configured; the mock network still works without one. */
+  readonly signer: SolanaSigner | null;
+  readonly gate: LiquidityGate;
 }
 
 /**
@@ -74,6 +115,30 @@ export interface StockRuntime {
  * URL and the Clerk instance are set, because half of it is a server anyone could
  * call with no way to tell who is calling.
  */
+/** An explicit setting wins; unset means open on the mock network and closed on mainnet. */
+export function signupFromEnv(env: NodeJS.ProcessEnv, network: 'sepolia' | 'mainnet'): boolean {
+  const raw = String(env.COMMERCE_SIGNUP ?? '').trim().toLowerCase();
+  if (raw === '') return network === 'sepolia';
+  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+}
+
+/**
+ * Guest sessions are for a sandbox: on by default where the network is mocked, off
+ * where a rail can move real money, and never available without a secret to sign
+ * the tokens with.
+ */
+export function guestFromEnv(env: NodeJS.ProcessEnv, publicUrl: string): { secret: string; ttlSeconds?: number } | null {
+  const raw = String(env.COMMERCE_MCP_GUEST ?? '').trim().toLowerCase();
+  const network = String(env.NETWORK ?? 'sepolia').trim().toLowerCase();
+  const wanted = raw === '' ? network === 'sepolia' : raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+  if (!wanted) return null;
+  // The approval secret is already required at boot; deriving from it keeps one
+  // more secret out of the environment and still separates the two purposes.
+  const secret = `${publicUrl}|guest-tokens|${String(env.COMMERCE_APPROVAL_SECRET ?? '').trim()}`;
+  if (secret.length < 40) return null;
+  return { secret };
+}
+
 export function mcpHttpFromEnv(env: NodeJS.ProcessEnv): McpHttpRuntime | null {
   const publicUrl = String(env.COMMERCE_MCP_PUBLIC_URL ?? '').trim().replace(/\/$/, '');
   const issuer = String(env.CLERK_ISSUER ?? '').trim().replace(/\/$/, '');
@@ -94,6 +159,8 @@ export function mcpHttpFromEnv(env: NodeJS.ProcessEnv): McpHttpRuntime | null {
   }
   const audience = String(env.CLERK_MCP_AUDIENCE ?? '').trim();
   const jwksUrl = String(env.CLERK_JWKS_URL ?? '').trim();
+  const clientId = String(env.CLERK_OAUTH_CLIENT_ID ?? '').trim();
+  const clientSecret = String(env.CLERK_OAUTH_CLIENT_SECRET ?? '').trim();
   return {
     publicUrl,
     clerk: {
@@ -101,6 +168,10 @@ export function mcpHttpFromEnv(env: NodeJS.ProcessEnv): McpHttpRuntime | null {
       ...(audience ? { audience } : {}),
       ...(jwksUrl ? { jwksUrl } : {}),
     },
+    // Half of an OAuth application is worse than none: it would register clients
+    // and then fail at the exchange, after the person has already signed in.
+    oauthClient: clientId !== '' && clientSecret !== '' ? { clientId, clientSecret } : null,
+    guest: guestFromEnv(env, publicUrl),
   };
 }
 
@@ -169,17 +240,26 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
 
   const root = path.dirname(dbPath !== '' ? dbPath : path.join(process.cwd(), 'commerce.db'));
   const auditDir = env.COMMERCE_AUDIT_DIR ?? path.join(root, 'audit');
-  const sessionsDir = env.COMMERCE_SESSIONS_DIR ?? path.join(root, 'sessions');
+  // The Agentcard user id is the one thing the vault leaves behind, and it is
+  // kept beside the audit trail rather than in the database: it is a fact about
+  // this deployment's card, not about an order.
+  const vaultUsersDir = env.COMMERCE_VAULT_USERS_DIR ?? path.join(root, 'vault-users');
   mkdirSync(auditDir, { recursive: true, mode: 0o700 });
-  mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
 
   const store = new Store(target);
+  // Set, and the browser runs somewhere that stays up when this box does not.
+  const remote = browserFromEnv(env);
   const provider = new PlaywrightProvider({
     auditDir,
-    store: new SessionStore(sessionsDir, sessionKeyFromEnv(env)),
+    // Sessions live beside everything else, so any instance can serve any person
+    // and a restart does not log everyone out.
+    store: new SqlSessionStore({ store, key: sessionKeyFromEnv(env) }),
     headless: env.COMMERCE_HEADLESS !== 'false',
     // A merchant fixture store is a test concern, never a production default.
     allowLocalhttp: env.COMMERCE_ALLOW_LOCAL_HTTP === 'true',
+    // Shops that refuse an obviously automated browser get the real Chrome.
+    stealth: env.COMMERCE_BROWSER_STEALTH !== 'false',
+    ...(remote ? { remote } : {}),
   });
 
   const affiliate = jforceFromEnv(env);
@@ -207,6 +287,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
 
   return {
     store,
+    provider,
     registry,
     queue: new MerchantQueue({
       concurrency: Number(env.COMMERCE_QUEUE_CONCURRENCY ?? 2),
@@ -223,8 +304,11 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     affiliate,
     vault: vaultFromEnv(env),
     vaultSessions: vaultSessionsFromEnv(env),
-    vaultUsers: new VaultUserStore(sessionsDir),
+    vaultUsers: new VaultUserStore(vaultUsersDir),
+    payments: purchasesFromEnv(env),
+    payout: payoutFromEnv(env),
     mcpHttp: mcpHttpFromEnv(env),
+    signup: signupFromEnv(env, stockRules.network),
     stocks: {
       // Read once at boot: a bad cap fails in front of the operator, not at a buy.
       rules: stockRules,
@@ -232,6 +316,13 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
       dex: dexFromEnv(env),
       chain: new BaseChain(stockRules.network),
       signer: privySignerFromEnv(env),
+      solana: {
+        stocks: new CoinGeckoStocks({ apiKey: env.COINGECKO_API_KEY ?? '', categories: categoriesFromEnv(env) }),
+        jupiter: new Jupiter({ apiKey: env.JUPITER_API_KEY ?? '' }),
+        cluster: new SolanaCluster({ url: env.SOLANA_RPC_URL }),
+        signer: solanaSignerFromEnv(env),
+        gate: gateFromEnv(env),
+      },
     },
   };
 }

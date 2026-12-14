@@ -9,7 +9,7 @@
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { CommerceError, asCommerceError } from '../core/errors.ts';
 import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '../core/merchant.ts';
-import { processorRail, type ProcessorRail } from '../payments/rails.ts';
+import { processorRail, type PayoutRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
 import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
 import { canonicalJson, hashTerms } from '../core/ids.ts';
@@ -17,11 +17,42 @@ import { assertNoCardData } from '../core/carddata.ts';
 import type { CardVault } from '../payments/vault.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { buyStock } from '../stocks/buy.ts';
+import { userWallet } from '../stocks/walletstore.ts';
+import {
+  planBaseTransfer,
+  planSolanaTransfer,
+  readBaseBalance,
+  readSolanaBalance,
+  validateSend,
+  type SendAsset,
+} from '../stocks/walletops.ts';
+import { basescanTx } from '../stocks/chain.ts';
+import { solscanTx } from '../stocks/solana.ts';
+import { buySolanaStock } from '../stocks/solanabuy.ts';
 import type { StockRuntime } from '../config.ts';
 import { attemptView, describePlans, nextRunAt, parseFrequency, planView } from '../stocks/plans.ts';
 import { portfolioView } from '../stocks/portfolio.ts';
 import { parseRule, serializeRule } from '../stocks/signals.ts';
 import { remainingThisWeek } from '../stocks/limits.ts';
+import {
+  defaultPersonLimits,
+  limitFields,
+  readPersonLimits,
+  rulesForPerson,
+  sendCaps,
+} from '../stocks/personlimits.ts';
+import { approveLink, limitsLink, readApproveLink, readLimitsLink } from './limitslink.ts';
+import { AGENT_PROFILE_PATH, agentProfile } from '../merchants/ucp/profile.ts';
+import { StoreResolver } from '../merchants/resolver.ts';
+import { buyAtUcpStore } from '../merchants/ucp/buy.ts';
+import { quotePage } from '../merchants/browser/quote.ts';
+import { readDeliveryAddress } from '../core/address.ts';
+import type { UcpPurchases } from '../payments/sapiom.ts';
+import { randomUUID } from 'node:crypto';
+import type { BrowserProvider } from '../browser/session.ts';
+import { APPROVAL_WINDOW_MS, Passkeys, passkeyOrigin } from '../stocks/passkeys.ts';
+import { normaliseTerms, termsHash, type SendTerms } from '../stocks/sendterms.ts';
+import { webAppAt, type WebApp } from './web.ts';
 import { buildSolTransfer } from '../swaps/transfer.ts';
 import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
@@ -63,14 +94,38 @@ export interface ApiOptions {
   readonly vaultSessions?: { create(): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }>;
                         read(id: string): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }> } | null;
   readonly vaultUsers?: { read(): { user_id: string; linked_at: string } | null; write(userId: string): void };
+  /** The leg that can buy from a store speaking UCP, when the operator set a vault key. */
+  readonly payments?: UcpPurchases;
+  /** The rail that pays a merchant's transfer instruction, when the operator set one. */
+  readonly payout?: PayoutRail;
   /** Overrides the env-built Privy Solana signer; tests pass a fake, production leaves it unset. */
   readonly privy?: { address(): Promise<string>; signAndSend(transaction: string, caip2?: string): Promise<{ signature: string; transactionId: string | null }> } | null;
   /** Which processor settles an order. Defaults to the processors themselves. */
   readonly rail?: (id: 'paystack' | 'flutterwave') => ProcessorRail | null;
   /** Tokenized-stock DCA, when the operator turned it on. */
   readonly stocks?: StockRuntime;
+  /** The browser, when this deployment can quote a store it has no adapter for. */
+  readonly provider?: BrowserProvider;
   /** The remote MCP endpoint, when a browser client should be able to reach it. */
   readonly mcpHttp?: { handle(request: IncomingMessage, response: ServerResponse): Promise<boolean> };
+  /**
+   * Where this API is reachable from the internet, for links a person opens in
+   * a browser. Unset means the request's own host, which is wrong only when a
+   * tool calls over loopback.
+   */
+  readonly publicUrl?: string;
+  /** The built web app (frontend/dist), when this deployment serves the pages. */
+  readonly web?: WebApp;
+  /**
+   * Whether the sign-in path a person will be sent through actually works, so
+   * "connecting an agent fails" can be answered from a browser tab.
+   */
+  readonly signIn?: 'ready' | 'not_configured' | 'unregistered' | 'unreachable';
+  /**
+   * Whether an unsigned visitor may mint themselves a test-mode key. Meant for a
+   * mock-network deployment a judge has to be able to try without asking anyone.
+   */
+  readonly signup?: boolean;
   readonly now?: () => number;
 }
 
@@ -83,6 +138,14 @@ const CONSOLE_NOTICES: Record<string, string> = {
 };
 const CLIENT_SOURCES = new Set(['bailey', 'mcp', 'sdk', 'rest']);
 const APPROVAL_WINDOW_SECONDS = 120;
+
+/** The rail a stock request names. Base stays the default so no old caller changes. */
+export function chainOf(value: unknown): 'base' | 'solana' {
+  const raw = String(value ?? 'base').trim().toLowerCase();
+  if (raw === '' || raw === 'base') return 'base';
+  if (raw === 'solana') return 'solana';
+  throw new CommerceError('invalid_input', 'chain must be base or solana');
+}
 
 function asAmount(money: Money): { amount: string; currency: Currency } {
   return { amount: formatMoney(money), currency: money.currency };
@@ -149,6 +212,8 @@ async function solBalances(address: string, fetchImpl: typeof fetch = fetch): Pr
 export function createApiServer(options: ApiOptions) {
   const { store } = options;
   const now = () => options.now?.() ?? Date.now();
+
+  const resolver = new StoreResolver({ ...(options.registry ? { adapters: options.registry } : {}) });
 
   const send = (response: ServerResponse, status: number, body: unknown) => {
     const raw = JSON.stringify(body);
@@ -408,14 +473,133 @@ export function createApiServer(options: ApiOptions) {
   const privySigner = options.privy !== undefined ? options.privy : privySolanaFromEnv();
   const pendingSwaps = new Map<string, { transaction: string; summary: string; wallet: string; mode: string; expiresAt: number; caip2?: string }>();
 
+  // Sign-up is for a demo deployment: a few keys per address per hour, and a cap
+  // for the process, so an open endpoint cannot fill the database.
+  const SIGNUPS_PER_HOUR = 3;
+  const SIGNUPS_PER_PROCESS = 200;
+  const signups = new Map<string, number[]>();
+  let signupsTotal = 0;
+  const maySignUp = (address: string, at: number): boolean => {
+    if (!options.signup) return false;
+    if (signupsTotal >= SIGNUPS_PER_PROCESS) return false;
+    const window = (signups.get(address) ?? []).filter((stamp) => at - stamp < 3_600_000);
+    if (window.length >= SIGNUPS_PER_HOUR) return false;
+    window.push(at);
+    signups.set(address, window);
+    signupsTotal += 1;
+    return true;
+  };
+
+  const web = options.web ?? null;
+
+  // Links a person opens must point at the public origin. A tool calls this API
+  // over loopback, so the request's own host is only the fallback.
+  const originOf = (request: IncomingMessage): string => {
+    if (options.publicUrl) {
+      try {
+        return new URL(options.publicUrl).origin;
+      } catch {
+        // A malformed public URL falls back to the request's own host.
+      }
+    }
+    const host = String(request.headers.host ?? 'localhost');
+    const forwarded = String(request.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim();
+    const proto = forwarded || (/^(localhost|127\.|\[::1\])/.test(host) ? 'http' : 'https');
+    return `${proto}://${host}`;
+  };
+
+  const sendShell = async (response: ServerResponse) => {
+    const html = web ? await web.index() : null;
+    if (!web || !html) {
+      return send(response, 503, {
+        error: 'not_available',
+        message: 'the web app was not built into this deployment',
+        status: 503,
+      });
+    }
+    response.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-cache',
+    });
+    response.end(html);
+  };
+
   const route = async (request: IncomingMessage, response: ServerResponse) => {
     const at = now();
     const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
     const path = url.pathname.replace(/\/+$/, '') || '/';
     const method = request.method ?? 'GET';
 
+    // The compiled app's own files. A hashed name never changes, so it can be
+    // kept for a year; the shell above is the opposite.
+    const assetMatch = /^\/assets\/([^/]+)$/.exec(path);
+    if (method === 'GET' && assetMatch) {
+      const name = assetMatch[1] as string;
+      const bytes = web ? await web.asset(name) : null;
+      if (!web || !bytes) {
+        send(response, 404, { error: 'not_found', message: 'no such asset', status: 404 });
+        return;
+      }
+      response.writeHead(200, {
+        'content-type': web.typeOf(name),
+        'content-length': String(bytes.byteLength),
+        'cache-control': 'public, max-age=31536000, immutable',
+      });
+      response.end(bytes);
+      return;
+    }
+
+    // A store that speaks UCP fetches this before it will take a call. It says
+    // which version we speak and what we consume, and carries nothing else. A
+    // storefront refuses the profile when the cache directives are missing, so
+    // they are part of the contract rather than a hint.
+    if (method === 'GET' && path === AGENT_PROFILE_PATH) {
+      const raw = JSON.stringify(agentProfile());
+      response.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': Buffer.byteLength(raw),
+        'cache-control': 'public, max-age=300',
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer',
+      });
+      response.end(raw);
+      return;
+    }
+
     if (method === 'GET' && path === '/healthz') {
-      send(response, 200, { ok: true, at: new Date(at).toISOString() });
+      send(response, 200, {
+        ok: true,
+        at: new Date(at).toISOString(),
+        ...(options.signIn ? { sign_in: options.signIn } : {}),
+      });
+      return;
+    }
+
+    // A key for a visitor who has none. Test mode only: it can read the catalogue
+    // and run mock buys, and every live rail still refuses it.
+    if (method === 'POST' && path === '/v1/signup') {
+      const forwarded = String(request.headers['x-forwarded-for'] ?? '').split(',')[0]?.trim();
+      const address = forwarded || request.socket.remoteAddress || 'unknown';
+      if (!options.signup) {
+        throw new CommerceError('forbidden', 'sign-up is closed on this deployment; ask the operator for a key');
+      }
+      if (!maySignUp(address, at)) {
+        throw new CommerceError('rate_limited', 'too many keys were minted from here; try again in an hour');
+      }
+      const body = await readBody(request);
+      const wanted = typeof body.name === 'string' ? body.name.trim() : '';
+      if (wanted.length > 60) throw new CommerceError('invalid_input', 'a name is at most 60 characters');
+      const developer = await store.registerDeveloper({
+        name: wanted || 'sandbox',
+        testMode: true,
+        now: at,
+      });
+      send(response, 201, {
+        developer_id: developer.id,
+        api_key: developer.apiKey,
+        test_mode: true,
+        next_step: 'Send that key as x-api-key. It reads the catalogue and runs mock buys; nothing real is spent.',
+      });
       return;
     }
 
@@ -455,6 +639,128 @@ export function createApiServer(options: ApiOptions) {
       return sendHtml(response, 405, signinPage({ token, origin: entry.origin, label: entry.label, kind: entry.kind }));
     }
 
+    // A person's own limits live on a page they open from a signed link, so
+    // setting them needs no API key and no model in the middle. The link names
+    // the person by hash and nothing else, and it expires after a week.
+    // The limits page is the React app; these two routes are everything it
+    // needs. The link is the credential, so neither asks for an API key.
+    if ((path === '/' || path === '/limits' || path === '/approve') && method === 'GET') {
+      return sendShell(response);
+    }
+
+    // A transfer's approval page: the person's own passkey, on a link signed
+    // over the exact terms, so nothing a model writes can stand in for it.
+    if (options.stocks && path.startsWith('/approve/')) {
+      const web0 = options.stocks;
+      const body = method === 'POST' ? await readBody(request) : {};
+      const pick = (name: 'u' | 'until' | 'sig' | 'chain' | 'asset' | 'to' | 'amount'): string => {
+        const fromQuery = url.searchParams.get(name);
+        if (fromQuery !== null) return fromQuery;
+        const fromBody = body[name];
+        return typeof fromBody === 'string' ? fromBody : '';
+      };
+      const chain = pick('chain');
+      const asset = pick('asset');
+      if (chain !== 'base' && chain !== 'solana') {
+        throw new CommerceError('invalid_input', 'a transfer needs a chain of base or solana');
+      }
+      if (asset !== 'usdc' && asset !== 'native') {
+        throw new CommerceError('invalid_input', 'a transfer needs an asset of usdc or native');
+      }
+      const terms: SendTerms = normaliseTerms({ chain, asset, to: pick('to'), amount: pick('amount') });
+      const link = readApproveLink({
+        secret: options.approvalSecret,
+        userRefHash: pick('u'),
+        until: pick('until'),
+        sig: pick('sig'),
+        terms,
+        now: at,
+      });
+      if (!link.ok) {
+        send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
+        return;
+      }
+      let keys: Passkeys;
+      try {
+        keys = new Passkeys({ store, origin: passkeyOrigin(originOf(request)) });
+      } catch (error) {
+        throw new CommerceError('rail_unavailable', (error as Error).message);
+      }
+      if (method === 'GET' && path === '/approve/data') {
+        const passkey = await store.stockPasskey(link.userRefHash);
+        send(response, 200, {
+          terms,
+          terms_hash: termsHash(terms),
+          enrolled: passkey !== null,
+          enrolled_at: passkey?.createdAt ?? null,
+          window_minutes: Math.round(APPROVAL_WINDOW_MS / 60_000),
+        });
+        return;
+      }
+      if (method === 'POST' && path === '/approve/passkey/options') {
+        const kind = body.kind === 'register' ? 'register' : 'approve';
+        const options = kind === 'register'
+          ? await keys.registrationOptions(link.userRefHash)
+          : await keys.approvalOptions(link.userRefHash, terms);
+        send(response, 200, { kind, ...options });
+        return;
+      }
+      if (method === 'POST' && path === '/approve/passkey/verify') {
+        const challengeId = String(body.challenge_id ?? '');
+        const answer = body.response as Record<string, unknown> | undefined;
+        if (!challengeId || !answer) throw new CommerceError('invalid_input', 'a challenge and its answer are required');
+        const kind = body.kind === 'register' ? 'register' : 'approve';
+        if (kind === 'register') {
+          await keys.verifyRegistration(link.userRefHash, challengeId, answer as never);
+          send(response, 201, { enrolled: true });
+          return;
+        }
+        await keys.verifyApproval(link.userRefHash, challengeId, answer as never, terms);
+        send(response, 200, { approved: true, terms_hash: termsHash(terms) });
+        return;
+      }
+      send(response, 404, { error: 'not_found', message: 'no such route', status: 404 });
+      return;
+    }
+
+    if (options.stocks && (path === '/limits/data' || (path === '/limits' && method === 'POST'))) {
+      const stockOptions = options.stocks;
+      const read = path === '/limits/data' ? null : await readBody(request);
+      const pick = (name: 'u' | 'until' | 'sig'): string | null => {
+        const fromQuery = url.searchParams.get(name);
+        if (fromQuery !== null) return fromQuery;
+        const fromBody = read?.[name];
+        return typeof fromBody === 'string' ? fromBody : null;
+      };
+      const link = readLimitsLink({
+        secret: options.approvalSecret,
+        userRefHash: pick('u'),
+        until: pick('until'),
+        sig: pick('sig'),
+        now: at,
+      });
+      if (!link.ok) {
+        send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
+        return;
+      }
+      if (path === '/limits/data') {
+        const stored = await store.stockLimits(link.userRefHash);
+        send(response, 200, {
+          limits: stored ?? defaultPersonLimits(stockOptions.rules),
+          fields: limitFields(stockOptions.rules),
+        });
+        return;
+      }
+      const values = read?.values;
+      if (!values || typeof values !== 'object' || Array.isArray(values)) {
+        throw new CommerceError('invalid_input', 'send the five numbers as values');
+      }
+      const wanted = readPersonLimits(values as Record<string, unknown>, stockOptions.rules);
+      const saved = { userRefHash: link.userRefHash, ...wanted, updated_at: at };
+      await store.saveStockLimits(saved);
+      send(response, 200, { limits: { ...wanted, updated_at: at }, saved: true });
+      return;
+    }
 
     // Solana swaps: quote now, sign on the person's own device, nothing moves here.
     const swapMaxUnits = (): Record<string, number> => ({
@@ -716,6 +1022,131 @@ export function createApiServer(options: ApiOptions) {
     const caps = options.caps(developer.id);
     assertCaps(caps);
 
+    // How a store can be reached, asked before an intent is accepted so a
+    // purchase either has a way to happen or says why it does not.
+    if (method === 'GET' && path === '/v1/stores/resolve') {
+      const asked = String(url.searchParams.get('store') ?? url.searchParams.get('url') ?? '').trim();
+      if (!asked) throw new CommerceError('invalid_input', 'pass store= a name or a link');
+      const reached = await resolver.resolve(asked);
+      send(response, 200, {
+        tier: reached.tier,
+        store: { host: reached.host, origin: reached.origin, ...(reached.url ? { url: reached.url } : {}) },
+        ...(reached.ucp ? { ucp: { version: reached.ucp.version, capabilities: reached.ucp.capabilities } } : {}),
+        ...(reached.adapter ? { adapter: reached.adapter.id } : {}),
+        ...(reached.reason ? { reason: reached.reason } : {}),
+      });
+      return;
+    }
+
+    // What a page costs, for a store we have no adapter for. Reading a page is
+    // safe before anyone has agreed to anything, so this is a quote and not an
+    // order: it never adds to a cart or signs.
+    if (method === 'GET' && path === '/v1/stores/quote') {
+      if (!options.provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to read a page with');
+      const asked = String(url.searchParams.get('url') ?? '').trim();
+      if (!asked) throw new CommerceError('invalid_input', 'pass url= the product page to read');
+      const quote = await quotePage({
+        provider: options.provider,
+        url: asked,
+        userId: developer.id,
+        city: String(url.searchParams.get('city') ?? 'Lagos'),
+      });
+      send(response, 200, {
+        store: { url: quote.url, title: quote.title, image: quote.image },
+        price: quote.price,
+        availability: quote.availability,
+        source: quote.source,
+      });
+      return;
+    }
+
+    // Buying one thing from a store that speaks UCP. The store names the item
+    // and the price; the vault opens and drives that checkout and pays it with
+    // the person's saved card. The address travels with this request, is handed
+    // to the checkout through the vault, and is never kept here.
+    if (method === 'POST' && path === '/v1/stores/buy') {
+      const body = await readBody(request);
+      const payments = options.payments;
+      if (!payments) throw new CommerceError('rail_unavailable', 'this deployment has no card vault, so nothing can be bought here');
+      const asked = String(body.store ?? '').trim();
+      if (!asked) throw new CommerceError('invalid_input', 'pass store= a name or a link');
+      const address = readDeliveryAddress(body.address);
+      const reached = await resolver.resolve(asked);
+      if (reached.tier !== 'ucp' || !reached.ucp) {
+        throw new CommerceError(
+          'merchant_unsupported',
+          `${reached.host} has no UCP checkout, so there is nothing to buy through the protocol yet`,
+          { tier: reached.tier, ...(reached.reason ? { reason: reached.reason } : {}) },
+        );
+      }
+      const named = Array.isArray(body.items)
+        ? (body.items as Record<string, unknown>[])
+            .filter((item) => item && typeof item === 'object')
+            .map((item) => ({ id: String(item.id ?? ''), quantity: Number(item.quantity ?? 1) }))
+            .filter((item) => item.id !== '' && Number.isInteger(item.quantity) && item.quantity > 0)
+        : [];
+      const query = typeof body.query === 'string' && body.query.trim() !== '' ? body.query.trim() : undefined;
+      const countryCode = typeof body.country === 'string' && /^[A-Za-z]{2}$/.test(body.country.trim())
+        ? body.country.trim().toUpperCase()
+        : address.country;
+      const merchantName = typeof body.merchant_name === 'string' && body.merchant_name.trim() !== '' ? body.merchant_name.trim() : reached.host;
+      // The same key retries one purchase; a new one is a second purchase.
+      const idempotencyKey = String(request.headers['idempotency-key'] ?? '').trim() || randomUUID();
+      let bought;
+      try {
+        bought = await buyAtUcpStore(
+          { payments },
+          {
+            origin: reached.origin,
+            profile: reached.ucp,
+            address,
+            agentProfile: `${originOf(request)}${AGENT_PROFILE_PATH}`,
+            idempotencyKey,
+            merchantName,
+            countryCode,
+            ...(query ? { query } : {}),
+            ...(named.length > 0 ? { items: named } : {}),
+          },
+        );
+      } catch (error) {
+        // No card the vault can pay with, or one still waiting on its setup page:
+        // one link fixes it, and nothing was charged, so this is an approval and
+        // not a failure. A retry with the same idempotency key is the same buy.
+        if (error instanceof CommerceError && error.code === 'approval_required' && error.details.vault === 'sapiom') {
+          const link = await payments.setupLink({ ...(address.email ? { email: address.email } : {}) });
+          throw new CommerceError(
+            'approval_required',
+            `${error.message}. Nothing was charged. Open the setup link with the person, let them add a card and a budget, then send the same request again`,
+            { ...error.details, setup_url: link.url },
+          );
+        }
+        throw error;
+      }
+      const placed = bought.transaction.order?.outcome === 'confirmed';
+      send(response, placed ? 201 : 200, {
+        store: bought.store,
+        items: bought.items,
+        currency: bought.currency,
+        idempotency_key: idempotencyKey,
+        transaction: {
+          id: bought.transaction.transactionId,
+          step: bought.transaction.step,
+          next_action: bought.transaction.nextAction,
+          ...(bought.transaction.approvalUrl ? { approval_url: bought.transaction.approvalUrl } : {}),
+          ...(bought.transaction.order ? { order: bought.transaction.order } : {}),
+          ...(bought.transaction.total ? { total: bought.transaction.total } : {}),
+        },
+        next_step: placed
+          ? 'the store confirmed the order in its own words; that is the purchase'
+          : bought.transaction.step === 'approval'
+            ? 'the person approves this purchase on the link before anything is charged'
+            : bought.transaction.step === 'security_code'
+              ? 'the vault needs the security code of the card on file from the person'
+              : 'the vault is still working on the checkout; ask it for the transaction rather than sending the purchase again',
+      });
+      return;
+    }
+
     if (method === 'GET' && path === '/v1/usage/summary') {
       send(response, 200, {
         active_developers: await store.activeDevelopers(30, at),
@@ -749,26 +1180,270 @@ export function createApiServer(options: ApiOptions) {
       const stocks = options.stocks;
       const { rules } = stocks;
 
+      /**
+       * A live transfer is only signed when the person's own authenticator
+       * approved these exact terms in the last few minutes. Without that, the
+       * answer is the page where they can give it.
+       */
+      const requirePasskey = async (userRefHash: string, terms: SendTerms) => {
+        const wanted = normaliseTerms(terms);
+        const approved = await store.claimSendApproval(userRefHash, termsHash(wanted), APPROVAL_WINDOW_MS, at);
+        if (approved) return;
+        const link = approveLink({
+          secret: options.approvalSecret,
+          origin: originOf(request),
+          userRefHash,
+          terms: wanted,
+          now: at,
+        });
+        throw new CommerceError(
+          'approval_required',
+          "this transfer needs the person's passkey first; nothing moved. Open the approval link and ask them to approve it, then retry the same transfer",
+          { approval_url: link.url, expires_at: link.expires_at },
+        );
+      };
+
+      // The numbers that govern one person: theirs when they set any, the
+      // deployment's defaults until then.
+      const personOf = async (userRefHash: string) => {
+        const limits = (await store.stockLimits(userRefHash)) ?? defaultPersonLimits(rules);
+        return { limits, rules: rulesForPerson(rules, limits), caps: sendCaps(limits) };
+      };
+
       if (method === 'GET' && path === '/v1/stocks') {
-        const tokens = await stocks.catalogue.tokens();
-        const chain = await stocks.catalogue.chain().catch(() => null);
-        send(response, 200, {
+        // One catalogue per rail: Coinbase's contracts on Base, CoinGecko's mints
+        // on Solana. `?chain=` narrows it; the default answers for both.
+        const wanted = String(url.searchParams.get('chain') ?? 'all').trim().toLowerCase();
+        if (wanted !== 'all' && wanted !== 'base' && wanted !== 'solana') {
+          throw new CommerceError('invalid_input', 'chain must be base, solana or all');
+        }
+        const body: Record<string, unknown> = {
           network: rules.network,
           enabled: rules.enabled,
           hard_cap: asAmount(rules.hardCap),
           limits: {
             per_buy: asAmount(rules.limits.perBuy),
             weekly: asAmount(rules.limits.weekly),
+            // These are where a person starts, not what is enforced on them:
+            // their own page replaces both numbers, and /v1/stocks/limits says so.
+            defaults: true,
             symbols: rules.limits.symbols,
             slippage_bps: rules.slippageBps,
           },
-          chain,
-          stocks: tokens.map((token) => ({
+        };
+        if (wanted !== 'solana') {
+          const tokens = await stocks.catalogue.tokens();
+          body.chain = await stocks.catalogue.chain().catch(() => null);
+          body.stocks = tokens.map((token) => ({
             symbol: token.symbol,
             name: token.name,
             address: token.address,
             decimals: token.decimals,
-          })),
+            chain: 'base',
+          }));
+        }
+        if (wanted !== 'base') {
+          // An empty catalogue and an unreachable one look identical to a person, so
+          // the failure travels with the answer instead of becoming zero rows.
+          let solana: Awaited<ReturnType<typeof stocks.solana.stocks.stocks>> = [];
+          let catalogueError: string | null = null;
+          try {
+            solana = await stocks.solana.stocks.stocks();
+          } catch (error) {
+            catalogueError = error instanceof CommerceError ? error.message : 'the CoinGecko catalogue could not be read';
+          }
+          body.solana = {
+            // The category is the catalogue: a new issuer listing appears here without a deploy.
+            source: 'coingecko',
+            gate: {
+              min_pool_usd: stocks.solana.gate.minReserveUsd,
+              max_impact_pct: stocks.solana.gate.maxImpactPct,
+            },
+            ...(catalogueError ? { error: catalogueError } : {}),
+            stocks: solana.map((stock) => ({
+              id: stock.id,
+              symbol: stock.symbol,
+              name: stock.name,
+              mint: stock.mint,
+              price_usd: stock.priceUsd,
+              market_cap_usd: stock.marketCapUsd,
+              volume_24h_usd: stock.volume24hUsd,
+              ath_usd: stock.athUsd,
+              ath_change_pct: stock.athChangePct,
+              chain: 'solana',
+            })),
+          };
+        }
+        send(response, 200, body);
+        return;
+      }
+
+      // Where the agent's own wallets are, so "what is your address?" has an answer
+      // that is true even when one rail has no wallet configured.
+      if (method === 'GET' && path === '/v1/stocks/wallets') {
+        // A wallet belongs to a person, not to the deployment: two people asking
+        // get two addresses, and the same person gets the same one everywhere.
+        const person = String(url.searchParams.get('user_ref') ?? '').trim();
+        const walletOf = async (
+          chain: 'base' | 'solana',
+          signer: { walletFor(key: string): Promise<{ walletId: string; address: string }> } | null | undefined,
+        ) => {
+          if (!person) {
+            return { configured: false, address: null, reason: 'each person has their own wallet; pass user_ref to see yours' };
+          }
+          if (!signer) return { configured: false, address: null, reason: `no ${chain} signing wallet is configured on this deployment` };
+          try {
+            const wallet = await userWallet({
+              store,
+              signer,
+              chain,
+              userRefHash: store.userRefHash(person, options.userSalt),
+              now: now(),
+            });
+            return { configured: true, address: wallet.address, reason: null };
+          } catch (error) {
+            // The script's own words are the only way to tell a missing wallet id
+            // from a rejected key, so they travel with the answer.
+            const said = error instanceof Error ? error.message.trim().split('\n')[0] : '';
+            return { configured: false, address: null, reason: said || 'the wallet could not be created' };
+          }
+        };
+        const base = await walletOf('base', stocks.signer);
+        const solana = await walletOf('solana', stocks.solana.signer);
+        send(response, 200, {
+          network: rules.network,
+          base: { ...base, asset: 'USDC on Base' },
+          solana: { ...solana, asset: 'USDC on Solana' },
+          note: 'These are this person\'s own wallets, created for them. Every wallet starts empty: fund it with USDC on the right chain before a live buy, and the mock network needs no funding at all.',
+        });
+        return;
+      }
+
+      // What those wallets hold, read from each chain rather than assumed. A
+      // chain that does not answer says so; it is never reported as a zero.
+      if (method === 'GET' && path === '/v1/stocks/balance') {
+        const person = String(url.searchParams.get('user_ref') ?? '').trim();
+        if (!person) throw new CommerceError('invalid_input', 'pass user_ref so the wallet belongs to someone');
+        const userRefHash = store.userRefHash(person, options.userSalt);
+        const read = async (chain: 'base' | 'solana') => {
+          const symbol = chain === 'base' ? 'ETH' : 'SOL';
+          const signer = chain === 'base' ? stocks.signer : stocks.solana.signer;
+          if (!signer) {
+            return {
+              chain, address: null, native_symbol: symbol, native: null, usdc: null, read_on: 'mainnet' as const,
+              error: `no ${chain} signing wallet is configured on this deployment`,
+            };
+          }
+          try {
+            const wallet = await userWallet({ store, signer, chain, userRefHash, now: now() });
+            return chain === 'base' ? await readBaseBalance(wallet.address) : await readSolanaBalance(wallet.address);
+          } catch (error) {
+            const said = error instanceof Error ? error.message.trim().split('\n')[0] : '';
+            return {
+              chain, address: null, native_symbol: symbol, native: null, usdc: null, read_on: 'mainnet' as const,
+              error: said || 'the wallet could not be read',
+            };
+          }
+        };
+        const [base, solana] = await Promise.all([read('base'), read('solana')]);
+        send(response, 200, {
+          network: rules.network,
+          read_on: 'mainnet',
+          base,
+          solana,
+          note: 'Balances are read on mainnet, where a wallet is funded. The demo network fills mock buys and needs no funds; a real transfer needs NETWORK=mainnet and gas on the chain it leaves.',
+        });
+        return;
+      }
+
+      // What this person set, and the page that changes it. The link is the
+      // answer: a model can hand it over, but never sets a limit itself.
+      if (method === 'GET' && path === '/v1/stocks/limits') {
+        const person = String(url.searchParams.get('user_ref') ?? '').trim();
+        if (!person) throw new CommerceError('invalid_input', 'pass user_ref so the limits belong to someone');
+        const userRefHash = store.userRefHash(person, options.userSalt);
+        const stored = await store.stockLimits(userRefHash);
+        const limits = stored ?? defaultPersonLimits(rules);
+        const link = limitsLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
+        send(response, 200, {
+          limits,
+          fields: limitFields(rules),
+          url: link.url,
+          expires_at: link.expires_at,
+          note: "These are this person's own numbers. Show them the link to change them; never set a limit on their behalf.",
+        });
+        return;
+      }
+
+      // One transfer out of the person's own wallet. A model can ask for it, but
+      // the shape is checked here and re-checked by the signer script, and a live
+      // send needs the person to have confirmed it in so many words.
+      if (method === 'POST' && path === '/v1/stocks/send') {
+        const body = await readBody(request);
+        const person = String(body.user_ref ?? '').trim();
+        if (!person) throw new CommerceError('invalid_input', 'pass user_ref so the transfer leaves the right wallet');
+        const chain = chainOf(body.chain);
+        const asset = String(body.asset ?? 'usdc').trim().toLowerCase();
+        if (asset !== 'usdc' && asset !== 'native') throw new CommerceError('invalid_input', 'asset must be usdc or native');
+        const to = String(body.to ?? '').trim();
+        const amount = String(body.amount ?? '').trim();
+        const userRefHash = store.userRefHash(person, options.userSalt);
+        const theirs = await personOf(userRefHash);
+        // Address, amount and their own cap first, so a bad request touches no wallet.
+        validateSend({ chain, asset, to, amount }, theirs.caps);
+        const symbol = asset === 'usdc' ? 'USDC' : chain === 'base' ? 'ETH' : 'SOL';
+
+        const mockView = (from: string) => ({
+          sent: false,
+          mock: true,
+          chain,
+          asset,
+          to,
+          amount,
+          symbol,
+          from,
+          signature: null,
+          explorer: null,
+          reason: 'the demo network signs nothing, so no funds moved; a real transfer needs NETWORK=mainnet and gas on the chain it leaves',
+        });
+
+        if (chain === 'base') {
+          if (!stocks.signer) throw new CommerceError('rail_unavailable', 'no Base signing wallet is configured on this deployment');
+          const wallet = await userWallet({ store, signer: stocks.signer, chain: 'base', userRefHash, now: now() });
+          if (rules.network !== 'mainnet') {
+            send(response, 200, mockView(wallet.address));
+            return;
+          }
+          const plan = planBaseTransfer({ asset: asset as SendAsset, to, amount }, theirs.caps);
+          await requirePasskey(userRefHash, { chain: 'base', asset: asset as SendAsset, to, amount: plan.amount });
+          const { hash } = await stocks.signer.send(
+            { to: plan.to, data: plan.data, value: plan.value, chainId: plan.chain_id },
+            wallet.walletId,
+          );
+          send(response, 201, {
+            sent: true, mock: false, chain, asset, to, amount: plan.amount, symbol: plan.symbol, from: wallet.address,
+            signature: hash, explorer: basescanTx('mainnet', hash), cap: plan.cap, reason: null,
+          });
+          return;
+        }
+
+        if (!stocks.solana.signer) throw new CommerceError('rail_unavailable', 'no Solana signing wallet is configured on this deployment');
+        const wallet = await userWallet({ store, signer: stocks.solana.signer, chain: 'solana', userRefHash, now: now() });
+        if (rules.network !== 'mainnet') {
+          send(response, 200, mockView(wallet.address));
+          return;
+        }
+        const blockhash = await latestBlockhash('mainnet');
+        const plan = planSolanaTransfer({ asset: asset as SendAsset, from: wallet.address, to, amount, blockhash }, theirs.caps);
+        await requirePasskey(userRefHash, { chain: 'solana', asset: asset as SendAsset, to, amount: plan.amount });
+        const { signature } = await stocks.solana.signer.sendTransfer(
+          plan.transaction,
+          { to: plan.to, lamports: plan.lamports },
+          wallet.walletId,
+        );
+        send(response, 201, {
+          sent: true, mock: false, chain, asset, to: plan.to, amount: plan.amount, symbol: plan.symbol, from: wallet.address,
+          signature, explorer: solscanTx(signature), cap: plan.cap, reason: null,
         });
         return;
       }
@@ -778,12 +1453,37 @@ export function createApiServer(options: ApiOptions) {
         const userRef = String(body.user_ref ?? '');
         const userRefHash = store.userRefHash(userRef, options.userSalt);
         const amount = parseMoney(String(body.amount ?? ''), 'USD');
+        const theirs = await personOf(userRefHash);
         // A mainnet buy is a real transaction, so it needs the person's approval;
         // the mock network exists precisely so a first run needs no ceremony.
         if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_buy');
+        const chain = chainOf(body.chain);
+        if (chain === 'solana') {
+          const stock = await stocks.solana.stocks.find(String(body.symbol ?? ''));
+          const bought = await buySolanaStock(
+            {
+              store,
+              rules: theirs.rules,
+              stocks: stocks.solana.stocks,
+              jupiter: stocks.solana.jupiter,
+              cluster: stocks.solana.cluster,
+              signer: stocks.solana.signer,
+              gate: stocks.solana.gate,
+              now,
+            },
+            { userRefHash, stock, usdcAmount: amount },
+          );
+          send(response, 201, {
+            buy: bought,
+            next_step: bought.mock
+              ? 'A mock fill at the CoinGecko pool price on Solana. Nothing was signed and no real token was bought.'
+              : 'Report the explorer link; the chain confirms the swap, not this response.',
+          });
+          return;
+        }
         const token = await stocks.catalogue.find(String(body.symbol ?? ''));
         const bought = await buyStock(
-          { store, rules, dex: stocks.dex, chain: stocks.chain, signer: stocks.signer, now },
+          { store, rules: theirs.rules, dex: stocks.dex, chain: stocks.chain, signer: stocks.signer, now },
           { userRefHash, token, usdcAmount: amount },
         );
         send(response, 201, {
@@ -803,16 +1503,20 @@ export function createApiServer(options: ApiOptions) {
         const frequency = parseFrequency(body.frequency);
         const rule = parseRule(body.rule);
         if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_plan_create');
+        const chain = chainOf(body.chain);
         // A plan that could never run is refused at creation, with the reason.
-        const token = await stocks.catalogue.find(symbol);
+        const token = chain === 'solana'
+          ? await stocks.solana.stocks.find(symbol)
+          : await stocks.catalogue.find(symbol);
         const spent = { currency: 'USD' as const, units: await store.stockSpentSince(userRefHash, at - 604_800_000) };
-        void remainingThisWeek(rules.limits, spent);
+        void remainingThisWeek((await personOf(userRefHash)).rules.limits, spent);
         const plan = await store.createStockPlan({
           userRefHash,
           symbol: token.symbol,
           usdcUnits: amount.units,
           frequency,
           rule: serializeRule(rule),
+          chain,
           nextRunAt: nextRunAt(frequency, at),
           now: at,
         });
@@ -862,24 +1566,35 @@ export function createApiServer(options: ApiOptions) {
         const holdings = [];
         const prices = new Map<string, number | null>();
         for (const position of held) {
-          const token = await stocks.catalogue.find(position.symbol);
+          // A holding can come from either rail, and only its own chain knows its precision and its price.
+          let decimals: number;
+          let livePrice: number | null = null;
+          try {
+            decimals = (await stocks.catalogue.find(position.symbol)).decimals;
+            // The mock network posts one price on Base, so a position there is never unpriced.
+            if (rules.network === 'sepolia') livePrice = 1_000_000;
+          } catch {
+            const stock = await stocks.solana.stocks.find(position.symbol).catch(() => null);
+            const liquidity = stock ? await stocks.solana.stocks.liquidity(stock.mint).catch(() => null) : null;
+            decimals = liquidity?.decimals ?? 8;
+            // The Solana mock still prices from CoinGecko's pools, so its holdings are marked at the market.
+            livePrice = liquidity?.priceUsd ? Math.round(liquidity.priceUsd * 1_000_000) : null;
+          }
           holdings.push({
             symbol: position.symbol,
-            decimals: token.decimals,
+            decimals,
             tokensAtomic: position.tokensAtomic,
             costUnits: costs.get(position.symbol) ?? 0,
           });
-          prices.set(position.symbol, (await store.latestStockQuote(position.symbol))?.priceMicros ?? null);
-        }
-        // The mock network posts one price, so a position is never unpriced there.
-        if (rules.network === 'sepolia') {
-          for (const [symbol, price] of prices) if (price === null) prices.set(symbol, 1_000_000);
+          // A Solana holding is marked at the pool, which is the price a fill would meet;
+          // a recorded quote is only used when no pool could be read.
+          prices.set(position.symbol, livePrice ?? (await store.latestStockQuote(position.symbol))?.priceMicros ?? null);
         }
         send(response, 200, portfolioView({
           holdings,
           prices,
           spentThisWeek: { currency: 'USD', units: await store.stockSpentSince(userRefHash, at - 604_800_000) },
-          weeklyLimit: rules.limits.weekly,
+          weeklyLimit: (await personOf(userRefHash)).rules.limits.weekly,
         }));
         return;
       }
@@ -1150,6 +1865,48 @@ export function createApiServer(options: ApiOptions) {
       return;
     }
 
+    // The one page where a person adds a card and its budget. Nothing buys until
+    // this has been through, so the answer is a link and not an error.
+    if (path === '/v1/cards/setup-link' && method === 'POST') {
+      const body = await readBody(request);
+      const payments = options.payments;
+      if (!payments) throw new CommerceError('rail_unavailable', 'this deployment has no card vault, so no card can be added');
+      const email = typeof body.email === 'string' && body.email.trim() !== '' ? body.email.trim() : undefined;
+      const minutes = typeof body.minutes === 'number' && Number.isFinite(body.minutes) ? body.minutes : undefined;
+      const budget = body.budget as Record<string, unknown> | undefined;
+      const value = typeof budget?.value === 'string' ? budget.value : undefined;
+      const currency = typeof budget?.currency === 'string' ? budget.currency : undefined;
+      if ((value === undefined) !== (currency === undefined)) {
+        throw new CommerceError('invalid_input', 'a budget is an amount and a currency together');
+      }
+      const link = await payments.setupLink({
+        ...(email ? { email } : {}),
+        ...(minutes !== undefined ? { minutes } : {}),
+        ...(value !== undefined && currency !== undefined ? { budget: { value, currency } } : {}),
+      });
+      send(response, 201, { setup_url: link.url, expires_in_minutes: minutes ?? 30 });
+      return;
+    }
+
+    const transactionMatch = /^\/v1\/purchases\/([0-9a-zA-Z_-]{4,64})$/.exec(path);
+    if (transactionMatch && method === 'GET') {
+      const payments = options.payments;
+      if (!payments) throw new CommerceError('rail_unavailable', 'this deployment has no card vault, so there is no purchase to read');
+      const found = await payments.transaction(transactionMatch[1] as string);
+      send(response, 200, {
+        transaction: {
+          id: found.transactionId,
+          step: found.step,
+          next_action: found.nextAction,
+          ...(found.approvalUrl ? { approval_url: found.approvalUrl } : {}),
+          ...(found.order ? { order: found.order } : {}),
+          ...(found.total ? { total: found.total } : {}),
+        },
+        placed: found.order?.outcome === 'confirmed',
+      });
+      return;
+    }
+
     if (path === '/v1/cards/link' && method === 'POST') {
       const vault = options.vault;
       if (!vault || !vault.enabled || !vault.reveal) {
@@ -1234,6 +1991,70 @@ export function createApiServer(options: ApiOptions) {
         ...(result.kind !== 'failed' && 'injection' in result
           ? { filled: result.injection.filled }
           : {}),
+      });
+      return;
+    }
+
+    // Paying a merchant's own transfer instruction: the checkout page states an
+    // account, the order states the amount, and the rail moves exactly that from
+    // the platform's balance. One reference per order, so a retry of this call is
+    // the same payout rather than a second one.
+    const payTransferMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/pay-transfer$/.exec(path);
+    if (payTransferMatch && method === 'POST') {
+      const id = payTransferMatch[1] as string;
+      const body = await readBody(request);
+      const order = await store.order(developer.id, id);
+      const payout = options.payout;
+      if (!payout) throw new CommerceError('rail_unavailable', 'no payout rail is configured, so this order cannot be paid by transfer');
+      if (order.approval === null) {
+        throw new CommerceError('approval_required', 'the person has not approved this order yet');
+      }
+      if (order.total.currency !== 'NGN') {
+        throw new CommerceError('merchant_unsupported', 'the payout rails settle in naira only', { currency: order.total.currency });
+      }
+      const bank_code = String(body.bank_code ?? '').trim();
+      const account_number = String(body.account_number ?? '').trim();
+      if (!/^\d{3,6}$/.test(bank_code)) {
+        throw new CommerceError('invalid_input', 'pass bank_code: the processor code for the merchant bank');
+      }
+      if (!/^\d{10}$/.test(account_number)) {
+        throw new CommerceError('invalid_input', 'pass account_number: the ten digits the checkout stated');
+      }
+      // Checked after the instruction is well-formed: a malformed account is the
+      // caller's mistake whatever the order says.
+      if (order.status === 'paid') {
+        throw new CommerceError('conflict', 'this order is already paid; a payout would be a second one');
+      }
+      const account_name = typeof body.account_name === 'string' && body.account_name.trim() !== '' ? body.account_name.trim() : undefined;
+      const result = await payout.pay({
+        bank: bank_code,
+        accountNumber: account_number,
+        ...(account_name ? { accountName: account_name } : {}),
+        amount: order.total,
+        reference: `payout_${id}`,
+        reason: `${order.merchant} ${order.title}`.slice(0, 100),
+      });
+      if (result.status === 'paid') {
+        const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
+          now: at,
+          receipt: `transfer:${result.id ?? result.reference}`,
+        });
+        notify(next);
+      }
+      if (result.status === 'failed') {
+        const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
+        notify(next);
+      }
+      send(response, 200, {
+        order_id: id,
+        status: result.status,
+        transfer: {
+          rail: result.rail,
+          reference: result.reference,
+          transfer_id: result.id,
+          needs_otp: result.needsOtp,
+          ...(result.message ? { message: result.message } : {}),
+        },
       });
       return;
     }

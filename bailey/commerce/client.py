@@ -163,18 +163,23 @@ class CommerceClient:
         return self._call('POST', '/v1/transfer/prepare', {
             'to': to, 'amount': str(amount), 'network': network})
 
-    def stocks(self):
-        """The tokenized stocks this deployment can buy, and the limits it enforces."""
-        return self._call('GET', '/v1/stocks')
+    def stocks(self, chain=None):
+        """The tokenized stocks this deployment can buy, on either rail, and the limits it enforces."""
+        suffix = f'?chain={quote(str(chain))}' if chain else ''
+        return self._call('GET', f'/v1/stocks{suffix}')
 
-    def buy_stock(self, symbol, amount, user_ref):
-        return self._call('POST', '/v1/stocks/buy', {
-            'symbol': str(symbol), 'amount': str(amount), 'user_ref': user_ref})
+    def buy_stock(self, symbol, amount, user_ref, chain=None):
+        payload = {'symbol': str(symbol), 'amount': str(amount), 'user_ref': user_ref}
+        if chain:
+            payload['chain'] = str(chain)
+        return self._call('POST', '/v1/stocks/buy', payload)
 
-    def create_stock_plan(self, symbol, amount, frequency, user_ref, rule=None):
+    def create_stock_plan(self, symbol, amount, frequency, user_ref, rule=None, chain=None):
         payload = {'symbol': str(symbol), 'amount': str(amount), 'frequency': str(frequency), 'user_ref': user_ref}
         if rule:
             payload['rule'] = rule
+        if chain:
+            payload['chain'] = str(chain)
         return self._call('POST', '/v1/stocks/plans', payload)
 
     def stock_plans(self, user_ref):

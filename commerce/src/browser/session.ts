@@ -9,7 +9,9 @@ import { chromium, type Browser, type BrowserContext, type Page } from 'playwrig
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { appendFile, chmod, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import type { Store } from '../core/store.ts';
 import { isAllowlisted, type Coordinates, type LinkedSession } from '../core/merchant.ts';
+import { launchStealth, STEALTH_INIT } from './stealth.ts';
 import { CommerceError } from '../core/errors.ts';
 
 export type Device = 'desktop' | 'mobile';
@@ -73,7 +75,19 @@ export function validateStorageState(state: unknown): { cookies: unknown[]; orig
   return { cookies: record.cookies, ...(record.origins !== undefined ? { origins: record.origins } : {}) };
 }
 
-export class SessionStore {
+/**
+ * Where a person's established session lives between runs. Two implementations:
+ * the filesystem for a single box, and the database so any instance can serve
+ * any person.
+ */
+export interface SessionVault {
+  save(userId: string, saved: Omit<SavedState, 'savedAt'>, now?: number): Promise<void>;
+  load(userId: string, now?: number): Promise<SavedState | null>;
+  delete(userId: string): Promise<boolean>;
+  purgeExpired(now?: number): Promise<number>;
+}
+
+export class SessionStore implements SessionVault {
   readonly #dir: string;
   readonly #key: Buffer;
 
@@ -154,16 +168,72 @@ export class SessionStore {
   }
 }
 
+/** The same vault, in the database, encrypted with the same key. */
+export class SqlSessionStore implements SessionVault {
+  readonly #store: Store;
+  readonly #key: Buffer;
+
+  constructor(options: { store: Store; key: Buffer }) {
+    if (!Buffer.isBuffer(options.key) || options.key.length !== 32) throw new Error('session key must be 32 bytes');
+    this.#store = options.store;
+    this.#key = options.key;
+  }
+
+  async save(userId: string, saved: Omit<SavedState, 'savedAt'>, now = Date.now()): Promise<void> {
+    if (saved.expiresAt <= now) throw new Error('a session that has already expired is not saved');
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.#key, iv);
+    const plaintext = Buffer.from(JSON.stringify({ ...saved, savedAt: now }), 'utf8');
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    await this.#store.saveBrowserSession({
+      userId,
+      city: saved.city,
+      device: saved.device,
+      iv: iv.toString('base64'),
+      tag: cipher.getAuthTag().toString('base64'),
+      data: ciphertext.toString('base64'),
+      savedAt: now,
+      expiresAt: saved.expiresAt,
+    });
+  }
+
+  async load(userId: string, now = Date.now()): Promise<SavedState | null> {
+    const row = await this.#store.browserSession(userId);
+    if (!row) return null;
+    const decipher = createDecipheriv('aes-256-gcm', this.#key, Buffer.from(row.iv, 'base64'));
+    decipher.setAuthTag(Buffer.from(row.tag, 'base64'));
+    let saved: SavedState;
+    try {
+      saved = JSON.parse(Buffer.concat([decipher.update(Buffer.from(row.data, 'base64')), decipher.final()]).toString('utf8')) as SavedState;
+    } catch {
+      throw new CommerceError('internal', 'saved session failed its integrity check');
+    }
+    if (saved.expiresAt <= now) {
+      await this.delete(userId);
+      return null;
+    }
+    return saved;
+  }
+
+  async delete(userId: string): Promise<boolean> {
+    return this.#store.deleteBrowserSession(userId);
+  }
+
+  async purgeExpired(now = Date.now()): Promise<number> {
+    return this.#store.purgeBrowserSessions(now);
+  }
+}
+
 export class Run {
   readonly page: Page;
   readonly context: BrowserContext;
   readonly contextInfo: RunContext;
-  readonly #store: SessionStore | null;
+  readonly #store: SessionVault | null;
   readonly #auditFile: string;
   readonly #allowLocalhttp: boolean;
   #heavyBlocked = false;
 
-  constructor(page: Page, context: BrowserContext, info: RunContext, store: SessionStore | null, auditFile: string, allowLocalhttp = false) {
+  constructor(page: Page, context: BrowserContext, info: RunContext, store: SessionVault | null, auditFile: string, allowLocalhttp = false) {
     this.#allowLocalhttp = allowLocalhttp;
     this.page = page;
     this.context = context;
@@ -235,12 +305,24 @@ export interface BrowserProvider {
 
 export interface PlaywrightProviderOptions {
   readonly auditDir: string;
-  readonly store?: SessionStore;
+  readonly store?: SessionVault;
+  /**
+   * A browser that lives somewhere else. The provider connects to it and closes
+   * the connection when the run ends, which is what keeps a hosted session from
+   * outliving the work it was opened for.
+   */
+  readonly remote?: () => Promise<Browser>;
   readonly headless?: boolean;
   /** Tests only: permit plain http to 127.0.0.1 so a local fixture store can serve. */
   readonly allowLocalhttp?: boolean;
   /** Tests only: reuse one browser across runs, which the caller closes itself. */
   readonly launch?: () => Promise<Browser>;
+  /**
+   * Launch the real Chrome with the automation flags removed, for shops that
+   * refuse an obviously automated browser. Slower and less predictable than the
+   * bundled build, so it is opt-in rather than the default.
+   */
+  readonly stealth?: boolean;
 }
 
 export class PlaywrightProvider implements BrowserProvider {
@@ -280,7 +362,14 @@ export class PlaywrightProvider implements BrowserProvider {
 
   async run<T>(context: RunContext, work: (run: Run) => Promise<T>): Promise<T> {
     const shared = this.#options.launch;
-    const browser = shared ? await shared() : await chromium.launch({ headless: this.#options.headless ?? true });
+    const remote = this.#options.remote;
+    const browser = shared
+      ? await shared()
+      : remote
+        ? await remote()
+        : this.#options.stealth
+          ? await launchStealth({ headless: this.#options.headless ?? true })
+          : await chromium.launch({ headless: this.#options.headless ?? true });
     let browserContext: BrowserContext | undefined;
     try {
       const saved = this.#options.store && context.saveSession ? await this.#options.store.load(context.userId) : null;
@@ -297,6 +386,7 @@ export class PlaywrightProvider implements BrowserProvider {
           : {}),
         ...(usable ? { storageState: usable.state as never } : {}),
       });
+      if (this.#options.stealth) await browserContext.addInitScript(STEALTH_INIT);
       const page = await browserContext.newPage();
       let blocked = false;
       await browserContext.route('**/*', async (route) => {

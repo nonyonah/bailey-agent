@@ -7,9 +7,11 @@
  * key, and the script refuses anything its own validation does not recognise.
  */
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { CommerceError } from '../core/errors.ts';
 import type { StockSigner } from './buy.ts';
+import type { StockWallet } from './walletstore.ts';
 
 export interface PrivySignerOptions {
   /** Absolute path to the signer script. */
@@ -19,7 +21,8 @@ export interface PrivySignerOptions {
   readonly timeoutMs?: number;
 }
 
-function run(script: string, payload: string, timeoutMs: number): Promise<string> {
+/** One fixed script, one JSON line in, one JSON line out. */
+export function runSignerScript(script: string, payload: string, timeoutMs: number): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const child = spawn(process.execPath, [script], { stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '';
@@ -51,6 +54,9 @@ function run(script: string, payload: string, timeoutMs: number): Promise<string
   });
 }
 
+const WALLET_ID = /^[A-Za-z0-9]{8,64}$/;
+const WALLET_KEY = /^[A-Za-z0-9_-]{8,64}$/;
+
 export class PrivyStockSigner implements StockSigner {
   readonly #options: PrivySignerOptions;
 
@@ -59,7 +65,7 @@ export class PrivyStockSigner implements StockSigner {
   }
 
   async address(): Promise<string> {
-    const out = await run(this.#options.script, JSON.stringify({ kind: 'address' }), this.#options.timeoutMs ?? 30_000);
+    const out = await runSignerScript(this.#options.script, JSON.stringify({ kind: 'address' }), this.#options.timeoutMs ?? 30_000);
     const parsed = JSON.parse(out) as { address?: string };
     if (typeof parsed.address !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(parsed.address)) {
       throw new CommerceError('rail_unavailable', 'the signer did not return a wallet address');
@@ -67,10 +73,31 @@ export class PrivyStockSigner implements StockSigner {
     return parsed.address;
   }
 
-  async send(call: { to: string; data: string; value: string; chainId: number }): Promise<{ hash: string }> {
-    const out = await run(
+  /** A wallet for one person, created by the script and reused by its key. */
+  async walletFor(idempotencyKey: string): Promise<StockWallet> {
+    if (!WALLET_KEY.test(idempotencyKey)) {
+      throw new CommerceError('invalid_input', 'a wallet key is 8 to 64 letters, digits, dashes or underscores');
+    }
+    const out = await runSignerScript(
       this.#options.script,
-      JSON.stringify({ kind: 'send', to: call.to, data: call.data, value: call.value, chain_id: call.chainId }),
+      JSON.stringify({ kind: 'create', idempotency_key: idempotencyKey }),
+      this.#options.timeoutMs ?? 45_000,
+    );
+    const parsed = JSON.parse(out) as { wallet_id?: string; address?: string };
+    if (typeof parsed.wallet_id !== 'string' || !WALLET_ID.test(parsed.wallet_id) || typeof parsed.address !== 'string'
+        || !/^0x[0-9a-fA-F]{40}$/.test(parsed.address)) {
+      throw new CommerceError('rail_unavailable', 'the signer did not return a wallet');
+    }
+    return { walletId: parsed.wallet_id, address: parsed.address };
+  }
+
+  async send(call: { to: string; data: string; value: string; chainId: number }, walletId: string): Promise<{ hash: string }> {
+    if (!WALLET_ID.test(walletId)) {
+      throw new CommerceError('invalid_input', 'a wallet id is required to sign a buy');
+    }
+    const out = await runSignerScript(
+      this.#options.script,
+      JSON.stringify({ kind: 'send', wallet_id: walletId, to: call.to, data: call.data, value: call.value, chain_id: call.chainId }),
       this.#options.timeoutMs ?? 60_000,
     );
     const parsed = JSON.parse(out) as { hash?: string; chain_id?: number };
@@ -82,13 +109,25 @@ export class PrivyStockSigner implements StockSigner {
 }
 
 /**
+ * The script lives beside this package in a checkout and at `/app/integrations/privy`
+ * in the container, so the first one that exists is the one to run.
+ */
+export function findSignerScript(name: string): string {
+  const candidates = [
+    path.resolve(import.meta.dirname, '../../../integrations/privy', name),
+    path.resolve(process.cwd(), 'integrations/privy', name),
+    path.resolve('/app/integrations/privy', name),
+  ];
+  return candidates.find((candidate) => existsSync(candidate)) ?? (candidates[0] as string);
+}
+
+/**
  * A signer only when the operator pointed us at one. Without it the mock network
  * still works and mainnet refuses in plain words rather than failing halfway.
  */
 export function privySignerFromEnv(env: NodeJS.ProcessEnv = process.env): StockSigner | null {
   const configured = String(env.STOCKS_SIGNER_SCRIPT ?? '').trim();
-  const fallback = path.resolve(import.meta.dirname, '../../../integrations/privy/send-stock-swap.mjs');
-  const script = configured || fallback;
+  const script = configured || findSignerScript('send-stock-swap.mjs');
   if (!configured && !env.PRIVY_APP_ID) return null;
   return new PrivyStockSigner({ script });
 }
