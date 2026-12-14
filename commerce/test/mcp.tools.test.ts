@@ -42,6 +42,14 @@ function recorder() {
       seen.push({ tool: 'sendStock', userRef: input.userRef });
       return { sent: false, mock: true, chain: input.chain, asset: input.asset, to: input.to, amount: input.amount, symbol: 'USDC', from: `0x${'11'.repeat(20)}`, signature: null, explorer: null, reason: 'the demo network signs nothing' };
     },
+    async vaultLink(userRef?: string) {
+      seen.push({ tool: 'vaultLink', userRef: userRef ?? '' });
+      return { id: 'vs_test', url: 'https://vault.agentcard.test/v?vs=test', poll_interval: 3, expires_at: '2026-12-19T00:00:00.000Z', test_mode: true, instruction: '' };
+    },
+    async vaultCard(userRef: string) {
+      seen.push({ tool: 'vaultCard', userRef });
+      return { linked: false, user_id: null };
+    },
     async stockPortfolio(userRef: string) {
       seen.push({ tool: 'stockPortfolio', userRef });
       return { positions: [], total_cost: '0.00', total_value: null, unrealized_pnl: null, unrealized_pct: null, week: { spent: '0.00', limit: '10.00', remaining: '10.00' }, summary: '' };
@@ -289,5 +297,36 @@ describe('the store path tools', () => {
     assert.match(String(bought.next_step), /never approve for them/i);
     assert.deepEqual(delivered, ['https://pay.example/a/1']);
     assert.equal((seen[0]?.args as Record<string, any>).userRef, 'photon:+2348000000000');
+  });
+});
+
+
+describe('the card vault, asked from a signed-in client', async () => {
+  it('offers the link to the person it is signed in as, and carries no card data', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const result = await handlers.vaultLink({});
+    const body = text(result);
+    assert.equal(seen[0]?.tool, 'vaultLink');
+    assert.equal(seen[0]?.userRef, 'person-7');
+    assert.equal(body.url, 'https://vault.agentcard.test/v?vs=test');
+    // The link is the whole answer: no number, no expiry, no CVC.
+    assert.deepEqual(Object.keys(body).sort(), ['expires_at', 'id', 'instruction', 'poll_interval', 'test_mode', 'url']);
+  });
+
+  it('reads whether a card is stored without naming one', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const result = await handlers.vaultStatus({});
+    assert.equal(seen[0]?.tool, 'vaultCard');
+    assert.equal(text(result).linked, false);
+  });
+
+  it('refuses to store a card for nobody', async () => {
+    const { client } = recorder();
+    const handlers = createToolHandlers({ client });
+    const result = await handlers.vaultStatus({});
+    assert.equal((result as { isError?: boolean }).isError, true);
+    assert.match(text(result).message as string, /signed-in person or an explicit user_ref/);
   });
 });

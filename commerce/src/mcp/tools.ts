@@ -200,6 +200,20 @@ export const schemas = {
       user_ref: z.string().min(1).max(200).optional(),
     }),
   },
+  vault_link: {
+    description:
+      'Give the person a link where they store their own card once, with their passkey, so this agent can buy from stores that need one. Send it as a message of its own and let them fill it in themselves: never ask for a card number, expiry or CVC here, and never store one. Nothing is charged by this call.',
+    inputSchema: z.object({
+      user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
+    }),
+  },
+  vault_status: {
+    description:
+      'Whether this person already has a card stored in the vault, and which vault user it belongs to. Read it before telling anyone they need to add a card, and say plainly that the number itself is not visible here.',
+    inputSchema: z.object({
+      user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
+    }),
+  },
   stock_wallets: {
     description:
       'This person’s own wallet on each rail — a Base address for USDC on Base and a Solana address for USDC on Solana — created for them the first time they ask and reused after that. Answer "what is your address" from this, never from memory, and say both addresses so they know where to send funds. Every wallet starts empty; a live buy needs USDC on the right chain.',
@@ -487,6 +501,22 @@ export function createToolHandlers(options: {
     async stockPortfolio(input: { user_ref?: string }): Promise<ToolResult> {
       try {
         return ok(await options.client.stockPortfolio(who(input.user_ref)));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async vaultLink(input: { user_ref?: string }): Promise<ToolResult> {
+      try {
+        return ok(await options.client.vaultLink(input.user_ref ?? options.defaultUserRef));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async vaultStatus(input: { user_ref?: string }): Promise<ToolResult> {
+      try {
+        return ok(await options.client.vaultCard(who(input.user_ref)));
       } catch (error) {
         return fail(error);
       }

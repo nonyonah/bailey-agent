@@ -531,6 +531,31 @@ export class CommerceClient {
     }>(userRef ? `/v1/stocks/wallets?user_ref=${encodeURIComponent(userRef)}` : '/v1/stocks/wallets');
   }
 
+  /**
+   * A link where the person stores their own card, once, with their passkey.
+   * The card never reaches this process: only their Agentcard user id does.
+   */
+  vaultLink(userRef?: string) {
+    return this.#call<{
+      id: string;
+      url: string;
+      poll_interval?: number;
+      expires_at: string;
+      test_mode: boolean;
+      instruction: string;
+    }>('/v1/vault/session', {
+      method: 'POST',
+      body: JSON.stringify(userRef === undefined ? {} : { user_ref: userRef }),
+    });
+  }
+
+  /** Whether a card is already stored for this person, and which vault user it is. */
+  vaultCard(userRef: string) {
+    return this.#call<{ linked: boolean; user_id: string | null; test_mode?: boolean; linked_at?: string }>(
+      `/v1/vault/card?user_ref=${encodeURIComponent(userRef)}`,
+    );
+  }
+
   /** The limits this person set, and the page where they change them. */
   stockLimits(userRef: string) {
     return this.#call<{
