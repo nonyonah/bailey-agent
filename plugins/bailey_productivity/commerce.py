@@ -366,6 +366,11 @@ def dispatch(args, client=None):
         request_key = args.get('request_key')
         if not request_key:
             raise CommerceError('invalid_input', 'a request_key is required so a retry cannot buy twice')
+        # A cold instance answers its first request late; wake it before the purchase
+        # rather than during it, and carry on if the warm-up itself fails.
+        warm = getattr(api, 'warm', None)
+        if callable(warm):
+            warm()
         quote = api.quote(args.get('item_id', ''), _delivery(args),
                           quantity=args.get('quantity', 1), mode=args.get('mode', 'handoff'), user_ref=identity)
         order = api.buy(quote['quote_id'], args.get('mode', 'handoff'), request_key,

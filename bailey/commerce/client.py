@@ -89,6 +89,25 @@ class CommerceClient:
         except (ValueError, UnicodeError):
             raise CommerceError('internal', 'commerce API returned invalid JSON') from None
 
+    def warm(self, timeout=75):
+        """Best effort: wake a sleeping instance before a purchase needs it.
+
+        A free-tier service that slept answers its first request late, and that wait
+        lands on whatever the person was doing. The health route has no side effects,
+        so paying it here costs nothing and moves the delay off the purchase. Never
+        raises: a warm-up that fails just means the next call reports its own fault."""
+        request = Request(self.origin + '/healthz', method='GET', headers={
+            'Accept': 'application/json',
+            'User-Agent': 'Bailey-commerce/0.1',
+            'ngrok-skip-browser-warning': 'true',
+        })
+        try:
+            with self.opener.open(request, timeout=timeout) as response:
+                response.read(4096)
+        except Exception:
+            return False
+        return True
+
     def search(self, query, user_ref=None, category=None, limit=10):
         if not isinstance(query, str) or not query.strip() or len(query) > 200:
             raise CommerceError('invalid_input', 'search needs a query of up to 200 characters')

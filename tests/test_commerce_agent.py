@@ -92,6 +92,7 @@ class CommerceToolTests(unittest.TestCase):
     def setUp(self):
         FakeCommerce.calls = []
         FakeCommerce.responses = {
+            'GET /healthz': (200, {'ok': True}),
             'POST /v1/search': (200, {'items': [{'id': 'jumia:abc', 'merchant': 'jumia', 'title': 'Notebook',
                                                 'price': {'amount': '5200.00', 'currency': 'NGN'},
                                                 'image': 'https://ng.jumia.is/unsafe/product/36/6199814/1.jpg',
@@ -224,6 +225,17 @@ class CommerceToolTests(unittest.TestCase):
         self.assertNotIn('unavailable', payload['error'].lower())
         self.assertFalse(payload['live_funds_moved'])
         self.assertIn('Traceback', logged.output[0])
+
+    def test_buy_warms_a_sleeping_instance_before_the_purchase(self):
+        with patch.dict('os.environ', self.env), patch.object(commerce, 'tester_identity', return_value=IDENTITY):
+            result = commerce.dispatch({'action': 'buy', 'item_id': 'jumia:abc', 'max_spend': '7000.00',
+                                        'request_key': 'warm-1', 'address': {
+                                            'name': 'Ada', 'phone': '+2348000000000', 'street': '1 Marina',
+                                            'city': 'Lagos', 'state': 'Lagos'}}, client=self.client)
+        first = FakeCommerce.calls[0]
+        self.assertEqual(first['method'], 'GET')
+        self.assertEqual(first['path'], '/healthz')
+        self.assertIn('approval_url', result)
 
     def test_handle_reports_failure_without_claiming_money_moved(self):
         with patch.dict('os.environ', self.env), patch.object(commerce, 'tester_identity', side_effect=ValueError('Tester tools require an authenticated iMessage session')):
