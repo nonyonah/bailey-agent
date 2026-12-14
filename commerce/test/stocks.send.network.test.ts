@@ -47,8 +47,32 @@ function signerStub(calls: Call[]) {
   };
 }
 
+interface SolanaCall {
+  readonly to: string;
+  readonly lamports: bigint;
+  readonly cluster: string;
+  readonly walletId: string;
+}
+
+/** A Solana signer that records the transfer and returns a signature. */
+function solanaStub(calls: SolanaCall[]) {
+  return {
+    address: async () => 'DenyS4NrxEpDQKa3VfpJ1Gig6LMhJ2kWSngmzzqDZPEP',
+    async walletFor(key: string) {
+      return { walletId: `wallet_${key.slice(0, 12)}`, address: 'DenyS4NrxEpDQKa3VfpJ1Gig6LMhJ2kWSngmzzqDZPEP' };
+    },
+    async sendTransaction() {
+      throw new Error('a swap never goes through sendTransaction in this test');
+    },
+    async sendTransfer(transaction: string, expected: { to: string; lamports: bigint }, walletId: string, options?: { cluster?: string }) {
+      calls.push({ to: expected.to, lamports: expected.lamports, cluster: options?.cluster ?? 'mainnet', walletId });
+      return { signature: '5'.repeat(64) };
+    },
+  };
+}
+
 /** The stocks runtime with only what a send needs, since nothing here buys. */
-function runtime(network: 'sepolia' | 'mainnet', calls: Call[]): StockRuntime {
+function runtime(network: 'sepolia' | 'mainnet', calls: Call[], solanaCalls?: SolanaCall[]): StockRuntime {
   return {
     rules: stockRulesFromEnv({ STOCKS_ENABLED: 'true', NETWORK: network }),
     catalogue: {} as never,
@@ -59,17 +83,18 @@ function runtime(network: 'sepolia' | 'mainnet', calls: Call[]): StockRuntime {
       stocks: {} as never,
       jupiter: {} as never,
       cluster: {} as never,
-      signer: null,
+      signer: solanaCalls ? (solanaStub(solanaCalls) as never) : null,
       gate: { minReserveUsd: 0, maxImpactPct: 100 },
     },
   };
 }
 
-async function apiOn(network: 'sepolia' | 'mainnet') {
+async function apiOn(network: 'sepolia' | 'mainnet', withSolana = false) {
   const directory = await mkdtemp(path.join(tmpdir(), `commerce-send-${network}-`));
   const store = new Store(path.join(directory, 'send.db'));
   const developer = await store.registerDeveloper({ name: `send-${network}`, testMode: true });
   const calls: Call[] = [];
+  const solanaCalls: SolanaCall[] = [];
   const server = createApiServer({
     store,
     registry: new AdapterRegistry(),
@@ -82,7 +107,7 @@ async function apiOn(network: 'sepolia' | 'mainnet') {
       weekly: parseMoney('1000000.00', 'NGN'),
       monthly: parseMoney('2000000.00', 'NGN'),
     }),
-    stocks: runtime(network, calls),
+    stocks: runtime(network, calls, withSolana ? solanaCalls : undefined),
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -90,6 +115,7 @@ async function apiOn(network: 'sepolia' | 'mainnet') {
     base,
     key: developer.apiKey,
     calls,
+    solanaCalls,
     async close() {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await store.close();
@@ -134,17 +160,24 @@ describe('a transfer on Base Sepolia', () => {
     assert.equal(call?.amountUnits, '1500000');
   });
 
-  it('refuses a native send: this wallet holds stablecoins', async () => {
+  it('refuses a native send on Base, where only USDC moves', async () => {
     const before = api.calls.length;
     const answered = await send(api, { chain: 'base', asset: 'native', to: RECIPIENT, amount: '0.01' });
     const body = (await answered.json()) as Record<string, any>;
     assert.equal(answered.status, 400, JSON.stringify(body));
     assert.equal(body.error, 'invalid_input');
-    assert.match(String(body.message), /stablecoins only/);
+    assert.match(String(body.message), /not ETH/);
     assert.equal(api.calls.length, before, 'nothing was signed');
   });
 
-  it('refuses a chain the stablecoin wallet does not move on', async () => {
+  it('refuses a Solana send when no Solana signer is configured', async () => {
+    const answered = await send(api, { chain: 'solana', asset: 'native', to: '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM', amount: '0.01' });
+    const body = (await answered.json()) as Record<string, any>;
+    assert.equal(answered.status, 503, JSON.stringify(body));
+    assert.equal(body.error, 'rail_unavailable');
+  });
+
+  it('refuses USDC on Solana: the Solana path moves SOL', async () => {
     const answered = await send(api, { chain: 'solana', asset: 'usdc', to: '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM', amount: '1' });
     const body = (await answered.json()) as Record<string, any>;
     assert.equal(answered.status, 400, JSON.stringify(body));
@@ -180,5 +213,49 @@ describe('a transfer on Base mainnet', () => {
     assert.match(String(body.approval_url), /\/approve\?/);
     assert.match(String(body.approval_url), /chain=base&asset=usdc/);
     assert.equal(api.calls.length, 0, 'no signature before the passkey');
+  });
+});
+
+
+describe('a Solana transfer on devnet', () => {
+  let api: Awaited<ReturnType<typeof apiOn>>;
+
+  before(async () => {
+    api = await apiOn('sepolia', true);
+  });
+
+  after(async () => {
+    await api.close();
+  });
+
+  it('signs SOL on devnet from the person’s own wallet, with no passkey', async () => {
+    const answered = await send(api, {
+      chain: 'solana',
+      asset: 'native',
+      to: '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM',
+      amount: '0.01',
+    });
+    const body = (await answered.json()) as Record<string, any>;
+    assert.equal(answered.status, 201, JSON.stringify(body));
+    assert.equal(body.sent, true);
+    assert.equal(body.network, 'sepolia');
+    assert.equal(body.symbol, 'SOL');
+    assert.match(String(body.explorer), /cluster=devnet/);
+    const call = api.solanaCalls.at(-1);
+    assert.equal(call?.cluster, 'devnet', 'a test deployment signs on devnet');
+    assert.equal(call?.lamports, 10_000_000n);
+    assert.equal(call?.to, '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM');
+  });
+
+  it('still holds the person’s own cap', async () => {
+    const answered = await send(api, {
+      chain: 'solana',
+      asset: 'native',
+      to: '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM',
+      amount: '999',
+    });
+    const body = (await answered.json()) as Record<string, any>;
+    assert.equal(answered.status, 402, JSON.stringify(body));
+    assert.equal(body.error, 'spend_cap');
   });
 });

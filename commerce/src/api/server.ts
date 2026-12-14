@@ -1493,7 +1493,13 @@ export function createApiServer(options: ApiOptions) {
           }
           try {
             const wallet = await userWallet({ store, signer, chain, userRefHash, now: now() });
-            return chain === 'base' ? await readBaseBalance(wallet.address) : await readSolanaBalance(wallet.address);
+            // A test deployment's wallet sits on Sepolia and devnet, so that is where
+            // its balance is read. Reading mainnet would report zero for a funded
+            // test wallet and tell the person their money had gone.
+            const on = rules.network === 'mainnet' ? 'mainnet' : chain === 'base' ? 'sepolia' : 'devnet';
+            return chain === 'base'
+              ? await readBaseBalance(wallet.address, { network: on as 'mainnet' | 'sepolia' })
+              : await readSolanaBalance(wallet.address, { network: on as 'mainnet' | 'devnet' });
           } catch (error) {
             const said = error instanceof Error ? error.message.trim().split('\n')[0] : '';
             return {
@@ -1505,10 +1511,12 @@ export function createApiServer(options: ApiOptions) {
         const [base, solana] = await Promise.all([read('base'), read('solana')]);
         send(response, 200, {
           network: rules.network,
-          read_on: 'mainnet',
+          read_on: rules.network === 'mainnet' ? 'mainnet' : 'testnet',
           base,
           solana,
-          note: 'Balances are read on mainnet, where a wallet is funded. The demo network fills mock buys and needs no funds; a real transfer needs NETWORK=mainnet and gas on the chain it leaves.',
+          note: rules.network === 'mainnet'
+            ? 'Balances are read on mainnet, where the wallet is funded.'
+            : `Balances are read on the test networks (Base Sepolia and Solana devnet), where this deployment's wallet lives. Fund it there and a transfer signs the same way a mainnet one would.`,
         });
         return;
       }
@@ -1560,13 +1568,39 @@ export function createApiServer(options: ApiOptions) {
         if (!person) throw new CommerceError('invalid_input', 'pass user_ref so the transfer leaves the right wallet');
         const chain = chainOf(body.chain);
         const asset = String(body.asset ?? 'usdc').trim().toLowerCase();
-        // This wallet holds stablecoins. ETH and SOL are not offered, and a request
-        // that names one is refused here rather than halfway to a chain.
-        if (asset !== 'usdc') {
-          throw new CommerceError('invalid_input', 'this wallet moves stablecoins only, so send USDC');
+        // Production moves stablecoins, on Base. A test deployment also signs SOL on
+        // devnet so the whole ceremony can be walked before any money is real.
+        const testnet = rules.network !== 'mainnet';
+        if (asset === 'usdc' && chain !== 'base') {
+          throw new CommerceError('invalid_input', 'USDC moves on Base here; Solana moves SOL on this deployment');
         }
-        if (chain !== 'base') {
-          throw new CommerceError('invalid_input', 'USDC moves on Base here; the Solana wallet is not wired for transfers');
+        if (asset === 'native' && chain === 'base') {
+          throw new CommerceError('invalid_input', 'Base moves USDC here, not ETH; send SOL on Solana to test a native transfer');
+        }
+        if (asset === 'native' && !testnet) {
+          throw new CommerceError('invalid_input', 'this wallet moves stablecoins on mainnet; native sends are only signed on the test networks');
+        }
+        if (asset !== 'usdc' && asset !== 'native') {
+          throw new CommerceError('invalid_input', 'an asset of usdc or native is required');
+        }
+        if (chain === 'solana') {
+          const solanaSigner = stocks.solana?.signer;
+          if (!solanaSigner) throw new CommerceError('rail_unavailable', 'no Solana signing wallet is configured on this deployment');
+          const to = String(body.to ?? '').trim();
+          const amount = String(body.amount ?? '').trim();
+          const userRefHash = store.userRefHash(person, options.userSalt);
+          const theirs = await personOf(userRefHash);
+          const cluster = testnet ? 'devnet' : 'mainnet';
+          const wallet = await userWallet({ store, signer: solanaSigner, chain: 'solana', userRefHash, now: now() });
+          const plan = planSolanaTransfer({ asset: 'native', from: wallet.address, to, amount, blockhash: await latestBlockhash(cluster) }, theirs.caps);
+          if (!testnet) await requirePasskey(userRefHash, { chain: 'solana', asset: 'native', to: plan.to, amount: plan.amount });
+          const { signature } = await solanaSigner.sendTransfer(plan.transaction, { to: plan.to, lamports: plan.lamports }, wallet.walletId, { cluster });
+          send(response, 201, {
+            sent: true, mock: false, network: rules.network, chain: 'solana', asset: 'native', to: plan.to, amount: plan.amount,
+            symbol: plan.symbol, from: wallet.address, signature, explorer: solscanTx(signature, cluster),
+            cap: plan.cap, reason: null,
+          });
+          return;
         }
         const to = String(body.to ?? '').trim();
         const amount = String(body.amount ?? '').trim();
