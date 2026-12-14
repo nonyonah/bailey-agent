@@ -506,6 +506,13 @@ export interface PlacedTransfer {
   /** The order number it named, when it named one. */
   readonly orderNumber: string | null;
   readonly url: string;
+  /**
+   * Where the order can be watched later without signing in: the confirmation's
+   * own "view your order" link, or the page it landed on when that is the status
+   * page. Null when the store offers neither, which leaves the store's email as
+   * the only witness.
+   */
+  readonly statusUrl: string | null;
 }
 
 /**
@@ -538,10 +545,23 @@ export async function completeTransferOrder(run: Run): Promise<PlacedTransfer> {
   await page.waitForTimeout(2_000);
   const text = await page.locator('body').innerText().catch(() => '');
   const found = ORDER_NUMBER.exec(text);
+  const statusUrl = await page
+    .evaluate(() => {
+      const anchors = Array.from(document.querySelectorAll('a[href]')) as HTMLAnchorElement[];
+      const watch = anchors.find((anchor) => {
+        const href = anchor.getAttribute('href') ?? '';
+        return /view (your )?order|order status|track (your )?(order|package)/i.test(anchor.textContent ?? '')
+          || /\/orders?\/[^/]+|order-status|track/i.test(href);
+      });
+      return watch ? watch.href : null;
+    })
+    .catch(() => null);
+  const landed = page.url();
   const placed: PlacedTransfer = {
     confirmed: CONFIRMED.test(text),
     orderNumber: found ? String(found[1]) : null,
-    url: page.url(),
+    url: landed,
+    statusUrl: statusUrl ?? (ORDER_NUMBER.test(text) ? landed : null),
   };
   await run.audit('transfer_order_placed', {
     confirmed: placed.confirmed,

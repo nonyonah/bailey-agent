@@ -47,6 +47,7 @@ import { AGENT_PROFILE_PATH, agentProfile } from '../merchants/ucp/profile.ts';
 import { StoreResolver } from '../merchants/resolver.ts';
 import { buyAtUcpStore } from '../merchants/ucp/buy.ts';
 import { choosePayment, completeTransferOrder, reachCardForm } from '../merchants/browser/checkout.ts';
+import { observeOrderPage } from '../merchants/browser/order-status.ts';
 import { quotePage } from '../merchants/browser/quote.ts';
 import { readDeliveryAddress } from '../core/address.ts';
 import type { UcpPurchases } from '../payments/sapiom.ts';
@@ -2274,14 +2275,30 @@ export function createApiServer(options: ApiOptions) {
         },
       );
       const orderNumber = driven.placed.orderNumber;
-      if (orderNumber) await store.setMerchantOrderRef(id, orderNumber, at);
+      await store.setMerchantPlaced(id, { ref: orderNumber, statusUrl: driven.placed.statusUrl }, at);
       send(response, 200, {
         order_id: id,
         status: 'awaiting_payment',
         merchant_order_ref: orderNumber,
+        status_url: driven.placed.statusUrl,
         confirmed: driven.placed.confirmed,
         instruction: driven.instruction,
         next_step: 'Hand the person the bank, the account number, the amount and this order number. They pay it from their own bank app with that reference; this service never moves the money.',
+      });
+      return;
+    }
+
+    const readOrderMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})$/.exec(path);
+    if (readOrderMatch && method === 'GET') {
+      const order = await store.order(developer.id, readOrderMatch[1] as string);
+      send(response, 200, {
+        ...orderView(order),
+        merchant_order_ref: order.merchantOrderRef,
+        status_url: order.statusUrl,
+        checkout_url: order.checkoutUrl,
+        next_step: order.statusUrl
+          ? 'POST /v1/orders/:id/observe reads the store’s own order page and advances this order when it says so'
+          : 'the store offered no order page, so its confirmation email is the only witness to dispatch',
       });
       return;
     }
@@ -2297,11 +2314,51 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('unauthorized', 'worker assertion is missing or not valid');
       }
       const order = await store.order(developer.id, id);
-      if (!['awaiting_user', 'paid'].includes(order.status)) {
+      // A placed or shipped order stays observable: watching it is how the store's
+      // later words — dispatched, delivered — reach the person at all.
+      if (!['awaiting_user', 'paid', 'placed', 'shipped'].includes(order.status)) {
         throw new CommerceError('conflict', `a ${order.status} order is not observed`);
       }
       if (order.approval === null) {
         throw new CommerceError('approval_required', 'the person has not approved this order yet');
+      }
+      // A browser order has no adapter to ask: the store's own order page is the
+      // witness, because the person paid it directly and nothing passed through us.
+      if (order.statusUrl) {
+        const provider = options.provider;
+        if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to read an order page with');
+        const { observed } = await observeOrderPage({
+          provider, url: order.statusUrl, userId: order.userRefHash, city: order.city, device: order.device,
+        });
+        let current = order;
+        const steps: string[] = [];
+        if ((observed.paid || observed.shipped || observed.delivered) && current.status === 'awaiting_user') {
+          current = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'merchant' }, { now: at });
+          steps.push('paid');
+        }
+        if ((observed.placed || observed.shipped || observed.delivered) && current.status === 'paid') {
+          current = await store.recordEvent(developer.id, id, { type: 'merchant_confirmed', actor: 'merchant' }, { now: at });
+          steps.push('placed');
+        }
+        if ((observed.shipped || observed.delivered) && current.status === 'placed') {
+          current = await store.recordEvent(developer.id, id, { type: 'shipment_confirmed', actor: 'merchant' }, {
+            now: at,
+            ...(observed.tracking ? { receipt: observed.tracking } : {}),
+          });
+          steps.push('shipped');
+        }
+        if (steps.length > 0) notify(current);
+        send(response, 200, {
+          ...orderView(current),
+          merchant_order_ref: current.merchantOrderRef,
+          status_url: current.statusUrl,
+          observed: {
+            paid: observed.paid, placed: observed.placed, shipped: observed.shipped, delivered: observed.delivered,
+            tracking: observed.tracking, carrier: observed.carrier, evidence: observed.evidence,
+          },
+          advanced: steps,
+        });
+        return;
       }
       const result = await reconcileOrder(
         {

@@ -22,6 +22,7 @@ import { AdapterRegistry } from '../src/core/merchant.ts';
 import { Store } from '../src/core/store.ts';
 import { readDeliveryAddress } from '../src/core/address.ts';
 import { parseMoney } from '../src/core/money.ts';
+import { sign } from '../src/api/webhooks.ts';
 
 const ADDRESS = readDeliveryAddress({
   name: 'Nonso Onah',
@@ -75,6 +76,8 @@ let browser: Browser;
 let store: { origin: string; close(): Promise<void> };
 let paidRequests = 0;
 let placedRequests = 0;
+/** What the store's own order page says, which changes as the order progresses. */
+let statusPage = 'processing';
 let api: { base: string; key: string; close(): Promise<void> };
 let apiStore: Store;
 
@@ -106,7 +109,15 @@ async function shop(): Promise<{ origin: string; close(): Promise<void> }> {
     }
     if (url === '/thank-you') {
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      response.end('<!doctype html><html><body><h1>Thank you</h1><p>Your order number is #1008. Pay it from your own bank with that reference.</p></body></html>');
+      response.end('<!doctype html><html><body><h1>Thank you</h1><p>Your order number is #1008. Pay it from your own bank with that reference.</p>'
+        + '<a href="/orders/token123">View your order</a></body></html>');
+      return;
+    }
+    if (url === '/orders/token123') {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end(statusPage === 'shipped'
+        ? '<!doctype html><html><body><h1>Order #1008</h1><p>Paid. Fulfilled.</p><p>Tracking number: GIG123456789</p><p>GIG logistics</p></body></html>'
+        : '<!doctype html><html><body><h1>Order #1008</h1><p>Order received. Awaiting payment confirmation.</p></body></html>');
       return;
     }
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(CART);
@@ -254,5 +265,67 @@ describe('a transfer order the person pays themselves', () => {
     assert.equal(answered.error, 'spend_cap');
     assert.match(String(answered.message), /above the 13000\.00 the person approved/);
     assert.equal(placedRequests, 1, 'nothing more was placed');
+  });
+});
+
+describe("reading a store's own order page", () => {
+  const observe = (id: string) => {
+    const observedAt = Date.now();
+    const assertion = JSON.stringify({ order_id: id, scope: 'observe', observed_at: observedAt });
+    return fetch(`${api.base}/v1/orders/${id}/observe`, {
+      method: 'POST',
+      headers: {
+        'x-api-key': api.key,
+        'content-type': 'application/json',
+        'x-worker-signature': sign('a'.repeat(40), assertion, observedAt),
+      },
+      body: JSON.stringify({ observed_at: observedAt }),
+    });
+  };
+
+  let orderId: string;
+
+  it('keeps the link the confirmation offered when the order was placed', async () => {
+    const created = (await (await createOrder({})).json()) as Record<string, any>;
+    orderId = String(created.order_id);
+    await approve(orderId, 'challenge-observe-1');
+    const placed = (await (await placeTransfer(orderId)).json()) as Record<string, any>;
+    assert.equal(placed.status, 'awaiting_payment');
+    assert.match(String(placed.status_url), /\/orders\/token123$/);
+
+    const read = (await (await fetch(`${api.base}/v1/orders/${orderId}`, { headers: { 'x-api-key': api.key } })).json()) as Record<string, any>;
+    assert.equal(read.merchant_order_ref, '#1008');
+    assert.match(String(read.status_url), /\/orders\/token123$/);
+    assert.equal(read.status, 'awaiting_user');
+  });
+
+  it('leaves the order alone while the store says nothing has happened', async () => {
+    const answered = await observe(orderId);
+    const body = (await answered.json()) as Record<string, any>;
+    assert.equal(answered.status, 200, JSON.stringify(body));
+    assert.deepEqual(body.advanced, []);
+    assert.equal(body.status, 'awaiting_user');
+    assert.equal(body.observed.paid, false);
+  });
+
+  it('advances to shipped, with tracking, when the store says it went', async () => {
+    statusPage = 'shipped';
+    const answered = await observe(orderId);
+    const body = (await answered.json()) as Record<string, any>;
+    assert.equal(answered.status, 200, JSON.stringify(body));
+    assert.deepEqual(body.advanced, ['paid', 'placed', 'shipped']);
+    assert.equal(body.status, 'shipped');
+    assert.equal(body.observed.tracking, 'GIG123456789');
+    assert.equal(body.observed.carrier, 'GIG');
+    // The store's own words are kept, so the claim can be checked.
+    assert.match(String(body.observed.evidence), /Fulfilled/);
+  });
+
+  it('is idempotent: a second read of a shipped order advances nothing', async () => {
+    const answered = await observe(orderId);
+    const body = (await answered.json()) as Record<string, any>;
+    assert.equal(answered.status, 200);
+    assert.deepEqual(body.advanced, []);
+    assert.equal(body.status, 'shipped');
   });
 });
