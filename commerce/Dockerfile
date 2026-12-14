@@ -28,10 +28,12 @@ FROM node:22-slim
 
 WORKDIR /app
 
-# Chromium is not baked in: the stock and MCP paths never launch a browser, and a
-# free host's memory is better spent on the app. A deployment that needs the
-# merchant adapters installs browsers itself.
+# The merchant adapters drive the stores' own pages, and so does the search path:
+# without a browser every one of them refuses before it starts, which the API used
+# to report as "commerce service unavailable". Chromium and its system libraries
+# are installed here, once, into a path the unprivileged user can read.
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     NODE_ENV=production \
     COMMERCE_WEB_DIR=/app/web
 
@@ -39,6 +41,12 @@ ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
 # Dockerfile path builds with the whole repo as its context.
 COPY commerce/package.json commerce/package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
+
+# Chromium plus the shared libraries a headless launch needs; --with-deps is what
+# turns a missing libnspr4 into a store that cannot be read.
+RUN npx playwright install --with-deps chromium \
+  && chmod -R a+rX /ms-playwright \
+  && rm -rf /var/lib/apt/lists/*
 
 # The signing scripts live outside this package and hold the only path to a key,
 # so the image carries them and their one dependency.
