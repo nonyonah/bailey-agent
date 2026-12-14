@@ -1,6 +1,7 @@
 import { startRegistration } from "@simplewebauthn/browser";
 import { useCallback, useEffect, useState } from "react";
 import { FlowButton, FlowButtons, FlowCard, FlowDone, FlowProblem } from "@/flow/parts";
+import { FlowShell } from "@/flow/shell";
 
 /**
  * Passkey setup on its own: the one page a person can be sent before any transfer
@@ -101,8 +102,10 @@ export function PasskeyPage() {
     }
   }, [query]);
 
+  const closeable = stage === "ready" || stage === "working";
+
   return (
-    <div className="flow">
+    <FlowShell dismissible={closeable} onDismiss={() => setStage("later")}>
       {stage === "closed" ? <FlowCard title="This link is closed" lede={problem ?? "Ask your assistant for a fresh one."} /> : null}
 
       {stage === "ready" ? (
@@ -156,6 +159,6 @@ export function PasskeyPage() {
           </FlowButtons>
         </FlowCard>
       ) : null}
-    </div>
+    </FlowShell>
   );
 }

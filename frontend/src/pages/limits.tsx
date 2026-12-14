@@ -6,6 +6,7 @@ import {
   FlowDone,
   FlowProblem,
 } from "@/flow/parts";
+import { FlowShell } from "@/flow/shell";
 import {
   amountText,
   toNumbers,
@@ -170,26 +171,22 @@ export function LimitsPage() {
     return rest.length > 0 ? [...groups, { id: "other", title: "Also yours", keys: [] as LimitKey[], fields: rest }] : groups;
   }, [state]);
 
-  if (state.kind === "loading") {
+  if (state.kind === "loading" || state.kind === "closed") {
     return (
-      <div className="flow">
-        <FlowCard title="Set agent limits" lede="Reading your numbers…" tall />
-      </div>
-    );
-  }
-
-  if (state.kind === "closed") {
-    return (
-      <div className="flow">
-        <FlowCard title="This link is closed" lede={state.reason} tall />
-      </div>
+      <FlowShell dismissible={false} onDismiss={() => setCancelled(true)}>
+        <FlowCard
+          title={state.kind === "closed" ? "This link is closed" : "Set agent limits"}
+          lede={state.kind === "closed" ? state.reason : "Reading your numbers…"}
+          tall
+        />
+      </FlowShell>
     );
   }
 
   if (saved) {
     const lead = state.fields.filter((field) => field.key === "send_usdc" || field.key === "buy_per_usd");
     return (
-      <div className="flow">
+      <FlowShell dismissible={false} onDismiss={() => undefined}>
         <FlowCard title="Limits saved" lede="Your agent answers to these from now on." tall>
           <FlowDone title="These are the numbers in force">
             {lead
@@ -202,24 +199,24 @@ export function LimitsPage() {
             </FlowButton>
           </FlowButtons>
         </FlowCard>
-      </div>
+      </FlowShell>
     );
   }
 
   if (cancelled) {
     return (
-      <div className="flow">
+      <FlowShell dismissible={false} onDismiss={() => undefined}>
         <FlowCard title="Nothing changed" lede="Your limits are exactly what they were." tall>
           <FlowButtons>
             <FlowButton onClick={() => setCancelled(false)}>Go back</FlowButton>
           </FlowButtons>
         </FlowCard>
-      </div>
+      </FlowShell>
     );
   }
 
   return (
-    <div className="flow">
+    <FlowShell dismissible={!saving} onDismiss={() => setCancelled(true)}>
       <FlowCard
         title="Set agent limits"
         lede="Choose the maximum amount your agent can move or spend per transaction."
@@ -256,6 +253,6 @@ export function LimitsPage() {
           Anything above these is refused with the number it hit. Bailey cannot raise them for you.
         </p>
       </FlowCard>
-    </div>
+    </FlowShell>
   );
 }

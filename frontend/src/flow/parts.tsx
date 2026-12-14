@@ -23,7 +23,9 @@ export function FlowCard({
   return (
     <section className="flow-card" data-tall={tall ? "true" : "false"} aria-live="polite">
       <div className="flow-stack">
-        <h1 className="flow-title">{title}</h1>
+        <h1 className="flow-title" id="flow-title">
+          {title}
+        </h1>
         {lede ? <p className="flow-lede">{lede}</p> : null}
       </div>
       {children}
@@ -90,12 +92,9 @@ export function FlowProblem({ children }: { children: React.ReactNode }) {
 export function FlowDone({
   title,
   children,
-  marks,
 }: {
   title?: string;
   children?: React.ReactNode;
-  /** The chain and asset, shown with the check so the card never loses them. */
-  marks?: React.ReactNode;
 }) {
   return (
     <div className="flow-done">
@@ -105,7 +104,6 @@ export function FlowDone({
           <path d="M20 6 9 17l-5-5" />
         </svg>
         </span>
-        {marks ? <span className="flow-done-marks">{marks}</span> : null}
       </div>
       {title ? (
         <p className="flow-value" style={{ fontSize: 16, lineHeight: "20px", fontWeight: 600 }}>

@@ -27,7 +27,8 @@
   --flow-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
 
   color-scheme: light;
-  min-height: 100dvh;
+  position: fixed;
+  inset: 0;
   display: grid;
   place-items: center;
   padding: 16px;
@@ -49,6 +50,97 @@
 .flow :focus-visible {
   outline: 2px solid var(--flow-brand);
   outline-offset: 2px;
+}
+
+/* The scrim: the page behind a decision, dimmed rather than replaced. */
+.flow-scrim {
+  position: absolute;
+  inset: 0;
+  /* A soft wash rather than one flat grey: the card lifts off the middle of it. */
+  background: radial-gradient(
+    120% 90% at 50% 18%,
+    color-mix(in srgb, #17181c 30%, var(--flow-canvas)),
+    color-mix(in srgb, #17181c 46%, var(--flow-canvas))
+  );
+  animation: flow-scrim-in 220ms ease both;
+}
+
+@keyframes flow-scrim-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* The dialog holds the card; on a phone it becomes the sheet that carries it. */
+.flow-dialog:focus,
+.flow-dialog:focus-visible {
+  outline: none;
+}
+
+.flow-dialog {
+  position: relative;
+  width: 384px;
+  max-width: 100%;
+  max-height: calc(100dvh - 32px);
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-radius: var(--flow-radius-block);
+  outline: none;
+  animation: flow-dialog-in 260ms var(--flow-ease-out) both;
+  transition: transform 220ms var(--flow-ease-out), opacity 180ms ease;
+}
+
+@keyframes flow-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.flow[data-leaving="true"] .flow-dialog {
+  opacity: 0;
+  transform: translateY(28px) scale(0.985);
+}
+
+.flow[data-leaving="true"] .flow-scrim {
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+/* The grip is the sheet's, and only exists where pulling does something. */
+.flow-grip {
+  display: none;
+  justify-content: center;
+  padding: 8px 0 4px;
+  touch-action: none;
+  cursor: grab;
+}
+
+.flow-grip span {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--flow-ink) 26%, transparent);
+}
+
+@keyframes flow-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 /* The card itself: 384 by content, one column, a 16px beat between blocks. */
@@ -396,7 +488,9 @@
 @media (prefers-reduced-motion: reduce) {
   .flow-card,
   .flow-check,
-  .flow-spinner {
+  .flow-spinner,
+  .flow-scrim,
+  .flow-dialog {
     animation: none;
   }
 
@@ -405,3 +499,48 @@
     transition: none;
   }
 }
+
+/* On a phone the card rises from the bottom edge as a sheet, unchanged inside.
+   Kept last so these rules win over the card's own, without !important. */
+@media (max-width: 639px) {
+  .flow {
+    align-items: end;
+    padding: 0;
+  }
+
+  .flow-dialog {
+    width: 100%;
+    max-height: 92dvh;
+    border-radius: var(--flow-radius-card) var(--flow-radius-card) 0 0;
+    animation-name: flow-sheet-in;
+  }
+
+  .flow-scrim {
+    background: color-mix(in srgb, #17181c 10%, var(--flow-canvas));
+  }
+
+  .flow-grip {
+    display: flex;
+    background: var(--flow-raised);
+    border-radius: var(--flow-radius-card) var(--flow-radius-card) 0 0;
+  }
+
+  .flow .flow-card {
+    width: 100%;
+    max-width: 100%;
+    border-radius: 0;
+    box-shadow: none;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+    animation: none;
+  }
+
+  .flow .flow-card[data-tall="true"] {
+    padding-left: 24px;
+    padding-right: 24px;
+  }
+
+  .flow[data-leaving="true"] .flow-dialog {
+    transform: translateY(100%);
+  }
+}
+

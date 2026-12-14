@@ -9,6 +9,7 @@ import {
   FlowMarks,
   FlowProblem,
 } from "@/flow/parts";
+import { FlowShell } from "@/flow/shell";
 
 /**
  * The card a person opens to approve one transfer with their own passkey.
@@ -41,8 +42,9 @@ interface PageData {
 }
 
 const symbolOf = (terms: Terms) => (terms.asset === "usdc" ? "USDC" : terms.chain === "base" ? "ETH" : "SOL");
-const chainOf = (terms: Terms) => (terms.chain === "base" ? "Base" : "Solana");
 const shortAddress = (address: string) => (address.length > 16 ? `${address.slice(0, 6)}…${address.slice(-6)}` : address);
+/** A stablecoin total reads as money; a native amount keeps its own unit. */
+const money = (terms: Terms) => (terms.asset === "usdc" ? `$${Number(terms.amount).toFixed(2)}` : `${terms.amount} ${symbolOf(terms)}`);
 
 const linkParams = (query: string) => {
   const params = new URLSearchParams(query);
@@ -149,9 +151,12 @@ export function ApprovePage() {
 
   const terms = data?.terms ?? null;
   const gas = data?.gas ?? null;
+  // Dragging the sheet away, tapping the scrim or pressing escape all mean the
+  // same thing here: nothing is approved. An approval only happens on its button.
+  const closeable = !["approved", "working", "loading", "closed", "cancelled"].includes(stage);
 
   return (
-    <div className="flow">
+    <FlowShell dismissible={closeable} onDismiss={() => setStage("cancelled")}>
       {stage === "loading" ? <FlowCard title="Approve this transaction" lede="Reading the transfer…" /> : null}
 
       {stage === "closed" ? (
@@ -192,6 +197,7 @@ export function ApprovePage() {
         >
           {problem ? <FlowProblem>{problem}</FlowProblem> : null}
           {passkeyJustSet ? <p className="flow-help">Passkey added — approve the transfer below.</p> : null}
+          <FlowMarks chain={terms.chain} asset={terms.asset} />
           <TermsPanel terms={terms} windowMinutes={data.window_minutes} gas={gas} />
           <FlowButtons>
             {data.enrolled ? (
@@ -218,8 +224,9 @@ export function ApprovePage() {
 
       {stage === "approved" && terms && data ? (
         <FlowCard title="Transaction approved">
-          <FlowDone marks={<FlowMarks chain={terms.chain} asset={terms.asset} />}>
-            {`The assistant can send ${terms.amount} ${symbolOf(terms)} on ${chainOf(terms)} now — once, within ${data.window_minutes} minutes.`}
+          <FlowMarks chain={terms.chain} asset={terms.asset} />
+          <FlowDone>
+            {`The assistant can send ${money(terms)} now — once, within ${data.window_minutes} minutes.`}
           </FlowDone>
           <FlowButtons>
             <FlowButton variant="quiet" onClick={() => window.close()}>
@@ -236,7 +243,7 @@ export function ApprovePage() {
           </FlowButtons>
         </FlowCard>
       ) : null}
-    </div>
+    </FlowShell>
   );
 }
 
@@ -253,8 +260,7 @@ function TermsPanel({
   windowMinutes: number;
   gas: GasView | null;
 }) {
-  // A stablecoin total is money and reads as money; a native amount keeps its unit.
-  const total = terms.asset === "usdc" ? `$${Number(terms.amount).toFixed(2)}` : `${terms.amount} ${symbolOf(terms)}`;
+  const total = money(terms);
   return (
     <>
       <FlowDetail
@@ -272,15 +278,11 @@ function TermsPanel({
         }
       >
         <span className="flow-label">Sending</span>
-        <span className="flow-value" style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-          <FlowMarks chain={terms.chain} asset={terms.asset} />
-          <span style={{ fontFamily: "var(--font-mono)", fontSize: 13, lineHeight: "16px" }}>{shortAddress(terms.to)}</span>
+        <span className="flow-value" style={{ fontFamily: "var(--font-mono)", fontSize: 13, lineHeight: "16px" }}>
+          {shortAddress(terms.to)}
         </span>
         <span className="flow-label">Total</span>
         <span className="flow-total">{total}</span>
-        <span className="flow-help">
-          {terms.amount} {symbolOf(terms)} on {chainOf(terms)}
-        </span>
       </FlowDetail>
       <p className="flow-help">Approval is good for {windowMinutes} minutes, and for this transfer only.</p>
     </>
