@@ -160,12 +160,16 @@ try {
       const routes = [...ROUTER_PROGRAMS].map(decodeBase58).filter((key) => key && key.length === 32);
       if (routes.some((key) => bytes.includes(key))) fail('A transfer may not call a swap router');
 
+      // The cluster the caller named, not mainnet by default: a devnet transaction
+      // signed as mainnet is a 400 from Privy and a transfer that never lands.
+      const cluster = CLUSTERS[request.cluster ?? 'mainnet'];
+      if (!cluster) fail('Unknown Solana cluster');
       const result = await privy.wallets().solana().signAndSendTransaction(walletId(request), {
-        caip2: SOLANA_MAINNET,
+        caip2: cluster,
         transaction: request.transaction,
         ...authContext(),
       });
-      if (result.caip2 !== SOLANA_MAINNET || typeof result.hash !== 'string' || result.hash === '') {
+      if (result.caip2 !== cluster || typeof result.hash !== 'string' || result.hash === '') {
         fail('Unexpected Privy response');
       }
       process.stdout.write(JSON.stringify({ signature: result.hash }));
