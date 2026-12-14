@@ -62,6 +62,7 @@ export class PrivySolanaSigner implements SolanaSigner {
     transaction: string,
     expected: { to: string; lamports: bigint },
     walletId: string,
+    options: { cluster?: 'mainnet' | 'devnet' } = {},
   ): Promise<{ signature: string }> {
     if (!BASE64.test(transaction)) {
       throw new CommerceError('invalid_input', 'a base64 transaction is required');
@@ -83,6 +84,7 @@ export class PrivySolanaSigner implements SolanaSigner {
         transaction,
         to: expected.to,
         lamports: expected.lamports.toString(),
+        cluster: options.cluster ?? 'mainnet',
       }),
       this.#options.timeoutMs ?? 90_000,
     );

@@ -106,6 +106,41 @@ export class PrivyStockSigner implements StockSigner {
     }
     return { hash: parsed.hash };
   }
+
+  async transfer(
+    call: { chainId: 8453 | 84532; asset: 'usdc' | 'native'; to: string; amountUnits: string },
+    walletId: string,
+  ): Promise<{ hash: string }> {
+    if (!WALLET_ID.test(walletId)) {
+      throw new CommerceError('invalid_input', 'a wallet id is required to sign a transfer');
+    }
+    if (call.chainId !== 8453 && call.chainId !== 84532) {
+      throw new CommerceError('invalid_input', 'a transfer signs on Base mainnet or Base Sepolia only');
+    }
+    if (!/^0x[0-9a-fA-F]{40}$/.test(call.to)) {
+      throw new CommerceError('invalid_input', 'a transfer needs a Base address to pay');
+    }
+    if (!/^[1-9]\d{0,20}$/.test(call.amountUnits)) {
+      throw new CommerceError('invalid_input', 'a transfer needs a positive whole amount');
+    }
+    const out = await runSignerScript(
+      this.#options.script,
+      JSON.stringify({
+        kind: 'transfer',
+        wallet_id: walletId,
+        chain_id: call.chainId,
+        asset: call.asset,
+        to: call.to,
+        amount_units: call.amountUnits,
+      }),
+      this.#options.timeoutMs ?? 60_000,
+    );
+    const parsed = JSON.parse(out) as { hash?: string; chain_id?: number };
+    if (parsed.chain_id !== call.chainId || typeof parsed.hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(parsed.hash)) {
+      throw new CommerceError('payment_failed', 'the signer returned an unexpected transfer');
+    }
+    return { hash: parsed.hash };
+  }
 }
 
 /**

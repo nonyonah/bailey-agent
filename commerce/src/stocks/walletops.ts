@@ -12,7 +12,7 @@
  * bug on this side cannot turn it into a general-purpose signer.
  */
 import { CommerceError } from '../core/errors.ts';
-import { BASE_USDC } from './chain.ts';
+import { BASE_USDC, baseChainId, baseUsdc } from './chain.ts';
 import { SOLANA_USDC_MINT } from './solana.ts';
 import { buildSolTransfer } from '../swaps/transfer.ts';
 
@@ -225,10 +225,15 @@ export function validateSend(
 }
 
 export interface BaseTransferPlan {
+  /** What the call targets: the USDC contract, or the recipient for native. */
   readonly to: string;
+  /** Who the money reaches, which the signer script builds calldata from. */
+  readonly recipient: string;
   readonly data: string;
   readonly value: string;
-  readonly chain_id: 8453;
+  readonly chain_id: 8453 | 84532;
+  /** The amount as integer units, which is what the script moves. */
+  readonly amount_units: string;
   readonly amount: string;
   readonly asset: SendAsset;
   readonly symbol: string;
@@ -239,18 +244,22 @@ export interface BaseTransferPlan {
 export function planBaseTransfer(
   input: { asset: SendAsset; to: string; amount: string },
   caps: SendCaps = DEFAULT_SEND_CAPS,
+  network: 'mainnet' | 'sepolia' = 'mainnet',
 ): BaseTransferPlan {
   if (!EVM_ADDRESS.test(input.to)) throw new CommerceError('invalid_input', 'that is not a Base address');
+  const chainId = baseChainId(network);
   if (input.asset === 'usdc') {
     const units = parseUnits(input.amount, 6);
     if (units > caps.usdc) {
       throw new CommerceError('spend_cap', `one transfer moves at most ${unitString(caps.usdc, 6)} USDC; ${input.amount} was asked for`);
     }
     return {
-      to: BASE_USDC,
+      to: baseUsdc(network),
+      recipient: input.to,
       data: usdcTransferData(input.to, units),
       value: '0x0',
-      chain_id: 8453,
+      chain_id: chainId,
+      amount_units: units.toString(),
       amount: unitString(units, 6),
       asset: 'usdc',
       symbol: 'USDC',
@@ -263,9 +272,11 @@ export function planBaseTransfer(
   }
   return {
     to: input.to,
+    recipient: input.to,
     data: '0x',
     value: `0x${units.toString(16)}`,
-    chain_id: 8453,
+    chain_id: chainId,
+    amount_units: units.toString(),
     amount: unitString(units, NATIVE.base.decimals),
     asset: 'native',
     symbol: NATIVE.base.symbol,

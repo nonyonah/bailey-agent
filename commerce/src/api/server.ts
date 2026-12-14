@@ -1530,57 +1530,48 @@ export function createApiServer(options: ApiOptions) {
         validateSend({ chain, asset, to, amount }, theirs.caps);
         const symbol = asset === 'usdc' ? 'USDC' : chain === 'base' ? 'ETH' : 'SOL';
 
-        const mockView = (from: string) => ({
-          sent: false,
-          mock: true,
-          chain,
-          asset,
-          to,
-          amount,
-          symbol,
-          from,
-          signature: null,
-          explorer: null,
-          reason: 'the demo network signs nothing, so no funds moved; a real transfer needs NETWORK=mainnet and gas on the chain it leaves',
-        });
-
+        // Both networks sign: Sepolia's transfers are real transactions too, on a
+        // chain whose money is worthless, so a person can watch one land before
+        // trusting the same path with their own funds. The caps and the request
+        // checks are the same ones a mainnet send answers to; the passkey belongs
+        // to money that is worth something, as before.
         if (chain === 'base') {
           if (!stocks.signer) throw new CommerceError('rail_unavailable', 'no Base signing wallet is configured on this deployment');
           const wallet = await userWallet({ store, signer: stocks.signer, chain: 'base', userRefHash, now: now() });
-          if (rules.network !== 'mainnet') {
-            send(response, 200, mockView(wallet.address));
-            return;
+          const plan = planBaseTransfer({ asset: asset as SendAsset, to, amount }, theirs.caps, rules.network);
+          if (rules.network === 'mainnet') {
+            await requirePasskey(userRefHash, { chain: 'base', asset: asset as SendAsset, to, amount: plan.amount });
           }
-          const plan = planBaseTransfer({ asset: asset as SendAsset, to, amount }, theirs.caps);
-          await requirePasskey(userRefHash, { chain: 'base', asset: asset as SendAsset, to, amount: plan.amount });
-          const { hash } = await stocks.signer.send(
-            { to: plan.to, data: plan.data, value: plan.value, chainId: plan.chain_id },
+          const { hash } = await stocks.signer.transfer(
+            { chainId: plan.chain_id, asset: plan.asset, to: plan.recipient, amountUnits: plan.amount_units },
             wallet.walletId,
           );
           send(response, 201, {
-            sent: true, mock: false, chain, asset, to, amount: plan.amount, symbol: plan.symbol, from: wallet.address,
-            signature: hash, explorer: basescanTx('mainnet', hash), cap: plan.cap, reason: null,
+            sent: true, mock: false, network: rules.network, chain, asset, to: plan.recipient, amount: plan.amount,
+            symbol: plan.symbol, from: wallet.address, signature: hash, explorer: basescanTx(rules.network, hash),
+            cap: plan.cap, reason: null,
           });
           return;
         }
 
         if (!stocks.solana.signer) throw new CommerceError('rail_unavailable', 'no Solana signing wallet is configured on this deployment');
         const wallet = await userWallet({ store, signer: stocks.solana.signer, chain: 'solana', userRefHash, now: now() });
-        if (rules.network !== 'mainnet') {
-          send(response, 200, mockView(wallet.address));
-          return;
-        }
-        const blockhash = await latestBlockhash('mainnet');
+        const cluster: 'mainnet' | 'devnet' = rules.network === 'mainnet' ? 'mainnet' : 'devnet';
+        const blockhash = await latestBlockhash(cluster);
         const plan = planSolanaTransfer({ asset: asset as SendAsset, from: wallet.address, to, amount, blockhash }, theirs.caps);
-        await requirePasskey(userRefHash, { chain: 'solana', asset: asset as SendAsset, to, amount: plan.amount });
+        if (rules.network === 'mainnet') {
+          await requirePasskey(userRefHash, { chain: 'solana', asset: asset as SendAsset, to, amount: plan.amount });
+        }
         const { signature } = await stocks.solana.signer.sendTransfer(
           plan.transaction,
           { to: plan.to, lamports: plan.lamports },
           wallet.walletId,
+          { cluster },
         );
         send(response, 201, {
-          sent: true, mock: false, chain, asset, to: plan.to, amount: plan.amount, symbol: plan.symbol, from: wallet.address,
-          signature, explorer: solscanTx(signature), cap: plan.cap, reason: null,
+          sent: true, mock: false, network: rules.network, chain, asset, to: plan.to, amount: plan.amount,
+          symbol: plan.symbol, from: wallet.address, signature, explorer: solscanTx(signature, cluster),
+          cap: plan.cap, reason: null,
         });
         return;
       }

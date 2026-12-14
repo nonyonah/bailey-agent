@@ -24,6 +24,12 @@ export interface StockSigner {
   /** A person's own wallet, created once and reused by its key. */
   walletFor(idempotencyKey: string): Promise<StockWallet>;
   send(call: { to: string; data: string; value: string; chainId: number }, walletId: string): Promise<{ hash: string }>;
+  /**
+   * One transfer, in the shape the script builds itself: an ERC-20 move or a plain
+   * value move, never arbitrary calldata. This is the only way money leaves a
+   * person's wallet except a tokenized-stock swap.
+   */
+  transfer(call: { chainId: 8453 | 84532; asset: 'usdc' | 'native'; to: string; amountUnits: string }, walletId: string): Promise<{ hash: string }>;
 }
 
 export interface StockBuyDeps {
