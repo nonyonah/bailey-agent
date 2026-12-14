@@ -40,6 +40,8 @@ proposal is wrong.
 | Buying at a UCP store through the vault | `payments/sapiom.ts`, `merchants/ucp/buy.ts`, `POST /v1/stores/buy` | Built and tested; waits on a saved card |
 | Driving a store's own checkout to its payment step | `merchants/browser/checkout.ts`, `browser/address.ts` | Live at Supermart: real checkout, address in, ₦16,699 with shipping, stops at Paystack / Bank transfer |
 | Reading a store's transfer instruction | `merchants/browser/checkout.ts` (`choosePayment`) | Live at Supermart: GTB / 0153912558 / ₦16,699, nothing ordered |
+| The person's own card, stored once with a passkey | `payments/vaultsession.ts`, `POST /v1/vault/session` | Live: one link per person; Agentcard keeps the card, we keep the user id |
+| A card that arrives without polling | `payments/vaultwebhook.ts`, `POST /agentcard/webhooks` | Built: signed deliveries, five-minute window, one row per person |
 
 Everything above is one job done well: buy tokenized stock, safely, with a human
 in the loop. The rest of this plan turns that into a general commerce tool.
@@ -201,9 +203,15 @@ later.
 - Paystack or Flutterwave first for Nigerian payments; both keys are configured.
 - Whether the AgentCard credentials replace Sapiom or sit alongside it. Sapiom is
   the card layer; AgentCard matters only if opencommerce's API tier opens.
+- The Agentcard vault is per person now (`vault_users`, `vault_sessions`), and the
+  webhook path is signed and replay-checked. What it still needs is a production
+  client: the pair configured today takes a test-mode card, which live merchants
+  decline. The endpoint also has to be registered against that client
+  (`POST /api/v2/webhook_endpoints`, `vault.*`) and its secret set as
+  `AGENTCARD_WEBHOOK_SECRET`.
 - `SAPIOM_USER_KEY` reaches a live account: the merchant check answers, and a
-  real purchase at Supermart refuses with `no_saved_card`. Nothing about that
-  needs code; it needs a card on the vault's setup page.
+  real purchase at Supermart refuses with `no_saved_card`. That one needs no
+  code; it needs a card on the vault's setup page.
 
 ## Non-goals
 

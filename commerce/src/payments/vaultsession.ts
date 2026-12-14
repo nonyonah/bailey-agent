@@ -5,8 +5,6 @@
  * keeps their card, Agentcard keeps it encrypted on their device, and every purchase
  * pauses for their approval. The service only remembers the Agentcard user id.
  */
-import { mkdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
-import path from 'node:path';
 import { resilientFetch } from '../net/resilient.ts';
 
 const AGENTCARD_BASE = 'https://api.agentcard.sh/api/v2';
@@ -105,31 +103,6 @@ export class AgentcardVaultSessions {
       user_id: userId,
       test_mode: Boolean(data.test_mode),
     };
-  }
-}
-
-/** The linked Agentcard user id, in a file only the service account can read. */
-export class VaultUserStore {
-  readonly #file: string;
-
-  constructor(directory: string) {
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    this.#file = path.join(directory, 'vault-user.json');
-  }
-
-  read(): { user_id: string; linked_at: string } | null {
-    try {
-      const parsed = JSON.parse(readFileSync(this.#file, 'utf8')) as { user_id?: string; linked_at?: string };
-      return parsed.user_id ? { user_id: parsed.user_id, linked_at: parsed.linked_at ?? '' } : null;
-    } catch {
-      return null;
-    }
-  }
-
-  write(userId: string, at = new Date().toISOString()) {
-    if (!/^usr_[A-Za-z0-9]{8,}$/.test(userId)) throw new Error('that is not an Agentcard user id');
-    writeFileSync(this.#file, JSON.stringify({ user_id: userId, linked_at: at }, null, 1));
-    chmodSync(this.#file, 0o600);
   }
 }
 

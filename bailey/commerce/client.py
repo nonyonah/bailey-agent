@@ -146,12 +146,17 @@ class CommerceClient:
             raise CommerceError('invalid_input', 'that is not a sign-in token')
         return self._call('POST', f'/v1/signin/{token}/claim', {})
 
-    def vault_link(self):
+    def vault_link(self, user_ref):
         """A link where the person stores their own card; we only learn their Agentcard user id."""
-        return self._call('POST', '/v1/vault/session', {})
+        if not user_ref:
+            raise CommerceError('invalid_input', 'a user_ref is required for vault_link')
+        return self._call('POST', '/v1/vault/session', {'user_ref': user_ref})
 
-    def vault_card(self):
-        return self._call('GET', '/v1/vault/card')
+    def vault_card(self, user_ref):
+        """Whether this person has a stored card, and in which mode."""
+        if not user_ref:
+            raise CommerceError('invalid_input', 'a user_ref is required for vault_card')
+        return self._call('GET', f'/v1/vault/card?user_ref={quote(user_ref)}')
 
     def vault_session(self, session_id):
         if not re.fullmatch(r'vs_[A-Za-z0-9]{8,}', session_id or ''):

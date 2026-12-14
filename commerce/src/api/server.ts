@@ -15,6 +15,7 @@ import { formatMoney, parseMoney, type Currency, type Money } from '../core/mone
 import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import type { CardVault } from '../payments/vault.ts';
+import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { buyStock } from '../stocks/buy.ts';
 import { userWallet } from '../stocks/walletstore.ts';
@@ -93,7 +94,8 @@ export interface ApiOptions {
   readonly vault?: CardVault;
   readonly vaultSessions?: { create(): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }>;
                         read(id: string): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }> } | null;
-  readonly vaultUsers?: { read(): { user_id: string; linked_at: string } | null; write(userId: string): void };
+  /** Agentcard's signing secret for its webhooks, and our client id so other clients' events are ignored. */
+  readonly vaultWebhook?: { readonly secret: string; readonly clientId: string | null } | null;
   /** The leg that can buy from a store speaking UCP, when the operator set a vault key. */
   readonly payments?: UcpPurchases;
   /** The rail that pays a merchant's transfer instruction, when the operator set one. */
@@ -336,6 +338,24 @@ export function createApiServer(options: ApiOptions) {
         }
         resolve(parsed as Record<string, unknown>);
       });
+      request.on('error', reject);
+    });
+
+  /** The bytes as sent. A signature over JSON is a signature over these exact bytes. */
+  const readRawBody = (request: IncomingMessage) =>
+    new Promise<string>((resolve, reject) => {
+      let size = 0;
+      const chunks: Buffer[] = [];
+      request.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > MAX_BODY) {
+          reject(new CommerceError('invalid_input', 'request body is too large'));
+          request.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      request.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
       request.on('error', reject);
     });
 
@@ -1017,6 +1037,37 @@ export function createApiServer(options: ApiOptions) {
       return sendHtml(response, 404, loginPage('No such console page.'));
     }
 
+    // Agentcard's webhooks are signed with the endpoint's own secret rather than our
+    // API key. A vault session that just got its person is written to that person's row.
+    if (method === 'POST' && path === '/agentcard/webhooks') {
+      const hook = options.vaultWebhook;
+      if (!hook) throw new CommerceError('rail_unavailable', 'vault webhooks are not configured');
+      const raw = await readRawBody(request);
+      if (!verifyAgentcardSignature(raw, String(request.headers['agentcard-signature'] ?? ''), hook.secret, at)) {
+        throw new CommerceError('unauthorized', 'the Agentcard signature does not verify');
+      }
+      const event = parseAgentcardEvent(raw);
+      if (!event) throw new CommerceError('invalid_input', 'that is not an Agentcard event');
+      const answered = (body: Record<string, unknown>) => { send(response, 200, { received: true, ...body }); };
+      if (!eventNamesOurClient(event, hook.clientId)) return answered({ ignored: 'not this client' });
+      if (await store.webhookEventSeen(event.id)) return answered({ duplicate: true });
+      let linked = false;
+      if (event.type === 'vault.session_linked') {
+        const sessionId = typeof event.data.vault_session_id === 'string' ? event.data.vault_session_id : '';
+        const userId = typeof event.data.user_id === 'string' ? event.data.user_id : '';
+        const owner = sessionId ? await store.vaultSession(sessionId) : null;
+        // A session we did not mint, or one still without a user id, is acknowledged
+        // rather than refused: a failure would only be retried against us.
+        if (owner && /^usr_[A-Za-z0-9]{6,}$/.test(userId)) {
+          await store.linkVaultUser({ userRefHash: owner.userRefHash, userId, testMode: !event.livemode, at });
+          await store.markVaultSessionLinked(sessionId, userId, at);
+          linked = true;
+        }
+      }
+      await store.recordWebhookEvent(event.id, 'agentcard', at);
+      return answered({ linked, type: event.type });
+    }
+
     const developer = await authenticate(request);
     const client = clientOf(request);
     const caps = options.caps(developer.id);
@@ -1685,11 +1736,19 @@ export function createApiServer(options: ApiOptions) {
     }
 
 
-    // Agentcard Vault: the person stores their own card once; we keep only their user id.
+    // Agentcard Vault: the person stores their own card once and we keep only their
+    // Agentcard user id, against the person who asked. A deployment can hold more than
+    // one person's card; none of them is reachable from another person's ref.
     if (path === '/v1/vault/session' && method === 'POST') {
-      await readBody(request);
+      const body = await readBody(request);
       if (!options.vaultSessions) throw new CommerceError('merchant_unsupported', 'card storage is not configured');
+      const userRefHash = store.userRefHash(userRefOf(body, true) as string, options.userSalt);
       const session = await options.vaultSessions.create();
+      const expiresAt = Date.parse(session.expires_at);
+      await store.rememberVaultSession({
+        id: session.id, userRefHash, status: session.status, testMode: session.test_mode,
+        createdAt: at, expiresAt: Number.isFinite(expiresAt) ? expiresAt : at + 86_400_000,
+      });
       send(response, 200, {
         id: session.id,
         url: session.url,
@@ -1704,10 +1763,22 @@ export function createApiServer(options: ApiOptions) {
     const vaultSessionMatch = /^\/v1\/vault\/session\/(vs_[A-Za-z0-9]{8,})$/.exec(path);
     if (vaultSessionMatch && method === 'GET') {
       if (!options.vaultSessions) throw new CommerceError('merchant_unsupported', 'card storage is not configured');
-      const session = await options.vaultSessions.read(vaultSessionMatch[1] as string);
-      if (session.user_id && options.vaultUsers) {
-        const stored = options.vaultUsers.read();
-        if (!stored || stored.user_id !== session.user_id) options.vaultUsers.write(session.user_id);
+      const id = vaultSessionMatch[1] as string;
+      const owner = await store.vaultSession(id);
+      if (!owner) throw new CommerceError('not_found', 'no such vault session');
+      // A session the webhook already finished is answered from our own row: asking
+      // Agentcard again would only repeat what the event said.
+      if (owner.userId) {
+        send(response, 200, {
+          id, status: 'linked', user_id: owner.userId, linked: true,
+          expires_at: new Date(owner.expiresAt).toISOString(), test_mode: owner.testMode,
+        });
+        return;
+      }
+      const session = await options.vaultSessions.read(id);
+      if (session.user_id) {
+        await store.linkVaultUser({ userRefHash: owner.userRefHash, userId: session.user_id, testMode: session.test_mode, at });
+        await store.markVaultSessionLinked(id, session.user_id, at);
       }
       send(response, 200, {
         id: session.id, status: session.status, user_id: session.user_id,
@@ -1718,9 +1789,12 @@ export function createApiServer(options: ApiOptions) {
     }
 
     if (path === '/v1/vault/card' && method === 'GET') {
-      const stored = options.vaultUsers?.read() ?? null;
-      send(response, 200, stored ? { linked: true, user_id: stored.user_id, linked_at: stored.linked_at }
-                                 : { linked: false, user_id: null });
+      const ref = String(url.searchParams.get('user_ref') ?? '').trim();
+      if (ref.length === 0) throw new CommerceError('invalid_input', "pass user_ref= to read a person's stored card");
+      const stored = await store.vaultUser(store.userRefHash(ref, options.userSalt));
+      send(response, 200, stored
+        ? { linked: true, user_id: stored.userId, test_mode: stored.testMode, linked_at: new Date(stored.linkedAt).toISOString() }
+        : { linked: false, user_id: null });
       return;
     }
 
