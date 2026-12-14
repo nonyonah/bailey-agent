@@ -345,7 +345,9 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
     // ignores or re-derives the challenge then refuses the exchange, and the client
     // is left with a sign-in it completed and a token it cannot get.
     const flow = token();
-    const verifier = token();
+    // 32 bytes of base64url is 43 characters, which is the RFC 7636 floor and what
+    // a strict sign-in server checks before it will look at the verifier.
+    const verifier = randomBytes(32).toString('base64url');
     flows.set(flow, {
       clientId, redirectUri, state, at: now(),
       scope: url.searchParams.get('scope') ?? scopes.join(' '),

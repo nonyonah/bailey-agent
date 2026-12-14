@@ -180,6 +180,9 @@ describe('the OAuth facade', async () => {
     // The verifier Clerk sees belongs to the challenge Clerk saw.
     const sent = upstreamBody.get('code_verifier') as string;
     assert.equal(createHash('sha256').update(sent).digest('base64url'), upstreamChallenge);
+    // RFC 7636 allows 43 to 128 characters, and a strict sign-in server enforces the
+    // floor before it looks at anything else.
+    assert.ok(sent.length >= 43, `the verifier Clerk sees is ${sent.length} characters`);
 
     // A code is good once.
     const replay = await run(facade, '/oauth/token', { method: 'POST', body: form({ grant_type: 'authorization_code', code, code_verifier: verifier }) });
