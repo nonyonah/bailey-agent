@@ -29,6 +29,11 @@ const RPC: Record<'mainnet' | 'sepolia', string> = {
   sepolia: 'https://sepolia.base.org',
 };
 
+/** The Base RPC a network is read from, so a test wallet is read where it lives. */
+export function baseRpc(network: 'mainnet' | 'sepolia'): string {
+  return RPC[network];
+}
+
 const EXPLORER: Record<'mainnet' | 'sepolia', string> = {
   mainnet: 'https://basescan.org',
   sepolia: 'https://sepolia.basescan.org',
