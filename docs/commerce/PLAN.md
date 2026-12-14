@@ -95,7 +95,20 @@ the URL path and the browser, which cover every store that does not speak UCP.
 Card acceptance is thin in Nigeria and most checkout is bank transfer, USSD or
 wallet, so the ordering differs from a US-first build.
 
-- **Paystack or Flutterwave** for card, transfer and USSD.
+- **Bank transfers are paid by the person, never by us.** Most Nigerian
+  checkout states an account, a bank and an amount; we drive the order to that
+  point and press "Complete order" once the person has approved, which creates
+  the order and its number without paying anything. The person sends the money
+  from their own bank app with that number as the reference, and we poll the
+  order afterwards. Moving naira out of a platform balance would make this
+  service a money transmitter and drag a KYC obligation into a shopping agent,
+  so the payout rails are gone: `PaystackPayout`, `FlutterwavePayout`,
+  `payoutFromEnv` and `POST /v1/orders/:id/pay-transfer` were removed on
+  2026-12-14. Paystack and Flutterwave remain as **collecting** rails only.
+- **Wallet transfers stay ours**, because a wallet send is a signed
+  transaction, not a payout from a balance we hold: the person's own limits and
+  the passkey ceremony in `stocks/passkeys.ts` gate it, exactly as they gate a
+  stock buy.
 - **The person's own wallet** as a first-class payment source: USDC through the
   passkey gate that already exists. For someone holding stablecoins this is the
   shortest path — no card, no transfer code.
@@ -207,7 +220,9 @@ later.
 
 ## Decisions open
 
-- Paystack or Flutterwave first for Nigerian payments; both keys are configured.
+- ~~Paystack or Flutterwave first for Nigerian payments.~~ Settled: they collect,
+  they never pay out. A merchant's bank-transfer instruction is handed to the
+  person to pay from their own bank.
 - Whether the AgentCard credentials replace Sapiom or sit alongside it. Sapiom is
   the card layer; AgentCard matters only if opencommerce's API tier opens.
 - The Agentcard vault is per person now (`vault_users`, `vault_sessions`), and the

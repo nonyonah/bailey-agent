@@ -18,7 +18,7 @@ import { readDelivery } from '../merchants/browser/shipping.ts';
 import { CHOWDECK_CALLBACK_PATH, clientMetadataDocument } from '../merchants/chowdeck/oauth.ts';
 import type { ChowdeckConnections } from '../merchants/chowdeck/connection.ts';
 import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms, SearchItem, Traveler } from '../core/merchant.ts';
-import { processorRail, type PayoutRail, type ProcessorRail } from '../payments/rails.ts';
+import { processorRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
 import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
 import { canonicalJson, hashTerms } from '../core/ids.ts';
@@ -135,8 +135,6 @@ export interface ApiOptions {
   readonly vaultWebhook?: { readonly secret: string; readonly clientId: string | null } | null;
   /** The leg that can buy from a store speaking UCP, when the operator set a vault key. */
   readonly payments?: UcpPurchases;
-  /** The rail that pays a merchant's transfer instruction, when the operator set one. */
-  readonly payout?: PayoutRail;
   /** How a Nomba or Paystack checkout page is read; tests stand in for the network. */
   readonly readPayment?: typeof import('../payments/pagewatch.ts').readPaymentPage;
   /** Overrides the env-built Privy Solana signer; tests pass a fake, production leaves it unset. */
@@ -4081,70 +4079,6 @@ export function createApiServer(options: ApiOptions) {
         next_step: capture.approvalUrl
           ? approvalNextStep
           : 'The vault did not ask for an approval on this purchase; read this payment for the outcome.',
-      });
-      return;
-    }
-
-    // Paying a merchant's own transfer instruction: the checkout page states an
-    // account, the order states the amount, and the rail moves exactly that from
-    // the platform's balance. One reference per order, so a retry of this call is
-    // the same payout rather than a second one.
-    const payTransferMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/pay-transfer$/.exec(path);
-    if (payTransferMatch && method === 'POST') {
-      const id = payTransferMatch[1] as string;
-      const body = await readBody(request);
-      const order = await store.order(developer.id, id);
-      const payout = options.payout;
-      if (!payout) throw new CommerceError('rail_unavailable', 'no payout rail is configured, so this order cannot be paid by transfer');
-      if (order.approval === null) {
-        throw new CommerceError('approval_required', 'the person has not approved this order yet');
-      }
-      if (order.total.currency !== 'NGN') {
-        throw new CommerceError('merchant_unsupported', 'the payout rails settle in naira only', { currency: order.total.currency });
-      }
-      const bank_code = String(body.bank_code ?? '').trim();
-      const account_number = String(body.account_number ?? '').trim();
-      if (!/^\d{3,6}$/.test(bank_code)) {
-        throw new CommerceError('invalid_input', 'pass bank_code: the processor code for the merchant bank');
-      }
-      if (!/^\d{10}$/.test(account_number)) {
-        throw new CommerceError('invalid_input', 'pass account_number: the ten digits the checkout stated');
-      }
-      // Checked after the instruction is well-formed: a malformed account is the
-      // caller's mistake whatever the order says.
-      if (order.status === 'paid') {
-        throw new CommerceError('conflict', 'this order is already paid; a payout would be a second one');
-      }
-      const account_name = typeof body.account_name === 'string' && body.account_name.trim() !== '' ? body.account_name.trim() : undefined;
-      const result = await payout.pay({
-        bank: bank_code,
-        accountNumber: account_number,
-        ...(account_name ? { accountName: account_name } : {}),
-        amount: order.total,
-        reference: `payout_${id}`,
-        reason: `${order.merchant} ${order.title}`.slice(0, 100),
-      });
-      if (result.status === 'paid') {
-        const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
-          now: at,
-          receipt: `transfer:${result.id ?? result.reference}`,
-        });
-        notify(next);
-      }
-      if (result.status === 'failed') {
-        const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
-        notify(next);
-      }
-      send(response, 200, {
-        order_id: id,
-        status: result.status,
-        transfer: {
-          rail: result.rail,
-          reference: result.reference,
-          transfer_id: result.id,
-          needs_otp: result.needsOtp,
-          ...(result.message ? { message: result.message } : {}),
-        },
       });
       return;
     }
