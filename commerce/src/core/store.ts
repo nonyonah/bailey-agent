@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS orders (
   status TEXT NOT NULL, approval_challenge TEXT, approval_verified_at BIGINT, receipt TEXT,
   user_ref_hash TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
   payment TEXT, city TEXT NOT NULL DEFAULT 'Lagos', device TEXT NOT NULL DEFAULT 'desktop',
-  checkout_url TEXT,
+  checkout_url TEXT, merchant_order_ref TEXT, status_url TEXT, observed_at BIGINT,
   UNIQUE(developer_id, idempotency_key));
 CREATE TABLE IF NOT EXISTS reservations (
   order_id TEXT PRIMARY KEY REFERENCES orders(id), developer_id TEXT NOT NULL, currency TEXT NOT NULL,
@@ -140,10 +140,13 @@ CREATE TABLE IF NOT EXISTS webhook_events (
 
 const ROW_ORDER =
   'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,' +
-  'approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at,payment,city,device,checkout_url';
+  'approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at,payment,city,device,checkout_url,' +
+  'merchant_order_ref,status_url,observed_at';
 
 interface OrderRow {
   checkout_url: string | null;
+  merchant_order_ref: string | null;
+  status_url: string | null;
   id: string;
   developer_id: string;
   merchant: string;
@@ -164,6 +167,7 @@ interface OrderRow {
   payment: string | null;
   city: string;
   device: 'desktop' | 'mobile';
+  observed_at: string | number | null;
 }
 
 export interface StoredOrder extends Order {
@@ -178,6 +182,12 @@ export interface StoredOrder extends Order {
   readonly device: 'desktop' | 'mobile';
   /** Where the browser order stopped: the merchant's own checkout page. */
   readonly checkoutUrl: string | null;
+  /** The number the store gave the order it created, once its checkout was placed. */
+  readonly merchantOrderRef: string | null;
+  /** Where that order can be watched later without signing in. */
+  readonly statusUrl: string | null;
+  /** When the store's page was last read for this order. */
+  readonly observedAt: number | null;
 }
 
 /** The two chains a stock buy can settle on. */
@@ -335,6 +345,9 @@ function toOrder(row: OrderRow): StoredOrder {
     city: row.city,
     device: row.device,
     checkoutUrl: row.checkout_url ?? null,
+    merchantOrderRef: row.merchant_order_ref ?? null,
+    statusUrl: row.status_url ?? null,
+    observedAt: row.observed_at === null ? null : num(row.observed_at),
   };
 }
 
@@ -362,6 +375,9 @@ export class Store {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS city TEXT NOT NULL DEFAULT 'Lagos';
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS device TEXT NOT NULL DEFAULT 'desktop';
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS checkout_url TEXT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS merchant_order_ref TEXT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS status_url TEXT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS observed_at BIGINT;
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS rule TEXT NOT NULL DEFAULT '{"kind":"always"}';
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
       ALTER TABLE stock_attempts ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
@@ -839,6 +855,40 @@ export class Store {
     );
     if (!row) throw new CommerceError('unauthorized', 'unknown developer');
     return { id: row.id, name: row.name, webhookUrl: row.webhook_url, webhookSecretId: row.webhook_secret_id, testMode: num(row.test_mode) === 1 };
+  }
+
+  async markOrderObserved(orderId: string, now = Date.now()): Promise<void> {
+    await this.#all('UPDATE orders SET observed_at=$2 WHERE id=$1', [orderId, now]);
+  }
+
+  /**
+   * Orders with a page worth reading again: the store's status page exists, the
+   * order is not finished, and its own interval has passed since the last look.
+   * Two weeks in, a page that never changed is not worth another read.
+   */
+  async ordersToObserve(input: { now?: number; limit?: number } = {}): Promise<Array<{ developerId: string; orderId: string }>> {
+    const now = input.now ?? Date.now();
+    const rows = await this.#all<{ id: string; developer_id: string; status: string; observed_at: string | number | null; created_at: string | number }>(
+      `SELECT id,developer_id,status,observed_at,created_at FROM orders
+       WHERE status_url IS NOT NULL AND status IN ('awaiting_user','paid','placed')
+       ORDER BY COALESCE(observed_at, 0) ASC LIMIT $1`,
+      [input.limit ?? 20],
+    );
+    return rows
+      .filter((row) => {
+        if (now - num(row.created_at) > 14 * 86_400_000) return false;
+        const interval = row.status === 'awaiting_user' ? 30 * 60_000 : 60 * 60_000;
+        const last = row.observed_at === null ? 0 : num(row.observed_at);
+        return last === 0 || now - last >= interval;
+      })
+      .map((row) => ({ developerId: row.developer_id, orderId: row.id }));
+  }
+
+  /** The store's own number for the order its checkout created, and where to watch it. */
+  async setMerchantPlaced(orderId: string, placed: { ref: string | null; statusUrl: string | null }, now = Date.now()): Promise<void> {
+    await this.#all('UPDATE orders SET merchant_order_ref=COALESCE($2, merchant_order_ref), status_url=COALESCE($3, status_url), updated_at=$4 WHERE id=$1', [
+      orderId, placed.ref, placed.statusUrl, now,
+    ]);
   }
 
   /** One quote's terms, as the API persists them before an order exists. */

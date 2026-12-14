@@ -36,6 +36,16 @@ const worker = new Worker({
   batch: Number(process.env.COMMERCE_WORKER_BATCH ?? 20),
   intervalMs: Number(process.env.COMMERCE_WORKER_INTERVAL_MS ?? 30_000),
   stocks: { ...config.stocks, store: config.store, notify },
+  // Order pages are read for orders the store lists; without a browser the pass
+  // costs nothing and those orders wait for a caller's own observe.
+  browser: config.provider,
+  onObserve: (report) => {
+    if (report.looked === 0) return;
+    process.stdout.write(
+      `observe ${new Date().toISOString()} looked=${report.looked} advanced=${report.advanced}` +
+        `${report.failed > 0 ? ` failed=${report.failed}` : ''}\n`,
+    );
+  },
   onStocks: (report) => {
     if (report.due === 0) return;
     process.stdout.write(

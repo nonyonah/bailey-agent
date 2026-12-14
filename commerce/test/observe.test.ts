@@ -1,0 +1,283 @@
+/**
+ * Watching a store's own page for a person-paid order.
+ *
+ * Two questions are answered here: when a page is worth reading again, and what
+ * reading it does to the order. The page reader itself is faked, because these are
+ * questions about the schedule and the order machine, not about Playwright.
+ */
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { Store, type StoredOrder } from '../src/core/store.ts';
+import { AdapterRegistry } from '../src/core/merchant.ts';
+import { parseMoney } from '../src/core/money.ts';
+import { Worker } from '../src/jobs/worker.ts';
+import { observeBrowserOrder, observationIntervalMs } from '../src/jobs/observe.ts';
+import type { BrowserProvider, RunContext } from '../src/browser/session.ts';
+
+const userSalt = 'o'.repeat(32);
+const minute = 60_000;
+
+const caps = {
+  perOrder: parseMoney('50000.00', 'NGN'),
+  daily: parseMoney('200000.00', 'NGN'),
+  weekly: parseMoney('1000000.00', 'NGN'),
+  monthly: parseMoney('2000000.00', 'NGN'),
+};
+
+/**
+ * A browser that shows whatever page a test hands it, in the shape the provider's
+ * run gives a caller: one page, its text, and the audit line kept.
+ */
+class PageProvider implements BrowserProvider {
+  text = 'Thank you for your order';
+  url = 'https://shop.example/orders/1008';
+  opens: string[] = [];
+  audits: unknown[] = [];
+
+  async run<T>(_context: RunContext, work: (run: any) => Promise<T>): Promise<T> {
+    const self = this;
+    const page = {
+      locator: () => ({ innerText: async () => self.text }),
+      url: () => self.url,
+    };
+    const run = {
+      open: async (url: string) => {
+        self.opens.push(url);
+      },
+      page,
+      audit: async (name: string, detail: unknown) => {
+        self.audits.push({ name, detail });
+      },
+    };
+    return work(run);
+  }
+}
+
+let store: Store;
+let directory: string;
+let developerId: string;
+let userRefHash: string;
+
+async function browserOrder(input: { statusUrl?: string | null; placedAt?: number } = {}): Promise<StoredOrder> {
+  const created = await store.createOrder(
+    {
+      developerId,
+      merchant: 'supermart',
+      quoteId: 'qte_' + Math.random().toString(36).slice(2),
+      termsHash: 'c'.repeat(43),
+      title: '1kg Garri',
+      quantity: 1,
+      total: parseMoney('5000.00', 'NGN'),
+      maxSpend: parseMoney('5000.00', 'NGN'),
+      userRefHash,
+      idempotencyKey: `key-${Math.random().toString(36).slice(2)}`,
+      city: 'Lagos',
+      device: 'desktop',
+    },
+    caps,
+  );
+  await store.recordEvent(developerId, created.id, { type: 'approval_opened', actor: 'system' });
+  await store.recordEvent(developerId, created.id, { type: 'approval_verified', actor: 'human' }, {
+    approval: { challengeId: 'apt_' + Math.random().toString(36).slice(2), verifiedAt: Date.now(), termsHash: 'c'.repeat(43) },
+  });
+  await store.setMerchantPlaced(created.id, {
+    ref: '1008',
+    statusUrl: input.statusUrl === undefined ? 'https://shop.example/orders/1008' : input.statusUrl,
+  });
+  return await store.order(developerId, created.id);
+}
+
+before(async () => {
+  directory = await mkdtemp(path.join(tmpdir(), 'commerce-observe-'));
+  store = new Store(path.join(directory, 'commerce.db'));
+  userRefHash = store.userRefHash('observe-user', userSalt);
+  developerId = (await store.registerDeveloper({ name: 'Observe', testMode: true })).id;
+});
+
+after(async () => {
+  await store.close();
+  await rm(directory, { recursive: true, force: true });
+});
+
+describe('how often a page is worth reading', () => {
+  it('looks sooner while the person may still be paying', () => {
+    assert.equal(observationIntervalMs('awaiting_user'), 30 * minute);
+    assert.equal(observationIntervalMs('paid'), 60 * minute);
+    assert.equal(observationIntervalMs('placed'), 60 * minute);
+  });
+
+  it('never looks at an order the store finished with', () => {
+    assert.equal(observationIntervalMs('shipped'), null);
+    assert.equal(observationIntervalMs('delivered'), null);
+    assert.equal(observationIntervalMs('failed'), null);
+    assert.equal(observationIntervalMs('cancelled'), null);
+  });
+});
+
+describe('which orders are due a look', () => {
+  it('offers a fresh order at once, then not again until its interval passes', async () => {
+    const fresh = await browserOrder();
+    const at = Date.now();
+    const due = await store.ordersToObserve({ now: at });
+    assert.ok(due.some((entry) => entry.orderId === fresh.id));
+
+    await store.markOrderObserved(fresh.id, at);
+    const again = await store.ordersToObserve({ now: at + minute });
+    assert.equal(again.some((entry) => entry.orderId === fresh.id), false, 'inside the half hour, no look');
+
+    const later = await store.ordersToObserve({ now: at + 31 * minute });
+    assert.ok(later.some((entry) => entry.orderId === fresh.id), 'past the half hour, look again');
+  });
+
+  it('passes over an order with no page to read', async () => {
+    const noPage = await browserOrder({ statusUrl: null });
+    const due = await store.ordersToObserve({ now: Date.now() });
+    assert.equal(due.some((entry) => entry.orderId === noPage.id), false);
+  });
+
+  it('passes over an order the store finished, and one two weeks old', async () => {
+    const done = await browserOrder();
+    await store.recordEvent(developerId, done.id, { type: 'payment_confirmed', actor: 'merchant' });
+    await store.recordEvent(developerId, done.id, { type: 'merchant_confirmed', actor: 'merchant' });
+    await store.recordEvent(developerId, done.id, { type: 'shipment_confirmed', actor: 'merchant' });
+
+    const old = await browserOrder();
+    const inTwoWeeks = Date.now() + 15 * 86_400_000;
+
+    const due = await store.ordersToObserve({ now: inTwoWeeks });
+    assert.equal(due.some((entry) => entry.orderId === done.id), false, 'shipped: nothing to watch');
+    assert.equal(due.some((entry) => entry.orderId === old.id), false, 'two weeks in, stop looking');
+  });
+});
+
+describe('reading the store page for an order', () => {
+  it('records the money as paid when the store says it arrived', async () => {
+    const provider = new PageProvider();
+    provider.text = 'Order #1008 - Paid. Payment received in full.';
+    const order = await browserOrder();
+
+    const result = await observeBrowserOrder({
+      store,
+      provider,
+      developerId,
+      order,
+      now: Date.now(),
+    });
+
+    assert.deepEqual(result.advanced, ['paid']);
+    assert.equal(result.order.status, 'paid');
+    assert.equal(provider.opens[0], order.statusUrl);
+    assert.equal((await store.order(developerId, order.id)).observedAt !== null, true, 'the look is stamped');
+  });
+
+  it('moves two steps in one look when the page says paid and accepted', async () => {
+    const provider = new PageProvider();
+    provider.text = 'Payment received. Thank you for your order.';
+    const order = await browserOrder();
+
+    const result = await observeBrowserOrder({ store, provider, developerId, order, now: Date.now() });
+
+    assert.deepEqual(result.advanced, ['paid', 'placed']);
+    assert.equal(result.order.status, 'placed');
+  });
+
+  it('moves a placed order on to shipped with the carrier waybill', async () => {
+    const provider = new PageProvider();
+    const order = await browserOrder();
+    await store.recordEvent(developerId, order.id, { type: 'payment_confirmed', actor: 'merchant' });
+    await store.recordEvent(developerId, order.id, { type: 'merchant_confirmed', actor: 'merchant' });
+    provider.text = 'Order #1008 dispatched. Tracking number: GIG1234567890 with GIG';
+
+    const result = await observeBrowserOrder({
+      store,
+      provider,
+      developerId,
+      order: await store.order(developerId, order.id),
+      now: Date.now(),
+    });
+
+    assert.equal(result.order.status, 'shipped');
+    assert.ok(result.advanced.includes('shipped'));
+    assert.equal(result.observed.tracking, 'GIG1234567890');
+  });
+
+  it('leaves an order alone when the page says nothing it can use', async () => {
+    const provider = new PageProvider();
+    provider.text = 'Your cart is empty.';
+    const order = await browserOrder();
+
+    const result = await observeBrowserOrder({ store, provider, developerId, order, now: Date.now() });
+
+    assert.deepEqual(result.advanced, []);
+    assert.equal(result.order.status, 'awaiting_user');
+    assert.equal((await store.order(developerId, order.id)).observedAt !== null, true, 'a wasted look is still stamped');
+  });
+
+  it('refuses an order with no page of its own', async () => {
+    const order = await browserOrder({ statusUrl: null });
+    await assert.rejects(
+      observeBrowserOrder({ store, provider: new PageProvider(), developerId, order, now: Date.now() }),
+      /no status page/,
+    );
+  });
+});
+
+describe('the worker reading pages on its own', () => {
+  it('advances a due order and tells the developer', async () => {
+    const provider = new PageProvider();
+    provider.text = 'Order #1008 is paid. Payment received in full.';
+    const order = await browserOrder();
+    await store.setWebhookUrl(developerId, 'https://shop.example/hook');
+    const worker = new Worker({
+      store,
+      registry: new AdapterRegistry(),
+      userSalt,
+      browser: provider,
+    });
+
+    const report = await worker.tick();
+
+    assert.ok(report.observed >= 1);
+    assert.equal((await store.order(developerId, order.id)).status, 'paid');
+    const queued = await store.pendingDeliveries(Date.now() + 1, 50);
+    assert.ok(queued.some((delivery) => delivery.payload.includes(order.id)), 'the developer hears about it');
+  });
+
+  it('counts a page that throws and leaves the order where it stood', async () => {
+    const order = await browserOrder();
+    const broken: BrowserProvider = {
+      async run() {
+        throw new Error('page_unavailable');
+      },
+    };
+    const seen: number[] = [];
+    const worker = new Worker({
+      store,
+      registry: new AdapterRegistry(),
+      userSalt,
+      browser: broken,
+      onObserve: (report) => seen.push(report.failed),
+    });
+    await store.markOrderObserved(order.id, 0);
+
+    const report = await worker.tick();
+
+    assert.ok(report.observed === 0);
+    assert.ok(seen.some((failed) => failed >= 1), 'the failure is reported, not silent');
+    assert.equal((await store.order(developerId, order.id)).status, 'awaiting_user');
+  });
+
+  it('reads nothing at all when no browser is configured', async () => {
+    const order = await browserOrder();
+    await store.markOrderObserved(order.id, 0);
+    const worker = new Worker({ store, registry: new AdapterRegistry(), userSalt });
+
+    const report = await worker.tick();
+
+    assert.equal(report.observed, 0);
+    assert.equal((await store.order(developerId, order.id)).status, 'awaiting_user');
+  });
+});

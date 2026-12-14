@@ -46,6 +46,8 @@ import { approveLink, limitsLink, readApproveLink, readLimitsLink } from './limi
 import { AGENT_PROFILE_PATH, agentProfile } from '../merchants/ucp/profile.ts';
 import { StoreResolver } from '../merchants/resolver.ts';
 import { buyAtUcpStore } from '../merchants/ucp/buy.ts';
+import { choosePayment, completeTransferOrder, reachCardForm } from '../merchants/browser/checkout.ts';
+import { observeBrowserOrder } from '../jobs/observe.ts';
 import { quotePage } from '../merchants/browser/quote.ts';
 import { readDeliveryAddress } from '../core/address.ts';
 import type { UcpPurchases } from '../payments/sapiom.ts';
@@ -1196,6 +1198,90 @@ export function createApiServer(options: ApiOptions) {
       return;
     }
 
+    // A store with no adapter and no UCP checkout: the browser path. The order and
+    // its ceiling are created here, so the person can approve a number before any
+    // storefront is driven. The page itself is placed on the next call.
+    if (method === 'POST' && path === '/v1/stores/checkout') {
+      const body = await readBody(request);
+      if (!options.provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to drive a store with');
+      const productUrl = String(body.url ?? '').trim();
+      if (!/^https?:\/\//.test(productUrl)) throw new CommerceError('invalid_input', 'pass url: the product page to buy from');
+      const variantId = String(body.variant_id ?? '').trim();
+      if (variantId === '') throw new CommerceError('invalid_input', 'pass variant_id: the id the store’s own cart takes');
+      const quantity = Number.isInteger(body.quantity) ? Number(body.quantity) : 1;
+      if (quantity < 1 || quantity > 10) throw new CommerceError('invalid_input', 'a quantity is 1 to 10');
+      const price = body.price as Record<string, unknown> | undefined;
+      if (!price || typeof price.amount !== 'string' || typeof price.currency !== 'string') {
+        throw new CommerceError('invalid_input', 'price { amount, currency } is required, as the page stated it');
+      }
+      const unitPrice = parseMoney(price.amount, price.currency as Currency);
+      const title = typeof body.title === 'string' && body.title.trim() !== ''
+        ? body.title.trim().slice(0, 200)
+        : new URL(productUrl).hostname;
+      const address = readDeliveryAddress(body.address);
+      const ref = userRefOf(body, true) as string;
+      const subtotal = { currency: unitPrice.currency, units: unitPrice.units * quantity };
+      const maxSpendRaw = body.max_spend as Record<string, unknown> | undefined;
+      const maxSpend = maxSpendRaw && typeof maxSpendRaw.amount === 'string' && typeof maxSpendRaw.currency === 'string'
+        ? parseMoney(maxSpendRaw.amount, maxSpendRaw.currency as Currency)
+        : subtotal;
+      if (maxSpend.currency !== subtotal.currency) {
+        throw new CommerceError('invalid_input', 'max_spend must be in the currency the page priced');
+      }
+      if (maxSpend.units < subtotal.units) {
+        throw new CommerceError('invalid_input', 'max_spend is below the price the page states, so nothing could be bought');
+      }
+      const nothing = { currency: unitPrice.currency, units: 0 };
+      const terms: QuoteTerms = {
+        merchant: new URL(productUrl).host,
+        itemId: variantId,
+        title,
+        quantity,
+        unitPrice,
+        subtotal,
+        fees: { delivery: nothing, service: nothing, other: [] },
+        total: subtotal,
+        // Shipping and tax only appear at the store's own checkout, so this is a ceiling.
+        totalIsFinal: false,
+        paymentMethod: 'bank_transfer',
+        mode: 'browser',
+        delivery: { summary: `${address.city}, ${address.state}`, targetHash: hashTerms(address) },
+        createdAt: at,
+        expiresAt: at + 30 * 60_000,
+      };
+      const quoteId = `qte_${randomUUID().replaceAll('-', '')}`;
+      await store.rememberQuote(developer.id, quoteId, terms, at);
+      const created = await store.createOrder({
+        developerId: developer.id,
+        merchant: terms.merchant,
+        quoteId,
+        termsHash: hashTerms(terms),
+        title,
+        quantity,
+        total: subtotal,
+        maxSpend,
+        userRefHash: store.userRefHash(ref, options.userSalt),
+        // The same key retries one order; a new one is a second order.
+        idempotencyKey: String(body.idempotency_key ?? request.headers['idempotency-key'] ?? '').trim() || randomUUID(),
+        city: address.city,
+        device: body.device === 'mobile' ? 'mobile' : 'desktop',
+      }, caps, at);
+      const stored = created.status === 'quoted'
+        ? await store.recordEvent(developer.id, created.id, { type: 'approval_opened', actor: 'system' }, { now: at })
+        : created;
+      // Where to drive later, and the item the cart takes.
+      await store.setCheckoutUrl(stored.id, productUrl);
+      report(developer.id, client, ref, 'order_created', stored.merchant, stored.total, stored.id);
+      notify(stored);
+      send(response, 201, {
+        ...orderView(stored),
+        checkout_url: productUrl,
+        approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${stored.id}&terms=${encodeURIComponent(hashTerms(terms))}&sig=${approvalSignature(options.approvalSecret, stored.id, hashTerms(terms))}`,
+        next_step: 'The person approves this ceiling on the link. Then POST /v1/orders/:id/place-transfer drives the store, places the order and hands back the account and order number to pay from their own bank.',
+      });
+      return;
+    }
+
     if (method === 'GET' && path === '/v1/usage/summary') {
       send(response, 200, {
         active_developers: await store.activeDevelopers(30, at),
@@ -1442,57 +1528,48 @@ export function createApiServer(options: ApiOptions) {
         validateSend({ chain, asset, to, amount }, theirs.caps);
         const symbol = asset === 'usdc' ? 'USDC' : chain === 'base' ? 'ETH' : 'SOL';
 
-        const mockView = (from: string) => ({
-          sent: false,
-          mock: true,
-          chain,
-          asset,
-          to,
-          amount,
-          symbol,
-          from,
-          signature: null,
-          explorer: null,
-          reason: 'the demo network signs nothing, so no funds moved; a real transfer needs NETWORK=mainnet and gas on the chain it leaves',
-        });
-
+        // Both networks sign: Sepolia's transfers are real transactions too, on a
+        // chain whose money is worthless, so a person can watch one land before
+        // trusting the same path with their own funds. The caps and the request
+        // checks are the same ones a mainnet send answers to; the passkey belongs
+        // to money that is worth something, as before.
         if (chain === 'base') {
           if (!stocks.signer) throw new CommerceError('rail_unavailable', 'no Base signing wallet is configured on this deployment');
           const wallet = await userWallet({ store, signer: stocks.signer, chain: 'base', userRefHash, now: now() });
-          if (rules.network !== 'mainnet') {
-            send(response, 200, mockView(wallet.address));
-            return;
+          const plan = planBaseTransfer({ asset: asset as SendAsset, to, amount }, theirs.caps, rules.network);
+          if (rules.network === 'mainnet') {
+            await requirePasskey(userRefHash, { chain: 'base', asset: asset as SendAsset, to, amount: plan.amount });
           }
-          const plan = planBaseTransfer({ asset: asset as SendAsset, to, amount }, theirs.caps);
-          await requirePasskey(userRefHash, { chain: 'base', asset: asset as SendAsset, to, amount: plan.amount });
-          const { hash } = await stocks.signer.send(
-            { to: plan.to, data: plan.data, value: plan.value, chainId: plan.chain_id },
+          const { hash } = await stocks.signer.transfer(
+            { chainId: plan.chain_id, asset: plan.asset, to: plan.recipient, amountUnits: plan.amount_units },
             wallet.walletId,
           );
           send(response, 201, {
-            sent: true, mock: false, chain, asset, to, amount: plan.amount, symbol: plan.symbol, from: wallet.address,
-            signature: hash, explorer: basescanTx('mainnet', hash), cap: plan.cap, reason: null,
+            sent: true, mock: false, network: rules.network, chain, asset, to: plan.recipient, amount: plan.amount,
+            symbol: plan.symbol, from: wallet.address, signature: hash, explorer: basescanTx(rules.network, hash),
+            cap: plan.cap, reason: null,
           });
           return;
         }
 
         if (!stocks.solana.signer) throw new CommerceError('rail_unavailable', 'no Solana signing wallet is configured on this deployment');
         const wallet = await userWallet({ store, signer: stocks.solana.signer, chain: 'solana', userRefHash, now: now() });
-        if (rules.network !== 'mainnet') {
-          send(response, 200, mockView(wallet.address));
-          return;
-        }
-        const blockhash = await latestBlockhash('mainnet');
+        const cluster: 'mainnet' | 'devnet' = rules.network === 'mainnet' ? 'mainnet' : 'devnet';
+        const blockhash = await latestBlockhash(cluster);
         const plan = planSolanaTransfer({ asset: asset as SendAsset, from: wallet.address, to, amount, blockhash }, theirs.caps);
-        await requirePasskey(userRefHash, { chain: 'solana', asset: asset as SendAsset, to, amount: plan.amount });
+        if (rules.network === 'mainnet') {
+          await requirePasskey(userRefHash, { chain: 'solana', asset: asset as SendAsset, to, amount: plan.amount });
+        }
         const { signature } = await stocks.solana.signer.sendTransfer(
           plan.transaction,
           { to: plan.to, lamports: plan.lamports },
           wallet.walletId,
+          { cluster },
         );
         send(response, 201, {
-          sent: true, mock: false, chain, asset, to: plan.to, amount: plan.amount, symbol: plan.symbol, from: wallet.address,
-          signature, explorer: solscanTx(signature), cap: plan.cap, reason: null,
+          sent: true, mock: false, network: rules.network, chain, asset, to: plan.to, amount: plan.amount,
+          symbol: plan.symbol, from: wallet.address, signature, explorer: solscanTx(signature, cluster),
+          cap: plan.cap, reason: null,
         });
         return;
       }
@@ -2067,6 +2144,90 @@ export function createApiServer(options: ApiOptions) {
       return;
     }
 
+    // The last step of a person-paid transfer: drive the store's own checkout to its
+    // transfer step, place the order so it has a number, and hand that number back.
+    // Placing an order pays nothing; the person sends the money from their own bank.
+    const placeTransferMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/place-transfer$/.exec(path);
+    if (placeTransferMatch && method === 'POST') {
+      const id = placeTransferMatch[1] as string;
+      const body = await readBody(request);
+      const order = await store.order(developer.id, id);
+      if (order.approval === null) {
+        throw new CommerceError('approval_required', 'the person has not approved this order yet');
+      }
+      if (order.merchantOrderRef) {
+        send(response, 200, {
+          order_id: id, status: 'awaiting_payment', merchant_order_ref: order.merchantOrderRef,
+          already: true, next_step: 'This order is already placed at the store; the same number pays it.',
+        });
+        return;
+      }
+      const provider = options.provider;
+      if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to drive a store with');
+      if (!order.checkoutUrl) throw new CommerceError('merchant_unsupported', 'this order has no store page to drive');
+      const terms = await store.quote(developer.id, order.quoteId);
+      if (terms.mode !== 'browser') throw new CommerceError('merchant_unsupported', 'this order is not a browser order');
+      const address = readDeliveryAddress(body.address);
+      const origin = new URL(order.checkoutUrl).origin;
+      const driven = await provider.run(
+        {
+          userId: order.userRefHash, city: order.city, device: order.device,
+          allowlist: [new URL(order.checkoutUrl).hostname],
+          saveSession: true,
+        },
+        async (run) => {
+          const reached = await reachCardForm(run, {
+            origin, variantId: terms.itemId, address, quantity: order.quantity,
+            ...(address.email ? { email: address.email } : {}),
+          });
+          if (reached.ready !== 'card_form' && reached.ready !== 'payment_choice') {
+            throw new CommerceError('store_unavailable', `the checkout stopped at its ${reached.ready} step: ${'reason' in reached ? reached.reason : 'no payment step'}`);
+          }
+          const instruction = await choosePayment(run, { amount: order.total, prefer: 'transfer' });
+          if (instruction.kind !== 'transfer') {
+            throw new CommerceError('merchant_unsupported', `${instruction.method} needs a card, so nothing was placed`, { method: instruction.method });
+          }
+          // The approved ceiling is the person's number: a checkout that grew past
+          // it is refused before the store is asked to place anything.
+          if (instruction.amount.units > order.maxSpend.units) {
+            throw new CommerceError('spend_cap', `the checkout wants ${formatMoney({ currency: order.total.currency, units: instruction.amount.units })}, above the ${formatMoney(order.maxSpend)} the person approved`, {
+              amount: formatMoney({ currency: order.total.currency, units: instruction.amount.units }),
+              ceiling: formatMoney(order.maxSpend),
+            });
+          }
+          const placed = await completeTransferOrder(run);
+          return { instruction, placed };
+        },
+      );
+      const orderNumber = driven.placed.orderNumber;
+      await store.setMerchantPlaced(id, { ref: orderNumber, statusUrl: driven.placed.statusUrl }, at);
+      send(response, 200, {
+        order_id: id,
+        status: 'awaiting_payment',
+        merchant_order_ref: orderNumber,
+        status_url: driven.placed.statusUrl,
+        confirmed: driven.placed.confirmed,
+        instruction: driven.instruction,
+        next_step: 'Hand the person the bank, the account number, the amount and this order number. They pay it from their own bank app with that reference; this service never moves the money.',
+      });
+      return;
+    }
+
+    const readOrderMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})$/.exec(path);
+    if (readOrderMatch && method === 'GET') {
+      const order = await store.order(developer.id, readOrderMatch[1] as string);
+      send(response, 200, {
+        ...orderView(order),
+        merchant_order_ref: order.merchantOrderRef,
+        status_url: order.statusUrl,
+        checkout_url: order.checkoutUrl,
+        next_step: order.statusUrl
+          ? 'POST /v1/orders/:id/observe reads the store’s own order page and advances this order when it says so'
+          : 'the store offered no order page, so its confirmation email is the only witness to dispatch',
+      });
+      return;
+    }
+
     const observeMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/observe$/.exec(path);
     if (observeMatch && method === 'POST') {
       const id = observeMatch[1] as string;
@@ -2074,15 +2235,52 @@ export function createApiServer(options: ApiOptions) {
       const observedAt = Number(body.observed_at ?? at);
       const signature = String(request.headers['x-worker-signature'] ?? '');
       const assertion = JSON.stringify({ order_id: id, scope: 'observe', observed_at: observedAt });
-      if (!verify(options.approvalSecret, assertion, signature, at, APPROVAL_WINDOW_SECONDS)) {
-        throw new CommerceError('unauthorized', 'worker assertion is missing or not valid');
+      // The worker has no API key and proves itself with a signature; a developer
+      // reaching this line is already authenticated. A signature that is present
+      // and does not verify is still refused, so neither path is a way in.
+      if (signature && !verify(options.approvalSecret, assertion, signature, at, APPROVAL_WINDOW_SECONDS)) {
+        throw new CommerceError('unauthorized', 'worker assertion is not valid');
       }
       const order = await store.order(developer.id, id);
-      if (!['awaiting_user', 'paid'].includes(order.status)) {
+      // A placed or shipped order stays observable: watching it is how the store's
+      // later words — dispatched, delivered — reach the person at all.
+      if (!['awaiting_user', 'paid', 'placed', 'shipped'].includes(order.status)) {
         throw new CommerceError('conflict', `a ${order.status} order is not observed`);
       }
       if (order.approval === null) {
         throw new CommerceError('approval_required', 'the person has not approved this order yet');
+      }
+      // A browser order has no adapter to ask: the store's own order page is the
+      // witness, because the person paid it directly and nothing passed through us.
+      if (order.statusUrl) {
+        const provider = options.provider;
+        if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to read an order page with');
+        // The same reader the worker's schedule uses, so a caller's look and a
+        // tick agree — and both stamp the order, so neither is read again for free.
+        const found = await observeBrowserOrder({
+          store,
+          provider,
+          developerId: developer.id,
+          order,
+          now: observedAt,
+        });
+        if (found.advanced.length > 0) notify(found.order);
+        send(response, 200, {
+          ...orderView(found.order),
+          merchant_order_ref: found.order.merchantOrderRef,
+          status_url: found.order.statusUrl,
+          observed: {
+            paid: found.observed.paid,
+            placed: found.observed.placed,
+            shipped: found.observed.shipped,
+            delivered: found.observed.delivered,
+            tracking: found.observed.tracking,
+            carrier: found.observed.carrier,
+            evidence: found.observed.evidence,
+          },
+          advanced: found.advanced,
+        });
+        return;
       }
       const result = await reconcileOrder(
         {

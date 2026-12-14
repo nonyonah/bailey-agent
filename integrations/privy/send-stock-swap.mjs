@@ -3,6 +3,7 @@
 // commerce service over stdin; nothing here is reachable from a model tool.
 import { PrivyClient } from '@privy-io/node';
 import { authContext, signerFailure } from './authorization.mjs';
+import { buildBaseTransfer } from './transfer-shape.mjs';
 import { readFileSync } from 'node:fs';
 
 const BASE_MAINNET = 8453;
@@ -10,10 +11,8 @@ const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const CALLDATA = /^0x[0-9a-fA-F]{0,200000}$/;
 const VALUE = /^0x[0-9a-fA-F]{1,32}$/;
 const WALLET_ID = /^[A-Za-z0-9]{8,64}$/;
-// USDC on Base, and the ceiling on a transfer this script will sign.
-const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
-const SEND_USDC_CAP = 25_000_000n;
-const SEND_NATIVE_CAP = 50_000_000_000_000_000n;
+// A transfer's USDC contract and its ceiling live in transfer-shape.mjs beside this
+// script, so the two cannot disagree about either.
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,64}$/;
 // The aggregator routers this service uses; a swap to anywhere else is refused.
 const ROUTERS = new Set(
@@ -101,28 +100,24 @@ try {
       if (result.caip2 !== 'eip155:8453' || !/^0x[0-9a-f]{64}$/i.test(result.hash)) fail('Unexpected Privy response');
       process.stdout.write(JSON.stringify({ hash: result.hash, chain_id: BASE_MAINNET }));
     } else if (request.kind === 'transfer') {
-      if (request.chain_id !== BASE_MAINNET) fail('Only Base mainnet is served here');
-      if (typeof request.to !== 'string' || !ADDRESS.test(request.to)) fail('Invalid recipient');
-      if (request.asset !== 'usdc' && request.asset !== 'native') fail('Invalid asset');
-      if (typeof request.amount_units !== 'string' || !/^[1-9]\d{0,20}$/.test(request.amount_units)) fail('Invalid amount');
-      const units = BigInt(request.amount_units);
-      const isUsdc = request.asset === 'usdc';
-      if (units > (isUsdc ? SEND_USDC_CAP : SEND_NATIVE_CAP)) fail('That transfer is over the cap');
-      // Built here, not passed in: a transfer can only ever be one ERC-20 transfer
-      // or one plain value move, so there is no calldata for a caller to shape.
-      const target = isUsdc ? USDC : request.to;
-      const data = isUsdc
-        ? `0xa9059cbb${request.to.replace(/^0x/, '').toLowerCase().padStart(64, '0')}${units.toString(16).padStart(64, '0')}`
-        : '0x';
-      const value = isUsdc ? '0x0' : `0x${units.toString(16)}`;
+      // One ERC-20 transfer or one plain value move, built by the shared shape so
+      // the caps and the calldata have a single definition. Base Sepolia is served
+      // as well as mainnet, because a person should be able to watch a transfer
+      // land before trusting the same path with money that is worth something.
+      let shape;
+      try {
+        shape = buildBaseTransfer(request);
+      } catch (error) {
+        fail(error instanceof Error ? error.message : 'Invalid transfer');
+      }
       const result = await privy.wallets().ethereum().sendTransaction(walletId(request), {
-        caip2: 'eip155:8453',
+        caip2: shape.caip2,
         idempotency_key: request.idempotency_key ?? undefined,
         ...authContext(),
-        params: { transaction: { to: target, data, value, chain_id: BASE_MAINNET } },
+        params: { transaction: shape.transaction },
       });
-      if (result.caip2 !== 'eip155:8453' || !/^0x[0-9a-f]{64}$/i.test(result.hash)) fail('Unexpected Privy response');
-      process.stdout.write(JSON.stringify({ hash: result.hash, chain_id: BASE_MAINNET }));
+      if (result.caip2 !== shape.caip2 || !/^0x[0-9a-f]{64}$/i.test(result.hash)) fail('Unexpected Privy response');
+      process.stdout.write(JSON.stringify({ hash: result.hash, chain_id: shape.chain_id }));
     } else {
       fail('Unknown request kind');
     }

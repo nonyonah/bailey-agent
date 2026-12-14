@@ -57,11 +57,14 @@ describe('order state machine', async () => {
     );
   });
 
-  it('lets only a rail confirm payment and only a merchant confirm placement', async () => {
+  it('lets only a rail or the merchant confirm payment, and only a merchant confirm placement', async () => {
     const awaiting = recordApproval(transition(order('quoted'), { type: 'approval_opened', actor: 'system' }), verified);
-    for (const actor of ['human', 'merchant', 'system'] as const) {
+    for (const actor of ['human', 'system'] as const) {
       assert.throws(() => transition(awaiting, { type: 'payment_confirmed', actor }), /may not record/);
     }
+    // A merchant confirms payment it did not take when the person paid it directly,
+    // as a bank-transfer order does: the store's own page is the only witness.
+    assert.equal(transition(awaiting, { type: 'payment_confirmed', actor: 'merchant' }).status, 'paid');
     const paid = transition(awaiting, { type: 'payment_confirmed', actor: 'rail' });
     for (const actor of ['human', 'rail', 'system'] as const) {
       assert.throws(() => transition(paid, { type: 'merchant_confirmed', actor }), /may not record/);

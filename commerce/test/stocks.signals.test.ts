@@ -129,6 +129,7 @@ describe('reading a price', async () => {
     address: async () => `0x${'22'.repeat(20)}`,
     walletFor: async () => ({ walletId: 'wallet-price-probe', address: `0x${'22'.repeat(20)}` }),
     send: async () => ({ hash: '0xdead' }),
+    transfer: async () => ({ hash: '0xdead' }),
   };
 
   it('prices the mock network at the one-token-per-USDC it fills at', async () => {

@@ -40,6 +40,8 @@ proposal is wrong.
 | Buying at a UCP store through the vault | `payments/sapiom.ts`, `merchants/ucp/buy.ts`, `POST /v1/stores/buy` | Built and tested; waits on a saved card |
 | Driving a store's own checkout to its payment step | `merchants/browser/checkout.ts`, `browser/address.ts` | Live at Supermart: real checkout, address in, ₦16,699 with shipping, stops at Paystack / Bank transfer |
 | Reading a store's transfer instruction | `merchants/browser/checkout.ts` (`choosePayment`) | Live at Supermart: GTB / 0153912558 / ₦16,699, nothing ordered |
+| Placing a transfer order for the person to pay | `merchants/browser/checkout.ts` (`completeTransferOrder`) | Built: presses only the store's own "Complete order" control, never one that pays, and reads the order number it confirms |
+| A browser purchase, approved then placed | `POST /v1/stores/checkout`, `POST /v1/orders/:id/place-transfer` | Built: order and ceiling first, the store driven only after approval, and a checkout above the ceiling refused with `402 spend_cap` |
 | The person's own card, stored once with a passkey | `payments/vaultsession.ts`, `POST /v1/vault/session` | Live: one link per person; Agentcard keeps the card, we keep the user id |
 | A card that arrives without polling | `payments/vaultwebhook.ts`, `POST /agentcard/webhooks` | Built: signed deliveries, five-minute window, one row per person |
 

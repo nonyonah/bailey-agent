@@ -144,6 +144,9 @@ describe('who signs a live buy', async () => {
           sends.push({ walletId, to: call.to });
           return { hash: `0x${'ab'.repeat(32)}` };
         },
+        async transfer() {
+          throw new Error('a stock buy never transfers');
+        },
       },
     };
   }

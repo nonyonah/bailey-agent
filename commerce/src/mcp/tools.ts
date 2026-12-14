@@ -67,6 +67,60 @@ export const schemas = {
       mode: z.enum(['handoff', 'browser']).optional(),
     }),
   },
+  store_resolve: {
+    description:
+      'Ask how a store can be reached before promising anything: ucp, adapter, browser, or unsupported, with the reason. Pass a name or a link.',
+    inputSchema: z.object({ store: z.string().min(1).max(300) }),
+  },
+  store_quote: {
+    description:
+      'Read a product page that is not an integrated merchant for its price, title and stock, and say which part of the page the price came from.',
+    inputSchema: z.object({
+      url: z.string().url(),
+      city: z.string().max(80).optional(),
+    }),
+  },
+  store_buy: {
+    description:
+      'Buy from a store that speaks UCP. The vault opens the store\'s own checkout and pays with the card the person saved there; it needs no card from this call and returns a link when the person still has to act. Nothing is charged before the vault\'s own approval.',
+    inputSchema: z.object({
+      store: z.string().min(1).max(300),
+      delivery: deliverySchema,
+      user_ref: z.string().min(1).max(200).optional(),
+      idempotency_key: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+      query: z.string().min(1).max(200).optional(),
+      items: z.array(z.object({ id: z.string().min(1), quantity: z.number().int().min(1).max(10) })).max(10).optional(),
+      country: z.string().length(2).optional(),
+    }),
+  },
+  store_checkout: {
+    description:
+      'Order from a store with no adapter, from a link. Creates the order and its ceiling with an approval link before any storefront is touched; the store is driven only after the person approves.',
+    inputSchema: z.object({
+      url: z.string().url(),
+      variant_id: z.string().min(1),
+      price: z.object({ amount: z.string().regex(/^\d+(?:\.\d{1,2})?$/), currency: z.enum(['NGN', 'USD']) }),
+      delivery: deliverySchema,
+      user_ref: z.string().min(1).max(200).optional(),
+      idempotency_key: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
+      title: z.string().min(1).max(200).optional(),
+      quantity: z.number().int().min(1).max(10).optional(),
+      max_spend: z.object({ amount: z.string().regex(/^\d+(?:\.\d{1,2})?$/), currency: z.enum(['NGN', 'USD']) }).optional(),
+    }),
+  },
+  place_transfer: {
+    description:
+      'After the person approved a store order: drive the store\'s own checkout, place the order and return the bank, account number, amount and order number. Placing pays nothing — the person sends the money from their own bank with that number.',
+    inputSchema: z.object({
+      order_id: z.string().min(1).max(64),
+      delivery: deliverySchema,
+    }),
+  },
+  observe_order: {
+    description:
+      'Look at the store’s own order page now, without waiting for the schedule, and advance the order when the page says so: paid, placed, shipped, with the carrier waybill. Reading presses no control and moves no money. The worker also watches on its own, every half hour while the person may still be paying and hourly after.',
+    inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
+  },
   status: {
     description: 'Read one order’s status. Status is quoted, awaiting_user, paid, placed, shipped, failed or cancelled.',
     inputSchema: z.object({ order_id: z.string().min(1) }),
@@ -181,6 +235,15 @@ export function createToolHandlers(options: {
    * neither refuses instead of filing the buy under nobody. Reading a catalogue
    * needs no person, so search passes whatever it has, including nothing.
    */
+  /** The store path fills a checkout, so it needs an address rather than a pin. */
+  const addressOf = (input: DeliveryInput) => {
+    const delivery = toDelivery(input);
+    if (delivery.type !== 'address') {
+      throw new CommerceError('invalid_input', 'this path needs a delivery address, not coordinates');
+    }
+    return delivery.address;
+  };
+
   const who = (value?: string): string => {
     const resolved = (value ?? options.defaultUserRef ?? '').trim();
     if (!resolved) {
@@ -193,6 +256,118 @@ export function createToolHandlers(options: {
       try {
         const userRef = input.user_ref ?? options.defaultUserRef;
         return ok(await options.client.search(input.query, { category: input.category, limit: input.limit, ...(userRef ? { userRef } : {}) }));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async storeResolve(input: { store: string }): Promise<ToolResult> {
+      try {
+        return ok(await options.client.resolveStore(input.store));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async storeQuote(input: { url: string; city?: string }): Promise<ToolResult> {
+      try {
+        return ok(await options.client.quoteStore(input.url, { ...(input.city ? { city: input.city } : {}) }));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async storeBuy(input: {
+      store: string;
+      delivery: DeliveryInput;
+      user_ref?: string;
+      idempotency_key: string;
+      query?: string;
+      items?: readonly { readonly id: string; readonly quantity: number }[];
+      country?: string;
+    }): Promise<ToolResult> {
+      try {
+        const bought = await options.client.buyAtStore({
+          store: input.store,
+          delivery: addressOf(input.delivery),
+          userRef: who(input.user_ref),
+          idempotencyKey: input.idempotency_key,
+          ...(input.query ? { query: input.query } : {}),
+          ...(input.items ? { items: input.items } : {}),
+          ...(input.country ? { country: input.country } : {}),
+        });
+        if (bought.transaction.approval_url) {
+          await options.deliverLink?.({ orderId: bought.transaction.id, url: bought.transaction.approval_url });
+        }
+        return ok({
+          ...bought,
+          next_step: bought.transaction.approval_url
+            ? 'Send this link to the person as a message of its own. The card vault pays only after they approve it there; nothing is charged before that, and this tool must never approve for them.'
+            : bought.next_step,
+        });
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async storeCheckout(input: {
+      url: string;
+      variant_id: string;
+      price: { amount: string; currency: 'NGN' | 'USD' };
+      delivery: DeliveryInput;
+      user_ref?: string;
+      idempotency_key: string;
+      title?: string;
+      quantity?: number;
+      max_spend?: { amount: string; currency: 'NGN' | 'USD' };
+    }): Promise<ToolResult> {
+      try {
+        const order = await options.client.checkoutStore({
+          url: input.url,
+          variantId: input.variant_id,
+          price: input.price,
+          delivery: addressOf(input.delivery),
+          userRef: who(input.user_ref),
+          idempotencyKey: input.idempotency_key,
+          ...(input.title ? { title: input.title } : {}),
+          ...(input.quantity ? { quantity: input.quantity } : {}),
+          ...(input.max_spend ? { maxSpend: input.max_spend } : {}),
+        });
+        if (order.approval_url) await options.deliverLink?.({ orderId: order.order_id, url: order.approval_url });
+        return ok({
+          ...order,
+          next_step: order.approval_url
+            ? 'Send this link to the person as a message of its own. The store is driven only after they approve this ceiling; nothing is ordered before that. Then call place_transfer to read the account they pay.'
+            : order.next_step,
+        });
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async placeTransfer(input: { order_id: string; delivery: DeliveryInput }): Promise<ToolResult> {
+      try {
+        const placed = await options.client.placeTransfer(input.order_id, addressOf(input.delivery));
+        return ok({
+          ...placed,
+          next_step:
+            'Hand the person the bank, the account number, the amount and the order number. They pay it from their own bank app with that number as the reference. This service never moves the money and must not claim the order is paid.',
+        });
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async observeOrder(input: { order_id: string }): Promise<ToolResult> {
+      try {
+        const found = await options.client.observeOrder(input.order_id);
+        return ok({
+          ...found,
+          next_step:
+            found.advanced.length > 0
+              ? `The store’s own page moved this order to ${found.status}. Tell the person what changed, and pass on any waybill verbatim.`
+              : 'The store’s page said nothing new. The order stands where it was; do not read silence as a change and do not promise a delivery date it did not give.',
+        });
       } catch (error) {
         return fail(error);
       }

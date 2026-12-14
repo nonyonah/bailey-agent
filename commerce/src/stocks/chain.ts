@@ -8,7 +8,21 @@
 import { CommerceError } from '../core/errors.ts';
 
 export const BASE_USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
+/** Circle's USDC on Base Sepolia: the test network has its own contract. */
+export const BASE_SEPOLIA_USDC = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 export const USDC_DECIMALS = 6;
+
+const CHAIN_ID: Record<'mainnet' | 'sepolia', 8453 | 84532> = { mainnet: 8453, sepolia: 84532 };
+
+/** Base Sepolia's id, so a test transfer signs on the network it names. */
+export function baseChainId(network: 'mainnet' | 'sepolia'): 8453 | 84532 {
+  return CHAIN_ID[network];
+}
+
+/** The USDC a network's transfers call, which is not the same contract on both. */
+export function baseUsdc(network: 'mainnet' | 'sepolia'): string {
+  return network === 'mainnet' ? BASE_USDC : BASE_SEPOLIA_USDC;
+}
 
 const RPC: Record<'mainnet' | 'sepolia', string> = {
   mainnet: 'https://mainnet.base.org',
