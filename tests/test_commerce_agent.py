@@ -2,6 +2,7 @@ import importlib.util
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import types
@@ -9,6 +10,7 @@ import threading
 import unittest
 from unittest import mock
 from unittest.mock import patch
+from urllib.error import URLError
 
 import os
 
@@ -212,6 +214,17 @@ class CommerceToolTests(unittest.TestCase):
         result = self.dispatch('status', order_id='ord_' + 'b' * 24)
         self.assertEqual(result['status'], 'awaiting_user')
 
+    def test_a_crash_names_the_fault_instead_of_calling_the_service_unavailable(self):
+        with self.assertLogs(commerce.log, level='ERROR') as logged:
+            with patch.object(commerce, 'dispatch', side_effect=RuntimeError('a broken assumption')):
+                payload = json.loads(commerce.handle({'action': 'search', 'query': 'x'}, client=self.client))
+        self.assertFalse(payload['success'])
+        self.assertEqual(payload['code'], 'internal')
+        self.assertIn('RuntimeError: a broken assumption', payload['error'])
+        self.assertNotIn('unavailable', payload['error'].lower())
+        self.assertFalse(payload['live_funds_moved'])
+        self.assertIn('Traceback', logged.output[0])
+
     def test_handle_reports_failure_without_claiming_money_moved(self):
         with patch.dict('os.environ', self.env), patch.object(commerce, 'tester_identity', side_effect=ValueError('Tester tools require an authenticated iMessage session')):
             payload = json.loads(commerce.handle({'action': 'search', 'query': 'x'}))
@@ -332,3 +345,39 @@ class SwapToolTests(unittest.TestCase):
                                              'output_token': 'USDC', 'amount': '0.05'}, client=FakeApi()))
         self.assertTrue(result['success'])
         self.assertNotIn('swapTransaction', json.dumps(result))
+
+
+class ClientTransportTests(unittest.TestCase):
+    """A dead API must say how it is dead: DNS, refusal and slowness are different faults."""
+
+    def failed(self, error):
+        class Opener:
+            def open(self, request, timeout=None):
+                raise error
+        client = CommerceClient('https://commerce.bailey.test', KEY, opener=Opener())
+        with self.assertRaises(CommerceError) as caught:
+            client.summary()
+        return caught.exception
+
+    def test_a_name_that_does_not_resolve_is_named(self):
+        error = self.failed(URLError(socket.gaierror(-2, 'Name or service not known')))
+        self.assertEqual(error.code, 'store_unavailable')
+        self.assertIn('commerce.bailey.test', str(error))
+        self.assertIn('does not resolve', str(error))
+        self.assertIn('nothing was started', str(error))
+
+    def test_a_refused_connection_is_named(self):
+        error = self.failed(URLError(ConnectionRefusedError(61, 'Connection refused')))
+        self.assertIn('refused the connection', str(error))
+
+    def test_a_timeout_says_how_long_it_waited(self):
+        error = self.failed(TimeoutError('timed out'))
+        self.assertIn('did not answer within 45s', str(error))
+
+    def test_the_api_key_never_reaches_the_error(self):
+        error = self.failed(URLError(socket.gaierror(-2, 'Name or service not known')))
+        self.assertNotIn(KEY, str(error))
+
+
+if __name__ == '__main__':
+    unittest.main()

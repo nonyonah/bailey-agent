@@ -6,11 +6,14 @@ is already running is named here; a plan's scheduled runs happen in the commerce
 worker, not in this process.
 """
 import json
+import logging
 import os
 from decimal import Decimal, InvalidOperation
 
 from .payments import tester_identity
 from bailey.commerce.client import CommerceClient, CommerceError, from_env
+
+log = logging.getLogger(__name__)
 
 MAX_BUY_USD = Decimal('5')
 FREQUENCIES = ('daily', 'weekly')
@@ -188,6 +191,8 @@ def handle(args, client=None, **kwargs):
         return json.dumps({'success': False, 'error': str(exc),
                            'code': getattr(exc, 'code', 'invalid_input'),
                            'live_funds_moved': False}, ensure_ascii=False)
-    except Exception:
-        return json.dumps({'success': False, 'error': 'Stock service unavailable; no buy was made',
-                           'live_funds_moved': False}, ensure_ascii=False)
+    except Exception as exc:
+        log.exception('stock tool failed before any buy was made')
+        return json.dumps({'success': False,
+                           'error': f'stock fault before any buy was made: {type(exc).__name__}: {exc}',
+                           'code': 'internal', 'live_funds_moved': False}, ensure_ascii=False)
