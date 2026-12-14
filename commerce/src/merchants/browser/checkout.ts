@@ -203,6 +203,13 @@ export async function reachCardForm(run: Run, options: ReachOptions): Promise<Re
   const scheme = new URL(origin).protocol;
   const steps: string[] = [];
 
+  // The cart is filled from the page's own origin, so a run that has not opened
+  // anything yet (a fresh context starts blank) has to land on the store first:
+  // a fetch from about:blank is refused by the browser before it leaves.
+  if (run.page.url() === 'about:blank') {
+    await run.open(origin);
+  }
+
   // A Shopify storefront fills its cart with this endpoint; the button on the
   // page does the same call and a welcome overlay can cover the button.
   const added = await run.page.evaluate(

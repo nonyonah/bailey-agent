@@ -300,6 +300,11 @@ describe('the API refuses card data', async () => {
     assert.throws(() => assertNoCardData({ card: { number: '4242424242424242' } }), /card data is never accepted/);
     assert.throws(() => assertNoCardData({ note: '4242 4242 4242 4242' }), /card data is never accepted/);
     assert.throws(() => assertNoCardData({ payment: { cvc: '123' } }), /card data is never accepted/);
+    // A store's variant id is a long number that can pass Luhn by chance; it is an
+    // id, and refusing it would make a real shop unbuyable.
+    assert.doesNotThrow(() => assertNoCardData({ variant_id: '45490349506857' }));
+    assert.doesNotThrow(() => assertNoCardData({ items: [{ id: '45490349506857', quantity: 1 }] }));
+    assert.throws(() => assertNoCardData({ note: '45490349506857' }), /card data is never accepted/);
     // A reference, an account number and an amount are not card data.
     assertNoCardData({ reference: 'ord_0123456789', total: { amount: '5200.00', currency: 'NGN' } });
     assertNoCardData({ coordinates: { latitude: 6.5244, longitude: 3.3792 } });
