@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS orders (
   status TEXT NOT NULL, approval_challenge TEXT, approval_verified_at BIGINT, receipt TEXT,
   user_ref_hash TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
   payment TEXT, city TEXT NOT NULL DEFAULT 'Lagos', device TEXT NOT NULL DEFAULT 'desktop',
-  checkout_url TEXT, merchant_order_ref TEXT,
+  checkout_url TEXT, merchant_order_ref TEXT, status_url TEXT,
   UNIQUE(developer_id, idempotency_key));
 CREATE TABLE IF NOT EXISTS reservations (
   order_id TEXT PRIMARY KEY REFERENCES orders(id), developer_id TEXT NOT NULL, currency TEXT NOT NULL,
@@ -141,11 +141,12 @@ CREATE TABLE IF NOT EXISTS webhook_events (
 const ROW_ORDER =
   'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,' +
   'approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at,payment,city,device,checkout_url,' +
-  'merchant_order_ref';
+  'merchant_order_ref,status_url';
 
 interface OrderRow {
   checkout_url: string | null;
   merchant_order_ref: string | null;
+  status_url: string | null;
   id: string;
   developer_id: string;
   merchant: string;
@@ -182,6 +183,8 @@ export interface StoredOrder extends Order {
   readonly checkoutUrl: string | null;
   /** The number the store gave the order it created, once its checkout was placed. */
   readonly merchantOrderRef: string | null;
+  /** Where that order can be watched later without signing in. */
+  readonly statusUrl: string | null;
 }
 
 /** The two chains a stock buy can settle on. */
@@ -340,6 +343,7 @@ function toOrder(row: OrderRow): StoredOrder {
     device: row.device,
     checkoutUrl: row.checkout_url ?? null,
     merchantOrderRef: row.merchant_order_ref ?? null,
+    statusUrl: row.status_url ?? null,
   };
 }
 
@@ -368,6 +372,7 @@ export class Store {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS device TEXT NOT NULL DEFAULT 'desktop';
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS checkout_url TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS merchant_order_ref TEXT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS status_url TEXT;
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS rule TEXT NOT NULL DEFAULT '{"kind":"always"}';
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
       ALTER TABLE stock_attempts ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
@@ -847,9 +852,11 @@ export class Store {
     return { id: row.id, name: row.name, webhookUrl: row.webhook_url, webhookSecretId: row.webhook_secret_id, testMode: num(row.test_mode) === 1 };
   }
 
-  /** The store's own number for the order its checkout created. */
-  async setMerchantOrderRef(orderId: string, ref: string, now = Date.now()): Promise<void> {
-    await this.#all('UPDATE orders SET merchant_order_ref=$2, updated_at=$3 WHERE id=$1', [orderId, ref, now]);
+  /** The store's own number for the order its checkout created, and where to watch it. */
+  async setMerchantPlaced(orderId: string, placed: { ref: string | null; statusUrl: string | null }, now = Date.now()): Promise<void> {
+    await this.#all('UPDATE orders SET merchant_order_ref=COALESCE($2, merchant_order_ref), status_url=COALESCE($3, status_url), updated_at=$4 WHERE id=$1', [
+      orderId, placed.ref, placed.statusUrl, now,
+    ]);
   }
 
   /** One quote's terms, as the API persists them before an order exists. */

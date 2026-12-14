@@ -63,7 +63,10 @@ const RULES: Readonly<Record<string, Readonly<Record<string, Rule>>>> = {
     failed: { next: 'failed', actors: ['system'] },
   },
   awaiting_user: {
-    payment_confirmed: { next: 'paid', actors: ['rail'], requiresApproval: true },
+    // A merchant confirms payment just as a rail does when the money never passed
+    // through us: a bank-transfer order the person paid themselves shows "paid" on
+    // the store's own page, and that page is the evidence.
+    payment_confirmed: { next: 'paid', actors: ['rail', 'merchant'], requiresApproval: true },
     cancelled: { next: 'cancelled', actors: ['human', 'system'] },
     failed: { next: 'failed', actors: ['rail', 'merchant', 'system'] },
   },
