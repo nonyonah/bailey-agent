@@ -57,8 +57,12 @@ export class CommerceError extends Error {
   }
 }
 
+/** What a fault says about itself, so a caller is not told "unavailable" and left guessing. */
 export function asCommerceError(error: unknown): CommerceError {
   if (error instanceof CommerceError) return error;
-  const message = error instanceof RangeError ? error.message : 'commerce service unavailable';
-  return new CommerceError(error instanceof RangeError ? 'invalid_input' : 'internal', message);
+  if (error instanceof RangeError) return new CommerceError('invalid_input', error.message);
+  // A thrown fetch failure, a missing field, a broken assumption: the name and the
+  // message are the difference between a caller who can act and one who cannot.
+  const reason = error instanceof Error ? `${error.name}: ${error.message}` : `thrown ${typeof error}`;
+  return new CommerceError('internal', `commerce fault: ${reason}`.slice(0, 300));
 }
