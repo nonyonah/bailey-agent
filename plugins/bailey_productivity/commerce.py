@@ -1,6 +1,7 @@
 """Agent-facing buy tool. Owner-only, direct-message-only, and read/refuse: no execution."""
 import hashlib
 import json
+import logging
 import os
 import urllib.request
 from decimal import Decimal, InvalidOperation
@@ -34,6 +35,8 @@ _FONT_DIR = Path('/usr/share/fonts/truetype/dejavu')
 _CURRENCY_SYMBOLS = {'NGN': '₦', 'USD': '$', 'GBP': '£', 'EUR': '€'}
 
 SOLANA_ON = os.environ.get('BAILEY_SOLANA', '').strip().lower() in ('1', 'on', 'true', 'yes')
+
+log = logging.getLogger(__name__)
 
 SCHEMA = {
     'name': 'bailey_commerce',
@@ -363,6 +366,11 @@ def dispatch(args, client=None):
         request_key = args.get('request_key')
         if not request_key:
             raise CommerceError('invalid_input', 'a request_key is required so a retry cannot buy twice')
+        # A cold instance answers its first request late; wake it before the purchase
+        # rather than during it, and carry on if the warm-up itself fails.
+        warm = getattr(api, 'warm', None)
+        if callable(warm):
+            warm()
         quote = api.quote(args.get('item_id', ''), _delivery(args),
                           quantity=args.get('quantity', 1), mode=args.get('mode', 'handoff'), user_ref=identity)
         order = api.buy(quote['quote_id'], args.get('mode', 'handoff'), request_key,
@@ -395,6 +403,10 @@ def handle(args, client=None, **kwargs):
         return json.dumps({'success': False, 'error': str(exc),
                            'code': getattr(exc, 'code', 'invalid_input'),
                            'live_funds_moved': False}, ensure_ascii=False)
-    except Exception:
-        return json.dumps({'success': False, 'error': 'Commerce service unavailable; no purchase was started',
-                           'live_funds_moved': False})
+    except Exception as exc:
+        # A crash is not a refusal, and "unavailable" said nothing about why. Name the
+        # fault to the person and keep the traceback in the log for whoever can fix it.
+        log.exception('commerce tool failed before anything was started')
+        return json.dumps({'success': False,
+                           'error': f'commerce fault before anything was started: {type(exc).__name__}: {exc}',
+                           'code': 'internal', 'live_funds_moved': False}, ensure_ascii=False)
