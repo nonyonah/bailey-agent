@@ -61,7 +61,7 @@ export interface KernelCredentials {
   /** Tests only: the CDP connection, so a session can be exercised without one. */
   readonly connect?: (cdpWsUrl: string) => Promise<Browser>;
   readonly fetchImpl?: typeof fetch;
-  /** Kernel's stealth browser, which keeps the TLS fingerprint unremarkable. */
+  /** Kernel's anti-bot handling, which is the reason to use it on a store like Jumia. */
   readonly stealth?: boolean;
   /**
    * Kernel's managed challenge solving and proxy. A store behind Cloudflare (Jumia

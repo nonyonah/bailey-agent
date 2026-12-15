@@ -234,6 +234,20 @@ export interface StockPlansView {
   readonly summary: string;
 }
 
+export interface DeliveryReadView {
+  readonly store: { readonly origin: string };
+  readonly city: string;
+  readonly state: string;
+  readonly reachable: boolean;
+  readonly methods: ReadonlyArray<{ readonly label: string; readonly amount: Money | null }>;
+  readonly shipping: Money | null;
+  readonly total: Money | null;
+  readonly currency: string;
+  readonly reason: string | null;
+  readonly steps: readonly string[];
+  readonly note: string;
+}
+
 export interface StockTransferView {
   readonly id: string;
   readonly chain: 'base' | 'solana';
@@ -447,6 +461,19 @@ export class CommerceClient {
   /** Cancel an order that has not been paid. Refused once money has moved. */
   cancelOrder(orderId: string) {
     return this.#call<OrderView>(`/v1/orders/${encodeURIComponent(orderId)}/cancel`, { method: 'POST' });
+  }
+
+  /** Ask the store's own checkout whether it delivers to an address, and what it charges. */
+  storeShipping(input: { url: string; delivery: StreetAddress; variantId?: string; quantity?: number }) {
+    return this.#call<DeliveryReadView>('/v1/stores/shipping', {
+      method: 'POST',
+      body: JSON.stringify({
+        url: input.url,
+        address: input.delivery,
+        ...(input.variantId ? { variant_id: input.variantId } : {}),
+        ...(input.quantity ? { quantity: input.quantity } : {}),
+      }),
+    });
   }
 
   /** After the person approves: place the order and read the account to pay by hand. */

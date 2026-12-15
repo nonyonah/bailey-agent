@@ -4,7 +4,7 @@
  * Kernel (like Browserbase before it) opens one browser per run and bills for it,
  * so the two things worth proving are that the request is what Kernel documents —
  * a bearer key, stealth on — and that the session is released the moment the run's
- * browser closes.
+ * browser closes, including when the run threw.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -32,10 +32,7 @@ function kernel(options: { fail?: { status: number; body: unknown }; noSocket?: 
       body: init.body === undefined ? null : String(init.body),
     });
     if (options.fail) {
-      return new Response(JSON.stringify(options.fail.body), {
-        status: options.fail.status,
-        headers: { 'content-type': 'application/json' },
-      });
+      return new Response(JSON.stringify(options.fail.body), { status: options.fail.status, headers: { 'content-type': 'application/json' } });
     }
     if (url.endsWith('/browsers')) {
       return new Response(JSON.stringify({
@@ -116,7 +113,6 @@ describe('opening a Kernel browser for a run', () => {
     assert.equal('challenge_handling' in body, false);
     assert.equal('proxy' in body, false);
   });
-
   it('refuses a session that comes back without a socket', async () => {
     const { fetchImpl } = kernel({ noSocket: true });
     await assert.rejects(
@@ -128,9 +124,10 @@ describe('opening a Kernel browser for a run', () => {
 
 describe('choosing where a browser runs', () => {
   it('routes runs through Kernel when its key is set', () => {
-    // The launcher opens nothing until a run calls it, so asking for one is free;
-    // the session itself is covered above, without a network.
-    assert.equal(typeof browserFromEnv({ KERNEL_API_KEY: 'kernel-key' }), 'function');
+    // The launcher opens nothing until a run calls it, so asking for one here is
+    // free; the session itself is covered above, without a network.
+    const launch = browserFromEnv({ KERNEL_API_KEY: 'kernel-key' });
+    assert.equal(typeof launch, 'function', 'a launcher exists once the key does');
   });
 
   it('prefers an explicit CDP endpoint, and takes Browserbase when Kernel is absent', () => {
