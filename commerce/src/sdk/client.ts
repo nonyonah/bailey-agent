@@ -560,11 +560,16 @@ export class CommerceClient {
     });
   }
 
-  /** Whether a card is already stored for this person, and which vault user it is. */
+  /** Whether a card is already stored for this person, which vault user it is, and their vault page. */
   vaultCard(userRef: string) {
-    return this.#call<{ linked: boolean; user_id: string | null; test_mode?: boolean; linked_at?: string }>(
-      `/v1/vault/card?user_ref=${encodeURIComponent(userRef)}`,
-    );
+    return this.#call<{
+      linked: boolean;
+      user_id: string | null;
+      test_mode?: boolean;
+      linked_at?: string;
+      page_url: string;
+      page_expires_at: string;
+    }>(`/v1/vault/card?user_ref=${encodeURIComponent(userRef)}`);
   }
 
   /** The limits this person set, and the page where they change them. */

@@ -134,6 +134,9 @@ CREATE INDEX IF NOT EXISTS vault_sessions_owner ON vault_sessions(user_ref_hash,
 CREATE TABLE IF NOT EXISTS vault_users (
   user_ref_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, test_mode INTEGER NOT NULL DEFAULT 0,
   linked_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS vault_card_limits (
+  user_ref_hash TEXT PRIMARY KEY, per_day TEXT NOT NULL, preset TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '', updated_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS webhook_events (
   id TEXT PRIMARY KEY, source TEXT NOT NULL, received_at BIGINT NOT NULL);
 `;
@@ -1466,6 +1469,33 @@ export class Store {
     );
     if (!row) return null;
     return { userId: row.user_id, testMode: Number(row.test_mode) === 1, linkedAt: num(row.linked_at) };
+  }
+
+  /** The cap a person set on their card in the vault: their own number, or nothing yet. */
+  async vaultCardLimit(userRefHash: string): Promise<{ perDay: string; preset: string; summary: string; updatedAt: number } | null> {
+    const row = await this.#one<{ per_day: string; preset: string; summary: string; updated_at: string | number }>(
+      'SELECT per_day,preset,summary,updated_at FROM vault_card_limits WHERE user_ref_hash=$1',
+      [userRefHash],
+    );
+    if (!row) return null;
+    return { perDay: row.per_day, preset: row.preset, summary: row.summary, updatedAt: num(row.updated_at) };
+  }
+
+  async saveVaultCardLimit(input: { userRefHash: string; perDay: string; preset: string; summary: string; at?: number }): Promise<void> {
+    await this.#all(
+      `INSERT INTO vault_card_limits(user_ref_hash,per_day,preset,summary,updated_at) VALUES($1,$2,$3,$4,$5)
+       ON CONFLICT (user_ref_hash) DO UPDATE SET per_day=$2,preset=$3,summary=$4,updated_at=$5`,
+      [input.userRefHash, input.perDay, input.preset, input.summary, input.at ?? Date.now()],
+    );
+  }
+
+  /** The newest vault link a person opened that has not linked yet, so a page can ask once more. */
+  async pendingVaultSession(userRefHash: string, now = Date.now()): Promise<string | null> {
+    const row = await this.#one<{ id: string }>(
+      'SELECT id FROM vault_sessions WHERE user_ref_hash=$1 AND user_id IS NULL AND expires_at>=$2 ORDER BY created_at DESC LIMIT 1',
+      [userRefHash, now],
+    );
+    return row?.id ?? null;
   }
 
   /** Deliveries are at least once, so a repeat is recognised before it is acted on. */

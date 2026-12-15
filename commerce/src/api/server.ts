@@ -44,7 +44,8 @@ import {
   rulesForPerson,
   sendCaps,
 } from '../stocks/personlimits.ts';
-import { approveLink, limitsLink, passkeyLink, readApproveLink, readLimitsLink } from './limitslink.ts';
+import { approveLink, limitsLink, passkeyLink, readApproveLink, readLimitsLink, readVaultPageLink, vaultPageLink } from './limitslink.ts';
+import { CARD_LIMIT, cardPresetName, readCardLimit, type VaultCardView, type VaultPresets } from '../payments/vaultpreset.ts';
 import { AGENT_PROFILE_PATH, agentProfile } from '../merchants/ucp/profile.ts';
 import { StoreResolver } from '../merchants/resolver.ts';
 import { buyAtUcpStore } from '../merchants/ucp/buy.ts';
@@ -99,6 +100,8 @@ export interface ApiOptions {
   readonly vault?: CardVault;
   readonly vaultSessions?: { create(): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }>;
                         read(id: string): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }> } | null;
+  /** The vault's presets: where a cap a person sets on their card is kept, and by whom it is enforced. */
+  readonly vaultPresets?: VaultPresets | null;
   /** Agentcard's signing secret for its webhooks, and our client id so other clients' events are ignored. */
   readonly vaultWebhook?: { readonly secret: string; readonly clientId: string | null } | null;
   /** The leg that can buy from a store speaking UCP, when the operator set a vault key. */
@@ -548,6 +551,39 @@ export function createApiServer(options: ApiOptions) {
     return `${proto}://${host}`;
   };
 
+  // The card's limit is a shape the vault page and the limits page read the same way.
+  const cardLimitField = () => ({
+    key: 'card_per_day',
+    label: 'Your card, per day',
+    help: 'The most your card may spend in a rolling day. Agentcard refuses a purchase above it before Bailey is asked.',
+    floor: CARD_LIMIT.floor,
+    ceiling: CARD_LIMIT.ceiling,
+    step: CARD_LIMIT.step,
+    unit: 'USD',
+    usd: true,
+  });
+
+  /**
+   * The vault user a person has. A card just stored is known to Agentcard before
+   * any webhook reaches us, so the newest unlinked session is asked about once:
+   * the page should show the card without needing a webhook to have landed.
+   */
+  const vaultUserFor = async (userRefHash: string, at: number) => {
+    const known = await store.vaultUser(userRefHash);
+    if (known) return known;
+    const pending = await store.pendingVaultSession(userRefHash, at);
+    if (!pending || !options.vaultSessions) return null;
+    try {
+      const session = await options.vaultSessions.read(pending);
+      if (!session.user_id) return null;
+      await store.linkVaultUser({ userRefHash, userId: session.user_id, testMode: session.test_mode, at });
+      await store.markVaultSessionLinked(pending, session.user_id, at);
+    } catch {
+      return null;
+    }
+    return store.vaultUser(userRefHash);
+  };
+
   const sendShell = async (response: ServerResponse) => {
     const html = web ? await web.index() : null;
     if (!web || !html) {
@@ -684,7 +720,7 @@ export function createApiServer(options: ApiOptions) {
     // the person by hash and nothing else, and it expires after a week.
     // The limits page is the React app; these two routes are everything it
     // needs. The link is the credential, so neither asks for an API key.
-    if ((path === '/' || path === '/limits' || path === '/approve' || path === '/passkey') && method === 'GET') {
+    if ((path === '/' || path === '/limits' || path === '/approve' || path === '/passkey' || path === '/vault') && method === 'GET') {
       return sendShell(response);
     }
 
@@ -820,6 +856,150 @@ export function createApiServer(options: ApiOptions) {
       send(response, 200, { limits: { ...wanted, updated_at: at }, saved: true });
       return;
     }
+
+    // The card vault page: the card a person stored with their passkey, what the
+    // vault will let it spend, and the limits Bailey enforces beside it. The signed
+    // link is the credential, as on the limits page, and no card number ever
+    // reaches this service.
+    if (options.stocks && (path === '/vault/data' || (path === '/vault' && method === 'POST') || (path === '/vault/session' && method === 'POST'))) {
+      const stockOptions = options.stocks;
+      const read = path === '/vault/data' ? null : await readBody(request);
+      const pick = (name: 'u' | 'until' | 'sig'): string | null => {
+        const fromQuery = url.searchParams.get(name);
+        if (fromQuery !== null) return fromQuery;
+        const fromBody = read?.[name];
+        return typeof fromBody === 'string' ? fromBody : null;
+      };
+      const link = readVaultPageLink({
+        secret: options.approvalSecret,
+        userRefHash: pick('u'),
+        until: pick('until'),
+        sig: pick('sig'),
+        now: at,
+      });
+      if (!link.ok) {
+        send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
+        return;
+      }
+      const userRefHash = link.userRefHash;
+
+      if (path === '/vault/session') {
+        if (!options.vaultSessions) throw new CommerceError('merchant_unsupported', 'card storage is not configured');
+        const session = await options.vaultSessions.create();
+        const expiresAt = Date.parse(session.expires_at);
+        await store.rememberVaultSession({
+          id: session.id, userRefHash, status: session.status, testMode: session.test_mode,
+          createdAt: at, expiresAt: Number.isFinite(expiresAt) ? expiresAt : at + 86_400_000,
+        });
+        send(response, 200, { url: session.url, expires_at: session.expires_at, test_mode: session.test_mode });
+        return;
+      }
+
+      if (path === '/vault/data') {
+        const vaultUser = await vaultUserFor(userRefHash, at);
+        const presets = options.vaultPresets ?? null;
+        const storedCardLimit = await store.vaultCardLimit(userRefHash);
+        let cards: VaultCardView[] = [];
+        let vaultNote: string | null = null;
+        if (vaultUser && presets) {
+          try {
+            cards = await presets.cards(vaultUser.userId);
+          } catch (error) {
+            vaultNote = error instanceof Error ? error.message : 'the vault did not answer';
+          }
+        }
+        // A cap saved before the card was stored is put on the card now: attaching
+        // twice is one attachment, so asking every time is safe.
+        let summary = storedCardLimit?.summary ?? null;
+        let attached = false;
+        if (storedCardLimit && presets && cards.length > 0) {
+          try {
+            const preset = (await presets.read(storedCardLimit.preset)) ?? (await presets.save(storedCardLimit.preset, storedCardLimit.perDay));
+            summary = preset.summary;
+            for (const card of cards) {
+              if (!preset.attachedCards.includes(card.id)) await presets.attach(storedCardLimit.preset, card.id);
+            }
+            attached = true;
+          } catch (error) {
+            vaultNote = error instanceof Error ? error.message : 'the vault did not answer';
+          }
+        }
+        const storedLimits = await store.stockLimits(userRefHash);
+        send(response, 200, {
+          card: {
+            linked: vaultUser !== null,
+            test_mode: vaultUser?.testMode ?? false,
+            cards: cards.map((card) => ({
+              brand: card.brand, last4: card.last4, expiry_month: card.expiryMonth, expiry_year: card.expiryYear,
+            })),
+            note: vaultNote,
+          },
+          card_limit: {
+            per_day: storedCardLimit?.perDay ?? Number(CARD_LIMIT.default).toFixed(2),
+            source: storedCardLimit ? 'saved' : 'default',
+            summary,
+            attached,
+            updated_at: storedCardLimit?.updatedAt ?? null,
+            field: cardLimitField(),
+          },
+          limits: storedLimits ?? defaultPersonLimits(stockOptions.rules),
+          fields: limitFields(stockOptions.rules),
+          note: 'The card limit is what Agentcard will authorise on your card. The Bailey limits are what your own wallet may move and what stock buys may spend: neither replaces the other.',
+        });
+        return;
+      }
+
+      // POST /vault: one or both numbers. Everything is checked before anything is
+      // written, so a card limit the vault would refuse leaves the Bailey limits as
+      // they were rather than half-saved.
+      const body = read ?? {};
+      let wantedLimits: ReturnType<typeof readPersonLimits> | null = null;
+      if (body.values !== undefined) {
+        const values = body.values;
+        if (!values || typeof values !== 'object' || Array.isArray(values)) {
+          throw new CommerceError('invalid_input', 'send the numbers as values');
+        }
+        const before = (await store.stockLimits(userRefHash)) ?? defaultPersonLimits(stockOptions.rules);
+        wantedLimits = readPersonLimits(values as Record<string, unknown>, stockOptions.rules, before);
+      }
+      let wantedCard: { perDay: string; cards: string[] } | null = null;
+      if (body.card_limit !== undefined && body.card_limit !== null) {
+        const raw = body.card_limit;
+        const perDay = readCardLimit(typeof raw === 'string' ? raw : (raw as Record<string, unknown>).per_day);
+        const vaultUser = await vaultUserFor(userRefHash, at);
+        if (!vaultUser) throw new CommerceError('invalid_input', 'add a card to the vault before setting a limit on it');
+        const presets = options.vaultPresets ?? null;
+        if (!presets) throw new CommerceError('rail_unavailable', 'the card vault is not configured on this deployment');
+        const cards = await presets.cards(vaultUser.userId);
+        if (cards.length === 0) throw new CommerceError('invalid_input', 'no card is stored in the vault for this person yet');
+        wantedCard = { perDay, cards: cards.map((card) => card.id) };
+      }
+      if (wantedLimits === null && wantedCard === null) {
+        throw new CommerceError('invalid_input', 'send limits or a card_limit to save');
+      }
+
+      let savedLimits: Record<string, unknown> | null = null;
+      if (wantedLimits) {
+        await store.saveStockLimits({ userRefHash, ...wantedLimits, updated_at: at });
+        savedLimits = { ...wantedLimits, updated_at: at };
+      }
+      let savedCard: Record<string, unknown> | null = null;
+      if (wantedCard) {
+        const presets = options.vaultPresets as VaultPresets;
+        const preset = cardPresetName(userRefHash);
+        const saved = await presets.save(preset, wantedCard.perDay);
+        for (const cardId of wantedCard.cards) await presets.attach(preset, cardId);
+        await store.saveVaultCardLimit({ userRefHash, perDay: wantedCard.perDay, preset, summary: saved.summary, at });
+        savedCard = { per_day: wantedCard.perDay, summary: saved.summary, updated_at: at };
+      }
+      send(response, 200, {
+        saved: true,
+        ...(savedLimits ? { limits: savedLimits } : {}),
+        ...(savedCard ? { card_limit: savedCard } : {}),
+      });
+      return;
+    }
+
 
     // Solana swaps: quote now, sign on the person's own device, nothing moves here.
     const swapMaxUnits = (): Record<string, number> => ({
@@ -1974,10 +2154,14 @@ export function createApiServer(options: ApiOptions) {
     if (path === '/v1/vault/card' && method === 'GET') {
       const ref = String(url.searchParams.get('user_ref') ?? '').trim();
       if (ref.length === 0) throw new CommerceError('invalid_input', "pass user_ref= to read a person's stored card");
-      const stored = await store.vaultUser(store.userRefHash(ref, options.userSalt));
+      const userRefHash = store.userRefHash(ref, options.userSalt);
+      const stored = await store.vaultUser(userRefHash);
+      // The page where they see the card and set what it may spend. It is theirs to
+      // open: the link names them by hash and nothing else.
+      const page = vaultPageLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
       send(response, 200, stored
-        ? { linked: true, user_id: stored.userId, test_mode: stored.testMode, linked_at: new Date(stored.linkedAt).toISOString() }
-        : { linked: false, user_id: null });
+        ? { linked: true, user_id: stored.userId, test_mode: stored.testMode, linked_at: new Date(stored.linkedAt).toISOString(), page_url: page.url, page_expires_at: page.expires_at }
+        : { linked: false, user_id: null, page_url: page.url, page_expires_at: page.expires_at });
       return;
     }
 

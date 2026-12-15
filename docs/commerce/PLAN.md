@@ -44,6 +44,7 @@ proposal is wrong.
 | A browser purchase, approved then placed | `POST /v1/stores/checkout`, `POST /v1/orders/:id/place-transfer` | Built: order and ceiling first, the store driven only after approval, and a checkout above the ceiling refused with `402 spend_cap` |
 | The person's own card, stored once with a passkey | `payments/vaultsession.ts`, `POST /v1/vault/session` | Live: one link per person; Agentcard keeps the card, we keep the user id |
 | A card that arrives without polling | `payments/vaultwebhook.ts`, `POST /agentcard/webhooks` | Built: signed deliveries, five-minute window, one row per person |
+| A vault page: the card, the vault's cap on it, and Bailey's limits told apart | `frontend/src/pages/vault.tsx`, `payments/vaultpreset.ts`, `GET /vault/data`, `POST /vault` | Built: one signed link; the card limit is an Agentcard preset the person sets, enforced by the vault |
 
 Everything above is one job done well: buy tokenized stock, safely, with a human
 in the loop. The rest of this plan turns that into a general commerce tool.
