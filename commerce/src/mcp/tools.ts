@@ -180,7 +180,7 @@ export const schemas = {
     inputSchema: z.object({ user_ref: z.string().min(1).max(200).optional() }),
   },
   stock_activity: {
-    description: 'Every stock buy attempt for this person — bought, refused, failed, or skipped by a plan’s rule — with the reason and price it judged.',
+    description: 'Everything this person’s wallet has done: every stock buy attempt — bought, refused, failed, or skipped by a plan’s rule — and every transfer out, on Base and on Solana, with the explorer link for the chain that witnessed it. A transfer whose signing refused is listed with its reason.',
     inputSchema: z.object({ user_ref: z.string().min(1).max(200).optional() }),
   },
   stock_limits: {
@@ -604,11 +604,18 @@ export function createToolHandlers(options: {
     async activity(input: { user_ref?: string }): Promise<ToolResult> {
       try {
         const person = who(input.user_ref);
-        const [attempts, portfolio] = await Promise.all([
+        const [attempts, portfolio, transfers] = await Promise.all([
           options.client.stockAttempts(person),
           options.client.stockPortfolio(person),
+          options.client.stockTransfers(person),
         ]);
-        return ok({ ...attempts, portfolio: { positions: portfolio.positions, total_value: portfolio.total_value, week: portfolio.week } });
+        return ok({
+          ...attempts,
+          transfers: transfers.transfers,
+          transfers_summary: transfers.summary,
+          portfolio: { positions: portfolio.positions, total_value: portfolio.total_value, week: portfolio.week },
+          next_step: 'A transfer is reported from its explorer link, never from this list alone: the chain confirms it, not this response.',
+        });
       } catch (error) {
         return fail(error);
       }

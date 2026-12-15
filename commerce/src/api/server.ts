@@ -34,6 +34,7 @@ import { solscanTx } from '../stocks/solana.ts';
 import { buySolanaStock } from '../stocks/solanabuy.ts';
 import type { StockRuntime } from '../config.ts';
 import { attemptView, describePlans, nextRunAt, parseFrequency, planView } from '../stocks/plans.ts';
+import { describeTransfers, stockTransferView } from '../stocks/transferlog.ts';
 import { portfolioView } from '../stocks/portfolio.ts';
 import { parseRule, serializeRule } from '../stocks/signals.ts';
 import { remainingThisWeek } from '../stocks/limits.ts';
@@ -1788,6 +1789,29 @@ export function createApiServer(options: ApiOptions) {
         // A test deployment signs native sends too, so the whole ceremony can be
         // walked on a chain whose money is worthless before any of it is real.
         const testnet = rules.network !== 'mainnet';
+        // Every transfer is written down as it leaves: the hash when it went, the
+        // reason when it did not. A log that kept only the happy path could not
+        // answer "did that go through?".
+        const logTransfer = async (
+          entry: { userRefHash: string; chain: 'base' | 'solana'; asset: string; to: string; amount: string; amountUnits: string; symbol: string },
+          sendIt: () => Promise<{ txHash: string; explorer: string }>,
+        ): Promise<{ txHash: string; explorer: string }> => {
+          try {
+            const sent = await sendIt();
+            await store.recordStockTransfer({ ...entry, network: rules.network, outcome: 'sent', txHash: sent.txHash, explorer: sent.explorer });
+            return sent;
+          } catch (error) {
+            const said = error instanceof Error ? error.message.trim().split('\n')[0] : '';
+            await store.recordStockTransfer({
+              ...entry,
+              network: rules.network,
+              outcome: 'failed',
+              reason: said || 'the transfer failed',
+            });
+            throw error;
+          }
+        };
+
         if (asset === 'native' && chain === 'base') {
           throw new CommerceError('invalid_input', 'Base moves USDC here, not ETH; send SOL on Solana to test a native transfer');
         }
@@ -1826,15 +1850,21 @@ export function createApiServer(options: ApiOptions) {
               theirs.caps,
             );
             if (!testnet) await requirePasskey(userRefHash, { chain: 'solana', asset: 'usdc', to: plan.to, amount: plan.amount });
-            const { signature } = await solanaSigner.sendUsdc(
-              plan.transaction,
-              { to: plan.to, mint, sourceAta: associatedTokenAddress(wallet.address, mint), destinationAta: plan.destination_ata, amountUnits: BigInt(plan.amount_units) },
-              wallet.walletId,
-              { cluster },
+            const sent = await logTransfer(
+              { userRefHash, chain: 'solana', asset: 'usdc', to: plan.to, amount: plan.amount, amountUnits: String(plan.amount_units), symbol: plan.symbol },
+              async () => {
+                const { signature } = await solanaSigner.sendUsdc(
+                  plan.transaction,
+                  { to: plan.to, mint, sourceAta: associatedTokenAddress(wallet.address, mint), destinationAta: plan.destination_ata, amountUnits: BigInt(plan.amount_units) },
+                  wallet.walletId,
+                  { cluster },
+                );
+                return { txHash: signature, explorer: solscanTx(signature, cluster) };
+              },
             );
             send(response, 201, {
               sent: true, mock: false, network: rules.network, chain: 'solana', asset: 'usdc', to: plan.to, amount: plan.amount,
-              symbol: plan.symbol, from: wallet.address, signature, explorer: solscanTx(signature, cluster),
+              symbol: plan.symbol, from: wallet.address, signature: sent.txHash, explorer: sent.explorer,
               cap: plan.cap, reason: null, destination_ata: plan.destination_ata, created_destination: plan.created_destination,
             });
             return;
@@ -1842,10 +1872,16 @@ export function createApiServer(options: ApiOptions) {
 
           const plan = planSolanaTransfer({ asset: 'native', from: wallet.address, to, amount, blockhash: await latestBlockhash(cluster) }, theirs.caps);
           if (!testnet) await requirePasskey(userRefHash, { chain: 'solana', asset: 'native', to: plan.to, amount: plan.amount });
-          const { signature } = await solanaSigner.sendTransfer(plan.transaction, { to: plan.to, lamports: plan.lamports }, wallet.walletId, { cluster });
+          const sent = await logTransfer(
+            { userRefHash, chain: 'solana', asset: 'native', to: plan.to, amount: plan.amount, amountUnits: String(plan.lamports), symbol: plan.symbol },
+            async () => {
+              const { signature } = await solanaSigner.sendTransfer(plan.transaction, { to: plan.to, lamports: plan.lamports }, wallet.walletId, { cluster });
+              return { txHash: signature, explorer: solscanTx(signature, cluster) };
+            },
+          );
           send(response, 201, {
             sent: true, mock: false, network: rules.network, chain: 'solana', asset: 'native', to: plan.to, amount: plan.amount,
-            symbol: plan.symbol, from: wallet.address, signature, explorer: solscanTx(signature, cluster),
+            symbol: plan.symbol, from: wallet.address, signature: sent.txHash, explorer: sent.explorer,
             cap: plan.cap, reason: null,
           });
           return;
@@ -1869,13 +1905,19 @@ export function createApiServer(options: ApiOptions) {
         if (rules.network === 'mainnet') {
           await requirePasskey(userRefHash, { chain: 'base', asset, to, amount: plan.amount });
         }
-        const { hash } = await stocks.signer.transfer(
-          { chainId: plan.chain_id, asset: plan.asset, to: plan.recipient, amountUnits: plan.amount_units },
-          wallet.walletId,
+        const sent = await logTransfer(
+          { userRefHash, chain, asset, to: plan.recipient, amount: plan.amount, amountUnits: plan.amount_units, symbol: plan.symbol },
+          async () => {
+            const { hash } = await stocks.signer.transfer(
+              { chainId: plan.chain_id, asset: plan.asset, to: plan.recipient, amountUnits: plan.amount_units },
+              wallet.walletId,
+            );
+            return { txHash: hash, explorer: basescanTx(rules.network, hash) };
+          },
         );
         send(response, 201, {
           sent: true, mock: false, network: rules.network, chain, asset, to: plan.recipient, amount: plan.amount,
-          symbol: plan.symbol, from: wallet.address, signature: hash, explorer: basescanTx(rules.network, hash),
+          symbol: plan.symbol, from: wallet.address, signature: sent.txHash, explorer: sent.explorer,
           cap: plan.cap, reason: null,
         });
         return;
@@ -1977,6 +2019,28 @@ export function createApiServer(options: ApiOptions) {
         if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_plan_cancel');
         const cancelled = await store.updateStockPlan(plan.id, { active: false }, at);
         send(response, 200, { plan: planView(cancelled), cancelled: true });
+        return;
+      }
+
+      // Every transfer out of this person's wallet, on either chain, newest first.
+      if (method === 'GET' && path === '/v1/stocks/transfers') {
+        const person = String(url.searchParams.get('user_ref') ?? '').trim();
+        if (!person) throw new CommerceError('invalid_input', 'pass user_ref so the log belongs to someone');
+        const wanted = url.searchParams.get('chain');
+        if (wanted !== null && wanted !== 'base' && wanted !== 'solana') {
+          throw new CommerceError('invalid_input', 'chain is base or solana');
+        }
+        const asked = Number(url.searchParams.get('limit') ?? '20');
+        const userRefHash = store.userRefHash(person, options.userSalt);
+        const transfers = await store.stockTransfers(userRefHash, {
+          ...(wanted === null ? {} : { chain: wanted as 'base' | 'solana' }),
+          ...(Number.isFinite(asked) ? { limit: asked } : {}),
+        });
+        send(response, 200, {
+          transfers: transfers.map(stockTransferView),
+          summary: describeTransfers(transfers),
+          note: 'A transfer is listed once it has a hash, and a refused one is listed with the reason. The explorer link is the chain\'s own witness.',
+        });
         return;
       }
 

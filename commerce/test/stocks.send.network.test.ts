@@ -101,13 +101,27 @@ function solanaStub(calls: SolanaCall[], usdcCalls: UsdcCall[] = []) {
 }
 
 /** The stocks runtime with only what a send needs, since nothing here buys. */
-function runtime(network: 'sepolia' | 'mainnet', calls: Call[], solanaCalls?: SolanaCall[], usdcCalls?: UsdcCall[]): StockRuntime {
+function runtime(
+  network: 'sepolia' | 'mainnet',
+  calls: Call[],
+  solanaCalls?: SolanaCall[],
+  usdcCalls?: UsdcCall[],
+  failTransfer?: string,
+): StockRuntime {
+  const signer = signerStub(calls);
   return {
     rules: stockRulesFromEnv({ STOCKS_ENABLED: 'true', NETWORK: network }),
     catalogue: {} as never,
     dex: {} as never,
     chain: {} as never,
-    signer: signerStub(calls) as never,
+    signer: (failTransfer
+      ? {
+          ...signer,
+          async transfer() {
+            throw new Error(failTransfer);
+          },
+        }
+      : signer) as never,
     solana: {
       stocks: {} as never,
       jupiter: {} as never,
@@ -132,7 +146,12 @@ function solanaRpc(existing: readonly string[]): typeof fetch {
   }) as unknown as typeof fetch;
 }
 
-async function apiOn(network: 'sepolia' | 'mainnet', withSolana = false, existingTokenAccounts: readonly string[] = []) {
+async function apiOn(
+  network: 'sepolia' | 'mainnet',
+  withSolana = false,
+  existingTokenAccounts: readonly string[] = [],
+  failTransfer?: string,
+) {
   const directory = await mkdtemp(path.join(tmpdir(), `commerce-send-${network}-`));
   const store = new Store(path.join(directory, 'send.db'));
   const developer = await store.registerDeveloper({ name: `send-${network}`, testMode: true });
@@ -151,7 +170,7 @@ async function apiOn(network: 'sepolia' | 'mainnet', withSolana = false, existin
       weekly: parseMoney('1000000.00', 'NGN'),
       monthly: parseMoney('2000000.00', 'NGN'),
     }),
-    stocks: runtime(network, calls, withSolana ? solanaCalls : undefined, usdcCalls),
+    stocks: runtime(network, calls, withSolana ? solanaCalls : undefined, usdcCalls, failTransfer),
     solanaFetch: solanaRpc(existingTokenAccounts),
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -176,6 +195,13 @@ const send = (api: { base: string; key: string }, body: Record<string, unknown>)
     headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
     body: JSON.stringify({ user_ref: 'person-network', ...body }),
   });
+
+const transfers = async (api: { base: string; key: string }, query = '') => {
+  const answered = await fetch(`${api.base}/v1/stocks/transfers?user_ref=person-network${query}`, {
+    headers: { 'x-api-key': api.key },
+  });
+  return { answered, body: (await answered.json()) as Record<string, any> };
+};
 
 describe('a transfer on Base Sepolia', () => {
   let api: Awaited<ReturnType<typeof apiOn>>;
@@ -237,6 +263,32 @@ describe('a transfer on Base Sepolia', () => {
     assert.equal(answered.status, 402, JSON.stringify(body));
     assert.equal(body.error, 'spend_cap');
     assert.equal(api.calls.length, before, 'nothing was signed');
+  });
+
+  it('writes the transfer down with the hash the chain witnessed', async () => {
+    const { answered, body } = await transfers(api);
+    assert.equal(answered.status, 200, JSON.stringify(body));
+    assert.equal(body.transfers.length, 1, 'one transfer left this wallet; the refusals left nothing');
+    const entry = body.transfers[0];
+    assert.equal(entry.chain, 'base');
+    assert.equal(entry.asset, 'usdc');
+    assert.equal(entry.symbol, 'USDC');
+    assert.equal(entry.amount, '1.5');
+    assert.equal(entry.amount_units, '1500000');
+    assert.equal(entry.to, RECIPIENT);
+    assert.equal(entry.network, 'sepolia');
+    assert.equal(entry.outcome, 'sent');
+    assert.equal(entry.tx_hash, HASH);
+    assert.match(String(entry.explorer), /^https:\/\/sepolia\.basescan\.org\/tx\/0x/);
+    assert.match(String(body.summary), /1\.5 USDC on base/);
+  });
+
+  it('answers only a chain it has, and asks who the log belongs to', async () => {
+    const { answered, body } = await transfers(api, '&chain=tron');
+    assert.equal(answered.status, 400, JSON.stringify(body));
+    assert.equal(body.error, 'invalid_input');
+    const nobody = await fetch(`${api.base}/v1/stocks/transfers`, { headers: { 'x-api-key': api.key } });
+    assert.equal(nobody.status, 400);
   });
 });
 
@@ -341,6 +393,23 @@ describe('a USDC transfer on devnet', () => {
     assert.deepEqual(call?.programs, [SPL_ASSOCIATED_PROGRAM, SPL_PROGRAM]);
   });
 
+  it('logs it on the Solana side, with the cluster it signed on', async () => {
+    const { answered, body } = await transfers(api, '&chain=solana');
+    assert.equal(answered.status, 200, JSON.stringify(body));
+    assert.equal(body.transfers.length, 1);
+    const entry = body.transfers[0];
+    assert.equal(entry.chain, 'solana');
+    assert.equal(entry.asset, 'usdc');
+    assert.equal(entry.amount, '2.5');
+    assert.equal(entry.amount_units, '2500000');
+    assert.equal(entry.tx_hash, '5'.repeat(64));
+    assert.match(String(entry.explorer), /cluster=devnet/);
+    assert.equal(entry.outcome, 'sent');
+    // Nothing on the other chain's side of the log.
+    const base = await transfers(api, '&chain=base');
+    assert.equal(base.body.transfers.length, 0);
+  });
+
   it('still holds the person’s own USDC cap', async () => {
     const answered = await send(api, { chain: 'solana', asset: 'usdc', to: RECIPIENT_SOL, amount: '999' });
     const body = (await answered.json()) as Record<string, any>;
@@ -373,5 +442,32 @@ describe('a USDC transfer from a wallet that holds none', () => {
     assert.equal(body.error, 'invalid_input');
     assert.match(String(body.message), /no USDC token account/);
     assert.equal(api.usdcCalls.length, 0, 'nothing was signed');
+  });
+});
+
+describe('a transfer the signer refused', () => {
+  let api: Awaited<ReturnType<typeof apiOn>>;
+
+  before(async () => {
+    api = await apiOn('sepolia', false, [], 'the signer refused: inactive account');
+  });
+
+  after(async () => {
+    await api.close();
+  });
+
+  it('is written down with the reason and no hash, so nobody has to guess', async () => {
+    const answered = await send(api, { chain: 'base', asset: 'usdc', to: RECIPIENT, amount: '1' });
+    assert.equal(answered.status, 500, JSON.stringify(await answered.json()));
+    const { answered: log, body } = await transfers(api);
+    assert.equal(log.status, 200, JSON.stringify(body));
+    assert.equal(body.transfers.length, 1);
+    const entry = body.transfers[0];
+    assert.equal(entry.outcome, 'failed');
+    assert.equal(entry.tx_hash, null);
+    assert.equal(entry.explorer, null);
+    assert.equal(entry.amount, '1');
+    assert.match(String(entry.reason), /inactive account/);
+    assert.match(String(body.summary), /failed: the signer refused/);
   });
 });

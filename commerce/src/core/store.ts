@@ -101,6 +101,11 @@ CREATE TABLE IF NOT EXISTS stock_attempts (
   network TEXT NOT NULL, chain TEXT NOT NULL DEFAULT 'base', outcome TEXT NOT NULL, reason TEXT NOT NULL,
   tx_hash TEXT, tokens_atomic TEXT, at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS stock_attempts_user ON stock_attempts(user_ref_hash, at);
+CREATE TABLE IF NOT EXISTS stock_transfers (
+  id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, chain TEXT NOT NULL, asset TEXT NOT NULL,
+  to_address TEXT NOT NULL, amount TEXT NOT NULL, amount_units TEXT NOT NULL, network TEXT NOT NULL,
+  symbol TEXT NOT NULL, tx_hash TEXT, explorer TEXT, outcome TEXT NOT NULL, reason TEXT, at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS stock_transfers_user ON stock_transfers(user_ref_hash, at);
 CREATE TABLE IF NOT EXISTS stock_quotes (
   symbol TEXT NOT NULL, price_micros BIGINT NOT NULL, at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS stock_quotes_symbol ON stock_quotes(symbol, at);
@@ -245,6 +250,64 @@ export interface StockAttempt {
   readonly txHash: string | null;
   readonly tokensAtomic: string | null;
   readonly at: number;
+}
+
+/** One transfer out of a person's own wallet, on the chain it left from. */
+export interface StockTransfer {
+  readonly id: string;
+  readonly userRefHash: string;
+  readonly chain: StockChain;
+  /** `usdc` or `native`: what was moved. */
+  readonly asset: string;
+  readonly to: string;
+  /** The amount as it was asked for, such as `1.5`. */
+  readonly amount: string;
+  /** The same amount in the currency's smallest unit. */
+  readonly amountUnits: string;
+  readonly network: 'sepolia' | 'mainnet';
+  readonly symbol: string;
+  readonly txHash: string | null;
+  readonly explorer: string | null;
+  /** `sent` once the chain has a hash, `failed` when signing or sending refused. */
+  readonly outcome: 'sent' | 'failed';
+  readonly reason: string | null;
+  readonly at: number;
+}
+
+interface StockTransferRow {
+  id: string;
+  user_ref_hash: string;
+  chain: string;
+  asset: string;
+  to_address: string;
+  amount: string;
+  amount_units: string;
+  network: string;
+  symbol: string;
+  tx_hash: string | null;
+  explorer: string | null;
+  outcome: string;
+  reason: string | null;
+  at: string | number;
+}
+
+function toStockTransfer(row: StockTransferRow): StockTransfer {
+  return {
+    id: row.id,
+    userRefHash: row.user_ref_hash,
+    chain: row.chain === 'solana' ? 'solana' : 'base',
+    asset: row.asset,
+    to: row.to_address,
+    amount: row.amount,
+    amountUnits: row.amount_units,
+    network: row.network === 'mainnet' ? 'mainnet' : 'sepolia',
+    symbol: row.symbol,
+    txHash: row.tx_hash,
+    explorer: row.explorer,
+    outcome: row.outcome === 'sent' ? 'sent' : 'failed',
+    reason: row.reason,
+    at: num(row.at),
+  };
 }
 
 interface StockPlanRow {
@@ -1134,6 +1197,47 @@ export class Store {
       [userRefHash, limit],
     );
     return rows.map(toStockAttempt);
+  }
+
+  /** Every transfer out of a wallet is written down, both chains, whether it left or not. */
+  async recordStockTransfer(input: {
+    userRefHash: string;
+    chain: StockChain;
+    asset: string;
+    to: string;
+    amount: string;
+    amountUnits: string;
+    network: 'sepolia' | 'mainnet';
+    symbol: string;
+    txHash?: string | null;
+    explorer?: string | null;
+    outcome: 'sent' | 'failed';
+    reason?: string | null;
+    now?: number;
+  }): Promise<StockTransfer> {
+    const id = newId('xfr');
+    await this.#all(
+      `INSERT INTO stock_transfers(id,user_ref_hash,chain,asset,to_address,amount,amount_units,network,symbol,tx_hash,explorer,outcome,reason,at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+      [id, input.userRefHash, input.chain, input.asset, input.to, input.amount, input.amountUnits, input.network,
+       input.symbol, input.txHash ?? null, input.explorer ?? null, input.outcome, input.reason ?? null, input.now ?? Date.now()],
+    );
+    const row = await this.#one<StockTransferRow>('SELECT * FROM stock_transfers WHERE id=$1', [id]);
+    return toStockTransfer(row as StockTransferRow);
+  }
+
+  async stockTransfers(userRefHash: string, options: { chain?: StockChain; limit?: number } = {}): Promise<StockTransfer[]> {
+    const limit = Math.min(Math.max(options.limit ?? 20, 1), 100);
+    const rows = options.chain
+      ? await this.#all<StockTransferRow>(
+          'SELECT * FROM stock_transfers WHERE user_ref_hash=$1 AND chain=$2 ORDER BY at DESC LIMIT $3',
+          [userRefHash, options.chain, limit],
+        )
+      : await this.#all<StockTransferRow>(
+          'SELECT * FROM stock_transfers WHERE user_ref_hash=$1 ORDER BY at DESC LIMIT $2',
+          [userRefHash, limit],
+        );
+    return rows.map(toStockTransfer);
   }
 
   /** What a user has actually bought in the rolling week, refusals excluded. */
