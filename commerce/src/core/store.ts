@@ -384,6 +384,7 @@ export class Store {
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS rule TEXT NOT NULL DEFAULT '{"kind":"always"}';
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
       ALTER TABLE stock_attempts ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
+      ALTER TABLE developers ADD COLUMN IF NOT EXISTS revoked_at BIGINT;
     `);
   }
 
@@ -420,7 +421,7 @@ export class Store {
     if (input.webhookUrl && !/^https:\/\//.test(input.webhookUrl)) {
       throw new CommerceError('invalid_input', 'webhook url must be https');
     }
-    const apiKey = `bc_live_${randomBytes(24).toString('base64url')}`;
+    const apiKey = mintApiKey();
     const id = newId('dev');
     const now = input.now ?? Date.now();
     await this.#all(
@@ -466,11 +467,30 @@ export class Store {
   async developerByKey(rawKey: string): Promise<Developer | null> {
     if (typeof rawKey !== 'string' || rawKey.length < 20) return null;
     const row = await this.#one<{ id: string; name: string; webhook_url: string | null; webhook_secret_id: string | null; test_mode: number }>(
-      'SELECT id,name,webhook_url,webhook_secret_id,test_mode FROM developers WHERE key_hash=$1',
+      'SELECT id,name,webhook_url,webhook_secret_id,test_mode FROM developers WHERE key_hash=$1 AND revoked_at IS NULL',
       [hashKey(rawKey)],
     );
     if (!row) return null;
     return { id: row.id, name: row.name, webhookUrl: row.webhook_url, webhookSecretId: row.webhook_secret_id, testMode: num(row.test_mode) === 1 };
+  }
+
+  /**
+   * Retirement, not deletion: the key stops working the moment it is revoked, and
+   * the account's own history stays behind it so a support question can be answered.
+   */
+  async revokeDeveloperKey(developerId: string, now = Date.now()): Promise<boolean> {
+    const row = await this.#one<{ revoked_at: string | number | null }>('SELECT revoked_at FROM developers WHERE id=$1', [developerId]);
+    if (!row) throw new CommerceError('not_found', 'no such developer');
+    await this.#all('UPDATE developers SET revoked_at=$2 WHERE id=$1', [developerId, now]);
+    return row.revoked_at === null;
+  }
+
+  /** A new key for the same account, in the same breath as retiring the old one. */
+  async rotateDeveloperKey(developerId: string): Promise<{ apiKey: string; keyPrefix: string }> {
+    const apiKey = mintApiKey();
+    await this.#all('UPDATE developers SET key_hash=$2,key_prefix=$3,revoked_at=NULL WHERE id=$1',
+      [developerId, hashKey(apiKey), apiKey.slice(0, 14)]);
+    return { apiKey, keyPrefix: apiKey.slice(0, 14) };
   }
 
   /** Units held and settled per rolling window, for one currency. */
@@ -1509,6 +1529,11 @@ export class Store {
       [id, source, now],
     );
   }
+}
+
+/** The one shape an API key takes, so every place that mints one mints the same thing. */
+function mintApiKey(): string {
+  return `bc_live_${randomBytes(24).toString('base64url')}`;
 }
 
 function hashKey(rawKey: string): string {

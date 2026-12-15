@@ -101,16 +101,29 @@ time they ask and return the same two everywhere after that, and every buy signs
 from theirs. Connect from ChatGPT, Claude or the API, and the addresses follow the
 account.
 
-A deployment on the mock network opens `POST /v1/signup`, which mints a test-mode
-key so a visitor can try the API without asking anyone:
+`POST /v1/signup` mints a test-mode key so a visitor can try the API without
+asking anyone. It is **closed unless an operator opens it**:
+
+- `COMMERCE_SIGNUP=on` opens it on the mock network only. A mainnet deployment
+  stays closed however it is asked, because a key minted there can spend.
+- `COMMERCE_SIGNUP=secret` with `COMMERCE_SIGNUP_SECRET` (32 characters or more)
+  mints a key only for a caller that sends `x-signup-secret: <secret>`, on any
+  network. A secret that is missing or too short falls back to closed.
 
 ```sh
+# open on the mock network
 KEY=$(curl -s -X POST https://<host>/v1/signup -H 'content-type: application/json' -d '{"name":"judge"}' | jq -r .api_key)
+
+# gated on any network
+KEY=$(curl -s -X POST https://<host>/v1/signup -H 'content-type: application/json' \
+  -H "x-signup-secret: $COMMERCE_SIGNUP_SECRET" -d '{"name":"team"}' | jq -r .api_key)
 curl -s "https://<host>/v1/stocks?chain=solana" -H "x-api-key: $KEY"
 ```
 
-It is off on mainnet unless `COMMERCE_SIGNUP=on`, and it hands out three keys an
-hour per address.
+Either way it hands out three keys an hour per address. A key can be retired with
+`POST /v1/keys/revoke` (it stops working on the very next request) or replaced in
+one step with `POST /v1/keys/rotate`, which returns the new key once and retires
+the old one.
 
 Data by Coingecko API.
 
