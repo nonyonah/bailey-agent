@@ -4,10 +4,11 @@ import { createServer, type Server } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { chromium, type Browser } from 'playwright';
 import { KongaAdapter, kongaItemFromUrl } from '../src/merchants/konga/adapter.ts';
-import { kongaItemId, kongaProductPath, parseCard, parseProduct } from '../src/merchants/konga/parse.ts';
-import { PlaywrightProvider } from '../src/browser/session.ts';
+import { kongaItemId, kongaProductPath, parseCard, parseCart, parseProduct } from '../src/merchants/konga/parse.ts';
+import { PlaywrightProvider, SessionStore } from '../src/browser/session.ts';
 import { MemorySearchCache } from '../src/core/merchant.ts';
 
 let server: Server;
@@ -15,6 +16,7 @@ let origin: string;
 let directory: string;
 let browser: Browser;
 let provider: PlaywrightProvider;
+let key: Buffer;
 
 const context = { userId: 'user-one', city: 'Enugu', device: 'desktop' as const };
 
@@ -37,8 +39,49 @@ const productPage = (title: string, price: string, was: string, buttons: string,
 
 const buyButtons = '<button>Add to Cart</button><button>Buy Now</button>';
 
+const cartPage = (empty: boolean) =>
+  `<!doctype html><html><head><title>Cart | Konga</title></head><body>
+    <div>Cart Overview</div>
+    ${
+      empty
+        ? '<div>Your cart is empty</div><div>Start Shopping</div>'
+        : `<div>QASA High Power Blender &amp; Grinder - 2L</div>
+           <div>₦115,000</div>
+           <div>Subtotal ₦115,000</div>
+           <div>Delivery ₦4,499</div>
+           <div>Total ₦119,499</div>
+           <button onclick="location.href='/checkout'">Proceed to Checkout</button>`
+    }
+  </body></html>`;
+
+const checkoutPage = () =>
+  `<!doctype html><html><head><title>Checkout | Konga</title></head><body>
+    <div>Delivery address</div>
+    <div>Pay with card</div>
+    <button>Pay Now</button>
+  </body></html>`;
+
 function adapter(cache = new MemorySearchCache()) {
-  return new KongaAdapter({ provider, origin, cache, cacheTtlSeconds: 900, readTimeoutMs: 2_000 });
+  return new KongaAdapter({ provider, origin, cache, cacheTtlSeconds: 900, readTimeoutMs: 2_000, productTimeoutMs: 2_000 });
+}
+
+/** The cookie the fixture store treats as a signed-in Konga account. */
+function linkedSession() {
+  return {
+    cookies: [
+      {
+        name: 'konga-session',
+        value: 'yes',
+        domain: new URL(origin).hostname,
+        path: '/',
+        expires: -1,
+        httpOnly: true,
+        secure: false,
+        sameSite: 'Lax' as const,
+      },
+    ],
+    origins: [],
+  };
 }
 
 before(async () => {
@@ -72,6 +115,9 @@ before(async () => {
         ),
       );
     }
+    const signedIn = (request.headers.cookie ?? '').includes('konga-session=yes');
+    if (url.pathname === '/cart') return send(cartPage(!signedIn));
+    if (url.pathname === '/checkout') return send(checkoutPage());
     if (url.pathname.startsWith('/product/')) {
       if (url.pathname.includes('out-of-stock')) {
         return send(
@@ -87,10 +133,12 @@ before(async () => {
   const address = server.address();
   if (address === null || typeof address === 'string') throw new Error('the fixture store did not start');
   origin = `http://127.0.0.1:${address.port}`;
+  key = randomBytes(32);
   browser = await chromium.launch({ headless: true });
   provider = new PlaywrightProvider({
     launch: async () => browser,
     auditDir: path.join(directory, 'audit'),
+    store: new SessionStore(path.join(directory, 'sessions'), key),
     headless: true,
     allowLocalhttp: true,
   });
@@ -265,20 +313,8 @@ describe('konga adapter over a local store', async () => {
     assert.ok(terms.expiresAt > terms.createdAt);
   });
 
-  it('refuses a browser quote and an impossible quantity instead of guessing', async () => {
+  it('refuses an impossible quantity instead of guessing', async () => {
     const konga = adapter();
-    await assert.rejects(
-      konga.quote(
-        {
-          itemId: 'konga:qasa-high-power-blender-and-grinder-2l-6665365',
-          quantity: 1,
-          mode: 'browser',
-          delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 7.5 } },
-        },
-        context,
-      ),
-      /completed on Konga/,
-    );
     await assert.rejects(
       konga.quote(
         {
@@ -329,10 +365,95 @@ describe('konga adapter over a local store', async () => {
     assert.equal(await konga.getStatus(ref, context), null);
   });
 
-  it('declares no rail: the person pays Konga, not us', async () => {
+  it('reads a cart by its labels, and a cart with no delivery line is not final', async () => {
+    const full = parseCart({
+      text: 'Cart Overview QASA Blender ₦115,000 Subtotal ₦115,000 Delivery ₦4,499 Total ₦119,499',
+      empty: false,
+    });
+    assert.deepEqual(full.subtotal, { currency: 'NGN', units: 11_500_000 });
+    assert.deepEqual(full.delivery, { currency: 'NGN', units: 449_900 });
+    assert.deepEqual(full.total, { currency: 'NGN', units: 11_949_900 });
+
+    const bare = parseCart({ text: 'Cart Overview Total ₦115,000', empty: false });
+    assert.equal(bare.delivery, null);
+    assert.deepEqual(bare.total, { currency: 'NGN', units: 11_500_000 });
+  });
+
+  it('fills the cart with the linked session and quotes the totals the cart states', async () => {
     const konga = adapter();
-    assert.deepEqual(konga.rails, []);
-    assert.deepEqual(konga.modes, ['handoff']);
+    const user = { ...context, userId: 'linked-cart-user' };
+    const linked = await konga.linkSession(linkedSession(), user);
+    assert.ok(linked.expiresAt > linked.savedAt);
+
+    const terms = await konga.quote(
+      {
+        itemId: 'konga:qasa-high-power-blender-and-grinder-2l-6665365',
+        quantity: 1,
+        mode: 'browser',
+        delivery: { type: 'address', address: { name: 'Ada', phone: '08000000000', street: '9 Ogui Road', city: 'Enugu', state: 'Enugu' } },
+      },
+      user,
+    );
+    assert.equal(terms.mode, 'browser');
+    assert.equal(terms.paymentMethod, 'vaulted_card');
+    assert.equal(terms.title, 'QASA High Power Blender & Grinder - 2L');
+    assert.deepEqual(terms.unitPrice, { currency: 'NGN', units: 11_500_000 });
+    assert.deepEqual(terms.subtotal, { currency: 'NGN', units: 11_500_000 });
+    assert.deepEqual(terms.fees.delivery, { currency: 'NGN', units: 449_900 });
+    assert.deepEqual(terms.total, { currency: 'NGN', units: 11_949_900 });
+    assert.equal(terms.totalIsFinal, true);
+    assert.equal(await konga.unlinkSession(user), true);
+  });
+
+  it('hands the login over instead of quoting a cart the store will not keep', async () => {
+    const konga = adapter();
+    await assert.rejects(
+      konga.quote(
+        {
+          itemId: 'konga:qasa-high-power-blender-and-grinder-2l-6665365',
+          quantity: 1,
+          mode: 'browser',
+          delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 7.5 } },
+        },
+        { ...context, userId: 'no-session-user' },
+      ),
+      (error: Error & { code?: string; details?: { login_required?: boolean; reconnect_url?: string } }) => {
+        assert.equal(error.code, 'approval_required');
+        assert.equal(error.details?.login_required, true);
+        assert.match(error.details?.reconnect_url ?? '', /^http:\/\/127\.0\.0\.1:\d+\/$/);
+        return true;
+      },
+    );
+  });
+
+  it('reaches checkout on the linked session and hands back its url', async () => {
+    const konga = adapter();
+    const user = { ...context, userId: 'linked-checkout-user' };
+    await konga.linkSession(linkedSession(), user);
+    const terms = await konga.quote(
+      {
+        itemId: 'konga:qasa-high-power-blender-and-grinder-2l-6665365',
+        quantity: 1,
+        mode: 'browser',
+        delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 7.5 } },
+      },
+      user,
+    );
+    const ref = await konga.startOrder(
+      { terms, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: terms.total, userRefHash: 'u_hash' },
+      user,
+    );
+    assert.match(ref.merchantOrderId, /^browser_/);
+    assert.equal(ref.url, `${origin}/checkout`);
+    await konga.unlinkSession(user);
+  });
+
+  it('declares the store rail and both modes, and nothing that pays through us', async () => {
+    const konga = adapter();
+    // Konga takes payment on its own checkout; no processor holds a charge for it.
+    assert.deepEqual(konga.rails, ['bank_transfer']);
+    assert.deepEqual(konga.modes, ['handoff', 'browser']);
     assert.deepEqual(konga.allowlist, ['www.konga.com', 'konga.com']);
+    assert.match(konga.loginHandoff().instructions, /one-time code/i);
   });
 });

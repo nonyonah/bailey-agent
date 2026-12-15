@@ -61,6 +61,41 @@ export interface KongaProduct {
   readonly delivery: string | null;
 }
 
+/** The cart page as the page drew it. */
+export interface RawCart {
+  readonly text: string;
+  readonly empty: boolean;
+}
+
+export interface KongaCart {
+  readonly subtotal: Money | null;
+  readonly delivery: Money | null;
+  readonly total: Money | null;
+}
+
+/**
+ * The amounts a cart page states, read by their labels rather than by position:
+ * a cart that names a subtotal, a delivery and a total is a final total, and one
+ * that names only a total is not.
+ */
+export function parseCart(raw: RawCart): KongaCart {
+  const text = raw.text.replace(/\s+/g, ' ');
+  const labelled = new Map<string, Money>();
+  // Subtotal is matched before total so the longer label wins.
+  for (const match of text.matchAll(/(subtotal|delivery(?:\s+fee)?|shipping(?:\s+fee)?|total)\s*[:\-]?\s*₦\s?([\d,]+(?:\.\d+)?)/gi)) {
+    const label = String(match[1]).toLowerCase();
+    const amount = money(String(match[2]));
+    if (amount === null) continue;
+    const key = label.startsWith('sub') ? 'subtotal' : label.startsWith('total') ? 'total' : 'delivery';
+    if (!labelled.has(key)) labelled.set(key, amount);
+  }
+  return {
+    subtotal: labelled.get('subtotal') ?? null,
+    delivery: labelled.get('delivery') ?? null,
+    total: labelled.get('total') ?? null,
+  };
+}
+
 /** What a page that drew no products actually was. */
 export interface PageInspection {
   readonly url: string;

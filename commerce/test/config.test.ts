@@ -68,9 +68,10 @@ describe('runtime config', async () => {
     assert.equal(config.affiliate, null);
     // Nothing local may be opened in a browser unless the operator asks for it.
     assert.equal(config.registry.get('jumia').allowlist.length > 0, true);
-    // Konga is handoff-only: nothing is paid through us, so it declares no rail.
-    assert.deepEqual(config.registry.get('konga').rails, []);
-    assert.deepEqual(config.registry.get('konga').modes, ['handoff']);
+    // Konga takes payment on its own checkout, and its cart needs the person's own
+    // session, so browser mode is offered beside the handoff.
+    assert.deepEqual(config.registry.get('konga').rails, ['bank_transfer']);
+    assert.deepEqual(config.registry.get('konga').modes, ['handoff', 'browser']);
   });
 
   it('reads the JForce tracker when the operator gives one', async () => {

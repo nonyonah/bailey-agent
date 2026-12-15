@@ -6,12 +6,15 @@
  * drawn itself, so every read here is a browser run — no price is ever guessed, and
  * the product page is what states it.
  *
- * Handoff is the only mode. Konga's checkout sits behind a login and a one-time
- * code, so the person finishes the order there with their own account and their own
- * money; this service finds the item, states the price, and hands them the page.
+ * Two modes. Handoff is the default: the person pays on Konga's own page. Browser
+ * mode fills the cart with the session the person linked and stops at checkout, so
+ * the vault card can pay it — Konga keeps a cart only for a signed-in account, so a
+ * browser run without a linked session is a login handoff, never a guess.
  */
 import type {
   ItemDetail,
+  LinkedSession,
+  LoginHandoff,
   MerchantAdapter,
   MerchantContext,
   MerchantOrderRef,
@@ -30,17 +33,18 @@ import { MemorySearchCache } from '../../core/merchant.ts';
 import { CommerceError } from '../../core/errors.ts';
 import { addMoney } from '../../core/money.ts';
 import { hashTerms } from '../../core/ids.ts';
-import type { BrowserProvider, RunContext } from '../../browser/session.ts';
+import type { BrowserProvider, Run, RunContext } from '../../browser/session.ts';
 import {
   KONGA_ORIGIN,
-  challengeFrom,
   kongaItemId,
   kongaProductPath,
   parseCard,
+  parseCart,
   parseProduct,
   type KongaCard,
   type PageInspection,
   type RawCard,
+  type RawCart,
   type RawProduct,
 } from './parse.ts';
 
@@ -55,6 +59,8 @@ export interface KongaOptions {
   readonly readTimeoutMs?: number;
   /** How long a product page gets: Konga's panel has been measured at 53 seconds. */
   readonly productTimeoutMs?: number;
+  /** How long a linked session is kept, when sessions are enabled. */
+  readonly sessionTtlSeconds?: number;
   readonly now?: () => number;
 }
 
@@ -62,6 +68,7 @@ const DEFAULT_CACHE_TTL_SECONDS = 900;
 const DEFAULT_QUOTE_TTL_SECONDS = 90;
 const DEFAULT_READ_TIMEOUT_MS = 25_000;
 const DEFAULT_PRODUCT_TIMEOUT_MS = 75_000;
+const DEFAULT_SESSION_TTL_SECONDS = 43_200;
 const MAX_QUANTITY = 10;
 
 /** Every card on the results page, as it was drawn. */
@@ -109,11 +116,17 @@ function readProduct(): RawProduct {
   };
 }
 
+/** What the cart page states, as the page drew it. */
+function readCart(): RawCart {
+  const text = (document.body.innerText ?? '').replace(/\s+/g, ' ').trim();
+  return { text, empty: /your cart is empty|cart is empty|no items in your cart/i.test(text) };
+}
+
 export class KongaAdapter implements MerchantAdapter {
   readonly id = 'konga';
-  readonly modes: readonly OrderMode[] = ['handoff'];
-  /** Nothing is paid through us: the person pays Konga on Konga's own page. */
-  readonly rails: readonly MerchantRailId[] = [];
+  readonly modes: readonly OrderMode[] = ['handoff', 'browser'];
+  /** Konga takes the payment on its own checkout; no processor holds a charge for it. */
+  readonly rails: readonly MerchantRailId[] = ['bank_transfer'];
   readonly allowlist: readonly string[] = ['www.konga.com', 'konga.com'];
   readonly #provider: BrowserProvider;
   readonly #origin: string;
@@ -122,6 +135,7 @@ export class KongaAdapter implements MerchantAdapter {
   readonly #quoteTtl: number;
   readonly #readTimeout: number;
   readonly #productTimeout: number;
+  readonly #sessionTtl: number;
   readonly #now: () => number;
 
   constructor(options: KongaOptions) {
@@ -132,16 +146,18 @@ export class KongaAdapter implements MerchantAdapter {
     this.#quoteTtl = options.quoteTtlSeconds ?? DEFAULT_QUOTE_TTL_SECONDS;
     this.#readTimeout = options.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
     this.#productTimeout = options.productTimeoutMs ?? DEFAULT_PRODUCT_TIMEOUT_MS;
+    this.#sessionTtl = options.sessionTtlSeconds ?? DEFAULT_SESSION_TTL_SECONDS;
     this.#now = options.now ?? (() => Date.now());
   }
 
-  #scope(context: MerchantContext): RunContext {
+  #scope(context: MerchantContext, saveSession = false): RunContext {
     return {
       userId: context.userId,
       city: context.city,
       device: context.device,
       coordinates: context.coordinates,
       allowlist: this.allowlist,
+      saveSession,
     };
   }
 
@@ -212,40 +228,42 @@ export class KongaAdapter implements MerchantAdapter {
     return result;
   }
 
-  async #openProduct(itemId: string, context: MerchantContext) {
-    const path = kongaProductPath(itemId);
-    return this.#provider.run(this.#scope(context), async (run) => {
-      await run.open(`${this.#origin}${path}`);
-      // Konga draws the product panel after the shell, and until it has, the title is
-      // a generic "Product Details" and the price is absent. The panel's own name is
-      // the signal that the page has answered; a price beside a buy control is the
-      // fallback for a page that has no panel.
-      const drew = await run.page
-        .waitForFunction(
-          () =>
-            document.querySelector('[data-test-id="pdp-product-name"], [data-test-id="pdp-add-to-cart"]') !== null ||
-            (/₦/.test(document.body.innerText) &&
-              Array.from(document.querySelectorAll('button')).some((button) => /add to cart|buy now/i.test(button.textContent ?? ''))),
-          undefined,
-          { timeout: this.#productTimeout },
-        )
-        .then(() => true)
-        .catch(() => false);
-      if (!drew) {
-        const observed = (await run.page.evaluate(inspectSearch)) as PageInspection;
-        await run.audit('product_unreadable', { item: itemId, observed });
-        if (observed.challenge) {
-          throw new CommerceError('merchant_blocked', 'the store answered with a bot challenge instead of a product page', {
-            observed_url: observed.url,
-            challenge: observed.challenge,
-          });
-        }
-        throw new CommerceError('store_unavailable', 'this Konga page did not state a price');
+  /** The product page, read inside a run the caller already opened. */
+  async #readProductIn(run: Run, itemId: string) {
+    await run.open(`${this.#origin}${kongaProductPath(itemId)}`);
+    // Konga draws the product panel after the shell, and until it has, the title is
+    // a generic "Product Details" and the price is absent. The panel's own name is
+    // the signal that the page has answered; a price beside a buy control is the
+    // fallback for a page that has no panel.
+    const drew = await run.page
+      .waitForFunction(
+        () =>
+          document.querySelector('[data-test-id="pdp-product-name"], [data-test-id="pdp-add-to-cart"]') !== null ||
+          (/₦/.test(document.body.innerText) &&
+            Array.from(document.querySelectorAll('button')).some((button) => /add to cart|buy now/i.test(button.textContent ?? ''))),
+        undefined,
+        { timeout: this.#productTimeout },
+      )
+      .then(() => true)
+      .catch(() => false);
+    if (!drew) {
+      const observed = (await run.page.evaluate(inspectSearch)) as PageInspection;
+      await run.audit('product_unreadable', { item: itemId, observed });
+      if (observed.challenge) {
+        throw new CommerceError('merchant_blocked', 'the store answered with a bot challenge instead of a product page', {
+          observed_url: observed.url,
+          challenge: observed.challenge,
+        });
       }
-      const product = parseProduct((await run.page.evaluate(readProduct)) as RawProduct, itemId, this.#origin);
-      await run.audit('product_read', { item: itemId, price: product.price.units, available: product.available });
-      return product;
-    });
+      throw new CommerceError('store_unavailable', 'this Konga page did not state a price');
+    }
+    const product = parseProduct((await run.page.evaluate(readProduct)) as RawProduct, itemId, this.#origin);
+    await run.audit('product_read', { item: itemId, price: product.price.units, available: product.available });
+    return product;
+  }
+
+  async #openProduct(itemId: string, context: MerchantContext) {
+    return this.#provider.run(this.#scope(context), (run) => this.#readProductIn(run, itemId));
   }
 
   async item(id: string, context: MerchantContext): Promise<ItemDetail> {
@@ -265,22 +283,57 @@ export class KongaAdapter implements MerchantAdapter {
     };
   }
 
-  async quote(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms> {
-    if (request.mode !== 'handoff') {
-      throw new CommerceError(
-        'merchant_unsupported',
-        'Konga orders are completed on Konga; this service hands them over, it does not place them',
-      );
+  /** Put the item in the cart the person's own session keeps, at the quantity asked. */
+  async #fillCart(run: Run, itemId: string, quantity: number) {
+    const product = await this.#readProductIn(run, itemId);
+    if (quantity > 1) {
+      const plus = run.page.locator('[data-test-id="pdp-qty-increase"]').first();
+      if ((await plus.count().catch(() => 0)) === 0) {
+        throw new CommerceError('merchant_unsupported', 'the store does not expose a quantity control on this product');
+      }
+      for (let step = 1; step < quantity; step += 1) await plus.click({ timeout: 5_000 });
+      await run.page.waitForTimeout(800);
     }
+    const add = run.page.locator('[data-test-id="pdp-add-to-cart"], button:has-text("Add to Cart")').first();
+    if ((await add.count().catch(() => 0)) === 0) {
+      throw new CommerceError('merchant_unsupported', 'this product has no add-to-cart control');
+    }
+    await add.click({ timeout: 10_000 });
+    // Konga writes the cart over GraphQL; navigating immediately can beat the write.
+    await run.page.waitForTimeout(3_000);
+    await run.audit('cart_item_added', { item: itemId, quantity });
+    return product;
+  }
+
+  /** The cart page, once it has drawn either items or the empty state. */
+  async #readCartPage(run: Run): Promise<RawCart> {
+    await run.open(`${this.#origin}/cart`);
+    await run.page
+      .waitForFunction(() => /₦|cart is empty/i.test(document.body.innerText ?? ''), undefined, { timeout: this.#readTimeout })
+      .catch(() => undefined);
+    const raw = (await run.page.evaluate(readCart)) as RawCart;
+    await run.audit('cart_read', { empty: raw.empty });
+    return raw;
+  }
+
+  #loginRequired(detail: string): CommerceError {
+    const handoff = this.loginHandoff();
+    return new CommerceError('approval_required', detail, {
+      login_required: true,
+      login_url: handoff.url,
+      reconnect_url: handoff.url,
+      link_session: {
+        method: 'POST',
+        path: `/v1/sessions/${this.id}`,
+        body: { storage_state: '<Playwright storage state from the signed-in browser>' },
+      },
+    });
+  }
+
+  async quote(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms> {
     if (!Number.isInteger(request.quantity) || request.quantity < 1 || request.quantity > MAX_QUANTITY) {
       throw new CommerceError('invalid_input', `quantity must be a whole number from 1 to ${MAX_QUANTITY}`);
     }
-    const product = await this.#openProduct(request.itemId, context);
-    if (!product.available) {
-      throw new CommerceError('merchant_unsupported', `${product.title} cannot be bought on Konga right now`);
-    }
-    const zero = { currency: product.price.currency, units: 0 };
-    const subtotal = addMoney(product.price, { currency: product.price.currency, units: product.price.units * (request.quantity - 1) });
     const target =
       request.delivery.type === 'address'
         ? {
@@ -292,37 +345,135 @@ export class KongaAdapter implements MerchantAdapter {
             targetHash: hashTerms(request.delivery.coordinates),
           };
     const now = this.#now();
-    return {
+    const base = {
       merchant: this.id,
       itemId: request.itemId,
-      title: product.title,
       quantity: request.quantity,
-      unitPrice: product.price,
-      subtotal,
-      // Konga prices delivery at its own checkout, where it knows the address.
-      fees: { delivery: zero, service: zero, other: [] },
-      total: subtotal,
-      totalIsFinal: false,
-      paymentMethod: 'merchant_checkout',
-      mode: 'handoff',
       delivery: target,
       createdAt: now,
       expiresAt: now + this.#quoteTtl * 1000,
     };
+
+    if (request.mode === 'handoff') {
+      const product = await this.#openProduct(request.itemId, context);
+      if (!product.available) {
+        throw new CommerceError('merchant_unsupported', `${product.title} cannot be bought on Konga right now`);
+      }
+      const zero = { currency: product.price.currency, units: 0 };
+      const subtotal = addMoney(product.price, {
+        currency: product.price.currency,
+        units: product.price.units * (request.quantity - 1),
+      });
+      return {
+        ...base,
+        title: product.title,
+        unitPrice: product.price,
+        subtotal,
+        // Konga prices delivery at its own checkout, where it knows the address.
+        fees: { delivery: zero, service: zero, other: [] },
+        total: subtotal,
+        totalIsFinal: false,
+        paymentMethod: 'merchant_checkout',
+        mode: 'handoff',
+      };
+    }
+
+    return this.#provider.run(this.#scope(context, true), async (run) => {
+      const product = await this.#fillCart(run, request.itemId, request.quantity);
+      const cart = await this.#readCartPage(run);
+      if (cart.empty) {
+        // Konga keeps a cart only for an account, so an empty cart after adding is
+        // the store asking who the person is — not a price we may invent.
+        throw this.#loginRequired('Konga keeps a cart only for a signed-in account; the person signs in and links that session');
+      }
+      const read = parseCart(cart);
+      if (read.total === null) {
+        throw new CommerceError('store_unavailable', 'the cart did not state a total', { observed: cart.text.slice(0, 300) });
+      }
+      // The unit price is the product page's own, and the subtotal is the cart's when
+      // it states one; a cart that states neither is refused above.
+      const unitPrice = product.price;
+      const subtotal = read.subtotal ?? addMoney(unitPrice, {
+        currency: unitPrice.currency,
+        units: unitPrice.units * (request.quantity - 1),
+      });
+      const delivery = read.delivery ?? { currency: read.total.currency, units: 0 };
+      const terms: QuoteTerms = {
+        ...base,
+        title: product.title,
+        unitPrice,
+        subtotal,
+        fees: { delivery, service: { currency: read.total.currency, units: 0 }, other: [] },
+        total: read.total,
+        // Final only when the cart stated both the delivery and the total it adds to.
+        totalIsFinal: read.delivery !== null,
+        paymentMethod: 'vaulted_card',
+        mode: 'browser',
+      };
+      await run.audit('quote_read', { total: terms.total.units, final: terms.totalIsFinal });
+      await run.saveSession(this.#sessionTtl);
+      return terms;
+    });
   }
 
-  async startOrder(request: StartOrderRequest, _context: MerchantContext): Promise<MerchantOrderRef> {
-    // A handoff order has no Konga-side number until the person completes it, so the
-    // id is this service's own name for the terms it handed over.
-    return {
-      merchantOrderId: `handoff_${hashTerms(request.terms).slice(0, 20)}`,
-      url: `${this.#origin}${kongaProductPath(request.terms.itemId)}`,
-    };
+  async startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
+    if (request.terms.mode === 'handoff') {
+      // The person completes on Konga's own page: we open the item, they pay.
+      return {
+        merchantOrderId: `handoff_${hashTerms(request.terms).slice(0, 20)}`,
+        url: `${this.#origin}${kongaProductPath(request.terms.itemId)}`,
+      };
+    }
+    return this.#provider.run(this.#scope(context, true), async (run) => {
+      const cart = await this.#readCartPage(run);
+      if (cart.empty) {
+        throw this.#loginRequired('the saved cart is empty; the person signs in and links that session');
+      }
+      const checkout = run.page
+        .locator('[data-test-id="cart-checkout"], button:has-text("Proceed to Checkout"), button:has-text("Checkout"), a:has-text("Checkout")')
+        .first();
+      if ((await checkout.count().catch(() => 0)) === 0) {
+        throw new CommerceError('merchant_unsupported', 'the cart has no checkout control');
+      }
+      await checkout.click({ timeout: 10_000 });
+      await run.page.waitForLoadState('domcontentloaded').catch(() => undefined);
+      await run.page.waitForTimeout(2_000);
+      const landing = new URL(run.page.url());
+      if (/\/login|\/account\/login|\/signin/i.test(landing.pathname)) {
+        throw this.#loginRequired('the store needs a signed-in session before checkout');
+      }
+      await run.audit('checkout_reached', { observed_url: run.page.url() });
+      await run.saveSession(this.#sessionTtl);
+      return { merchantOrderId: `browser_${hashTerms(request.terms).slice(0, 20)}`, url: run.page.url() };
+    });
   }
 
   async getStatus(_ref: MerchantOrderRef, _context: MerchantContext): Promise<MerchantStatus | null> {
     // Nothing on Konga's side is ours to read: the person's own account holds the order.
     return null;
+  }
+
+  /**
+   * The login handoff. Konga keeps a cart only for an account, so the person signs
+   * in themselves — phone and one-time code — and we keep only the browser state
+   * they produce, encrypted and expiring.
+   */
+  loginHandoff(): LoginHandoff {
+    return {
+      url: `${this.#origin}/`,
+      instructions:
+        'Open Konga, click Login/Sign Up in the header, and sign in with your own phone number and the one-time code. Then export the browser storage state and POST it to /v1/sessions/konga. Never send a password, PIN or one-time code.',
+    };
+  }
+
+  async linkSession(state: unknown, context: MerchantContext): Promise<LinkedSession> {
+    if (!this.#provider.link) throw new CommerceError('merchant_unsupported', 'this browser provider cannot keep a linked login');
+    return this.#provider.link(this.#scope(context, true), state, this.#sessionTtl);
+  }
+
+  async unlinkSession(context: MerchantContext): Promise<boolean> {
+    if (!this.#provider.unlink) return false;
+    return this.#provider.unlink(this.#scope(context, true));
   }
 }
 
