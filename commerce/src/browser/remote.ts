@@ -63,6 +63,12 @@ export interface KernelCredentials {
   readonly fetchImpl?: typeof fetch;
   /** Kernel's anti-bot handling, which is the reason to use it on a store like Jumia. */
   readonly stealth?: boolean;
+  /**
+   * Kernel's managed challenge solving and proxy. A store behind Cloudflare (Jumia
+   * answers `cf-mitigated: challenge`) needs both: the challenge solved, and traffic
+   * leaving from Kernel's managed proxy rather than a bare datacenter IP.
+   */
+  readonly challengeHandling?: boolean;
   readonly headless?: boolean;
   /** Inactivity timeout: a run that hangs should not hold a browser for an hour. */
   readonly timeoutSeconds?: number;
@@ -80,6 +86,9 @@ export async function connectKernel(credentials: KernelCredentials): Promise<Bro
     body: JSON.stringify({
       headless: credentials.headless ?? true,
       stealth: credentials.stealth ?? true,
+      ...(credentials.challengeHandling === false
+        ? {}
+        : { challenge_handling: { enabled: true }, proxy: { mode: 'auto' } }),
       timeout_seconds: credentials.timeoutSeconds ?? 300,
     }),
     signal: AbortSignal.timeout(30_000),
@@ -123,6 +132,7 @@ export function browserFromEnv(env: NodeJS.ProcessEnv = process.env): (() => Pro
     return () => connectKernel({
       apiKey: kernelKey,
       ...(env.KERNEL_STEALTH === 'false' ? { stealth: false } : {}),
+      ...(env.KERNEL_CHALLENGE_HANDLING === 'false' ? { challengeHandling: false } : {}),
       ...(env.KERNEL_HEADLESS === 'false' ? { headless: false } : {}),
     });
   }

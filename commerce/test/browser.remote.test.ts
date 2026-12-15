@@ -75,6 +75,8 @@ describe('opening a Kernel browser for a run', () => {
     assert.equal(create.authorization, 'Bearer kernel-key');
     const body = JSON.parse(String(create.body)) as Record<string, unknown>;
     assert.equal(body.stealth, true, 'a store that refuses a datacenter needs this');
+    assert.deepEqual(body.challenge_handling, { enabled: true }, 'Jumia answers a Cloudflare challenge');
+    assert.deepEqual(body.proxy, { mode: 'auto' }, 'and it must not leave from a bare datacenter IP');
     assert.equal(body.headless, true);
     assert.equal(body.timeout_seconds, 300);
 
@@ -104,6 +106,13 @@ describe('opening a Kernel browser for a run', () => {
     assert.equal(connected, false);
   });
 
+  it('can be asked for a plain session, without challenge handling', async () => {
+    const { fetchImpl, calls } = kernel();
+    await connectKernel({ apiKey: 'kernel-key', fetchImpl, challengeHandling: false, connect: async () => fakeBrowser([]) });
+    const body = JSON.parse(String(calls[0]?.body)) as Record<string, unknown>;
+    assert.equal('challenge_handling' in body, false);
+    assert.equal('proxy' in body, false);
+  });
   it('refuses a session that comes back without a socket', async () => {
     const { fetchImpl } = kernel({ noSocket: true });
     await assert.rejects(
