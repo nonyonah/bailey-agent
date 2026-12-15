@@ -109,6 +109,16 @@ export const schemas = {
       max_spend: z.object({ amount: z.string().regex(/^\d+(?:\.\d{1,2})?$/), currency: z.enum(['NGN', 'USD']) }).optional(),
     }),
   },
+  store_shipping: {
+    description:
+      'Ask a store’s own checkout whether it delivers to an address, and what it charges: the shipping methods it offers, the total with shipping, or the store’s own words for why it will not deliver there. It fills the checkout’s address, stops before any payment, and places no order — so asking about a city costs the person nothing. Read this before promising delivery to anywhere.',
+    inputSchema: z.object({
+      url: z.string().min(1).max(2000).describe('The product page, so the store has something to deliver.'),
+      delivery: deliverySchema,
+      variant_id: z.string().min(1).max(64).optional(),
+      quantity: z.number().int().min(1).max(20).optional(),
+    }),
+  },
   place_transfer: {
     description:
       'After the person approved a store order: drive the store\'s own checkout, place the order and return the bank, account number, amount and order number. Placing pays nothing — the person sends the money from their own bank with that number.',
@@ -374,6 +384,25 @@ export function createToolHandlers(options: {
           next_step: order.approval_url
             ? 'Send this link to the person as a message of its own. The store is driven only after they approve this ceiling; nothing is ordered before that. Then call place_transfer to read the account they pay.'
             : order.next_step,
+        });
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async storeShipping(input: { url: string; delivery: DeliveryInput; variant_id?: string; quantity?: number }): Promise<ToolResult> {
+      try {
+        const read = await options.client.storeShipping({
+          url: input.url,
+          delivery: addressOf(input.delivery),
+          ...(input.variant_id ? { variantId: input.variant_id } : {}),
+          ...(input.quantity ? { quantity: input.quantity } : {}),
+        });
+        return ok({
+          ...read,
+          next_step: read.reachable
+            ? 'Tell the person the shipping methods and the total the store stated, and that nothing was ordered by asking.'
+            : 'Tell the person plainly that this store does not deliver to that address, in the store’s own words. Do not promise delivery it did not offer.',
         });
       } catch (error) {
         return fail(error);
