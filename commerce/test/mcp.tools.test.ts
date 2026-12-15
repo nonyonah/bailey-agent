@@ -220,6 +220,14 @@ describe('the store path tools', () => {
           advanced: observed.advanced,
         };
       },
+      async cancelOrder(orderId: string) {
+        seen.push({ tool: 'cancelOrder', args: orderId });
+        return {
+          order_id: orderId, status: 'cancelled', merchant: 'supermart.ng', title: 'Indomie', quantity: 1,
+          total: { amount: '12200.00', currency: 'NGN' }, approval_required: true, approved: false,
+          receipt: null, updated_at: '2026-12-15T12:00:00.000Z',
+        };
+      },
       async payVault(orderId: string, delivery: Record<string, unknown>) {
         seen.push({ tool: 'payVault', args: { orderId, delivery } });
         return {
@@ -302,6 +310,15 @@ describe('the store path tools', () => {
     assert.match(String(placed.next_step), /never moves the money/i);
     const sent = seen[0]?.args as Record<string, any>;
     assert.equal(sent.orderId, 'ord_000000000000000000000001');
+  });
+
+  it('cancels an order and never promises a refund', async () => {
+    const { client, seen } = storeRecorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'photon:+2348000000000' });
+    const cancelled = text(await handlers.cancelOrder({ order_id: 'ord_000000000000000000000001' }));
+    assert.equal(cancelled.status, 'cancelled');
+    assert.match(String(cancelled.next_step), /do not promise a refund/i);
+    assert.equal(seen[0]?.args, 'ord_000000000000000000000001');
   });
 
   it('pays the store with the stored card and hands over the approval link', async () => {

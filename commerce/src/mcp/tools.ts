@@ -117,6 +117,11 @@ export const schemas = {
       delivery: deliverySchema,
     }),
   },
+  cancel_order: {
+    description:
+      'Cancel an order that has not been paid: a quoted order, or one waiting for the person. It is refused once money has moved, once the store has already placed it, or while a card approval is still open on it — that approval can still pay, so it has to be answered or allowed to expire first. Cancelling is the person’s call: ask them before calling it, and tell them plainly when it is done.',
+    inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
+  },
   pay_with_vault: {
     description:
       'After the person approved a store order and stores a card in the vault: pay the store’s own checkout with that card and return the vault’s approval link. Nothing is paid until the person approves the store and the amount with their passkey; the card pays the store then, and the order reads paid when it does. Calling it again answers the same approval rather than paying twice.',
@@ -382,6 +387,18 @@ export function createToolHandlers(options: {
           ...placed,
           next_step:
             'Hand the person the bank, the account number, the amount and the order number. They pay it from their own bank app with that number as the reference. This service never moves the money and must not claim the order is paid.',
+        });
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async cancelOrder(input: { order_id: string }): Promise<ToolResult> {
+      try {
+        const cancelled = await options.client.cancelOrder(input.order_id);
+        return ok({
+          ...cancelled,
+          next_step: 'The order is cancelled: nothing will be paid for it and nothing will be ordered. Say so plainly; do not promise a refund, because nothing was charged.',
         });
       } catch (error) {
         return fail(error);

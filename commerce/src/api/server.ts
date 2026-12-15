@@ -1954,8 +1954,9 @@ export function createApiServer(options: ApiOptions) {
         // trusting the same path with their own funds. The caps and the request
         // checks are the same ones a mainnet send answers to; the passkey belongs
         // to money that is worth something, as before.
-        if (!stocks.signer) throw new CommerceError('rail_unavailable', 'no Base signing wallet is configured on this deployment');
-        const wallet = await userWallet({ store, signer: stocks.signer, chain: 'base', userRefHash, now: now() });
+        const baseSigner = stocks.signer;
+        if (!baseSigner) throw new CommerceError('rail_unavailable', 'no Base signing wallet is configured on this deployment');
+        const wallet = await userWallet({ store, signer: baseSigner, chain: 'base', userRefHash, now: now() });
         const plan = planBaseTransfer({ asset, to, amount }, theirs.caps, rules.network);
         if (rules.network === 'mainnet') {
           await requirePasskey(userRefHash, { chain: 'base', asset, to, amount: plan.amount });
@@ -1963,7 +1964,7 @@ export function createApiServer(options: ApiOptions) {
         const sent = await logTransfer(
           { userRefHash, chain, asset, to: plan.recipient, amount: plan.amount, amountUnits: plan.amount_units, symbol: plan.symbol },
           async () => {
-            const { hash } = await stocks.signer.transfer(
+            const { hash } = await baseSigner.transfer(
               { chainId: plan.chain_id, asset: plan.asset, to: plan.recipient, amountUnits: plan.amount_units },
               wallet.walletId,
             );
@@ -3060,6 +3061,19 @@ export function createApiServer(options: ApiOptions) {
         const order = await store.order(developer.id, id);
         if (!['quoted', 'awaiting_user'].includes(order.status)) {
           throw new CommerceError('conflict', `a ${order.status} order cannot be cancelled`);
+        }
+        // A card approval already sent can still be answered, and answering it pays
+        // the store. Cancelling would leave that link dangerous, so it is refused
+        // until the approval is answered or allowed to expire.
+        const openCard = vaultPayments.get(id);
+        if (openCard && (openCard.status === 'awaiting_approval' || openCard.status === 'starting')) {
+          throw new CommerceError('conflict', 'a card approval is open on this order; answer it or let it expire before cancelling', {
+            approval_url: openCard.approval_url,
+            expires_at: openCard.expires_at,
+          });
+        }
+        if (order.merchantOrderRef) {
+          throw new CommerceError('conflict', 'this order is already placed at the store; cancel it with the store, not here');
         }
         await readBody(request);
         const cancelled = await store.recordEvent(developer.id, id, { type: 'cancelled', actor: 'human' }, { now: at });

@@ -444,6 +444,11 @@ export class CommerceClient {
     });
   }
 
+  /** Cancel an order that has not been paid. Refused once money has moved. */
+  cancelOrder(orderId: string) {
+    return this.#call<OrderView>(`/v1/orders/${encodeURIComponent(orderId)}/cancel`, { method: 'POST' });
+  }
+
   /** After the person approves: place the order and read the account to pay by hand. */
   placeTransfer(orderId: string, delivery: StreetAddress) {
     return this.#call<{
