@@ -18,6 +18,7 @@ import { WebhookSender } from './api/webhooks.ts';
 import { PlaywrightProvider, SqlSessionStore, sessionKeyFromEnv } from './browser/session.ts';
 import { browserFromEnv } from './browser/remote.ts';
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
+import { KongaAdapter } from './merchants/konga/adapter.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
 import { AgentcardVaultSessions, vaultSessionsFromEnv } from './payments/vaultsession.ts';
 import { AgentcardVaultPresets, vaultPresetsFromEnv } from './payments/vaultpreset.ts';
@@ -297,6 +298,16 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
       screenshotsDir: path.join(root, 'screenshots'),
       sessionTtlSeconds: Number(env.COMMERCE_SESSION_TTL_SECONDS ?? 43_200),
       affiliate,
+    }),
+  );
+  // Konga ships nationwide, which is what a person outside Lagos needs. It is
+  // handoff-only: the person pays on Konga's own checkout.
+  registry.register(
+    new KongaAdapter({
+      provider,
+      origin: env.COMMERCE_KONGA_ORIGIN ?? 'https://www.konga.com',
+      cacheTtlSeconds: Number(env.COMMERCE_SEARCH_CACHE_SECONDS ?? 900),
+      quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
     }),
   );
 
