@@ -38,7 +38,16 @@ let apiKey: string;
 let developerId: string;
 let directory: string;
 
+/** The deployment knobs this suite set, so they are put back afterwards. */
+const savedEnv: Record<string, string | undefined> = {};
+
 before(async () => {
+  // This suite's store is Jumia's fixture: name it as the default search store,
+  // the way a deployment would, instead of the live Supermart a plain search now
+  // prefers. Both knobs are the operator's own, not test-only branches.
+  for (const name of ['SEARCH_MERCHANT', 'JUMIA_ENABLED']) savedEnv[name] = process.env[name];
+  process.env.SEARCH_MERCHANT = 'jumia';
+  process.env.JUMIA_ENABLED = 'true';
   directory = await mkdtemp(path.join(tmpdir(), 'commerce-e2e-'));
   store = await startStore();
   browser = await chromium.launch({ headless: true });
@@ -71,6 +80,10 @@ before(async () => {
 });
 
 after(async () => {
+  for (const [name, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
   await new Promise<void>((resolve) => api.close(() => resolve()));
   await db.close();
   await browser.close();
