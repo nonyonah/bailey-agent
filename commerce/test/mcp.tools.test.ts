@@ -236,6 +236,15 @@ describe('the store path tools', () => {
           expires_at: '2026-12-15T12:40:00.000Z', next_step: 'send the link',
         };
       },
+      async storeShipping(input: Record<string, unknown>) {
+        seen.push({ tool: 'storeShipping', args: input });
+        return {
+          store: { origin: 'https://www.supermart.ng' }, city: 'Lekki', state: 'Lagos', reachable: true,
+          methods: [{ label: 'Standard delivery 2-4 days', amount: { amount: '4499.00', currency: 'NGN' } }],
+          total: { amount: '16699.00', currency: 'NGN' }, currency: 'NGN', reason: null,
+          steps: ['cart_filled', 'address_filled'], note: '',
+        };
+      },
       async placeTransfer(orderId: string, delivery: Record<string, unknown>) {
         seen.push({ tool: 'placeTransfer', args: { orderId, delivery } });
         return {
@@ -299,6 +308,20 @@ describe('the store path tools', () => {
       delivery: { latitude: 6.43, longitude: 3.42 }, idempotency_key: 'k1',
     })) as { isError?: boolean };
     assert.equal(refused.isError, true);
+  });
+
+  it('asks the store about delivery without ordering anything', async () => {
+    const { client, seen } = storeRecorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'photon:+2348000000000' });
+    const read = text(await handlers.storeShipping({
+      url: 'https://supermart.ng/products/indomie',
+      delivery: { address: ADDRESS },
+    }));
+    assert.equal(read.reachable, true);
+    assert.match(String(read.next_step), /nothing was ordered by asking/i);
+    const sent = seen[0]?.args as Record<string, any>;
+    assert.equal(sent.url, 'https://supermart.ng/products/indomie');
+    assert.equal(sent.delivery.street, '12 Admiralty Way');
   });
 
   it('places the transfer and never claims the money moved', async () => {

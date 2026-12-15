@@ -11,6 +11,7 @@ import { createServer as createHttpServer, type IncomingMessage, type ServerResp
 import { CommerceError, asCommerceError } from '../core/errors.ts';
 import { searchSupermart } from '../merchants/supermart/search.ts';
 import { isSupermartItemId, supermartQuote, type SupermartQuoteInput } from '../merchants/supermart/quote.ts';
+import { readDelivery } from '../merchants/browser/shipping.ts';
 import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '../core/merchant.ts';
 import { processorRail, type PayoutRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
@@ -1401,6 +1402,41 @@ export function createApiServer(options: ApiOptions) {
         price: quote.price,
         availability: quote.availability,
         source: quote.source,
+      });
+      return;
+    }
+
+    // Whether a store will deliver to an address, and what it charges: the store's
+    // own checkout is walked to its shipping step and nothing is paid, so asking
+    // about a city costs the person nothing and places no order.
+    if (method === 'POST' && path === '/v1/stores/shipping') {
+      if (!options.provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to read a store with');
+      const body = await readBody(request);
+      const asked = String(body.url ?? '').trim();
+      if (!asked) throw new CommerceError('invalid_input', 'pass url= the product page whose delivery you are asking about');
+      const address = readDeliveryAddress(body.address);
+      const read = await readDelivery({
+        provider: options.provider,
+        userId: developer.id,
+        url: asked,
+        address,
+        ...(typeof body.variant_id === 'string' && body.variant_id !== '' ? { variantId: body.variant_id } : {}),
+        ...(typeof body.quantity === 'number' ? { quantity: body.quantity } : {}),
+      });
+      send(response, 200, {
+        store: { origin: read.origin },
+        city: read.city,
+        state: read.state,
+        reachable: read.reachable,
+        methods: read.methods.map((method) => ({ label: method.label, amount: method.amount === null ? null : asAmount(method.amount) })),
+        shipping: read.shipping === null ? null : asAmount(read.shipping),
+        total: read.total === null ? null : asAmount(read.total),
+        currency: read.currency,
+        reason: read.reason,
+        steps: read.steps,
+        note: read.reachable
+          ? 'The store offered these shipping methods to this address. The total is what it states with shipping included; nothing was ordered.'
+          : 'The store offered no delivery to this address, in its own words above. Nothing was ordered.',
       });
       return;
     }
