@@ -6,6 +6,7 @@
  * approval route, and it signs the exact order and terms it verified; chat text
  * can never approve a purchase.
  */
+import { timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { CommerceError, asCommerceError } from '../core/errors.ts';
 import { searchSupermart } from '../merchants/supermart/search.ts';
@@ -49,6 +50,7 @@ import {
 import { approveLink, limitsLink, passkeyLink, readApproveLink, readLimitsLink, readVaultPageLink, vaultPageLink } from './limitslink.ts';
 import { CARD_LIMIT, cardPresetName, readCardLimit, type VaultCardView, type VaultPresets } from '../payments/vaultpreset.ts';
 import type { VaultCheckouts } from '../payments/vaultcheckout.ts';
+import type { SignupPolicy } from '../config.ts';
 import { payOrderWithVault, type VaultOrderPayment, type VaultOrderPaymentInput } from '../payments/vaultflow.ts';
 import { AGENT_PROFILE_PATH, agentProfile } from '../merchants/ucp/profile.ts';
 import { StoreResolver } from '../merchants/resolver.ts';
@@ -147,7 +149,11 @@ export interface ApiOptions {
    * Whether an unsigned visitor may mint themselves a test-mode key. Meant for a
    * mock-network deployment a judge has to be able to try without asking anyone.
    */
-  readonly signup?: boolean;
+  /**
+   * Who may mint a key: closed unless asked, `open` only on the test network, or
+   * `secret` for whoever presents the operator's sign-up secret.
+   */
+  readonly signup?: SignupPolicy | boolean;
   readonly now?: () => number;
 }
 
@@ -545,8 +551,21 @@ export function createApiServer(options: ApiOptions) {
   const SIGNUPS_PER_PROCESS = 200;
   const signups = new Map<string, number[]>();
   let signupsTotal = 0;
+  /** `true` is a test or a local run asking for the old open endpoint. */
+  const signupPolicy = (): SignupPolicy => {
+    const asked = options.signup;
+    if (asked === true) return { mode: 'open', secret: null };
+    if (!asked) return { mode: 'closed', secret: null };
+    return asked;
+  };
+  /** A secret compared without leaking how much of it was right. */
+  const sameSecret = (presented: string, wanted: string): boolean => {
+    const a = Buffer.from(presented);
+    const b = Buffer.from(wanted);
+    return a.length === b.length && timingSafeEqual(a, b);
+  };
   const maySignUp = (address: string, at: number): boolean => {
-    if (!options.signup) return false;
+    if (signupPolicy().mode === 'closed') return false;
     if (signupsTotal >= SIGNUPS_PER_PROCESS) return false;
     const window = (signups.get(address) ?? []).filter((stamp) => at - stamp < 3_600_000);
     if (window.length >= SIGNUPS_PER_HOUR) return false;
@@ -679,8 +698,15 @@ export function createApiServer(options: ApiOptions) {
     if (method === 'POST' && path === '/v1/signup') {
       const forwarded = String(request.headers['x-forwarded-for'] ?? '').split(',')[0]?.trim();
       const address = forwarded || request.socket.remoteAddress || 'unknown';
-      if (!options.signup) {
+      const policy = signupPolicy();
+      if (policy.mode === 'closed') {
         throw new CommerceError('forbidden', 'sign-up is closed on this deployment; ask the operator for a key');
+      }
+      if (policy.mode === 'secret') {
+        const presented = String(request.headers['x-signup-secret'] ?? '');
+        if (!policy.secret || !sameSecret(presented, policy.secret)) {
+          throw new CommerceError('forbidden', 'this deployment mints keys only for the operator’s sign-up secret');
+        }
       }
       if (!maySignUp(address, at)) {
         throw new CommerceError('rate_limited', 'too many keys were minted from here; try again in an hour');
@@ -1314,6 +1340,32 @@ export function createApiServer(options: ApiOptions) {
     const client = clientOf(request);
     const caps = options.caps(developer.id);
     assertCaps(caps);
+
+    // Retirement and replacement of the key that made this call. Revoking takes
+    // effect on the next request: the key is dead the moment it is written down.
+    if (method === 'POST' && path === '/v1/keys/revoke') {
+      await readBody(request);
+      const retired = await store.revokeDeveloperKey(developer.id, at);
+      send(response, 200, {
+        developer_id: developer.id,
+        revoked: true,
+        already: !retired,
+        next_step: 'This key no longer works. Ask the operator for another and replace it wherever it is stored; nothing already recorded is deleted.',
+      });
+      return;
+    }
+    if (method === 'POST' && path === '/v1/keys/rotate') {
+      await readBody(request);
+      const fresh = await store.rotateDeveloperKey(developer.id);
+      send(response, 200, {
+        developer_id: developer.id,
+        api_key: fresh.apiKey,
+        key_prefix: fresh.keyPrefix,
+        replaced: true,
+        next_step: 'The old key stops working now. Store this one in its place; it is shown once.',
+      });
+      return;
+    }
 
     // How a store can be reached, asked before an intent is accepted so a
     // purchase either has a way to happen or says why it does not.
