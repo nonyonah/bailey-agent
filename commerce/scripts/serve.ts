@@ -78,6 +78,7 @@ const server = createApiServer({
   vault: config.vault,
   vaultSessions: config.vaultSessions,
   vaultPresets: config.vaultPresets,
+  vaultCheckouts: config.vaultCheckouts,
   vaultWebhook: config.vaultWebhook,
   ...(config.payments ? { payments: config.payments } : {}),
   ...(config.payout ? { payout: config.payout } : {}),

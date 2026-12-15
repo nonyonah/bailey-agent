@@ -46,6 +46,8 @@ import {
 } from '../stocks/personlimits.ts';
 import { approveLink, limitsLink, passkeyLink, readApproveLink, readLimitsLink, readVaultPageLink, vaultPageLink } from './limitslink.ts';
 import { CARD_LIMIT, cardPresetName, readCardLimit, type VaultCardView, type VaultPresets } from '../payments/vaultpreset.ts';
+import type { VaultCheckouts } from '../payments/vaultcheckout.ts';
+import { payOrderWithVault, type VaultOrderPayment, type VaultOrderPaymentInput } from '../payments/vaultflow.ts';
 import { AGENT_PROFILE_PATH, agentProfile } from '../merchants/ucp/profile.ts';
 import { StoreResolver } from '../merchants/resolver.ts';
 import { buyAtUcpStore } from '../merchants/ucp/buy.ts';
@@ -102,6 +104,10 @@ export interface ApiOptions {
                         read(id: string): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }> } | null;
   /** The vault's presets: where a cap a person sets on their card is kept, and by whom it is enforced. */
   readonly vaultPresets?: VaultPresets | null;
+  /** The vault's checkout authorizations: a stored card paying a store's own checkout. */
+  readonly vaultCheckouts?: VaultCheckouts | null;
+  /** How a vault payment is driven; the store's own checkout unless a test stands in. */
+  readonly vaultPay?: (input: VaultOrderPaymentInput) => VaultOrderPayment;
   /** Agentcard's signing secret for its webhooks, and our client id so other clients' events are ignored. */
   readonly vaultWebhook?: { readonly secret: string; readonly clientId: string | null } | null;
   /** The leg that can buy from a store speaking UCP, when the operator set a vault key. */
@@ -515,6 +521,19 @@ export function createApiServer(options: ApiOptions) {
   // When a Privy Solana wallet is configured the agent signs; otherwise the person's own wallet does.
   const privySigner = options.privy !== undefined ? options.privy : privySolanaFromEnv();
   const pendingSwaps = new Map<string, { transaction: string; summary: string; wallet: string; mode: string; expiresAt: number; caip2?: string }>();
+  // Vault payments in flight, by order. A checkout stays paused in its browser while
+  // the person approves on their own device; the next call reads where it stands.
+  type VaultPaymentView = {
+    status: string;
+    authorization_id: string | null;
+    approval_url: string | null;
+    amount_display: string | null;
+    expires_at: string | null;
+    charged_amount: number | null;
+    charged_kind: string | null;
+    reason: string | null;
+  };
+  const vaultPayments = new Map<string, VaultPaymentView>();
 
   // Sign-up is for a demo deployment: a few keys per address per hour, and a cap
   // for the process, so an open endpoint cannot fill the database.
@@ -2452,6 +2471,149 @@ export function createApiServer(options: ApiOptions) {
         ...(result.kind !== 'failed' && 'injection' in result
           ? { filled: result.injection.filled }
           : {}),
+      });
+      return;
+    }
+
+    // Paying a store checkout with the card its person stored in the vault. The
+    // answer is the vault's approval link; the browser stays on the store's checkout
+    // holding the processor request paused until the person approves on their own
+    // device, and the page carries on with the processor's answer when they do.
+    // GET reads where that payment stands.
+    const payVaultMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/pay-vault$/.exec(path);
+    if (payVaultMatch && (method === 'POST' || method === 'GET')) {
+      const id = payVaultMatch[1] as string;
+      const order = await store.order(developer.id, id);
+      const recorded = order.receipt?.startsWith('vault:') ? order.receipt.slice('vault:'.length) : null;
+      const paidNextStep = 'The vault card paid the store; the store’s own page is the witness to the order. Watch it with POST /v1/orders/:id/observe.';
+      const approvalNextStep = 'Send this link to the person: they approve the store and the amount with their passkey in the vault, and the card pays the checkout then. Nothing more is sent by the caller.';
+
+      if (method === 'GET') {
+        const running = vaultPayments.get(id);
+        if (running && running.status !== 'paid' && running.status !== 'failed') {
+          send(response, 200, {
+            order_id: id,
+            ...running,
+            next_step: running.status === 'awaiting_approval'
+              ? approvalNextStep
+              : 'The vault card is paying the store; read this again for the outcome.',
+          });
+          return;
+        }
+        if (recorded) {
+          send(response, 200, {
+            order_id: id,
+            status: 'paid',
+            authorization_id: recorded,
+            ...(running ? { charged_amount: running.charged_amount, charged_kind: running.charged_kind } : {}),
+            next_step: paidNextStep,
+          });
+          return;
+        }
+        if (running) {
+          send(response, 200, { order_id: id, ...running, next_step: 'The vault did not pay this order. Pay it another way or read the order for where it stands.' });
+          return;
+        }
+        throw new CommerceError('not_found', 'this order has no vault payment running or recorded');
+      }
+
+      const body = await readBody(request);
+      if (order.approval === null) {
+        throw new CommerceError('approval_required', 'the person has not approved this order yet');
+      }
+      if (recorded) {
+        send(response, 200, { order_id: id, status: 'paid', authorization_id: recorded, already: true, next_step: paidNextStep });
+        return;
+      }
+      const known = vaultPayments.get(id);
+      if (known && known.status === 'awaiting_approval') {
+        send(response, 200, { order_id: id, ...known, already: true, next_step: approvalNextStep });
+        return;
+      }
+      const checkouts = options.vaultCheckouts ?? null;
+      if (!checkouts) throw new CommerceError('rail_unavailable', 'this deployment has no vault card rail configured');
+      const vaultUser = await store.vaultUser(order.userRefHash);
+      if (!vaultUser) {
+        throw new CommerceError('approval_required', 'no card is stored in the vault for this person yet; send them the vault link first', { vault: 'agentcard' });
+      }
+      const provider = options.provider;
+      if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to drive a store with');
+      if (!order.checkoutUrl) throw new CommerceError('merchant_unsupported', 'this order has no store page to drive');
+      const terms = await store.quote(developer.id, order.quoteId);
+      if (terms.mode !== 'browser') throw new CommerceError('merchant_unsupported', 'this order is not a browser order');
+      const address = readDeliveryAddress(body.address);
+
+      const started = (options.vaultPay ?? payOrderWithVault)({
+        provider,
+        checkouts,
+        order,
+        vaultUserId: vaultUser.userId,
+        variantId: terms.itemId,
+        address,
+      });
+      const entry: VaultPaymentView = {
+        status: 'starting',
+        authorization_id: null,
+        approval_url: null,
+        amount_display: null,
+        expires_at: null,
+        charged_amount: null,
+        charged_kind: null,
+        reason: null,
+      };
+      vaultPayments.set(id, entry);
+      // The run outlives this response: its outcome is recorded on the order when it
+      // lands, so the order carries the payment even if nobody asks again.
+      void started.decision
+        .then(async (decided) => {
+          const paid = decided.outcome === 'paid' && decided.replayed;
+          Object.assign(entry, {
+            status: paid ? 'paid' : decided.outcome,
+            authorization_id: decided.authorizationId || entry.authorization_id,
+            charged_amount: decided.chargedAmount,
+            charged_kind: decided.chargedKind,
+            reason: decided.reason,
+          });
+          try {
+            if (paid) {
+              const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
+                now: now(),
+                receipt: `vault:${decided.authorizationId}`,
+              });
+              notify(next);
+            } else {
+              const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: now() });
+              notify(next);
+            }
+          } catch {
+            // The order had already moved on; the payment's own state is still here.
+          }
+        })
+        .catch(() => undefined);
+
+      let capture;
+      try {
+        capture = await started.capture;
+      } catch (error) {
+        Object.assign(entry, {
+          status: 'failed',
+          reason: error instanceof Error ? error.message : 'the checkout could not be paid with the vault card',
+        });
+        throw error;
+      }
+      Object.assign(entry, {
+        authorization_id: capture.authorizationId,
+        approval_url: capture.approvalUrl,
+        amount_display: capture.amountDisplay,
+        expires_at: capture.expiresAt,
+        status: entry.status === 'starting' ? (capture.approvalUrl ? 'awaiting_approval' : 'approved') : entry.status,
+      });
+      send(response, 200, {
+        order_id: id,
+        ...entry,
+        next_step: capture.approvalUrl
+          ? approvalNextStep
+          : 'The vault did not ask for an approval on this purchase; read this payment for the outcome.',
       });
       return;
     }

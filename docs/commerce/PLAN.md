@@ -45,6 +45,7 @@ proposal is wrong.
 | The person's own card, stored once with a passkey | `payments/vaultsession.ts`, `POST /v1/vault/session` | Live: one link per person; Agentcard keeps the card, we keep the user id |
 | A card that arrives without polling | `payments/vaultwebhook.ts`, `POST /agentcard/webhooks` | Built: signed deliveries, five-minute window, one row per person |
 | A vault page: the card, the vault's cap on it, and Bailey's limits told apart | `frontend/src/pages/vault.tsx`, `payments/vaultpreset.ts`, `GET /vault/data`, `POST /vault` | Built: one signed link; the card limit is an Agentcard preset the person sets, enforced by the vault |
+| Paying a store's own checkout with the stored card | `payments/vaultcheckout.ts`, `browser/vaultpay.ts`, `POST /v1/orders/:id/pay-vault` | Built: the page's processor request is paused, the person approves the store and the amount with their passkey, and the processor's answer finishes the page. Only the processors the vault names (Stripe, Shopify, Adyen, Square and 18 more) — not Paystack |
 
 Everything above is one job done well: buy tokenized stock, safely, with a human
 in the loop. The rest of this plan turns that into a general commerce tool.
