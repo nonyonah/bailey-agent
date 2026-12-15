@@ -117,6 +117,14 @@ export const schemas = {
       delivery: deliverySchema,
     }),
   },
+  pay_with_vault: {
+    description:
+      'After the person approved a store order and stores a card in the vault: pay the store’s own checkout with that card and return the vault’s approval link. Nothing is paid until the person approves the store and the amount with their passkey; the card pays the store then, and the order reads paid when it does. Calling it again answers the same approval rather than paying twice.',
+    inputSchema: z.object({
+      order_id: z.string().min(1).max(64),
+      delivery: deliverySchema,
+    }),
+  },
   observe_order: {
     description:
       'Look at the store’s own order page now, without waiting for the schedule, and advance the order when the page says so: paid, placed, shipped, with the carrier waybill. Reading presses no control and moves no money. The worker also watches on its own, every half hour while the person may still be paying and hourly after.',
@@ -374,6 +382,20 @@ export function createToolHandlers(options: {
           ...placed,
           next_step:
             'Hand the person the bank, the account number, the amount and the order number. They pay it from their own bank app with that number as the reference. This service never moves the money and must not claim the order is paid.',
+        });
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async payWithVault(input: { order_id: string; delivery: DeliveryInput }): Promise<ToolResult> {
+      try {
+        const paid = await options.client.payVault(input.order_id, addressOf(input.delivery));
+        return ok({
+          ...paid,
+          next_step: paid.approval_url
+            ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in their vault, and the card pays the store then; nothing is paid before that. Read the order afterwards to see it paid.'
+            : 'The vault is paying the store now. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
         });
       } catch (error) {
         return fail(error);

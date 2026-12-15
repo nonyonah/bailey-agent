@@ -28,6 +28,21 @@ export class ApiError extends Error {
   }
 }
 
+/** A store order paid with the card its person stored in the vault. */
+export interface VaultPaymentView {
+  order_id: string;
+  status: string;
+  authorization_id: string | null;
+  approval_url?: string | null;
+  amount_display?: string | null;
+  expires_at?: string | null;
+  charged_amount?: number | null;
+  charged_kind?: string | null;
+  reason?: string | null;
+  already?: boolean;
+  next_step: string;
+}
+
 export interface ClientOptions {
   readonly baseUrl: string;
   readonly apiKey: string;
@@ -429,6 +444,19 @@ export class CommerceClient {
       method: 'POST',
       body: JSON.stringify({ address: delivery }),
     });
+  }
+
+  /** After the person approves: pay the store's own checkout with the card they stored. */
+  payVault(orderId: string, delivery: StreetAddress) {
+    return this.#call<VaultPaymentView>(`/v1/orders/${encodeURIComponent(orderId)}/pay-vault`, {
+      method: 'POST',
+      body: JSON.stringify({ address: delivery }),
+    });
+  }
+
+  /** Where a vault payment stands, without opening the store again. */
+  vaultPayment(orderId: string) {
+    return this.#call<VaultPaymentView>(`/v1/orders/${encodeURIComponent(orderId)}/pay-vault`);
   }
 
   /** Ask the store's own page what happened, now, rather than at the next tick. */

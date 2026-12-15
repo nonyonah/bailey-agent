@@ -190,6 +190,14 @@ describe('the store path tools', () => {
           advanced: observed.advanced,
         };
       },
+      async payVault(orderId: string, delivery: Record<string, unknown>) {
+        seen.push({ tool: 'payVault', args: { orderId, delivery } });
+        return {
+          order_id: orderId, status: 'awaiting_approval', authorization_id: 'coa_1',
+          approval_url: 'https://vault.agentcard.sh/approve/coa_1', amount_display: '₦16,699.00',
+          expires_at: '2026-12-15T12:40:00.000Z', next_step: 'send the link',
+        };
+      },
       async placeTransfer(orderId: string, delivery: Record<string, unknown>) {
         seen.push({ tool: 'placeTransfer', args: { orderId, delivery } });
         return {
@@ -264,6 +272,19 @@ describe('the store path tools', () => {
     assert.match(String(placed.next_step), /never moves the money/i);
     const sent = seen[0]?.args as Record<string, any>;
     assert.equal(sent.orderId, 'ord_000000000000000000000001');
+  });
+
+  it('pays the store with the stored card and hands over the approval link', async () => {
+    const { client, seen } = storeRecorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'photon:+2348000000000' });
+    const paid = text(await handlers.payWithVault({ order_id: 'ord_000000000000000000000001', delivery: { address: ADDRESS } }));
+    assert.equal(paid.status, 'awaiting_approval');
+    assert.equal(paid.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
+    assert.match(String(paid.next_step), /message of its own/i);
+    assert.match(String(paid.next_step), /nothing is paid before that/i);
+    const sent = seen[0]?.args as Record<string, any>;
+    assert.equal(sent.orderId, 'ord_000000000000000000000001');
+    assert.equal(sent.delivery.street, '12 Admiralty Way');
   });
 
   it('reads the store page and passes on the waybill without overclaiming', async () => {

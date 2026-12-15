@@ -21,6 +21,7 @@ import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
 import { AgentcardVaultSessions, vaultSessionsFromEnv } from './payments/vaultsession.ts';
 import { AgentcardVaultPresets, vaultPresetsFromEnv } from './payments/vaultpreset.ts';
+import { AgentcardVaultCheckouts, vaultCheckoutsFromEnv } from './payments/vaultcheckout.ts';
 import { vaultFromEnv, type CardVault } from './payments/vault.ts';
 import { purchasesFromEnv, type UcpPurchases } from './payments/sapiom.ts';
 import { payoutFromEnv, type PayoutRail } from './payments/rails.ts';
@@ -58,6 +59,8 @@ export interface RuntimeConfig {
   readonly vaultSessions: AgentcardVaultSessions | null;
   /** The vault's presets, where a person's card limit lives. */
   readonly vaultPresets: AgentcardVaultPresets | null;
+  /** The vault's checkout authorizations, which let that card pay a store's own checkout. */
+  readonly vaultCheckouts: AgentcardVaultCheckouts | null;
   /** Agentcard's webhook signing secret, when the operator registered an endpoint. */
   readonly vaultWebhook: { readonly secret: string; readonly clientId: string | null } | null;
   /** Buying at a store that speaks UCP, when the operator set a vault user key. */
@@ -304,6 +307,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     vault: vaultFromEnv(env),
     vaultSessions: vaultSessionsFromEnv(env),
     vaultPresets: vaultPresetsFromEnv(env),
+    vaultCheckouts: vaultCheckoutsFromEnv(env),
     vaultWebhook: env.AGENTCARD_WEBHOOK_SECRET
       ? { secret: env.AGENTCARD_WEBHOOK_SECRET, clientId: env.AGENTCARD_CLIENT_ID ?? null }
       : null,
