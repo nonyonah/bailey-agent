@@ -58,6 +58,23 @@ function recorder() {
       seen.push({ tool: 'stockPortfolio', userRef });
       return { positions: [], total_cost: '0.00', total_value: null, unrealized_pnl: null, unrealized_pct: null, week: { spent: '0.00', limit: '10.00', remaining: '10.00' }, summary: '' };
     },
+    async stockAttempts(userRef: string) {
+      seen.push({ tool: 'stockAttempts', userRef });
+      return { attempts: [], summary: 'No stock buys yet.' };
+    },
+    async stockTransfers(userRef: string) {
+      seen.push({ tool: 'stockTransfers', userRef });
+      return {
+        transfers: [{
+          id: 'xfr_1', chain: 'solana', asset: 'usdc', symbol: 'USDC', amount: '2.5', amount_units: '2500000',
+          to: '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM', network: 'sepolia', outcome: 'sent',
+          tx_hash: '5'.repeat(64), explorer: `https://solscan.io/tx/${'5'.repeat(64)}?cluster=devnet`, reason: null,
+          at: '2026-12-15T12:00:00.000Z',
+        }],
+        summary: '2026-12-15 12:00 2.5 USDC on solana',
+        note: '',
+      };
+    },
   };
   return { seen, client: client as unknown as CommerceClient };
 }
@@ -128,6 +145,19 @@ describe('a stock tool asked by a signed-in caller', async () => {
     await handlers.stockPortfolio({});
     await handlers.stockWallets({});
     assert.deepEqual(seen.map((call) => call.userRef), ['person-7', 'person-7']);
+  });
+
+  it('shows the transfers out of the wallet beside the buys, on both chains', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const result = text(await handlers.activity({}) as { content: Array<{ text: string }> });
+    assert.deepEqual(seen.map((entry) => entry.tool), ['stockAttempts', 'stockPortfolio', 'stockTransfers']);
+    const transfers = result.transfers as Array<Record<string, any>>;
+    assert.equal(transfers.length, 1);
+    assert.equal(transfers[0]?.chain, 'solana');
+    assert.equal(transfers[0]?.outcome, 'sent');
+    assert.match(String(transfers[0]?.explorer), /solscan\.io\/tx\//);
+    assert.match(String(result.next_step), /chain confirms it/i);
   });
 });
 

@@ -234,6 +234,28 @@ export interface StockPlansView {
   readonly summary: string;
 }
 
+export interface StockTransferView {
+  readonly id: string;
+  readonly chain: 'base' | 'solana';
+  readonly asset: string;
+  readonly symbol: string;
+  readonly amount: string;
+  readonly amount_units: string;
+  readonly to: string;
+  readonly network: 'sepolia' | 'mainnet';
+  readonly outcome: 'sent' | 'failed';
+  readonly tx_hash: string | null;
+  readonly explorer: string | null;
+  readonly reason: string | null;
+  readonly at: string;
+}
+
+export interface StockTransfersView {
+  readonly transfers: readonly StockTransferView[];
+  readonly summary: string;
+  readonly note: string;
+}
+
 export interface StockAttemptsView {
   readonly attempts: ReadonlyArray<{
     readonly id: string;
@@ -691,6 +713,14 @@ export class CommerceClient {
 
   stockAttempts(userRef: string) {
     return this.#call<StockAttemptsView>(`/v1/stocks/attempts?user_ref=${encodeURIComponent(userRef)}`);
+  }
+
+  /** Every transfer out of this person's wallet, on either chain. */
+  stockTransfers(userRef: string, options: { chain?: 'base' | 'solana'; limit?: number } = {}) {
+    const query = new URLSearchParams({ user_ref: userRef });
+    if (options.chain) query.set('chain', options.chain);
+    if (options.limit !== undefined) query.set('limit', String(options.limit));
+    return this.#call<StockTransfersView>(`/v1/stocks/transfers?${query.toString()}`);
   }
 
   /** What is held, priced against the last price seen, with the week's cap left. */
