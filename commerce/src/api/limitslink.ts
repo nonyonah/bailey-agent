@@ -61,6 +61,53 @@ export function readLimitsLink(input: {
   return { ok: true, userRefHash };
 }
 
+/** The page where a person sees the card they stored and sets what it may spend. */
+function vaultSignature(secret: string, userRefHash: string, expiresAt: number): string {
+  return createHmac('sha256', secret).update(`vault.${userRefHash}.${expiresAt}`).digest('hex').slice(0, 40);
+}
+
+export function vaultPageLink(input: {
+  secret: string;
+  origin: string;
+  userRefHash: string;
+  now?: number;
+  ttlSeconds?: number;
+}): { url: string; expires_at: string } {
+  const at = input.now ?? Date.now();
+  const expiresAt = Math.floor(at / 1000) + (input.ttlSeconds ?? LIMITS_TTL_SECONDS);
+  const sig = vaultSignature(input.secret, input.userRefHash, expiresAt);
+  const origin = input.origin.replace(/\/$/, '');
+  return {
+    url: `${origin}/vault?u=${input.userRefHash}&until=${expiresAt}&sig=${sig}`,
+    expires_at: new Date(expiresAt * 1000).toISOString(),
+  };
+}
+
+export function readVaultPageLink(input: {
+  secret: string;
+  userRefHash: string | null;
+  until: string | null;
+  sig: string | null;
+  now?: number;
+}): { ok: true; userRefHash: string } | { ok: false; reason: string } {
+  const userRefHash = String(input.userRefHash ?? '');
+  if (!HASH.test(userRefHash)) return { ok: false, reason: 'This link is missing who it is for.' };
+  const expiresAt = Number(input.until ?? '');
+  if (!Number.isSafeInteger(expiresAt)) return { ok: false, reason: 'This link is malformed.' };
+  if (expiresAt * 1000 <= (input.now ?? Date.now())) {
+    return { ok: false, reason: 'This link has expired. Ask Bailey for a fresh one.' };
+  }
+  const presented = String(input.sig ?? '');
+  if (!/^[0-9a-f]{40}$/.test(presented)) return { ok: false, reason: 'This link is malformed.' };
+  const expected = vaultSignature(input.secret, userRefHash, expiresAt);
+  const a = Buffer.from(presented, 'hex');
+  const b = Buffer.from(expected, 'hex');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { ok: false, reason: 'This link was not made here. Ask Bailey for a fresh one.' };
+  }
+  return { ok: true, userRefHash };
+}
+
 /** The page that runs the passkey ceremony for one exact transfer. */
 const APPROVE_TTL_SECONDS = 15 * 60;
 
@@ -93,6 +140,37 @@ export function approveLink(input: {
   });
   return {
     url: `${input.origin.replace(/\/$/, '')}/approve?${query.toString()}`,
+    expires_at: new Date(expiresAt * 1000).toISOString(),
+  };
+}
+
+/**
+ * A link where the person creates their passkey, before any transfer exists.
+ *
+ * The ceremony needs a signed link to prove who it is for, and it needs terms only
+ * because the approval page does; enrolment itself ignores them. So this mints a
+ * link over a placeholder that names nothing of anybody's — the person's own
+ * transfers are signed separately, one each.
+ */
+export function passkeyLink(input: {
+  secret: string;
+  origin: string;
+  userRefHash: string;
+  now?: number;
+  ttlSeconds?: number;
+}): { url: string; expires_at: string } {
+  const at = input.now ?? Date.now();
+  const expiresAt = Math.floor(at / 1000) + (input.ttlSeconds ?? LIMITS_TTL_SECONDS);
+  const terms = { chain: 'base', asset: 'usdc', to: `0x${'0'.repeat(40)}`, amount: '0.00' };
+  const sig = approveSignature(input.secret, input.userRefHash, expiresAt, termsDigest(terms));
+  const query = new URLSearchParams({
+    u: input.userRefHash,
+    until: String(expiresAt),
+    sig,
+    ...terms,
+  });
+  return {
+    url: `${input.origin.replace(/\/$/, '')}/passkey?${query.toString()}`,
     expires_at: new Date(expiresAt * 1000).toISOString(),
   };
 }

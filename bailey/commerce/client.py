@@ -2,6 +2,7 @@
 from decimal import Decimal, InvalidOperation
 import json
 import re
+import socket
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
@@ -13,6 +14,26 @@ class CommerceError(ValueError):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+
+
+def _unreachable(exc, timeout):
+    """Why a call never got an answer, in words the person on the other end can act on.
+
+    A bare "unavailable" hides the difference between a name that does not resolve,
+    a refusing port and a slow server, which is the difference between a DNS change,
+    a dead process and a timeout."""
+    if isinstance(exc, URLError):
+        cause = exc.reason
+        if isinstance(cause, socket.gaierror):
+            return 'the API host does not resolve'
+        if isinstance(cause, ConnectionRefusedError):
+            return 'the API refused the connection'
+        if isinstance(cause, TimeoutError):
+            return f'the API did not answer within {timeout}s'
+        return str(cause) or cause.__class__.__name__
+    if isinstance(exc, TimeoutError):
+        return f'the API did not answer within {timeout}s'
+    return getattr(exc, 'strerror', None) or exc.__class__.__name__
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -57,14 +78,35 @@ class CommerceClient:
                 payload = {}
             raise CommerceError(payload.get('error', 'internal'),
                                 payload.get('message', f'commerce API returned HTTP {exc.code}')) from None
-        except (URLError, TimeoutError, OSError):
-            raise CommerceError('store_unavailable', 'commerce API unavailable; nothing was started') from None
+        except (URLError, TimeoutError, OSError) as exc:
+            raise CommerceError('store_unavailable',
+                                f'commerce API unreachable at {self.origin}: '
+                                f'{_unreachable(exc, self.timeout)}; nothing was started') from None
         if len(raw) > 1_048_576:
             raise CommerceError('internal', 'commerce API response exceeded the size limit')
         try:
             return json.loads(raw, parse_float=Decimal)
         except (ValueError, UnicodeError):
             raise CommerceError('internal', 'commerce API returned invalid JSON') from None
+
+    def warm(self, timeout=75):
+        """Best effort: wake a sleeping instance before a purchase needs it.
+
+        A free-tier service that slept answers its first request late, and that wait
+        lands on whatever the person was doing. The health route has no side effects,
+        so paying it here costs nothing and moves the delay off the purchase. Never
+        raises: a warm-up that fails just means the next call reports its own fault."""
+        request = Request(self.origin + '/healthz', method='GET', headers={
+            'Accept': 'application/json',
+            'User-Agent': 'Bailey-commerce/0.1',
+            'ngrok-skip-browser-warning': 'true',
+        })
+        try:
+            with self.opener.open(request, timeout=timeout) as response:
+                response.read(4096)
+        except Exception:
+            return False
+        return True
 
     def search(self, query, user_ref=None, category=None, limit=10):
         if not isinstance(query, str) or not query.strip() or len(query) > 200:

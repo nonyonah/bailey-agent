@@ -95,6 +95,46 @@ export class PrivySolanaSigner implements SolanaSigner {
     return { signature: parsed.signature };
   }
 
+  /** One USDC transfer, checked by the script against the accounts named here. */
+  async sendUsdc(
+    transaction: string,
+    expected: { to: string; mint: string; sourceAta: string; destinationAta: string; amountUnits: bigint },
+    walletId: string,
+    options: { cluster?: 'mainnet' | 'devnet' } = {},
+  ): Promise<{ signature: string }> {
+    if (!BASE64.test(transaction)) {
+      throw new CommerceError('invalid_input', 'a base64 transaction is required');
+    }
+    for (const address of [expected.to, expected.mint, expected.sourceAta, expected.destinationAta]) {
+      if (!MINT.test(address)) throw new CommerceError('invalid_input', 'a USDC transfer names four Solana addresses');
+    }
+    if (expected.amountUnits <= 0n) throw new CommerceError('invalid_input', 'a transfer needs a positive amount');
+    if (!WALLET_ID.test(walletId)) {
+      throw new CommerceError('invalid_input', 'a wallet id is required to sign a transfer');
+    }
+    const out = await runSignerScript(
+      this.#options.script,
+      JSON.stringify({
+        kind: 'spl_transfer',
+        wallet_id: walletId,
+        transaction,
+        to: expected.to,
+        mint: expected.mint,
+        source_ata: expected.sourceAta,
+        destination_ata: expected.destinationAta,
+        amount_units: expected.amountUnits.toString(),
+        decimals: 6,
+        cluster: options.cluster ?? 'mainnet',
+      }),
+      this.#options.timeoutMs ?? 90_000,
+    );
+    const parsed = JSON.parse(out) as { signature?: string };
+    if (typeof parsed.signature !== 'string' || !SIGNATURE.test(parsed.signature)) {
+      throw new CommerceError('payment_failed', 'the signer returned an unexpected signature');
+    }
+    return { signature: parsed.signature };
+  }
+
   async sendTransaction(
     transaction: string,
     expected: { inputMint: string; outputMint: string },

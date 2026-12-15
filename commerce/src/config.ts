@@ -20,6 +20,8 @@ import { browserFromEnv } from './browser/remote.ts';
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
 import { AgentcardVaultSessions, vaultSessionsFromEnv } from './payments/vaultsession.ts';
+import { AgentcardVaultPresets, vaultPresetsFromEnv } from './payments/vaultpreset.ts';
+import { AgentcardVaultCheckouts, vaultCheckoutsFromEnv } from './payments/vaultcheckout.ts';
 import { vaultFromEnv, type CardVault } from './payments/vault.ts';
 import { purchasesFromEnv, type UcpPurchases } from './payments/sapiom.ts';
 import { StockCatalogue } from './stocks/api.ts';
@@ -54,6 +56,10 @@ export interface RuntimeConfig {
   readonly vault: CardVault;
   /** Agentcard Vault sessions: the person's own card, stored once. Null without credentials. */
   readonly vaultSessions: AgentcardVaultSessions | null;
+  /** The vault's presets, where a person's card limit lives. */
+  readonly vaultPresets: AgentcardVaultPresets | null;
+  /** The vault's checkout authorizations, which let that card pay a store's own checkout. */
+  readonly vaultCheckouts: AgentcardVaultCheckouts | null;
   /** Agentcard's webhook signing secret, when the operator registered an endpoint. */
   readonly vaultWebhook: { readonly secret: string; readonly clientId: string | null } | null;
   /** Buying at a store that speaks UCP, when the operator set a vault user key. */
@@ -66,7 +72,7 @@ export interface RuntimeConfig {
    * Whether a visitor may mint a test-mode key from the API itself. On by default
    * only on the mock network, where nothing a key can reach spends money.
    */
-  readonly signup: boolean;
+  readonly signup: SignupPolicy;
 }
 
 export interface McpHttpRuntime {
@@ -112,11 +118,33 @@ export interface SolanaStockRail {
  * URL and the Clerk instance are set, because half of it is a server anyone could
  * call with no way to tell who is calling.
  */
-/** An explicit setting wins; unset means open on the mock network and closed on mainnet. */
-export function signupFromEnv(env: NodeJS.ProcessEnv, network: 'sepolia' | 'mainnet'): boolean {
+/**
+ * Sign-up is closed unless an operator says otherwise, and that holds wherever the
+ * money is real. `open` is for a demonstration on the test network; `secret` mints
+ * keys for whoever presents COMMERCE_SIGNUP_SECRET, and works on any network
+ * because the secret, not the network, is what guards it.
+ */
+export type SignupMode = 'closed' | 'secret' | 'open';
+
+export interface SignupPolicy {
+  readonly mode: SignupMode;
+  /** The operator's sign-up secret, when the mode is `secret`. Never logged. */
+  readonly secret: string | null;
+}
+
+export function signupFromEnv(env: NodeJS.ProcessEnv, network: 'sepolia' | 'mainnet'): SignupPolicy {
   const raw = String(env.COMMERCE_SIGNUP ?? '').trim().toLowerCase();
-  if (raw === '') return network === 'sepolia';
-  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+  const secret = String(env.COMMERCE_SIGNUP_SECRET ?? '').trim();
+  if (raw === 'secret' || raw === 'gated' || raw === 'invite') {
+    // A gate with no key is not a gate: fall back to closed rather than open.
+    return secret.length >= 32 ? { mode: 'secret', secret } : { mode: 'closed', secret: null };
+  }
+  if (raw === '' || raw === '0' || raw === 'false' || raw === 'no' || raw === 'off' || raw === 'closed') {
+    return { mode: 'closed', secret: null };
+  }
+  const asked = raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on' || raw === 'open';
+  // A mainnet deployment never mints keys for anyone who can reach it.
+  return { mode: asked && network === 'sepolia' ? 'open' : 'closed', secret: null };
 }
 
 /**
@@ -297,6 +325,8 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     affiliate,
     vault: vaultFromEnv(env),
     vaultSessions: vaultSessionsFromEnv(env),
+    vaultPresets: vaultPresetsFromEnv(env),
+    vaultCheckouts: vaultCheckoutsFromEnv(env),
     vaultWebhook: env.AGENTCARD_WEBHOOK_SECRET
       ? { secret: env.AGENTCARD_WEBHOOK_SECRET, clientId: env.AGENTCARD_CLIENT_ID ?? null }
       : null,

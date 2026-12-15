@@ -21,7 +21,10 @@ import { signupFromEnv } from '../src/config.ts';
 const userSalt = 'test-salt-0123456789abcdef0123456789';
 const approvalSecret = 'approval-secret-0123456789abcdef01234567';
 
-async function withApi(signup: boolean, work: (baseUrl: string, store: Store) => Promise<void>): Promise<void> {
+async function withApi(
+  signup: boolean | { mode: 'closed' | 'secret' | 'open'; secret: string | null },
+  work: (baseUrl: string, store: Store) => Promise<void>,
+): Promise<void> {
   const directory = await mkdtemp(path.join(tmpdir(), 'commerce-signup-'));
   const store = new Store(path.join(directory, 'commerce.db'));
   const api = createApiServer({
@@ -95,10 +98,68 @@ describe('a deployment that does not', async () => {
 });
 
 describe('the sign-up default', async () => {
-  it('follows the network unless the operator says otherwise', async () => {
-    assert.equal(signupFromEnv({}, 'sepolia'), true);
-    assert.equal(signupFromEnv({}, 'mainnet'), false);
-    assert.equal(signupFromEnv({ COMMERCE_SIGNUP: 'on' }, 'mainnet'), true);
-    assert.equal(signupFromEnv({ COMMERCE_SIGNUP: 'off' }, 'sepolia'), false);
+  const secret = 'operator-secret-0123456789abcdef01234567';
+
+  it('is closed unless an operator opens it, and never open where money is real', () => {
+    assert.deepEqual(signupFromEnv({}, 'sepolia'), { mode: 'closed', secret: null });
+    assert.deepEqual(signupFromEnv({}, 'mainnet'), { mode: 'closed', secret: null });
+    assert.deepEqual(signupFromEnv({ COMMERCE_SIGNUP: 'on' }, 'sepolia'), { mode: 'open', secret: null });
+    // An open endpoint on mainnet would mint keys that can spend: it stays closed.
+    assert.deepEqual(signupFromEnv({ COMMERCE_SIGNUP: 'on' }, 'mainnet'), { mode: 'closed', secret: null });
+    assert.deepEqual(signupFromEnv({ COMMERCE_SIGNUP: 'off' }, 'sepolia'), { mode: 'closed', secret: null });
+  });
+
+  it('gates a deployment on the operator secret, on any network', () => {
+    assert.deepEqual(signupFromEnv({ COMMERCE_SIGNUP: 'secret' }, 'sepolia'), { mode: 'closed', secret: null });
+    assert.deepEqual(
+      signupFromEnv({ COMMERCE_SIGNUP: 'secret', COMMERCE_SIGNUP_SECRET: 'too-short' }, 'mainnet'),
+      { mode: 'closed', secret: null },
+      'a gate with no key is closed, not open',
+    );
+    assert.deepEqual(
+      signupFromEnv({ COMMERCE_SIGNUP: 'secret', COMMERCE_SIGNUP_SECRET: secret }, 'mainnet'),
+      { mode: 'secret', secret },
+    );
+  });
+});
+
+describe('a deployment gated by an operator secret', async () => {
+  const secret = 'operator-secret-0123456789abcdef01234567';
+  const gated = { mode: 'secret' as const, secret };
+
+  it('mints nothing without the secret, and nothing with the wrong one', async () => {
+    await withApi(gated, async (baseUrl) => {
+      const blind = await post(baseUrl, '/v1/signup');
+      assert.equal(blind.status, 403);
+      assert.match(String(((await blind.json()) as { message: string }).message), /sign-up secret/);
+
+      const wrong = await fetch(`${baseUrl}/v1/signup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-signup-secret': `${secret}x` },
+        body: JSON.stringify({}),
+      });
+      assert.equal(wrong.status, 403);
+
+      // Same length, one character different: the comparison is not length-only.
+      const close = await fetch(`${baseUrl}/v1/signup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-signup-secret': `${secret.slice(0, -1)}X` },
+        body: JSON.stringify({}),
+      });
+      assert.equal(close.status, 403);
+    });
+  });
+
+  it('mints a key for whoever presents it', async () => {
+    await withApi(gated, async (baseUrl) => {
+      const answered = await fetch(`${baseUrl}/v1/signup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-signup-secret': secret },
+        body: JSON.stringify({ name: 'operator' }),
+      });
+      assert.equal(answered.status, 201);
+      const body = (await answered.json()) as { api_key: string };
+      assert.match(body.api_key, /^bc_live_/);
+    });
   });
 });

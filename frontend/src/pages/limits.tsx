@@ -1,83 +1,94 @@
-import { useCallback, useEffect, useState } from "react";
-import { Alert } from "@/components/ui/alert";
-import { Button } from "@/components/ui/button";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
-import { Slider } from "@/components/ui/slider";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  FlowButton,
+  FlowButtons,
+  FlowCard,
+  FlowDone,
+  FlowProblem,
+} from "@/flow/parts";
+import { FlowShell } from "@/flow/shell";
 import {
   amountText,
   toNumbers,
-  type LimitKey,
   type LimitFieldView,
+  type LimitKey,
   type LimitsData,
   type PersonLimitsView,
 } from "@/lib/limits";
 
+/**
+ * The numbers a person sets on their own agent, in the two groups they think in:
+ * what it may move, and what it may buy. Every field the API offers is here —
+ * nothing is hidden from the person whose limits these are.
+ */
 type State =
   | { kind: "loading" }
   | { kind: "closed"; reason: string }
   | { kind: "ready"; fields: LimitFieldView[]; updatedAt: number | null };
 
-function Mark() {
-  return (
-    <span className="relative size-[22px] overflow-hidden rounded-[6px] bg-[color:var(--ring)]" aria-hidden="true">
-      <span className="absolute inset-[5px] rotate-[-45deg] rounded-[2px] border-[1.5px] border-[color:var(--background)] border-r-transparent border-b-transparent" />
-    </span>
-  );
-}
+/** Which section a key belongs to, in the order the sections are shown. */
+const GROUPS: Array<{ id: string; title: string; keys: LimitKey[] }> = [
+  { id: "move", title: "Move stablecoins", keys: ["send_usdc"] },
+  { id: "buy", title: "Buy tokenized stocks", keys: ["buy_per_usd", "buy_weekly_usd"] },
+];
 
-function SliderField({
+/** Four words for what a field caps, in the words the card shows under it. */
+const CAPTION: Partial<Record<LimitKey, string>> = {
+  send_usdc: "Max per transfer",
+  buy_per_usd: "Max per order",
+  buy_weekly_usd: "Max per week",
+};
+
+function LimitInput({
   field,
   value,
   onChange,
+  disabled,
 }: {
   field: LimitFieldView;
-  value: number;
-  onChange: (value: number) => void;
+  value: string;
+  onChange: (next: string) => void;
+  disabled: boolean;
 }) {
   return (
-    <Field className="gap-3 border-b border-[color:var(--border)] py-6 last:border-b-0 last:pb-1">
-      <div className="flex w-full items-baseline justify-between gap-4">
-        <FieldLabel>{field.label}</FieldLabel>
-        <span className="type-value text-[0.9375rem] text-[color:var(--foreground)]">
-          {amountText(field, value)}
-          <span className="ml-1.5 text-[0.8125rem] font-normal text-[color:var(--muted-foreground)]">{field.unit}</span>
-        </span>
-      </div>
-      <FieldDescription className="max-w-[48ch] text-[0.9375rem] text-[color:var(--muted-foreground)]">
-        {field.help}
-      </FieldDescription>
-      <Slider
-        id={field.key}
-        getAriaLabel={() => field.label}
-        min={Number(field.floor)}
-        max={Number(field.ceiling)}
-        step={Number(field.step)}
-        value={value}
-        onValueChange={(next) => onChange(typeof next === "number" ? next : Number(next[0] ?? value))}
-        className="mt-1"
-      />
-      <div className="flex w-full justify-between text-[0.75rem] text-[color:var(--muted-foreground)] tabular-nums">
-        <span>
-          {field.floor} {field.unit}
-        </span>
-        <span>
-          {field.ceiling} {field.unit}
-        </span>
-      </div>
-    </Field>
+    <label className="flow-field">
+      <span className="flow-input-shell">
+        {field.usd ? <span className="flow-unit">$</span> : null}
+        <input
+          className="flow-input"
+          inputMode="decimal"
+          autoComplete="off"
+          spellCheck={false}
+          value={value}
+          disabled={disabled}
+          onChange={(event) => {
+            // What is typed is what is saved: the field holds a number, never a
+            // formatted string that a second edit could append to.
+            const next = event.target.value.replace(/[^0-9.]/g, "");
+            onChange(next);
+          }}
+          aria-label={field.label}
+        />
+        <span className="flow-unit">{field.unit}</span>
+      </span>
+      <span className="flow-help" title={field.help}>
+        {CAPTION[field.key] ?? field.label}
+      </span>
+    </label>
   );
 }
 
 export function LimitsPage() {
   const [state, setState] = useState<State>({ kind: "loading" });
-  const [values, setValues] = useState<Record<LimitKey, number> | null>(null);
-  const [saved, setSaved] = useState(false);
+  const [values, setValues] = useState<Record<LimitKey, string> | null>(null);
+  const [saved, setSaved] = useState<PersonLimitsView | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [cancelled, setCancelled] = useState(false);
   const query = window.location.search;
 
   useEffect(() => {
-    document.title = "Your limits";
+    document.title = "Set agent limits";
     const robots = document.createElement("meta");
     robots.name = "robots";
     robots.content = "noindex";
@@ -97,7 +108,12 @@ export function LimitsPage() {
           return;
         }
         setState({ kind: "ready", fields: body.fields, updatedAt: body.limits.updated_at });
-        setValues(toNumbers(body.limits, body.fields));
+        const numbers = toNumbers(body.limits, body.fields);
+        setValues(
+          Object.fromEntries(
+            body.fields.map((field) => [field.key, amountText(field, numbers[field.key])]),
+          ) as Record<LimitKey, string>,
+        );
       } catch {
         if (live) setState({ kind: "closed", reason: "Bailey could not be reached. Try again in a moment." });
       }
@@ -113,25 +129,28 @@ export function LimitsPage() {
     setProblem(null);
     try {
       const params = new URLSearchParams(query);
-      const body = {
-        u: params.get("u"),
-        until: params.get("until"),
-        sig: params.get("sig"),
-        values: Object.fromEntries(state.fields.map((field) => [field.key, amountText(field, values[field.key])])),
-      };
       const response = await fetch("/limits", {
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify(body),
+        body: JSON.stringify({
+          u: params.get("u"),
+          until: params.get("until"),
+          sig: params.get("sig"),
+          values,
+        }),
       });
       const answer = (await response.json()) as { limits?: PersonLimitsView; message?: string };
       if (!response.ok || !answer.limits) {
         setProblem(answer.message ?? "Those numbers could not be saved.");
         return;
       }
-      setState({ kind: "ready", fields: state.fields, updatedAt: answer.limits.updated_at });
-      setValues(toNumbers(answer.limits, state.fields));
-      setSaved(true);
+      setSaved(answer.limits);
+      const numbers = toNumbers(answer.limits, state.fields);
+      setValues(
+        Object.fromEntries(
+          state.fields.map((field) => [field.key, amountText(field, numbers[field.key])]),
+        ) as Record<LimitKey, string>,
+      );
     } catch {
       setProblem("Bailey could not be reached, so nothing was saved.");
     } finally {
@@ -139,108 +158,101 @@ export function LimitsPage() {
     }
   }, [query, state, values]);
 
-  const when = (() => {
-    const until = Number(new URLSearchParams(query).get("until"));
-    if (!Number.isFinite(until)) return null;
-    return new Date(until * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
-  })();
+  const grouped = useMemo(() => {
+    if (state.kind !== "ready") return [];
+    const known = new Set<LimitKey>(GROUPS.flatMap((group) => group.keys));
+    const groups = GROUPS.map((group) => ({
+      ...group,
+      fields: group.keys
+        .map((key) => state.fields.find((field) => field.key === key))
+        .filter((field): field is LimitFieldView => field !== undefined),
+    })).filter((group) => group.fields.length > 0);
+    const rest = state.fields.filter((field) => !known.has(field.key));
+    return rest.length > 0 ? [...groups, { id: "other", title: "Also yours", keys: [] as LimitKey[], fields: rest }] : groups;
+  }, [state]);
+
+  if (state.kind === "loading" || state.kind === "closed") {
+    return (
+      <FlowShell dismissible={false} onDismiss={() => setCancelled(true)}>
+        <FlowCard
+          title={state.kind === "closed" ? "This link is closed" : "Set agent limits"}
+          lede={state.kind === "closed" ? state.reason : "Reading your numbers…"}
+          tall
+        />
+      </FlowShell>
+    );
+  }
+
+  if (saved) {
+    const lead = state.fields.filter((field) => field.key === "send_usdc" || field.key === "buy_per_usd");
+    return (
+      <FlowShell dismissible={false} onDismiss={() => undefined}>
+        <FlowCard title="Limits saved" lede="Your agent answers to these from now on." tall>
+          <FlowDone title="These are the numbers in force">
+            {lead
+              .map((field) => `${field.label}: ${field.usd ? "$" : ""}${values?.[field.key] ?? "0"} ${field.unit}`)
+              .join(" · ")}
+          </FlowDone>
+          <FlowButtons>
+            <FlowButton variant="quiet" onClick={() => window.close()}>
+              Close this page
+            </FlowButton>
+          </FlowButtons>
+        </FlowCard>
+      </FlowShell>
+    );
+  }
+
+  if (cancelled) {
+    return (
+      <FlowShell dismissible={false} onDismiss={() => undefined}>
+        <FlowCard title="Nothing changed" lede="Your limits are exactly what they were." tall>
+          <FlowButtons>
+            <FlowButton onClick={() => setCancelled(false)}>Go back</FlowButton>
+          </FlowButtons>
+        </FlowCard>
+      </FlowShell>
+    );
+  }
 
   return (
-    <div className="mx-auto w-full max-w-[720px] px-6 pb-14">
-      <header className="pt-8">
-        <span className="inline-flex items-center gap-2.5">
-          <Mark />
-          <span className="type-wordmark">Bailey</span>
-        </span>
-      </header>
-
-      <main>
-        <h1 className="type-title mt-16">Your limits</h1>
-        <p className="type-lede">
-          These are yours to set. Bailey checks them before every buy and every transfer, and anything above them is
-          refused with the number it hit.
+    <FlowShell dismissible={!saving} onDismiss={() => setCancelled(true)}>
+      <FlowCard
+        title="Set agent limits"
+        lede="Choose the maximum amount your agent can move or spend per transaction."
+        tall
+      >
+        {problem ? <FlowProblem>{problem}</FlowProblem> : null}
+        {grouped.map((group) => (
+          <div className="flow-section" key={group.id}>
+            <h2 className="flow-value" style={{ fontSize: 16, lineHeight: "20px", fontWeight: 600 }}>
+              {group.title}
+            </h2>
+            {group.fields.map((field) => (
+              <LimitInput
+                key={field.key}
+                field={field}
+                value={values?.[field.key] ?? "0"}
+                disabled={saving}
+                onChange={(next) =>
+                  setValues((current) => (current ? { ...current, [field.key]: next } : current))
+                }
+              />
+            ))}
+          </div>
+        ))}
+        <FlowButtons>
+          <FlowButton busy={saving} onClick={() => void save()}>
+            Save limits
+          </FlowButton>
+          <FlowButton variant="danger" disabled={saving} onClick={() => setCancelled(true)}>
+            Cancel
+          </FlowButton>
+        </FlowButtons>
+        <p className="flow-foot">
+          Anything above these is refused with the number it hit. Bailey cannot raise them for you.
         </p>
-
-        {state.kind === "closed" ? (
-          <>
-            <Alert variant="error" className="banner-in mt-8 text-[0.9375rem]">
-              {state.reason}
-            </Alert>
-            <p className="type-lede">Nothing was changed. Ask Bailey to send the link again.</p>
-          </>
-        ) : null}
-
-        {state.kind === "loading" ? (
-          <p className="mt-14 text-[0.9375rem] text-[color:var(--muted-foreground)]">Reading your limits…</p>
-        ) : null}
-
-        {state.kind === "ready" && values ? (
-          <form
-            className="mt-11"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void save();
-            }}
-          >
-            {(["buy_", "send_"] as const).map((prefix, index) => {
-              const fields = state.fields.filter((field) => field.key.startsWith(prefix));
-              if (fields.length === 0) return null;
-              return (
-                <section
-                  key={prefix}
-                  className={
-                    index === 0
-                      ? "border-t border-[color:var(--border)] pt-8"
-                      : "mt-11 border-t border-[color:var(--border)] pt-8"
-                  }
-                >
-                  <h2 className="type-section">{prefix === "buy_" ? "Buying stock" : "Moving money out"}</h2>
-                  <div className="mt-1">
-                    {fields.map((field) => (
-                      <SliderField
-                        key={field.key}
-                        field={field}
-                        value={values[field.key]}
-                        onChange={(value) => {
-                          setSaved(false);
-                          setValues((current) => ({ ...(current ?? values), [field.key]: value }));
-                        }}
-                      />
-                    ))}
-                  </div>
-                </section>
-              );
-            })}
-
-            <div className="mt-8 flex flex-wrap items-center gap-x-4 gap-y-2">
-              <Button type="submit" size="xl" loading={saving}>
-                {saved ? "Saved" : "Save limits"}
-              </Button>
-              <span
-                role={problem ? "alert" : "status"}
-                className="min-h-[1.25rem] text-[0.875rem] text-[color:var(--muted-foreground)]"
-              >
-                {problem ? (
-                  <span className="text-[color:var(--destructive)]">{problem}</span>
-                ) : saved ? (
-                  "These are the numbers Bailey checks from now on."
-                ) : (
-                  "A change applies straight away."
-                )}
-              </span>
-            </div>
-          </form>
-        ) : null}
-      </main>
-
-      <footer className="mt-11 flex flex-wrap justify-between gap-x-6 gap-y-2 border-t border-[color:var(--border)] pt-6 text-[0.8125rem] text-[color:var(--muted-foreground)]">
-        <span>
-          {state.kind === "ready" && state.updatedAt
-            ? `Last saved ${new Date(state.updatedAt).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })}`
-            : "Not changed from the starting numbers"}
-        </span>
-        {when ? <span>This link works until {when}</span> : null}
-      </footer>
-    </div>
+      </FlowCard>
+    </FlowShell>
   );
 }

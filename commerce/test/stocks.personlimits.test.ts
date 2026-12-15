@@ -80,13 +80,16 @@ describe('reading what a person set', () => {
       () => readPersonLimits({ ...wanted, send_usdc: '1000' }, rules()),
       /cannot be higher than 250 USDC/,
     );
-    assert.throws(() => readPersonLimits({ ...wanted, send_sol: '9' }, rules()), /cannot be higher than 2 SOL/);
+    // ETH and SOL are no longer settable, so their old caps cannot be exceeded here;
+    // what a person had is carried instead of reset (covered below).
+    assert.throws(() => readPersonLimits({ ...wanted, buy_per_usd: '999' }, rules()), /cannot be higher than/);
   });
 
   it('refuses a number no one could use', () => {
     const wanted = { buy_per_usd: '3', buy_weekly_usd: '20', send_usdc: '10', send_eth: '0.02', send_sol: '0.1' };
-    for (const bad of ['', '0', '-1', 'abc', '1e3', ' 3', '0.0000001']) {
-      assert.throws(() => readPersonLimits({ ...wanted, send_eth: bad }, rules()), CommerceError, bad);
+    // ' 3' is not in this list: a padded number is trimmed and kept, on purpose.
+    for (const bad of ['', '0', '-1', 'abc', '1e3', '0.0000001']) {
+      assert.throws(() => readPersonLimits({ ...wanted, send_usdc: bad }, rules()), CommerceError, bad);
     }
     assert.throws(() => readPersonLimits({ ...wanted, buy_per_usd: '1.239' }, rules()), /two decimal places/);
     assert.throws(() => readPersonLimits({ ...wanted, send_usdc: '0.5' }, rules()), /cannot be lower than 1 USDC/);

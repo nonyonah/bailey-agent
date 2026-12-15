@@ -18,7 +18,7 @@
  * and a switchboard, not an identity provider.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 /** The issuer a guest token carries, which is how the MCP endpoint tells it from Clerk's. */
 export const GUEST_ISSUER_PATH = '/oauth/guest';
@@ -106,6 +106,10 @@ interface PendingFlow {
   readonly state: string | null;
   readonly scope: string;
   readonly at: number;
+  /** The caller's S256 challenge, checked here when they come back with a code. */
+  readonly challenge: string;
+  /** This server's own verifier for the hop to Clerk, which is a confidential client. */
+  readonly verifier: string;
 }
 
 interface IssuedCode {
@@ -116,6 +120,20 @@ interface IssuedCode {
   used: boolean;
   /** Set when the facade minted this itself, without a Clerk sign-in. */
   readonly guest?: boolean;
+  /** The caller's challenge, and the verifier this server sends to Clerk. */
+  readonly challenge?: string;
+  readonly verifier?: string;
+}
+
+/** RFC 7636: the challenge is the base64url SHA-256 of the verifier. */
+function challengeOf(verifier: string): string {
+  return createHash('sha256').update(verifier).digest('base64url');
+}
+
+function sameText(left: string, right: string): boolean {
+  const a = Buffer.from(left);
+  const b = Buffer.from(right);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 function json(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
@@ -321,15 +339,27 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
     }
 
     if (!options.client) return fail('temporarily_unavailable', 'this server has no sign-in application configured');
+    // PKCE ends here, at the registration desk, and starts again for the hop to
+    // Clerk with a verifier only this server knows. Forwarding the caller's
+    // challenge upstream looks equivalent and is not: a hosted sign-in server that
+    // ignores or re-derives the challenge then refuses the exchange, and the client
+    // is left with a sign-in it completed and a token it cannot get.
     const flow = token();
-    flows.set(flow, { clientId, redirectUri, state, scope: url.searchParams.get('scope') ?? scopes.join(' '), at: now() });
+    // 32 bytes of base64url is 43 characters, which is the RFC 7636 floor and what
+    // a strict sign-in server checks before it will look at the verifier.
+    const verifier = randomBytes(32).toString('base64url');
+    flows.set(flow, {
+      clientId, redirectUri, state, at: now(),
+      scope: url.searchParams.get('scope') ?? scopes.join(' '),
+      challenge, verifier,
+    });
     const upstream = new URL(`${issuer}/oauth/authorize`);
     upstream.searchParams.set('client_id', options.client.clientId);
     upstream.searchParams.set('redirect_uri', `${base}/oauth/callback`);
     upstream.searchParams.set('response_type', 'code');
     upstream.searchParams.set('scope', scopes.join(' '));
     upstream.searchParams.set('state', flow);
-    upstream.searchParams.set('code_challenge', challenge);
+    upstream.searchParams.set('code_challenge', challengeOf(verifier));
     upstream.searchParams.set('code_challenge_method', 'S256');
     redirect(res, upstream.toString());
   };
@@ -352,7 +382,10 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
       return;
     }
     const code = token();
-    codes.set(code, { clerkCode, clientId: flow.clientId, redirectUri: flow.redirectUri, at: now(), used: false });
+    codes.set(code, {
+      clerkCode, clientId: flow.clientId, redirectUri: flow.redirectUri, at: now(), used: false,
+      challenge: flow.challenge, verifier: flow.verifier,
+    });
     back.searchParams.set('code', code);
     redirect(res, back.toString());
   };
@@ -388,10 +421,16 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
         code: issued.clerkCode,
         redirect_uri: `${base}/oauth/callback`,
       });
-      const verifier = body.get('code_verifier');
-      if (verifier) payload.set('code_verifier', verifier);
+      // The caller's verifier is checked here, where its challenge is known, and
+      // never forwarded: Clerk holds this server's challenge, not the caller's.
+      const given = body.get('code_verifier') ?? '';
+      if (issued.challenge !== undefined && (given === '' || !sameText(challengeOf(given), issued.challenge))) {
+        json(res, 400, { error: 'invalid_grant', error_description: 'the PKCE code verifier does not match the code challenge' });
+        return;
+      }
       if (!options.client) return needsClient();
-      return forward(res, payload, basic);
+      if (issued.verifier) payload.set('code_verifier', issued.verifier);
+      return forward(res, payload, basic, issued.verifier ? true : false);
     }
     if (grant === 'refresh_token' && options.guest) {
       // A guest has no Clerk session to refresh; the token is simply re-minted.
@@ -411,7 +450,7 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
     json(res, 400, { error: 'unsupported_grant_type', error_description: `${grant || 'that grant'} is not served here` });
   };
 
-  const forward = async (res: ServerResponse, payload: URLSearchParams, basic: string) => {
+  const forward = async (res: ServerResponse, payload: URLSearchParams, basic: string, retryWithoutVerifier = false) => {
     let response: Response;
     try {
       response = await fetchImpl(`${issuer}/oauth/token`, {
@@ -429,9 +468,19 @@ export function createOAuthFacade(options: OAuthFacadeOptions): OAuthFacade {
       return;
     }
     const text = await response.text();
+    const refusal = safeJson(text);
     if (!response.ok) {
+      // A sign-in server that took the challenge but will not take the matching
+      // verifier is telling us it never bound one; the confidential hop does not
+      // need PKCE, so ask once without it before failing the person.
+      const mentionsPkce = text.toLowerCase().includes('code challenge') || text.toLowerCase().includes('code_verifier');
+      if (retryWithoutVerifier && response.status === 400 && mentionsPkce && payload.has('code_verifier')) {
+        payload.delete('code_verifier');
+        await forward(res, payload, basic, false);
+        return;
+      }
       // Clerk's own error shape is what an OAuth client understands; pass it through.
-      json(res, response.status === 400 ? 400 : 502, safeJson(text) ?? { error: 'invalid_grant', error_description: 'the sign-in server refused the exchange' });
+      json(res, response.status === 400 ? 400 : 502, refusal ?? { error: 'invalid_grant', error_description: 'the sign-in server refused the exchange' });
       return;
     }
     const tokens = safeJson(text);

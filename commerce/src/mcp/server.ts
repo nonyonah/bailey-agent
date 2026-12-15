@@ -36,6 +36,8 @@ export function createMcpServer(options: McpOptions): McpServer {
   server.registerTool('store_buy', schemas.store_buy, async (input) => handlers.storeBuy(input));
   server.registerTool('store_checkout', schemas.store_checkout, async (input) => handlers.storeCheckout(input));
   server.registerTool('place_transfer', schemas.place_transfer, async (input) => handlers.placeTransfer(input));
+  server.registerTool('cancel_order', schemas.cancel_order, async (input) => handlers.cancelOrder(input));
+  server.registerTool('pay_with_vault', schemas.pay_with_vault, async (input) => handlers.payWithVault(input));
   server.registerTool('observe_order', schemas.observe_order, async (input) => handlers.observeOrder(input));
   server.registerTool('list_stocks', schemas.list_stocks, async (input) => handlers.listStocks(input));
   server.registerTool('buy_stock', schemas.buy_stock, async (input) => handlers.buyStock(input));
@@ -44,6 +46,9 @@ export function createMcpServer(options: McpOptions): McpServer {
   server.registerTool('cancel_dca_plan', schemas.cancel_dca_plan, async (input) => handlers.cancelPlan(input));
   server.registerTool('stock_portfolio', schemas.stock_portfolio, async (input) => handlers.stockPortfolio(input));
   server.registerTool('stock_activity', schemas.stock_activity, async (input) => handlers.activity(input));
+  server.registerTool('passkey_link', schemas.passkey_link, async (input) => handlers.passkeyLink(input));
+  server.registerTool('vault_link', schemas.vault_link, async (input) => handlers.vaultLink(input));
+  server.registerTool('vault_status', schemas.vault_status, async (input) => handlers.vaultStatus(input));
   server.registerTool('stock_wallets', schemas.stock_wallets, async (input) => handlers.stockWallets(input));
   server.registerTool('stock_balance', schemas.stock_balance, async (input) => handlers.stockBalance(input));
   server.registerTool('stock_send', schemas.stock_send, async (input) => handlers.stockSend(input));

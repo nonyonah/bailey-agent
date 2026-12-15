@@ -2,6 +2,12 @@
   "name": "bailey-privy-testnet",
   "private": true,
   "type": "module",
-  "scripts": {"provision": "node provision.mjs", "test": "node --test send-test.test.mjs"},
-  "dependencies": {"@privy-io/node": "0.39.0"}
+  "scripts": {
+    "provision": "node provision.mjs",
+    "test": "node --test send-test.test.mjs"
+  },
+  "dependencies": {
+    "@privy-io/node": "0.39.0",
+    "@solana/web3.js": "^1.99.0"
+  }
 }

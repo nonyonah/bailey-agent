@@ -28,6 +28,21 @@ export class ApiError extends Error {
   }
 }
 
+/** A store order paid with the card its person stored in the vault. */
+export interface VaultPaymentView {
+  order_id: string;
+  status: string;
+  authorization_id: string | null;
+  approval_url?: string | null;
+  amount_display?: string | null;
+  expires_at?: string | null;
+  charged_amount?: number | null;
+  charged_kind?: string | null;
+  reason?: string | null;
+  already?: boolean;
+  next_step: string;
+}
+
 export interface ClientOptions {
   readonly baseUrl: string;
   readonly apiKey: string;
@@ -219,6 +234,28 @@ export interface StockPlansView {
   readonly summary: string;
 }
 
+export interface StockTransferView {
+  readonly id: string;
+  readonly chain: 'base' | 'solana';
+  readonly asset: string;
+  readonly symbol: string;
+  readonly amount: string;
+  readonly amount_units: string;
+  readonly to: string;
+  readonly network: 'sepolia' | 'mainnet';
+  readonly outcome: 'sent' | 'failed';
+  readonly tx_hash: string | null;
+  readonly explorer: string | null;
+  readonly reason: string | null;
+  readonly at: string;
+}
+
+export interface StockTransfersView {
+  readonly transfers: readonly StockTransferView[];
+  readonly summary: string;
+  readonly note: string;
+}
+
 export interface StockAttemptsView {
   readonly attempts: ReadonlyArray<{
     readonly id: string;
@@ -407,6 +444,11 @@ export class CommerceClient {
     });
   }
 
+  /** Cancel an order that has not been paid. Refused once money has moved. */
+  cancelOrder(orderId: string) {
+    return this.#call<OrderView>(`/v1/orders/${encodeURIComponent(orderId)}/cancel`, { method: 'POST' });
+  }
+
   /** After the person approves: place the order and read the account to pay by hand. */
   placeTransfer(orderId: string, delivery: StreetAddress) {
     return this.#call<{
@@ -429,6 +471,19 @@ export class CommerceClient {
       method: 'POST',
       body: JSON.stringify({ address: delivery }),
     });
+  }
+
+  /** After the person approves: pay the store's own checkout with the card they stored. */
+  payVault(orderId: string, delivery: StreetAddress) {
+    return this.#call<VaultPaymentView>(`/v1/orders/${encodeURIComponent(orderId)}/pay-vault`, {
+      method: 'POST',
+      body: JSON.stringify({ address: delivery }),
+    });
+  }
+
+  /** Where a vault payment stands, without opening the store again. */
+  vaultPayment(orderId: string) {
+    return this.#call<VaultPaymentView>(`/v1/orders/${encodeURIComponent(orderId)}/pay-vault`);
   }
 
   /** Ask the store's own page what happened, now, rather than at the next tick. */
@@ -531,6 +586,47 @@ export class CommerceClient {
     }>(userRef ? `/v1/stocks/wallets?user_ref=${encodeURIComponent(userRef)}` : '/v1/stocks/wallets');
   }
 
+  /** The link a person opens to create their passkey, and whether they have one. */
+  passkeyLink(userRef: string) {
+    return this.#call<{
+      url: string;
+      expires_at: string;
+      enrolled: boolean;
+      enrolled_at: number | null;
+      note: string;
+    }>(`/v1/passkeys/link?user_ref=${encodeURIComponent(userRef)}`);
+  }
+
+  /**
+   * A link where the person stores their own card, once, with their passkey.
+   * The card never reaches this process: only their Agentcard user id does.
+   */
+  vaultLink(userRef?: string) {
+    return this.#call<{
+      id: string;
+      url: string;
+      poll_interval?: number;
+      expires_at: string;
+      test_mode: boolean;
+      instruction: string;
+    }>('/v1/vault/session', {
+      method: 'POST',
+      body: JSON.stringify(userRef === undefined ? {} : { user_ref: userRef }),
+    });
+  }
+
+  /** Whether a card is already stored for this person, which vault user it is, and their vault page. */
+  vaultCard(userRef: string) {
+    return this.#call<{
+      linked: boolean;
+      user_id: string | null;
+      test_mode?: boolean;
+      linked_at?: string;
+      page_url: string;
+      page_expires_at: string;
+    }>(`/v1/vault/card?user_ref=${encodeURIComponent(userRef)}`);
+  }
+
   /** The limits this person set, and the page where they change them. */
   stockLimits(userRef: string) {
     return this.#call<{
@@ -622,6 +718,14 @@ export class CommerceClient {
 
   stockAttempts(userRef: string) {
     return this.#call<StockAttemptsView>(`/v1/stocks/attempts?user_ref=${encodeURIComponent(userRef)}`);
+  }
+
+  /** Every transfer out of this person's wallet, on either chain. */
+  stockTransfers(userRef: string, options: { chain?: 'base' | 'solana'; limit?: number } = {}) {
+    const query = new URLSearchParams({ user_ref: userRef });
+    if (options.chain) query.set('chain', options.chain);
+    if (options.limit !== undefined) query.set('limit', String(options.limit));
+    return this.#call<StockTransfersView>(`/v1/stocks/transfers?${query.toString()}`);
   }
 
   /** What is held, priced against the last price seen, with the week's cap left. */

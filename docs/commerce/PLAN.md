@@ -44,6 +44,10 @@ proposal is wrong.
 | A browser purchase, approved then placed | `POST /v1/stores/checkout`, `POST /v1/orders/:id/place-transfer` | Built: order and ceiling first, the store driven only after approval, and a checkout above the ceiling refused with `402 spend_cap` |
 | The person's own card, stored once with a passkey | `payments/vaultsession.ts`, `POST /v1/vault/session` | Live: one link per person; Agentcard keeps the card, we keep the user id |
 | A card that arrives without polling | `payments/vaultwebhook.ts`, `POST /agentcard/webhooks` | Built: signed deliveries, five-minute window, one row per person |
+| A vault page: the card, the vault's cap on it, and Bailey's limits told apart | `frontend/src/pages/vault.tsx`, `payments/vaultpreset.ts`, `GET /vault/data`, `POST /vault` | Built: one signed link; the card limit is an Agentcard preset the person sets, enforced by the vault |
+| Sign-up gated, and keys that can be retired | `api/server.ts` (`/v1/signup`, `/v1/keys/revoke`, `/v1/keys/rotate`), `config.ts` (`signupFromEnv`) | Built: closed unless an operator opens it on the mock network, or gates it on a sign-up secret anywhere; a revoked key is refused from the next request and rotation retires the old one |
+| Cancelling an order, and over MCP | `POST /v1/orders/:id/cancel`, `cancel_order` | Built: a quoted or waiting order can be cancelled by the person; refused once paid, once the store has placed it, or while a card approval is still open — that link can still pay |
+| Paying a store's own checkout with the stored card | `payments/vaultcheckout.ts`, `browser/vaultpay.ts`, `POST /v1/orders/:id/pay-vault` | Built: the page's processor request is paused, the person approves the store and the amount with their passkey, and the processor's answer finishes the page. Only the processors the vault names (Stripe, Shopify, Adyen, Square and 18 more) — not Paystack |
 
 Everything above is one job done well: buy tokenized stock, safely, with a human
 in the loop. The rest of this plan turns that into a general commerce tool.

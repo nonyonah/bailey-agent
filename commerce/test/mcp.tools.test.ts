@@ -42,9 +42,38 @@ function recorder() {
       seen.push({ tool: 'sendStock', userRef: input.userRef });
       return { sent: false, mock: true, chain: input.chain, asset: input.asset, to: input.to, amount: input.amount, symbol: 'USDC', from: `0x${'11'.repeat(20)}`, signature: null, explorer: null, reason: 'the demo network signs nothing' };
     },
+    async passkeyLink(userRef: string) {
+      seen.push({ tool: 'passkeyLink', userRef });
+      return { url: 'https://bailey.test/passkey?u=u_x&until=1&sig=' + 'a'.repeat(40), expires_at: '2026-12-19T00:00:00.000Z', enrolled: false, enrolled_at: null, note: '' };
+    },
+    async vaultLink(userRef?: string) {
+      seen.push({ tool: 'vaultLink', userRef: userRef ?? '' });
+      return { id: 'vs_test', url: 'https://vault.agentcard.test/v?vs=test', poll_interval: 3, expires_at: '2026-12-19T00:00:00.000Z', test_mode: true, instruction: '' };
+    },
+    async vaultCard(userRef: string) {
+      seen.push({ tool: 'vaultCard', userRef });
+      return { linked: false, user_id: null };
+    },
     async stockPortfolio(userRef: string) {
       seen.push({ tool: 'stockPortfolio', userRef });
       return { positions: [], total_cost: '0.00', total_value: null, unrealized_pnl: null, unrealized_pct: null, week: { spent: '0.00', limit: '10.00', remaining: '10.00' }, summary: '' };
+    },
+    async stockAttempts(userRef: string) {
+      seen.push({ tool: 'stockAttempts', userRef });
+      return { attempts: [], summary: 'No stock buys yet.' };
+    },
+    async stockTransfers(userRef: string) {
+      seen.push({ tool: 'stockTransfers', userRef });
+      return {
+        transfers: [{
+          id: 'xfr_1', chain: 'solana', asset: 'usdc', symbol: 'USDC', amount: '2.5', amount_units: '2500000',
+          to: '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM', network: 'sepolia', outcome: 'sent',
+          tx_hash: '5'.repeat(64), explorer: `https://solscan.io/tx/${'5'.repeat(64)}?cluster=devnet`, reason: null,
+          at: '2026-12-15T12:00:00.000Z',
+        }],
+        summary: '2026-12-15 12:00 2.5 USDC on solana',
+        note: '',
+      };
     },
   };
   return { seen, client: client as unknown as CommerceClient };
@@ -117,6 +146,19 @@ describe('a stock tool asked by a signed-in caller', async () => {
     await handlers.stockWallets({});
     assert.deepEqual(seen.map((call) => call.userRef), ['person-7', 'person-7']);
   });
+
+  it('shows the transfers out of the wallet beside the buys, on both chains', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const result = text(await handlers.activity({}) as { content: Array<{ text: string }> });
+    assert.deepEqual(seen.map((entry) => entry.tool), ['stockAttempts', 'stockPortfolio', 'stockTransfers']);
+    const transfers = result.transfers as Array<Record<string, any>>;
+    assert.equal(transfers.length, 1);
+    assert.equal(transfers[0]?.chain, 'solana');
+    assert.equal(transfers[0]?.outcome, 'sent');
+    assert.match(String(transfers[0]?.explorer), /solscan\.io\/tx\//);
+    assert.match(String(result.next_step), /chain confirms it/i);
+  });
 });
 
 /**
@@ -176,6 +218,22 @@ describe('the store path tools', () => {
             evidence: 'Order #1008',
           },
           advanced: observed.advanced,
+        };
+      },
+      async cancelOrder(orderId: string) {
+        seen.push({ tool: 'cancelOrder', args: orderId });
+        return {
+          order_id: orderId, status: 'cancelled', merchant: 'supermart.ng', title: 'Indomie', quantity: 1,
+          total: { amount: '12200.00', currency: 'NGN' }, approval_required: true, approved: false,
+          receipt: null, updated_at: '2026-12-15T12:00:00.000Z',
+        };
+      },
+      async payVault(orderId: string, delivery: Record<string, unknown>) {
+        seen.push({ tool: 'payVault', args: { orderId, delivery } });
+        return {
+          order_id: orderId, status: 'awaiting_approval', authorization_id: 'coa_1',
+          approval_url: 'https://vault.agentcard.sh/approve/coa_1', amount_display: '₦16,699.00',
+          expires_at: '2026-12-15T12:40:00.000Z', next_step: 'send the link',
         };
       },
       async placeTransfer(orderId: string, delivery: Record<string, unknown>) {
@@ -254,6 +312,28 @@ describe('the store path tools', () => {
     assert.equal(sent.orderId, 'ord_000000000000000000000001');
   });
 
+  it('cancels an order and never promises a refund', async () => {
+    const { client, seen } = storeRecorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'photon:+2348000000000' });
+    const cancelled = text(await handlers.cancelOrder({ order_id: 'ord_000000000000000000000001' }));
+    assert.equal(cancelled.status, 'cancelled');
+    assert.match(String(cancelled.next_step), /do not promise a refund/i);
+    assert.equal(seen[0]?.args, 'ord_000000000000000000000001');
+  });
+
+  it('pays the store with the stored card and hands over the approval link', async () => {
+    const { client, seen } = storeRecorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'photon:+2348000000000' });
+    const paid = text(await handlers.payWithVault({ order_id: 'ord_000000000000000000000001', delivery: { address: ADDRESS } }));
+    assert.equal(paid.status, 'awaiting_approval');
+    assert.equal(paid.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
+    assert.match(String(paid.next_step), /message of its own/i);
+    assert.match(String(paid.next_step), /nothing is paid before that/i);
+    const sent = seen[0]?.args as Record<string, any>;
+    assert.equal(sent.orderId, 'ord_000000000000000000000001');
+    assert.equal(sent.delivery.street, '12 Admiralty Way');
+  });
+
   it('reads the store page and passes on the waybill without overclaiming', async () => {
     observed = { advanced: ['paid', 'placed', 'shipped'] };
     const { client, seen } = storeRecorder();
@@ -289,5 +369,49 @@ describe('the store path tools', () => {
     assert.match(String(bought.next_step), /never approve for them/i);
     assert.deepEqual(delivered, ['https://pay.example/a/1']);
     assert.equal((seen[0]?.args as Record<string, any>).userRef, 'photon:+2348000000000');
+  });
+});
+
+
+describe('the card vault, asked from a signed-in client', async () => {
+  it('offers the link to the person it is signed in as, and carries no card data', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const result = await handlers.vaultLink({});
+    const body = text(result);
+    assert.equal(seen[0]?.tool, 'vaultLink');
+    assert.equal(seen[0]?.userRef, 'person-7');
+    assert.equal(body.url, 'https://vault.agentcard.test/v?vs=test');
+    // The link is the whole answer: no number, no expiry, no CVC.
+    assert.deepEqual(Object.keys(body).sort(), ['expires_at', 'id', 'instruction', 'poll_interval', 'test_mode', 'url']);
+  });
+
+  it('reads whether a card is stored without naming one', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const result = await handlers.vaultStatus({});
+    assert.equal(seen[0]?.tool, 'vaultCard');
+    assert.equal(text(result).linked, false);
+  });
+
+  it('refuses to store a card for nobody', async () => {
+    const { client } = recorder();
+    const handlers = createToolHandlers({ client });
+    const result = await handlers.vaultStatus({});
+    assert.equal((result as { isError?: boolean }).isError, true);
+    assert.match(text(result).message as string, /signed-in person or an explicit user_ref/);
+  });
+});
+
+
+describe('the passkey link, asked from a signed-in client', async () => {
+  it('hands the person a link to their own ceremony', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const body = text(await handlers.passkeyLink({}));
+    assert.equal(seen[0]?.tool, 'passkeyLink');
+    assert.equal(seen[0]?.userRef, 'person-7');
+    assert.match(String(body.url), /\/passkey\?/);
+    assert.equal(body.enrolled, false);
   });
 });

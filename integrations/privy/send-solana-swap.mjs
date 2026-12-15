@@ -9,6 +9,7 @@
 // compromise on the caller's side cannot turn this into a general-purpose signer.
 import { PrivyClient } from '@privy-io/node';
 import { authContext, signerFailure } from './authorization.mjs';
+import { checkSplTransfer, SEND_USDC_CAP } from './spl-shape.mjs';
 import { readFileSync } from 'node:fs';
 
 const SOLANA_MAINNET = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
@@ -138,6 +139,41 @@ try {
         fail('Unexpected Privy response');
       }
       process.stdout.write(JSON.stringify({ signature: result.hash }));
+    } else if (request.kind === 'spl_transfer') {
+      if (typeof request.transaction !== 'string' || !TRANSACTION.test(request.transaction)) fail('Invalid transaction');
+      if (typeof request.mint !== 'string' || !MINT.test(request.mint)) fail('Invalid mint');
+      if (typeof request.to !== 'string' || !BASE58_ADDRESS.test(request.to)) fail('Invalid recipient');
+      if (typeof request.source_ata !== 'string' || !BASE58_ADDRESS.test(request.source_ata)) fail('Invalid source account');
+      if (typeof request.destination_ata !== 'string' || !BASE58_ADDRESS.test(request.destination_ata)) fail('Invalid destination account');
+      if (typeof request.amount_units !== 'string' || !/^[1-9]\d{0,15}$/.test(request.amount_units)) fail('Invalid amount');
+      if (BigInt(request.amount_units) > SEND_USDC_CAP) fail('That transfer is over the cap');
+      if (request.decimals !== 6) fail('Only a six-decimal token is moved here');
+
+      // Every instruction is read back and compared with the request before this
+      // wallet signs; the checks live in spl-shape.mjs so they are tested on their own.
+      const problem = checkSplTransfer({
+        transaction: request.transaction,
+        mint: request.mint,
+        to: request.to,
+        owner: wallet.address,
+        sourceAta: request.source_ata,
+        destinationAta: request.destination_ata,
+        amountUnits: request.amount_units,
+        decimals: request.decimals,
+      });
+      if (problem) fail(problem.charAt(0).toUpperCase() + problem.slice(1));
+
+      const cluster = CLUSTERS[request.cluster ?? 'mainnet'];
+      if (!cluster) fail('Unknown Solana cluster');
+      const result = await privy.wallets().solana().signAndSendTransaction(walletId(request), {
+        caip2: cluster,
+        transaction: request.transaction,
+        ...authContext(),
+      });
+      if (result.caip2 !== cluster || typeof result.hash !== 'string' || result.hash === '') {
+        fail('Unexpected Privy response');
+      }
+      process.stdout.write(JSON.stringify({ signature: result.hash }));
     } else if (request.kind === 'transfer') {
       if (typeof request.transaction !== 'string' || !TRANSACTION.test(request.transaction)) fail('Invalid transaction');
       if (typeof request.to !== 'string' || !BASE58_ADDRESS.test(request.to)) fail('Invalid recipient');
@@ -160,12 +196,16 @@ try {
       const routes = [...ROUTER_PROGRAMS].map(decodeBase58).filter((key) => key && key.length === 32);
       if (routes.some((key) => bytes.includes(key))) fail('A transfer may not call a swap router');
 
+      // The cluster the caller named, not mainnet by default: a devnet transaction
+      // signed as mainnet is a 400 from Privy and a transfer that never lands.
+      const cluster = CLUSTERS[request.cluster ?? 'mainnet'];
+      if (!cluster) fail('Unknown Solana cluster');
       const result = await privy.wallets().solana().signAndSendTransaction(walletId(request), {
-        caip2: SOLANA_MAINNET,
+        caip2: cluster,
         transaction: request.transaction,
         ...authContext(),
       });
-      if (result.caip2 !== SOLANA_MAINNET || typeof result.hash !== 'string' || result.hash === '') {
+      if (result.caip2 !== cluster || typeof result.hash !== 'string' || result.hash === '') {
         fail('Unexpected Privy response');
       }
       process.stdout.write(JSON.stringify({ signature: result.hash }));

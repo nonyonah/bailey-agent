@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./flow/flow.css";
 
 @font-face {
   font-family: "Allo";

@@ -12,9 +12,10 @@
  * bug on this side cannot turn it into a general-purpose signer.
  */
 import { CommerceError } from '../core/errors.ts';
-import { BASE_USDC, baseChainId, baseUsdc } from './chain.ts';
+import { BASE_USDC, baseChainId, baseRpc, baseUsdc } from './chain.ts';
 import { SOLANA_USDC_MINT } from './solana.ts';
 import { buildSolTransfer } from '../swaps/transfer.ts';
+import { SOLANA_USDC, buildUsdcTransfer, usdcUnits } from '../swaps/spl.ts';
 
 export type StockChain = 'base' | 'solana';
 export type SendAsset = 'usdc' | 'native';
@@ -22,6 +23,12 @@ export type SendAsset = 'usdc' | 'native';
 /** The public RPC each chain is read from. Overridable per deployment. */
 const DEFAULT_BASE_RPC = 'https://mainnet.base.org';
 const DEFAULT_SOLANA_RPC = 'https://api.mainnet-beta.solana.com';
+const SOLANA_DEVNET_RPC = 'https://api.devnet.solana.com';
+/** Circle's USDC on Solana devnet, so a test wallet's stablecoin is readable too. */
+const SOLANA_DEVNET_USDC = '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU';
+
+/** Which network a balance is read on: the one the deployment transacts on. */
+export type ReadNetwork = 'mainnet' | 'sepolia' | 'devnet';
 
 const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const SOLANA_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -63,8 +70,8 @@ export interface WalletBalance {
   readonly native: string | null;
   /** USDC held, as decimal text; null when the chain did not answer. */
   readonly usdc: string | null;
-  /** Always mainnet: that is where a wallet is funded, even on a mock deployment. */
-  readonly read_on: 'mainnet';
+  /** The network this was read on: a test deployment's wallet sits on Sepolia. */
+  readonly read_on: ReadNetwork;
   readonly error: string | null;
 }
 
@@ -104,6 +111,8 @@ interface RpcOptions {
   readonly baseRpc?: string;
   readonly solanaRpc?: string;
   readonly fetchImpl?: typeof fetch;
+  /** Read a test wallet where it lives instead of on mainnet. */
+  readonly network?: ReadNetwork;
 }
 
 async function rpc(url: string, body: unknown, fetchImpl: typeof fetch): Promise<unknown> {
@@ -127,8 +136,12 @@ function hexUnits(value: unknown): bigint {
 /** One chain's read. Never throws: a failed read is part of the answer. */
 export async function readBaseBalance(address: string, options: RpcOptions = {}): Promise<WalletBalance> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const url = options.baseRpc ?? DEFAULT_BASE_RPC;
-  const empty = { chain: 'base' as const, address, native_symbol: NATIVE.base.symbol, read_on: 'mainnet' as const };
+  // Sepolia is where a test deployment's wallet actually sits; reading it on
+  // mainnet would answer zero for a wallet that is funded on the test network.
+  const network: 'mainnet' | 'sepolia' = options.network === 'sepolia' ? 'sepolia' : 'mainnet';
+  const url = options.baseRpc ?? (network === 'sepolia' ? baseRpc('sepolia') : DEFAULT_BASE_RPC);
+  const usdcContract = network === 'sepolia' ? baseUsdc('sepolia') : BASE_USDC;
+  const empty = { chain: 'base' as const, address, native_symbol: NATIVE.base.symbol, read_on: network };
   if (!EVM_ADDRESS.test(address)) {
     return { ...empty, native: null, usdc: null, error: 'that is not a Base address' };
   }
@@ -139,7 +152,7 @@ export async function readBaseBalance(address: string, options: RpcOptions = {})
         jsonrpc: '2.0',
         id: 2,
         method: 'eth_call',
-        params: [{ to: BASE_USDC, data: `0x70a08231${padded(address)}` }, 'latest'],
+        params: [{ to: usdcContract, data: `0x70a08231${padded(address)}` }, 'latest'],
       }, fetchImpl) as Promise<{ result?: unknown }>,
     ]);
     return {
@@ -163,8 +176,10 @@ interface TokenAccount {
 
 export async function readSolanaBalance(address: string, options: RpcOptions = {}): Promise<WalletBalance> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const url = options.solanaRpc ?? DEFAULT_SOLANA_RPC;
-  const empty = { chain: 'solana' as const, address, native_symbol: NATIVE.solana.symbol, read_on: 'mainnet' as const };
+  const network: 'mainnet' | 'devnet' = options.network === 'devnet' ? 'devnet' : 'mainnet';
+  const url = options.solanaRpc ?? (network === 'devnet' ? SOLANA_DEVNET_RPC : DEFAULT_SOLANA_RPC);
+  const usdcMint = network === 'devnet' ? SOLANA_DEVNET_USDC : SOLANA_USDC_MINT;
+  const empty = { chain: 'solana' as const, address, native_symbol: NATIVE.solana.symbol, read_on: network };
   if (!SOLANA_ADDRESS.test(address)) {
     return { ...empty, native: null, usdc: null, error: 'that is not a Solana address' };
   }
@@ -175,7 +190,7 @@ export async function readSolanaBalance(address: string, options: RpcOptions = {
         jsonrpc: '2.0',
         id: 2,
         method: 'getTokenAccountsByOwner',
-        params: [address, { mint: SOLANA_USDC_MINT }, { encoding: 'jsonParsed' }],
+        params: [address, { mint: usdcMint }, { encoding: 'jsonParsed' }],
       }, fetchImpl) as Promise<{ result?: { value?: TokenAccount[] } }>,
     ]);
     const lamports = nativeBody.result?.value;
@@ -284,6 +299,18 @@ export function planBaseTransfer(
   };
 }
 
+export interface SolanaUsdcTransferPlan {
+  /** Base64 legacy transaction: an idempotent account create at most, then one TransferChecked. */
+  readonly transaction: string;
+  readonly amount_units: string;
+  readonly amount: string;
+  readonly to: string;
+  readonly destination_ata: string;
+  readonly created_destination: boolean;
+  readonly symbol: string;
+  readonly cap: string;
+}
+
 export interface SolanaTransferPlan {
   /** Base64 legacy transaction: one System transfer, signature slot zeroed. */
   readonly transaction: string;
@@ -295,9 +322,8 @@ export interface SolanaTransferPlan {
 }
 
 /**
- * A SOL transfer. USDC on Solana needs the recipient's token account to exist
- * before a plain transfer can land, so it is refused in words rather than built
- * into a transaction that would fail on chain.
+ * A SOL transfer. USDC travels as its own plan below, because a stablecoin on
+ * Solana lives in a token account the recipient may not have yet.
  */
 export function planSolanaTransfer(
   input: { asset: SendAsset; from: string; to: string; amount: string; blockhash: string },
@@ -321,5 +347,47 @@ export function planSolanaTransfer(
     to: input.to,
     symbol: NATIVE.solana.symbol,
     cap: unitString(caps.solana, 9),
+  };
+}
+
+/**
+ * A USDC transfer on Solana. The token account belongs to the recipient, not to
+ * their wallet address, so both accounts are derived here and the create rides
+ * along only when the recipient has none yet: an idempotent create is a no-op if
+ * they do, which makes the two cases one transaction either way.
+ */
+export function planSolanaUsdcTransfer(
+  input: {
+    from: string;
+    to: string;
+    amount: string;
+    cluster: 'mainnet' | 'devnet';
+    blockhash: string;
+    createDestination: boolean;
+  },
+  caps: SendCaps = DEFAULT_SEND_CAPS,
+): SolanaUsdcTransferPlan {
+  if (!SOLANA_ADDRESS.test(input.to)) throw new CommerceError('invalid_input', 'that is not a Solana address');
+  const units = usdcUnits(input.amount);
+  if (units > caps.usdc) {
+    throw new CommerceError('spend_cap', `one transfer moves at most ${unitString(caps.usdc, 6)} USDC; ${input.amount} was asked for`);
+  }
+  const plan = buildUsdcTransfer({
+    from: input.from,
+    to: input.to,
+    mint: SOLANA_USDC[input.cluster],
+    amount: input.amount,
+    blockhash: input.blockhash,
+    createDestination: input.createDestination,
+  });
+  return {
+    transaction: plan.transaction,
+    amount_units: plan.amount_units,
+    amount: plan.amount,
+    to: input.to,
+    destination_ata: plan.destination_ata,
+    created_destination: plan.created_destination,
+    symbol: plan.symbol,
+    cap: unitString(caps.usdc, 6),
   };
 }

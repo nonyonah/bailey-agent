@@ -1,0 +1,540 @@
+/*
+ * The flow surfaces: passkey setup, transaction approval, agent limits.
+ *
+ * These are light, raised cards on a warm canvas, in the product's own palette —
+ * the landing keeps its dark treatment, and only these three pages open a card.
+ * Everything is scoped under `.flow` so nothing here can colour the rest.
+ */
+.flow {
+  --flow-canvas: #faf9f7;
+  --flow-raised: #ffffff;
+  --flow-inset: #faf9f7;
+  --flow-ink: #17181c;
+  --flow-ink-2: #2b2d33;
+  --flow-muted: #6b6d72;
+  --flow-line: #e0ddd7;
+  --flow-brand: #231bff;
+  --flow-on-brand: #faf9f7;
+  --flow-quiet: #dddddd;
+  --flow-danger: #de3333;
+  --flow-danger-text: #faf9f7;
+  --flow-ok: #159468;
+  --flow-radius-block: 16px;
+  --flow-radius-card: 20px;
+  --flow-radius-control: 10px;
+  --flow-radius-field: 6px;
+  --flow-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --flow-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+
+  color-scheme: light;
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: var(--flow-canvas);
+  color: var(--flow-ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 18px;
+  font-variation-settings: "wght" 420, "opsz" 17;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+.flow ::selection {
+  background: color-mix(in srgb, var(--flow-brand) 18%, transparent);
+  color: var(--flow-ink);
+}
+
+.flow :focus-visible {
+  outline: 2px solid var(--flow-brand);
+  outline-offset: 2px;
+}
+
+/* The scrim: the page behind a decision, dimmed rather than replaced. */
+.flow-scrim {
+  position: absolute;
+  inset: 0;
+  /* A soft wash rather than one flat grey: the card lifts off the middle of it. */
+  background: radial-gradient(
+    120% 90% at 50% 18%,
+    color-mix(in srgb, #17181c 30%, var(--flow-canvas)),
+    color-mix(in srgb, #17181c 46%, var(--flow-canvas))
+  );
+  animation: flow-scrim-in 220ms ease both;
+}
+
+@keyframes flow-scrim-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* The dialog holds the card; on a phone it becomes the sheet that carries it. */
+.flow-dialog:focus,
+.flow-dialog:focus-visible {
+  outline: none;
+}
+
+.flow-dialog {
+  position: relative;
+  width: 384px;
+  max-width: 100%;
+  max-height: calc(100dvh - 32px);
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-radius: var(--flow-radius-block);
+  outline: none;
+  animation: flow-dialog-in 260ms var(--flow-ease-out) both;
+  transition: transform 220ms var(--flow-ease-out), opacity 180ms ease;
+}
+
+@keyframes flow-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.flow[data-leaving="true"] .flow-dialog {
+  opacity: 0;
+  transform: translateY(28px) scale(0.985);
+}
+
+.flow[data-leaving="true"] .flow-scrim {
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+/* The grip is the sheet's, and only exists where pulling does something. */
+.flow-grip {
+  display: none;
+  justify-content: center;
+  padding: 8px 0 4px;
+  touch-action: none;
+  cursor: grab;
+}
+
+.flow-grip span {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--flow-ink) 26%, transparent);
+}
+
+@keyframes flow-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* The card itself: 384 by content, one column, a 16px beat between blocks. */
+.flow-card {
+  width: 384px;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 16px;
+  border-radius: var(--flow-radius-block);
+  background: var(--flow-raised);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--flow-ink) 4%, transparent),
+    0 8px 24px -12px color-mix(in srgb, var(--flow-ink) 18%, transparent);
+  animation: flow-in 260ms var(--flow-ease-out) both;
+}
+
+/* Taller cards breathe: the limits card is its own shape. */
+.flow-card[data-tall="true"] {
+  padding: 24px 32px;
+}
+
+@keyframes flow-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.flow-title {
+  margin: 0;
+  font-size: 20px;
+  line-height: 24px;
+  font-weight: 600;
+  font-variation-settings: "wght" 600, "opsz" 20;
+  letter-spacing: -0.01em;
+  color: var(--flow-ink);
+}
+
+.flow-lede {
+  margin: 0;
+  font-size: 14px;
+  line-height: 18px;
+  color: var(--flow-ink-2);
+  text-wrap: pretty;
+}
+
+.flow-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  align-self: stretch;
+}
+
+.flow-section {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  align-self: stretch;
+}
+
+.flow-label {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--flow-muted);
+}
+
+.flow-value {
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--flow-ink);
+}
+
+.flow-total {
+  font-size: 16px;
+  line-height: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--flow-ink);
+}
+
+/* The details block: an inset panel on the card's own canvas colour. */
+.flow-detail {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--flow-radius-field);
+  background: var(--flow-inset);
+}
+
+.flow-detail-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--flow-muted);
+}
+
+.flow-detail-row .flow-detail-value {
+  color: var(--flow-ink);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Buttons: 44 tall, 10 radius, and they answer a press. */
+.flow-button {
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 12px;
+  border: 0;
+  border-radius: var(--flow-radius-control);
+  font: inherit;
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 700;
+  cursor: pointer;
+  transition:
+    transform 160ms var(--flow-ease-out),
+    background-color 160ms ease,
+    opacity 160ms ease;
+}
+
+.flow-button:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.flow-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.flow-button[data-variant="primary"] {
+  background: var(--flow-brand);
+  color: var(--flow-on-brand);
+}
+
+.flow-button[data-variant="primary"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--flow-brand) 90%, black);
+}
+
+.flow-button[data-variant="quiet"] {
+  background: var(--flow-quiet);
+  color: var(--flow-ink);
+}
+
+.flow-button[data-variant="quiet"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--flow-quiet) 82%, black);
+}
+
+.flow-button[data-variant="danger"] {
+  background: var(--flow-danger);
+  color: var(--flow-danger-text);
+}
+
+.flow-button[data-variant="danger"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--flow-danger) 88%, black);
+}
+
+.flow-buttons {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* A field: the number in mono, the unit at its shoulder, its meaning beneath. */
+.flow-field {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.flow-input-shell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 11px;
+  border: 1px solid var(--flow-line);
+  border-radius: var(--flow-radius-field);
+  background: var(--flow-inset);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.flow-input-shell:focus-within {
+  border-color: color-mix(in srgb, var(--flow-brand) 55%, var(--flow-line));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--flow-brand) 12%, transparent);
+}
+
+.flow-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  color: var(--flow-ink);
+  outline: none;
+}
+
+.flow-unit {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--flow-muted);
+}
+
+.flow-help {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--flow-muted);
+}
+
+/* A mark never leaves the word it belongs to at the end of a line. */
+.flow-keep {
+  white-space: nowrap;
+}
+
+/* The mark itself, text height, on the baseline, with a little air. */
+.flow-inline-mark {
+  display: inline-flex;
+  width: 15px;
+  height: 15px;
+  margin: 0 3px;
+  vertical-align: -3px;
+  border-radius: 4px;
+  overflow: hidden;
+  flex: none;
+}
+
+.flow-inline-mark img,
+.flow-inline-mark svg {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+/* A state that ends the card: the check, then the sentence. */
+.flow-done {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 10px 0 4px;
+  text-align: center;
+}
+
+.flow-done-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.flow-done-marks {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.flow-check {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--flow-ok) 14%, white);
+  color: var(--flow-ok);
+  animation: flow-check-in 320ms var(--flow-ease-out) both;
+}
+
+@keyframes flow-check-in {
+  from {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.flow-problem {
+  align-self: stretch;
+  padding: 10px 12px;
+  border-radius: var(--flow-radius-field);
+  background: color-mix(in srgb, var(--flow-danger) 8%, white);
+  color: color-mix(in srgb, var(--flow-danger) 82%, black);
+  font-size: 13px;
+  line-height: 17px;
+}
+
+.flow-foot {
+  align-self: stretch;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--flow-muted);
+}
+
+.flow-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  animation: flow-spin 640ms linear infinite;
+}
+
+@keyframes flow-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flow-card,
+  .flow-check,
+  .flow-spinner,
+  .flow-scrim,
+  .flow-dialog {
+    animation: none;
+  }
+
+  .flow-button,
+  .flow-input-shell {
+    transition: none;
+  }
+}
+
+/* On a phone the card rises from the bottom edge as a sheet, unchanged inside.
+   Kept last so these rules win over the card's own, without !important. */
+@media (max-width: 639px) {
+  .flow {
+    align-items: end;
+    padding: 0;
+  }
+
+  .flow-dialog {
+    width: 100%;
+    max-height: 92dvh;
+    border-radius: var(--flow-radius-card) var(--flow-radius-card) 0 0;
+    animation-name: flow-sheet-in;
+  }
+
+  .flow-scrim {
+    background: color-mix(in srgb, #17181c 10%, var(--flow-canvas));
+  }
+
+  .flow-grip {
+    display: flex;
+    background: var(--flow-raised);
+    border-radius: var(--flow-radius-card) var(--flow-radius-card) 0 0;
+  }
+
+  .flow .flow-card {
+    width: 100%;
+    max-width: 100%;
+    border-radius: 0;
+    box-shadow: none;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+    animation: none;
+  }
+
+  .flow .flow-card[data-tall="true"] {
+    padding-left: 24px;
+    padding-right: 24px;
+  }
+
+  .flow[data-leaving="true"] .flow-dialog {
+    transform: translateY(100%);
+  }
+}
+

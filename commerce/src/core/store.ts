@@ -101,6 +101,11 @@ CREATE TABLE IF NOT EXISTS stock_attempts (
   network TEXT NOT NULL, chain TEXT NOT NULL DEFAULT 'base', outcome TEXT NOT NULL, reason TEXT NOT NULL,
   tx_hash TEXT, tokens_atomic TEXT, at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS stock_attempts_user ON stock_attempts(user_ref_hash, at);
+CREATE TABLE IF NOT EXISTS stock_transfers (
+  id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, chain TEXT NOT NULL, asset TEXT NOT NULL,
+  to_address TEXT NOT NULL, amount TEXT NOT NULL, amount_units TEXT NOT NULL, network TEXT NOT NULL,
+  symbol TEXT NOT NULL, tx_hash TEXT, explorer TEXT, outcome TEXT NOT NULL, reason TEXT, at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS stock_transfers_user ON stock_transfers(user_ref_hash, at);
 CREATE TABLE IF NOT EXISTS stock_quotes (
   symbol TEXT NOT NULL, price_micros BIGINT NOT NULL, at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS stock_quotes_symbol ON stock_quotes(symbol, at);
@@ -134,6 +139,9 @@ CREATE INDEX IF NOT EXISTS vault_sessions_owner ON vault_sessions(user_ref_hash,
 CREATE TABLE IF NOT EXISTS vault_users (
   user_ref_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, test_mode INTEGER NOT NULL DEFAULT 0,
   linked_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS vault_card_limits (
+  user_ref_hash TEXT PRIMARY KEY, per_day TEXT NOT NULL, preset TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '', updated_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS webhook_events (
   id TEXT PRIMARY KEY, source TEXT NOT NULL, received_at BIGINT NOT NULL);
 `;
@@ -242,6 +250,64 @@ export interface StockAttempt {
   readonly txHash: string | null;
   readonly tokensAtomic: string | null;
   readonly at: number;
+}
+
+/** One transfer out of a person's own wallet, on the chain it left from. */
+export interface StockTransfer {
+  readonly id: string;
+  readonly userRefHash: string;
+  readonly chain: StockChain;
+  /** `usdc` or `native`: what was moved. */
+  readonly asset: string;
+  readonly to: string;
+  /** The amount as it was asked for, such as `1.5`. */
+  readonly amount: string;
+  /** The same amount in the currency's smallest unit. */
+  readonly amountUnits: string;
+  readonly network: 'sepolia' | 'mainnet';
+  readonly symbol: string;
+  readonly txHash: string | null;
+  readonly explorer: string | null;
+  /** `sent` once the chain has a hash, `failed` when signing or sending refused. */
+  readonly outcome: 'sent' | 'failed';
+  readonly reason: string | null;
+  readonly at: number;
+}
+
+interface StockTransferRow {
+  id: string;
+  user_ref_hash: string;
+  chain: string;
+  asset: string;
+  to_address: string;
+  amount: string;
+  amount_units: string;
+  network: string;
+  symbol: string;
+  tx_hash: string | null;
+  explorer: string | null;
+  outcome: string;
+  reason: string | null;
+  at: string | number;
+}
+
+function toStockTransfer(row: StockTransferRow): StockTransfer {
+  return {
+    id: row.id,
+    userRefHash: row.user_ref_hash,
+    chain: row.chain === 'solana' ? 'solana' : 'base',
+    asset: row.asset,
+    to: row.to_address,
+    amount: row.amount,
+    amountUnits: row.amount_units,
+    network: row.network === 'mainnet' ? 'mainnet' : 'sepolia',
+    symbol: row.symbol,
+    txHash: row.tx_hash,
+    explorer: row.explorer,
+    outcome: row.outcome === 'sent' ? 'sent' : 'failed',
+    reason: row.reason,
+    at: num(row.at),
+  };
 }
 
 interface StockPlanRow {
@@ -381,6 +447,7 @@ export class Store {
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS rule TEXT NOT NULL DEFAULT '{"kind":"always"}';
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
       ALTER TABLE stock_attempts ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
+      ALTER TABLE developers ADD COLUMN IF NOT EXISTS revoked_at BIGINT;
     `);
   }
 
@@ -417,7 +484,7 @@ export class Store {
     if (input.webhookUrl && !/^https:\/\//.test(input.webhookUrl)) {
       throw new CommerceError('invalid_input', 'webhook url must be https');
     }
-    const apiKey = `bc_live_${randomBytes(24).toString('base64url')}`;
+    const apiKey = mintApiKey();
     const id = newId('dev');
     const now = input.now ?? Date.now();
     await this.#all(
@@ -463,11 +530,30 @@ export class Store {
   async developerByKey(rawKey: string): Promise<Developer | null> {
     if (typeof rawKey !== 'string' || rawKey.length < 20) return null;
     const row = await this.#one<{ id: string; name: string; webhook_url: string | null; webhook_secret_id: string | null; test_mode: number }>(
-      'SELECT id,name,webhook_url,webhook_secret_id,test_mode FROM developers WHERE key_hash=$1',
+      'SELECT id,name,webhook_url,webhook_secret_id,test_mode FROM developers WHERE key_hash=$1 AND revoked_at IS NULL',
       [hashKey(rawKey)],
     );
     if (!row) return null;
     return { id: row.id, name: row.name, webhookUrl: row.webhook_url, webhookSecretId: row.webhook_secret_id, testMode: num(row.test_mode) === 1 };
+  }
+
+  /**
+   * Retirement, not deletion: the key stops working the moment it is revoked, and
+   * the account's own history stays behind it so a support question can be answered.
+   */
+  async revokeDeveloperKey(developerId: string, now = Date.now()): Promise<boolean> {
+    const row = await this.#one<{ revoked_at: string | number | null }>('SELECT revoked_at FROM developers WHERE id=$1', [developerId]);
+    if (!row) throw new CommerceError('not_found', 'no such developer');
+    await this.#all('UPDATE developers SET revoked_at=$2 WHERE id=$1', [developerId, now]);
+    return row.revoked_at === null;
+  }
+
+  /** A new key for the same account, in the same breath as retiring the old one. */
+  async rotateDeveloperKey(developerId: string): Promise<{ apiKey: string; keyPrefix: string }> {
+    const apiKey = mintApiKey();
+    await this.#all('UPDATE developers SET key_hash=$2,key_prefix=$3,revoked_at=NULL WHERE id=$1',
+      [developerId, hashKey(apiKey), apiKey.slice(0, 14)]);
+    return { apiKey, keyPrefix: apiKey.slice(0, 14) };
   }
 
   /** Units held and settled per rolling window, for one currency. */
@@ -1133,6 +1219,47 @@ export class Store {
     return rows.map(toStockAttempt);
   }
 
+  /** Every transfer out of a wallet is written down, both chains, whether it left or not. */
+  async recordStockTransfer(input: {
+    userRefHash: string;
+    chain: StockChain;
+    asset: string;
+    to: string;
+    amount: string;
+    amountUnits: string;
+    network: 'sepolia' | 'mainnet';
+    symbol: string;
+    txHash?: string | null;
+    explorer?: string | null;
+    outcome: 'sent' | 'failed';
+    reason?: string | null;
+    now?: number;
+  }): Promise<StockTransfer> {
+    const id = newId('xfr');
+    await this.#all(
+      `INSERT INTO stock_transfers(id,user_ref_hash,chain,asset,to_address,amount,amount_units,network,symbol,tx_hash,explorer,outcome,reason,at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+      [id, input.userRefHash, input.chain, input.asset, input.to, input.amount, input.amountUnits, input.network,
+       input.symbol, input.txHash ?? null, input.explorer ?? null, input.outcome, input.reason ?? null, input.now ?? Date.now()],
+    );
+    const row = await this.#one<StockTransferRow>('SELECT * FROM stock_transfers WHERE id=$1', [id]);
+    return toStockTransfer(row as StockTransferRow);
+  }
+
+  async stockTransfers(userRefHash: string, options: { chain?: StockChain; limit?: number } = {}): Promise<StockTransfer[]> {
+    const limit = Math.min(Math.max(options.limit ?? 20, 1), 100);
+    const rows = options.chain
+      ? await this.#all<StockTransferRow>(
+          'SELECT * FROM stock_transfers WHERE user_ref_hash=$1 AND chain=$2 ORDER BY at DESC LIMIT $3',
+          [userRefHash, options.chain, limit],
+        )
+      : await this.#all<StockTransferRow>(
+          'SELECT * FROM stock_transfers WHERE user_ref_hash=$1 ORDER BY at DESC LIMIT $2',
+          [userRefHash, limit],
+        );
+    return rows.map(toStockTransfer);
+  }
+
   /** What a user has actually bought in the rolling week, refusals excluded. */
   /** The wallet one person trades from on one rail, once it exists. */
   async stockWallet(userRefHash: string, chain: StockChain): Promise<{ walletId: string; address: string } | null> {
@@ -1468,6 +1595,33 @@ export class Store {
     return { userId: row.user_id, testMode: Number(row.test_mode) === 1, linkedAt: num(row.linked_at) };
   }
 
+  /** The cap a person set on their card in the vault: their own number, or nothing yet. */
+  async vaultCardLimit(userRefHash: string): Promise<{ perDay: string; preset: string; summary: string; updatedAt: number } | null> {
+    const row = await this.#one<{ per_day: string; preset: string; summary: string; updated_at: string | number }>(
+      'SELECT per_day,preset,summary,updated_at FROM vault_card_limits WHERE user_ref_hash=$1',
+      [userRefHash],
+    );
+    if (!row) return null;
+    return { perDay: row.per_day, preset: row.preset, summary: row.summary, updatedAt: num(row.updated_at) };
+  }
+
+  async saveVaultCardLimit(input: { userRefHash: string; perDay: string; preset: string; summary: string; at?: number }): Promise<void> {
+    await this.#all(
+      `INSERT INTO vault_card_limits(user_ref_hash,per_day,preset,summary,updated_at) VALUES($1,$2,$3,$4,$5)
+       ON CONFLICT (user_ref_hash) DO UPDATE SET per_day=$2,preset=$3,summary=$4,updated_at=$5`,
+      [input.userRefHash, input.perDay, input.preset, input.summary, input.at ?? Date.now()],
+    );
+  }
+
+  /** The newest vault link a person opened that has not linked yet, so a page can ask once more. */
+  async pendingVaultSession(userRefHash: string, now = Date.now()): Promise<string | null> {
+    const row = await this.#one<{ id: string }>(
+      'SELECT id FROM vault_sessions WHERE user_ref_hash=$1 AND user_id IS NULL AND expires_at>=$2 ORDER BY created_at DESC LIMIT 1',
+      [userRefHash, now],
+    );
+    return row?.id ?? null;
+  }
+
   /** Deliveries are at least once, so a repeat is recognised before it is acted on. */
   async webhookEventSeen(id: string): Promise<boolean> {
     return Boolean(await this.#one<{ id: string }>('SELECT id FROM webhook_events WHERE id=$1', [id]));
@@ -1479,6 +1633,11 @@ export class Store {
       [id, source, now],
     );
   }
+}
+
+/** The one shape an API key takes, so every place that mints one mints the same thing. */
+function mintApiKey(): string {
+  return `bc_live_${randomBytes(24).toString('base64url')}`;
 }
 
 function hashKey(rawKey: string): string {
