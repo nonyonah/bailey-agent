@@ -9,6 +9,7 @@
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { CommerceError, asCommerceError } from '../core/errors.ts';
 import { searchSupermart } from '../merchants/supermart/search.ts';
+import { isSupermartItemId, supermartQuote, type SupermartQuoteInput } from '../merchants/supermart/quote.ts';
 import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '../core/merchant.ts';
 import { processorRail, type PayoutRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
@@ -104,6 +105,8 @@ export interface ApiOptions {
                         read(id: string): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }> } | null;
   /** The vault's presets: where a cap a person sets on their card is kept, and by whom it is enforced. */
   readonly vaultPresets?: VaultPresets | null;
+  /** How a Supermart item is quoted; the store's own product page unless a test stands in. */
+  readonly supermartQuote?: (input: SupermartQuoteInput) => Promise<QuoteTerms>;
   /** The vault's checkout authorizations: a stored card paying a store's own checkout. */
   readonly vaultCheckouts?: VaultCheckouts | null;
   /** How a vault payment is driven; the store's own checkout unless a test stands in. */
@@ -2254,18 +2257,33 @@ export function createApiServer(options: ApiOptions) {
       const body = await readBody(request);
       const itemId = typeof body.item_id === 'string' ? body.item_id : '';
       if (!itemId) throw new CommerceError('invalid_input', 'item_id is required');
-      const merchant = merchantOf(itemId);
       const mode: OrderMode = body.mode === 'browser' ? 'browser' : 'handoff';
       const delivery = deliveryOf(body);
-      const adapter = options.registry.get(merchant);
-      if (!adapter.modes.includes(mode)) {
-        throw new CommerceError('merchant_unsupported', `${merchant} does not support ${mode} mode`);
-      }
       const ref = userRefOf(body, false);
-      const terms = await viaQueue(merchant, () => adapter.quote(
-        { itemId, quantity: typeof body.quantity === 'number' ? body.quantity : 1, delivery, mode },
-        contextOf(developer.id, ref, delivery.type === 'address' ? delivery.address.city : undefined),
-      ));
+      // A searched item from a store we reach through the browser answers with its
+      // own page's price: the id a search returns is the id a quote takes, so a
+      // caller never has to translate one into the other.
+      const terms: QuoteTerms = isSupermartItemId(itemId)
+        ? await (options.supermartQuote ?? supermartQuote)({
+            provider: options.provider ?? null,
+            userId: developer.id,
+            itemId,
+            quantity: typeof body.quantity === 'number' ? body.quantity : 1,
+            delivery,
+            ...(delivery.type === 'address' ? { city: delivery.address.city } : {}),
+            now: at,
+          })
+        : await (async () => {
+            const merchant = merchantOf(itemId);
+            const adapter = options.registry.get(merchant);
+            if (!adapter.modes.includes(mode)) {
+              throw new CommerceError('merchant_unsupported', `${merchant} does not support ${mode} mode`);
+            }
+            return viaQueue(merchant, () => adapter.quote(
+              { itemId, quantity: typeof body.quantity === 'number' ? body.quantity : 1, delivery, mode },
+              contextOf(developer.id, ref, delivery.type === 'address' ? delivery.address.city : undefined),
+            ));
+          })();
       const quoteId = `qte_${hashTerms({ itemId, quantity: terms.quantity, mode, total: terms.total, at }).slice(0, 24)}`;
       await store.rememberQuote(developer.id, quoteId, terms, at);
       if (ref) report(developer.id, client, ref, 'quote', terms.merchant, terms.total, null);
