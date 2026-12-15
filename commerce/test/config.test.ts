@@ -61,13 +61,17 @@ describe('runtime config', async () => {
 
   it('builds the same system for the api and the worker', async () => {
     const config = boot(await env());
-    assert.deepEqual(config.registry.list().map((adapter) => adapter.id), ['jumia']);
+    assert.deepEqual(config.registry.list().map((adapter) => adapter.id), ['jumia', 'konga']);
     assert.equal(config.caps.perOrder.units, 5_000_000);
     assert.equal(config.host, '127.0.0.1');
     assert.equal(config.port, 8787);
     assert.equal(config.affiliate, null);
     // Nothing local may be opened in a browser unless the operator asks for it.
     assert.equal(config.registry.get('jumia').allowlist.length > 0, true);
+    // Konga takes payment on its own checkout, and its cart needs the person's own
+    // session, so browser mode is offered beside the handoff.
+    assert.deepEqual(config.registry.get('konga').rails, ['bank_transfer']);
+    assert.deepEqual(config.registry.get('konga').modes, ['handoff', 'browser']);
   });
 
   it('reads the JForce tracker when the operator gives one', async () => {
