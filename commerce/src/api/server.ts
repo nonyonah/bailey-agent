@@ -12,6 +12,7 @@ import { CommerceError, asCommerceError } from '../core/errors.ts';
 import { searchSupermart } from '../merchants/supermart/search.ts';
 import { isSupermartItemId, supermartQuote, type SupermartQuoteInput } from '../merchants/supermart/quote.ts';
 import { readDelivery } from '../merchants/browser/shipping.ts';
+import { clientMetadataDocument } from '../merchants/chowdeck/oauth.ts';
 import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '../core/merchant.ts';
 import { processorRail, type PayoutRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
@@ -691,6 +692,20 @@ export function createApiServer(options: ApiOptions) {
         at: new Date(at).toISOString(),
         ...(options.signIn ? { sign_in: options.signIn } : {}),
       });
+      return;
+    }
+
+    // The Client ID Metadata Document a store like Chowdeck reads to identify this
+    // client. Its URL is the client id, so it is served exactly where it says it is,
+    // as JSON, with no redirect.
+    if (method === 'GET' && path === '/oauth/client-metadata.json') {
+      const publicUrl = (options.publicUrl ?? '').replace(/\/$/, '');
+      if (publicUrl === '') throw new CommerceError('not_found', 'this deployment has no public url to name a client by');
+      send(response, 200, clientMetadataDocument({
+        clientId: `${publicUrl}/oauth/client-metadata.json`,
+        clientName: 'Bailey',
+        redirectUris: [`${publicUrl}/oauth/callback`],
+      }));
       return;
     }
 
