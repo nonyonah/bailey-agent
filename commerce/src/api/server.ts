@@ -9,6 +9,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { CommerceError, asCommerceError } from '../core/errors.ts';
+import { paymentModeChoices, paymentModesLine } from '../core/paymentmodes.ts';
 import { searchSupermart } from '../merchants/supermart/search.ts';
 import { isSupermartItemId, supermartQuote, type SupermartQuoteInput } from '../merchants/supermart/quote.ts';
 import { readDelivery } from '../merchants/browser/shipping.ts';
@@ -2523,6 +2524,9 @@ export function createApiServer(options: ApiOptions) {
       const quoteId = `qte_${hashTerms({ itemId, quantity: terms.quantity, mode, total: terms.total, at }).slice(0, 24)}`;
       await store.rememberQuote(developer.id, quoteId, terms, at);
       if (ref) report(developer.id, client, ref, 'quote', terms.merchant, terms.total, null);
+      // What the person can choose between, named for who pays rather than for the
+      // code path, plus a line an agent can send verbatim.
+      const modes = options.registry.list().find((entry) => entry.id === terms.merchant)?.modes ?? [terms.mode];
       send(response, 200, {
         quote_id: quoteId,
         merchant: terms.merchant,
@@ -2540,6 +2544,8 @@ export function createApiServer(options: ApiOptions) {
         total_is_final: terms.totalIsFinal,
         payment_method: terms.paymentMethod,
         mode: terms.mode,
+        payment_modes: paymentModeChoices(terms.merchant, modes),
+        say_this: paymentModesLine(terms.merchant, modes),
         expires_at: new Date(terms.expiresAt).toISOString(),
       });
       return;

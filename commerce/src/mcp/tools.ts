@@ -76,6 +76,12 @@ export const schemas = {
         .describe(
           'How the person pays. handoff (the default) leaves payment to them in the store’s own app. browser has Bailey fill the store’s own website and pay with the vault card; Chowdeck is the store this exists for, and its checkout wants a linked website sign-in before it will take a card.',
         ),
+      payment_method: z
+        .string()
+        .min(1)
+        .max(40)
+        .optional()
+        .describe('Which of the store’s own options to use in handoff mode, such as wallet or card. Omit to let the store choose; a name the store does not offer is refused with the list it does.'),
     }),
   },
   store_resolve: {
@@ -506,9 +512,24 @@ export function createToolHandlers(options: {
       }
     },
 
-    async quote(input: { item_id: string; delivery: DeliveryInput; quantity?: number; mode?: 'handoff' | 'browser' }): Promise<ToolResult> {
+    async quote(input: { item_id: string; delivery: DeliveryInput; quantity?: number; mode?: 'handoff' | 'browser'; payment_method?: string }): Promise<ToolResult> {
       try {
-        return ok(await options.client.quote(input.item_id, toDelivery(input.delivery), { quantity: input.quantity, mode: input.mode }));
+        const view = await options.client.quote(input.item_id, toDelivery(input.delivery), {
+          quantity: input.quantity,
+          mode: input.mode,
+          ...(input.payment_method ? { paymentMethod: input.payment_method } : {}),
+        });
+        // The quote knows how this store can be paid; the person is the one who has
+        // not been told yet. Saying it in the store's own terms is the tool's job.
+        return ok({
+          ...view,
+          ...(view.say_this
+            ? {
+                next_step:
+                  'When the person has not chosen a way to pay yet, send say_this as it stands: it names each option by who pays and asks. Do not invent a third option and do not describe a mode by its code name.',
+              }
+            : {}),
+        });
       } catch (error) {
         return fail(error);
       }
@@ -522,11 +543,13 @@ export function createToolHandlers(options: {
       idempotency_key: string;
       quantity?: number;
       mode?: 'handoff' | 'browser';
+      payment_method?: string;
     }): Promise<ToolResult> {
       try {
         const quote = await options.client.quote(input.item_id, toDelivery(input.delivery), {
           quantity: input.quantity,
           mode: input.mode,
+          ...(input.payment_method ? { paymentMethod: input.payment_method } : {}),
           userRef: who(input.user_ref),
         });
         const order = await options.client.createOrder({

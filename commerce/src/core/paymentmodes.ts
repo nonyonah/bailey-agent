@@ -1,0 +1,93 @@
+/**
+ * How a store can be paid, in words a person can choose from.
+ *
+ * A mode is an implementation word — `handoff`, `browser` — and nobody should ever
+ * have to read it. Each one is named for who actually pays: you, in the store's own
+ * app; or Bailey, on the store's own website, with the card in the vault. The
+ * fields are what a conversation needs and nothing else: the name, who pays, the
+ * one line that lands it, what the person needs first, and how it ends.
+ */
+import type { OrderMode } from './merchant.ts';
+
+/** What a person is choosing between, not what the code calls it. */
+export interface PaymentModeChoice {
+  readonly mode: OrderMode;
+  /** The name to say out loud. */
+  readonly name: string;
+  readonly who_pays: 'you' | 'Bailey';
+  readonly one_liner: string;
+  readonly you_need: string;
+  readonly how_it_ends: string;
+}
+
+const LABELS: Record<string, string> = {
+  chowdeck: 'Chowdeck',
+  jumia: 'Jumia',
+  konga: 'Konga',
+  supermart: 'Supermart',
+};
+
+/** The store's name as a person says it, never its id. */
+export function merchantLabel(merchant: string): string {
+  const known = LABELS[merchant];
+  if (known !== undefined) return known;
+  const trimmed = merchant.trim();
+  if (trimmed === '') return 'the store';
+  return `${trimmed[0]?.toUpperCase() ?? ''}${trimmed.slice(1)}`;
+}
+
+function handoff(store: string): PaymentModeChoice {
+  return {
+    mode: 'handoff',
+    name: 'Pay in the app',
+    who_pays: 'you',
+    one_liner: `You finish at ${store} yourself — your wallet, or the card you already keep there.`,
+    you_need: `a ${store} account that can pay`,
+    how_it_ends: `${store} confirms the order and the receipt is theirs.`,
+  };
+}
+
+function browser(store: string): PaymentModeChoice {
+  return {
+    mode: 'browser',
+    name: 'Bailey pays',
+    who_pays: 'Bailey',
+    one_liner: `Bailey fills ${store}'s own website and pays with the card in your vault.`,
+    you_need: `a card in your vault, and one sign-in to ${store}`,
+    how_it_ends: 'You approve once with your passkey, and the order shows up in your account.',
+  };
+}
+
+/** The choices this store actually offers, in the order a person would weigh them. */
+export function paymentModeChoices(merchant: string, modes: readonly OrderMode[]): PaymentModeChoice[] {
+  const store = merchantLabel(merchant);
+  const wanted = new Set(modes);
+  const choices: PaymentModeChoice[] = [];
+  // Paying yourself first: it is the one that always exists, and the cheaper ask.
+  if (wanted.has('handoff')) choices.push(handoff(store));
+  if (wanted.has('browser')) choices.push(browser(store));
+  return choices;
+}
+
+/**
+ * The sentence that offers them, ready to send as-is. It asks a question only when
+ * there is something to choose: a person told "which one?" with one option learns
+ * to ignore the question.
+ */
+export function paymentModesLine(merchant: string, modes: readonly OrderMode[]): string {
+  const store = merchantLabel(merchant);
+  const choices = paymentModeChoices(merchant, modes);
+  if (choices.length === 0) return `There is no way to pay ${store} right now.`;
+  if (choices.length === 1) {
+    const only = choices[0] as PaymentModeChoice;
+    return only.mode === 'browser'
+      ? `At ${store}, Bailey pays: it fills ${store}'s own website and pays with the card in your vault, and you approve once with your passkey.`
+      : `At ${store} you pay in the app yourself — your wallet, or the card you already keep there.`;
+  }
+  return [
+    `${store} takes payment two ways.`,
+    `**Pay in the app** — you finish at ${store} yourself, with your wallet or the card you already keep there.`,
+    `**Bailey pays** — Bailey fills ${store}'s own website and pays with the card in your vault, and you approve once with your passkey.`,
+    'Which one?',
+  ].join(' ');
+}

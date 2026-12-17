@@ -209,6 +209,18 @@ describe('the quickstart, end to end', async () => {
     assert.equal(browserQuote.mode, 'browser');
   });
 
+  it('tells the person how the store can be paid, naming who pays rather than the code path', async () => {
+    const client = new CommerceClient({ baseUrl, apiKey });
+    const found = await client.search('notebook');
+    const item = found.items[0];
+    assert.ok(item);
+    const quote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 });
+    assert.deepEqual(quote.payment_modes?.map((mode) => mode.name), ['Pay in the app', 'Bailey pays']);
+    assert.deepEqual(quote.payment_modes?.map((mode) => mode.who_pays), ['you', 'Bailey']);
+    assert.match(quote.say_this ?? '', /Jumia takes payment two ways/);
+    assert.match(quote.say_this ?? '', /Which one\?$/);
+  });
+
   it('reports the funnel, consumers and per-merchant success', async () => {
     const client = new CommerceClient({ baseUrl, apiKey });
     const summary = (await client.summary()) as {
