@@ -14,7 +14,8 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { ChowdeckConnections, type ConnectionStore } from '../src/merchants/chowdeck/connection.ts';
+import { ChowdeckConnections } from '../src/merchants/chowdeck/connection.ts';
+import { FileConnectionStore } from '../src/merchants/chowdeck/filestore.ts';
 import { CHOWDECK_PRODUCTION, CHOWDECK_SANDBOX, clientMetadataDocument } from '../src/merchants/chowdeck/oauth.ts';
 
 const workDir = path.join(homedir(), '.capy', 'work');
@@ -30,53 +31,6 @@ const environment = String(process.env.CHOWDECK_ENV ?? '').trim().toLowerCase() 
 if (publicUrl === '') {
   process.stderr.write('set CHOWDECK_PUBLIC_URL to the https origin this process is reachable at\n');
   process.exit(1);
-}
-
-/** A file-backed store, so a connection survives this process without a database. */
-class FileConnectionStore implements ConnectionStore {
-  readonly #file: string;
-  constructor(file: string) {
-    this.#file = file;
-  }
-
-  async #read(): Promise<Record<string, { iv: string; tag: string; data: string; savedAt: number; expiresAt: number }>> {
-    try {
-      return JSON.parse(await readFile(this.#file, 'utf8')) as Record<string, { iv: string; tag: string; data: string; savedAt: number; expiresAt: number }>;
-    } catch {
-      return {};
-    }
-  }
-
-  async #write(value: unknown): Promise<void> {
-    await mkdir(path.dirname(this.#file), { recursive: true, mode: 0o700 });
-    await writeFile(this.#file, JSON.stringify(value, null, 2), { mode: 0o600 });
-  }
-
-  async saveOauthConnection(connection: { userRefHash: string; provider: string; iv: string; tag: string; data: string; savedAt: number; expiresAt: number }): Promise<void> {
-    const all = await this.#read();
-    all[`${connection.userRefHash}|${connection.provider}`] = {
-      iv: connection.iv,
-      tag: connection.tag,
-      data: connection.data,
-      savedAt: connection.savedAt,
-      expiresAt: connection.expiresAt,
-    };
-    await this.#write(all);
-  }
-
-  async oauthConnection(userRefHash: string, provider: string) {
-    const all = await this.#read();
-    return all[`${userRefHash}|${provider}`] ?? null;
-  }
-
-  async deleteOauthConnection(userRefHash: string, provider: string): Promise<boolean> {
-    const all = await this.#read();
-    const key = `${userRefHash}|${provider}`;
-    if (!(key in all)) return false;
-    delete all[key];
-    await this.#write(all);
-    return true;
-  }
 }
 
 async function key(): Promise<Buffer> {
