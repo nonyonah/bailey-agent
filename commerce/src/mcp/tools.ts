@@ -260,11 +260,44 @@ function ok(value: unknown): ToolResult {
   return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] };
 }
 
+/**
+ * What a failure means, in words the person reading it can act on.
+ *
+ * The code stays for machines, the sentence is what a person sees, and the
+ * technical message is kept as `detail` so nothing an operator needs is lost.
+ */
+const FRIENDLY: Record<string, string> = {
+  // These messages are written for people already — they name the missing field —
+  // so the sentence is the message itself.
+  invalid_input: '',
+  unauthorized: 'This key is not valid any more, or the store connection has to be authorized again.',
+  forbidden: 'This key is not allowed to do that.',
+  not_found: 'Nothing matched. Check the wording, or the item id it came from.',
+  conflict: 'The order is not in a state where that can happen.',
+  quote_expired: 'That price has expired. Ask for a fresh quote before buying.',
+  approval_required: 'This needs the person to approve it first. Send them the approval link and wait — nothing moves until they do.',
+  approval_changed: 'What would be bought has changed since it was approved, so it was refused. Ask again.',
+  spend_cap: 'That is over the limit this person set. Nothing was bought.',
+  merchant_unsupported: 'The store cannot do that — it does not offer it, or it does not support buying this way.',
+  merchant_blocked: 'The store refused an automated visit, so nothing could be read or bought there.',
+  store_unavailable: 'The store did not answer in time. Nothing was ordered.',
+  rate_limited: 'Too many requests just now. Wait a moment and try again.',
+  rail_unavailable: 'That payment route is not set up on this deployment.',
+  payment_failed: 'The payment did not go through. Read the detail before trying again.',
+  outcome_unknown: 'The order was sent but its outcome is unknown. Check the order before retrying.',
+  internal: 'Something failed on our side. Nothing was ordered.',
+};
+
 function fail(error: unknown): ToolResult {
   const message = error instanceof Error ? error.message : 'commerce tool failed';
   const code = (error as { code?: string }).code ?? 'internal';
   const details = (error as { details?: Record<string, unknown> }).details ?? {};
-  return { content: [{ type: 'text', text: JSON.stringify({ error: code, message, ...details }) }], isError: true };
+  const sentence = FRIENDLY[code] ?? FRIENDLY.internal;
+  const friendly = sentence === '' ? message : sentence;
+  return {
+    content: [{ type: 'text', text: JSON.stringify({ error: code, message: friendly, detail: message, ...details }, null, 2) }],
+    isError: true,
+  };
 }
 
 export function createToolHandlers(options: {
