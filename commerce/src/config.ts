@@ -19,6 +19,8 @@ import { PlaywrightProvider, SqlSessionStore, sessionKeyFromEnv } from './browse
 import { browserFromEnv } from './browser/remote.ts';
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { KongaAdapter } from './merchants/konga/adapter.ts';
+import { ChowdeckConnections } from './merchants/chowdeck/connection.ts';
+import { CHOWDECK_PRODUCTION, CHOWDECK_SANDBOX } from './merchants/chowdeck/oauth.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
 import { AgentcardVaultSessions, vaultSessionsFromEnv } from './payments/vaultsession.ts';
 import { AgentcardVaultPresets, vaultPresetsFromEnv } from './payments/vaultpreset.ts';
@@ -72,6 +74,8 @@ export interface RuntimeConfig {
   readonly stocks: StockRuntime;
   /** The remote MCP endpoint, when a browser client should reach it by URL. */
   readonly mcpHttp: McpHttpRuntime | null;
+  /** A store a person connects with OAuth, when the deployment can name a client. */
+  readonly chowdeck: ChowdeckConnections | null;
   /**
    * Whether a visitor may mint a test-mode key from the API itself. On by default
    * only on the mock network, where nothing a key can reach spends money.
@@ -166,6 +170,32 @@ export function guestFromEnv(env: NodeJS.ProcessEnv, publicUrl: string): { secre
   const secret = `${publicUrl}|guest-tokens|${String(env.COMMERCE_APPROVAL_SECRET ?? '').trim()}`;
   if (secret.length < 40) return null;
   return { secret };
+}
+
+/**
+ * Chowdeck's MCP, when this deployment can name a client.
+ *
+ * The client id is either a configured client from Chowdeck or the URL of the
+ * metadata document this API serves, so without a public url there is nothing to
+ * name and the connection stays off.
+ */
+export function chowdeckFromEnv(env: NodeJS.ProcessEnv, store: Store): ChowdeckConnections | null {
+  const publicUrl = String(env.COMMERCE_MCP_PUBLIC_URL ?? '').trim().replace(/\/$/, '');
+  const configured = String(env.CHOWDECK_CLIENT_ID ?? '').trim();
+  const clientId = configured !== '' ? configured : publicUrl !== '' ? `${publicUrl}/oauth/client-metadata.json` : '';
+  const redirectUri = String(env.CHOWDECK_REDIRECT_URI ?? '').trim()
+    || (publicUrl !== '' ? `${publicUrl}/oauth/callback` : '');
+  if (clientId === '' || redirectUri === '') return null;
+  const environment = String(env.CHOWDECK_ENV ?? '').trim().toLowerCase() === 'production'
+    ? CHOWDECK_PRODUCTION
+    : CHOWDECK_SANDBOX;
+  return new ChowdeckConnections({
+    store,
+    key: sessionKeyFromEnv(env),
+    environment,
+    clientId,
+    redirectUri,
+  });
 }
 
 export function mcpHttpFromEnv(env: NodeJS.ProcessEnv): McpHttpRuntime | null {
@@ -320,6 +350,10 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
 
   const stockRules = stockRulesFromEnv(env);
 
+  // A store a person connects themselves. Off unless the deployment can name itself
+  // by a public url, because the client id is that url.
+  const chowdeck = chowdeckFromEnv(env, store);
+
   return {
     store,
     provider,
@@ -347,6 +381,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     payments: purchasesFromEnv(env),
     payout: payoutFromEnv(env),
     mcpHttp: mcpHttpFromEnv(env),
+    chowdeck,
     signup: signupFromEnv(env, stockRules.network),
     stocks: {
       // Read once at boot: a bad cap fails in front of the operator, not at a buy.

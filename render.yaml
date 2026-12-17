@@ -61,6 +61,16 @@ services:
       # Remote MCP: set both once the service URL and the Clerk instance exist.
       - key: COMMERCE_MCP_PUBLIC_URL
         sync: false
+      # The image listens on 8080; Render checks the port named here.
+      - key: PORT
+        value: '8080'
+      # A store connection is authorized against production; the client id and the
+      # callback are both derived from COMMERCE_MCP_PUBLIC_URL above.
+      - key: CHOWDECK_ENV
+        value: production
+      # A store behind a bot wall is read through Kernel, which needs this key.
+      - key: KERNEL_API_KEY
+        sync: false
       - key: CLERK_ISSUER
         sync: false
       - key: COMMERCE_MCP_API_KEY

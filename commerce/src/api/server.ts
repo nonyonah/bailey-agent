@@ -13,6 +13,7 @@ import { searchSupermart } from '../merchants/supermart/search.ts';
 import { isSupermartItemId, supermartQuote, type SupermartQuoteInput } from '../merchants/supermart/quote.ts';
 import { readDelivery } from '../merchants/browser/shipping.ts';
 import { clientMetadataDocument } from '../merchants/chowdeck/oauth.ts';
+import type { ChowdeckConnections } from '../merchants/chowdeck/connection.ts';
 import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '../core/merchant.ts';
 import { processorRail, type PayoutRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
@@ -140,6 +141,8 @@ export interface ApiOptions {
    * tool calls over loopback.
    */
   readonly publicUrl?: string;
+  /** A store a person connects with OAuth, when the operator configured one. */
+  readonly chowdeck?: ChowdeckConnections | null;
   /** The built web app (frontend/dist), when this deployment serves the pages. */
   readonly web?: WebApp;
   /**
@@ -1352,6 +1355,28 @@ export function createApiServer(options: ApiOptions) {
       return answered({ linked, type: event.type });
     }
 
+    // The store sends the person back here after they sign in and consent. No key:
+    // the browser is the caller, and the state is what proves which connection it is.
+    if (method === 'GET' && path === '/oauth/callback') {
+      const chowdeck = options.chowdeck ?? null;
+      if (!chowdeck) throw new CommerceError('not_found', 'this deployment has no store connection configured');
+      const refused = url.searchParams.get('error') ?? '';
+      const code = url.searchParams.get('code') ?? '';
+      const state = url.searchParams.get('state') ?? '';
+      const page = (title: string, body: string) =>
+        `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body style="font-family:system-ui;max-width:34rem;margin:4rem auto;line-height:1.5"><h1>${title}</h1><p>${body}</p></body></html>`;
+      if (refused !== '') {
+        response.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
+        response.end(page('Not connected', 'The store did not authorize this connection. You can close this page and try again.'));
+        return;
+      }
+      if (code === '' || state === '') throw new CommerceError('invalid_input', 'the callback needs a code and a state');
+      const done = await chowdeck.finish({ code, state });
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end(page('Connected', `Chowdeck is connected until ${new Date(done.expiresAt).toISOString()}. You can close this page.`));
+      return;
+    }
+
     const developer = await authenticate(request);
     const client = clientOf(request);
     const caps = options.caps(developer.id);
@@ -1359,6 +1384,41 @@ export function createApiServer(options: ApiOptions) {
 
     // Retirement and replacement of the key that made this call. Revoking takes
     // effect on the next request: the key is dead the moment it is written down.
+    // A store connection a person authorizes themselves. The link is theirs to open;
+    // nothing here ever sees their password or one-time code.
+    if (path === '/v1/connections/chowdeck' && (method === 'GET' || method === 'POST' || method === 'DELETE')) {
+      const chowdeck = options.chowdeck ?? null;
+      if (!chowdeck) throw new CommerceError('rail_unavailable', 'this deployment has no Chowdeck connection configured');
+      if (method === 'GET') {
+        const ref = url.searchParams.get('user_ref') ?? '';
+        if (ref === '') throw new CommerceError('invalid_input', 'user_ref is required on this endpoint');
+        const tokens = await chowdeck.tokens(store.userRefHash(ref, options.userSalt));
+        send(response, 200, {
+          provider: 'chowdeck',
+          connected: tokens !== null,
+          ...(tokens ? { expires_at: new Date(tokens.expiresAt).toISOString(), scope: tokens.scope } : {}),
+        });
+        return;
+      }
+      const body = method === 'DELETE' ? {} : await readBody(request);
+      const ref = method === 'DELETE' ? (url.searchParams.get('user_ref') ?? '') : userRefOf(body, true) as string;
+      if (ref === '') throw new CommerceError('invalid_input', 'user_ref is required on this endpoint');
+      const userRefHash = store.userRefHash(ref, options.userSalt);
+      if (method === 'DELETE') {
+        send(response, 200, { provider: 'chowdeck', disconnected: await chowdeck.disconnect(userRefHash) });
+        return;
+      }
+      const started = await chowdeck.start(userRefHash);
+      send(response, 200, {
+        provider: 'chowdeck',
+        connect_url: started.url,
+        state: started.state,
+        expires_at: new Date(started.expiresAt).toISOString(),
+        next_step: 'Send connect_url to the person. They sign in to Chowdeck themselves and consent; the store sends them back to /oauth/callback, which stores the connection. Never ask for their password or one-time code.',
+      });
+      return;
+    }
+
     if (method === 'POST' && path === '/v1/keys/revoke') {
       await readBody(request);
       const retired = await store.revokeDeveloperKey(developer.id, at);
