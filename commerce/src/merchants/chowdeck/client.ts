@@ -65,6 +65,54 @@ function pickMessage(text: string, contentType: string, id: number): Record<stri
   }
 }
 
+/**
+ * What a refusal means, in words a person can act on.
+ *
+ * The server answers in three shapes and only one of them is a sentence: a failed
+ * status with a message and sometimes a shortfall, a JSON-RPC validation error
+ * naming a field, and a bare string. Each is turned into one line, with the raw
+ * answer kept in the error's details so nothing is lost.
+ */
+function refusal(tool: string, said: string): CommerceError {
+  const trimmed = said.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const body = JSON.parse(trimmed) as {
+        message?: string;
+        code?: number;
+        data?: { shortfall?: number; currency?: string };
+      };
+      const message = String(body.message ?? '').trim();
+      const shortfall = body.data?.shortfall;
+      if (/insufficient funds/i.test(message) && typeof shortfall === 'number') {
+        const amount = body.data?.currency === 'NGN' || body.data?.currency === undefined
+          ? `₦${(shortfall / 100).toLocaleString('en-NG')}`
+          : `${(shortfall / 100).toLocaleString()} ${body.data.currency}`;
+        return new CommerceError(
+          'payment_failed',
+          `Chowdeck could not price this order: the wallet is ${amount} short. Top it up in the Chowdeck app, or add a card there, and try again.`,
+          { tool, code: body.code ?? null, shortfall: shortfall ?? null, currency: body.data?.currency ?? null },
+        );
+      }
+      if (message !== '') {
+        return new CommerceError('merchant_unsupported', `Chowdeck could not do this: ${message}`, { tool, code: body.code ?? null });
+      }
+    } catch {
+      // Not JSON after all; fall through to the plain text.
+    }
+  }
+  const validation = /MCP error -326\d+: (?:Input validation error: )?Invalid arguments for tool \w+: ([\s\S]*)/.exec(trimmed);
+  if (validation) {
+    const first = String(validation[1]).split('\n')[0] ?? '';
+    return new CommerceError(
+      'merchant_unsupported',
+      `Chowdeck rejected the request: ${first.replace(/^Invalid input: /, '').trim() || 'the arguments did not fit'}`,
+      { tool, detail: validation[1]?.slice(0, 500) ?? null },
+    );
+  }
+  return new CommerceError('merchant_unsupported', `Chowdeck could not do this: ${trimmed.slice(0, 200) || 'no reason given'}`, { tool });
+}
+
 export class ChowdeckMcpClient {
   readonly #options: ChowdeckClientOptions;
   #sessionId: string | null = null;
@@ -130,10 +178,7 @@ export class ChowdeckMcpClient {
     const message = pickMessage(text, response.headers.get('content-type') ?? '', id);
     if (message.error) {
       const error = message.error as Record<string, unknown>;
-      throw new CommerceError('merchant_unsupported', `Chowdeck refused ${String(error.message ?? 'the call')}`, {
-        code: error.code ?? null,
-        data: error.data ?? null,
-      });
+      throw refusal(String(body.method ?? 'the request'), String(error.message ?? ''));
     }
     return { message, response };
   }
@@ -194,10 +239,8 @@ export class ChowdeckMcpClient {
     const content = Array.isArray(result.content) ? (result.content as McpContent[]) : [];
     const isError = result.isError === true;
     if (isError) {
-      const said = content.map((entry) => entry.text ?? '').filter(Boolean).join(' ').slice(0, 300);
-      throw new CommerceError('merchant_unsupported', `Chowdeck's ${name} refused: ${said || 'no reason given'}`, {
-        tool: name,
-      });
+      const said = content.map((entry) => entry.text ?? '').filter(Boolean).join(' ');
+      throw refusal(name, said);
     }
     return {
       content,
