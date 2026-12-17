@@ -88,6 +88,7 @@ const server = createApiServer({
   web: webAppAt(webDir),
   ...(mcpHttp ? { mcpHttp } : {}),
   ...(signIn ? { signIn } : {}),
+  ...(config.chowdeck ? { chowdeck: config.chowdeck } : {}),
 });
 
 server.listen(config.port, config.host, () => {

@@ -131,6 +131,11 @@ CREATE TABLE IF NOT EXISTS browser_sessions (
   user_id TEXT PRIMARY KEY, city TEXT NOT NULL, device TEXT NOT NULL,
   iv TEXT NOT NULL, tag TEXT NOT NULL, data TEXT NOT NULL,
   saved_at BIGINT NOT NULL, expires_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS oauth_connections (
+  user_ref_hash TEXT NOT NULL, provider TEXT NOT NULL,
+  iv TEXT NOT NULL, tag TEXT NOT NULL, data TEXT NOT NULL,
+  saved_at BIGINT NOT NULL, expires_at BIGINT NOT NULL,
+  PRIMARY KEY(user_ref_hash, provider));
 CREATE TABLE IF NOT EXISTS vault_sessions (
   id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, status TEXT NOT NULL,
   test_mode INTEGER NOT NULL DEFAULT 0, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL,
@@ -1448,6 +1453,50 @@ export class Store {
       savedAt: num(row.saved_at),
       expiresAt: num(row.expires_at),
     };
+  }
+
+  /** A store connection a person authorized, encrypted before it reaches here. */
+  async saveOauthConnection(connection: {
+    userRefHash: string;
+    provider: string;
+    iv: string;
+    tag: string;
+    data: string;
+    savedAt: number;
+    expiresAt: number;
+  }): Promise<void> {
+    await this.#all(
+      `INSERT INTO oauth_connections(user_ref_hash,provider,iv,tag,data,saved_at,expires_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7)
+       ON CONFLICT (user_ref_hash, provider) DO UPDATE SET iv=$3, tag=$4, data=$5, saved_at=$6, expires_at=$7`,
+      [connection.userRefHash, connection.provider, connection.iv, connection.tag, connection.data, connection.savedAt, connection.expiresAt],
+    );
+  }
+
+  async oauthConnection(userRefHash: string, provider: string): Promise<{
+    iv: string;
+    tag: string;
+    data: string;
+    savedAt: number;
+    expiresAt: number;
+  } | null> {
+    const row = await this.#one<{
+      iv: string;
+      tag: string;
+      data: string;
+      saved_at: string | number;
+      expires_at: string | number;
+    }>('SELECT iv,tag,data,saved_at,expires_at FROM oauth_connections WHERE user_ref_hash=$1 AND provider=$2', [userRefHash, provider]);
+    if (!row) return null;
+    return { iv: row.iv, tag: row.tag, data: row.data, savedAt: num(row.saved_at), expiresAt: num(row.expires_at) };
+  }
+
+  async deleteOauthConnection(userRefHash: string, provider: string): Promise<boolean> {
+    const row = await this.#one<{ provider: string }>(
+      'DELETE FROM oauth_connections WHERE user_ref_hash=$1 AND provider=$2 RETURNING provider',
+      [userRefHash, provider],
+    );
+    return row !== undefined;
   }
 
   async deleteBrowserSession(userId: string): Promise<boolean> {
