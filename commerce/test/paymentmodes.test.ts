@@ -8,7 +8,7 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { merchantLabel, paymentModeChoices, paymentModesLine } from '../src/core/paymentmodes.ts';
+import { merchantLabel, paymentModeChoices, paymentModeStatement, paymentModesLine } from '../src/core/paymentmodes.ts';
 
 describe('payment modes as a person reads them', async () => {
   it('names the store the way a person says it, not by its id', () => {
@@ -51,5 +51,23 @@ describe('payment modes as a person reads them', async () => {
     assert.ok(!onlyBrowser.includes('Which one?'));
 
     assert.match(paymentModesLine('konga', []), /no way to pay/);
+  });
+});
+
+describe('which mode is in force', async () => {
+  it('says it plainly, naming the store and who pays', () => {
+    assert.equal(
+      paymentModeStatement('chowdeck', 'handoff'),
+      "You are paying in Chowdeck's own app — from your wallet, or the card you already keep there.",
+    );
+    const browser = paymentModeStatement('chowdeck', 'browser');
+    assert.match(browser, /^Bailey is paying Chowdeck with the card in your vault/);
+    assert.match(browser, /approve once with your passkey/);
+  });
+
+  it('keeps the code names out of it, which is the whole point of saying it again', () => {
+    for (const mode of ['handoff', 'browser'] as const) {
+      assert.ok(!/handoff|browser/i.test(paymentModeStatement('konga', mode)));
+    }
   });
 });
