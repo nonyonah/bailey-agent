@@ -135,6 +135,27 @@ describe('a chowdeck connection', async () => {
     await assert.rejects(chowdeck.finish({ code: 'code-1', state: 'made-up' }), /unknown or already used/);
   });
 
+  it('completes a sign-in that comes back to an instance that never minted it', async () => {
+    const first = connections();
+    const started = await first.start('user-hash-5');
+    // A restart or a second instance between the link and the callback: nothing here
+    // remembers the state, and the person's completed sign-in still has to land.
+    const restarted = connections();
+    const done = await restarted.finish({ code: 'code-1', state: started.state });
+    assert.equal(done.userRefHash, 'user-hash-5');
+    const tokens = await restarted.tokens('user-hash-5');
+    assert.equal(tokens?.accessToken, 'access-1');
+  });
+
+  it('refuses a state that has been tampered with', async () => {
+    const chowdeck = connections();
+    const started = await chowdeck.start('user-hash-6');
+    const raw = Buffer.from(started.state, 'base64url');
+    raw[raw.length - 1] = (raw[raw.length - 1] ?? 0) ^ 0xff;
+    const forged = raw.toString('base64url');
+    await assert.rejects(chowdeck.finish({ code: 'code-1', state: forged }), /unknown or already used/);
+  });
+
   it('refreshes near expiry and keeps the rotated pair', async () => {
     const first = connections();
     const started = await first.start('user-hash-4');
