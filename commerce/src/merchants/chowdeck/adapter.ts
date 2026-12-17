@@ -11,10 +11,21 @@
  * - cart items are `{ item_id, quantity, type: "menu" }`;
  * - `update_cart` replaces the vendor's active cart, and refuses an empty list, so
  *   there is no way to clear a cart through the API — overwriting is the closest.
+ *
+ * Two ways to buy, and they are not the same list of items:
+ * - handoff: the person pays in the Chowdeck app, from their own wallet or their own
+ *   saved card. The MCP prices it. Nothing is placed here because the checkout shape
+ *   has only ever answered with a refusal.
+ * - browser: Bailey fills the store's own cart at chowdeck.com and can pay for it
+ *   with the vault card, which is the only surface a card exists on. The store
+ *   prices a guest cart, so a quote needs no sign-in; the checkout's phone step does,
+ *   which is why an order hands the person a link rather than finishing itself.
  */
 import type {
   AddOn,
   ItemDetail,
+  LoginHandoff,
+  LinkedSession,
   MerchantAdapter,
   MerchantContext,
   MerchantOrderRef,
@@ -28,11 +39,23 @@ import type {
   StartOrderRequest,
   Variant,
 } from '../../core/merchant.ts';
+import type { BrowserProvider, RunContext } from '../../browser/session.ts';
 import { CommerceError } from '../../core/errors.ts';
 import { addMoney, moneyFromUnits, type Money } from '../../core/money.ts';
 import { hashTerms } from '../../core/ids.ts';
 import { ChowdeckMcpClient } from './client.ts';
 import type { ChowdeckTokens } from './oauth.ts';
+import {
+  CHOWDECK_STORE_PATH,
+  CHOWDECK_WEB_ALLOWLIST,
+  CHOWDECK_WEB_ORIGIN,
+  addWebItem,
+  openWebCheckout,
+  readWebCart,
+  searchWebVendors,
+  setWebAddress,
+  type WebCheckout,
+} from './web.ts';
 
 export const CHOWDECK_MERCHANT = 'chowdeck';
 export const CHOWDECK_ITEM_PREFIX = `${CHOWDECK_MERCHANT}:`;
@@ -47,6 +70,14 @@ export interface ChowdeckAdapterOptions {
   readonly quoteTtlSeconds?: number;
   /** The currency to assume when a tool does not state one. */
   readonly currency?: string;
+  /** The browser the store's own cart and checkout are driven through. */
+  readonly provider?: BrowserProvider;
+  /** The store origin a browser run opens. */
+  readonly origin?: string;
+  /** How long a store sign-in the person linked is kept. */
+  readonly sessionTtlSeconds?: number;
+  /** How long a browser step may take before it is called unanswered. */
+  readonly webTimeoutMs?: number;
 }
 
 interface VendorRow {
@@ -126,16 +157,43 @@ function priceOf(units: number | undefined, currency: string): Money | null {
 
 export class ChowdeckAdapter implements MerchantAdapter {
   readonly id = CHOWDECK_MERCHANT;
-  /** The person completes checkout on Chowdeck; the card rail is theirs, not ours. */
-  readonly modes: readonly OrderMode[] = ['handoff'];
-  /** The order is paid from the customer's own wallet or saved card at Chowdeck. */
-  readonly rails: readonly MerchantRailId[] = [];
-  /** No browser: every read is a tool call against the connected customer. */
-  readonly allowlist: readonly string[] = [];
+  /**
+   * Handoff pays in the Chowdeck app from the customer's own wallet or saved card.
+   * Browser pays on the store's own checkout, which is where a card exists at all.
+   */
+  readonly modes: readonly OrderMode[] = ['handoff', 'browser'];
+  /** The vault card, for a cart paid on chowdeck.com's own checkout. */
+  readonly rails: readonly MerchantRailId[] = ['card_vault'];
+  readonly allowlist: readonly string[] = [...CHOWDECK_WEB_ALLOWLIST];
   readonly #options: ChowdeckAdapterOptions;
+  readonly #origin: string;
+  readonly #sessionTtl: number;
+  readonly #webTimeout: number;
 
   constructor(options: ChowdeckAdapterOptions) {
     this.#options = options;
+    this.#origin = (options.origin ?? CHOWDECK_WEB_ORIGIN).replace(/\/$/, '');
+    this.#sessionTtl = options.sessionTtlSeconds ?? 43_200;
+    this.#webTimeout = options.webTimeoutMs ?? 20_000;
+  }
+
+  #scope(context: MerchantContext, saveSession = false): RunContext {
+    return {
+      userId: context.userId,
+      city: context.city,
+      device: context.device,
+      coordinates: context.coordinates,
+      allowlist: this.allowlist,
+      saveSession,
+    };
+  }
+
+  #provider(): BrowserProvider {
+    const provider = this.#options.provider;
+    if (!provider) {
+      throw new CommerceError('merchant_unsupported', 'this deployment has no browser, so Chowdeck cannot be paid on its website');
+    }
+    return provider;
   }
 
   get #now(): number {
@@ -237,6 +295,7 @@ export class ChowdeckAdapter implements MerchantAdapter {
     if (!Number.isInteger(request.quantity) || request.quantity < 1 || request.quantity > 20) {
       throw new CommerceError('invalid_input', 'quantity must be a whole number from 1 to 20');
     }
+    if (request.mode === 'browser') return this.#quoteOnWeb(request, context);
     const { vendorId, productId } = parseChowdeckItemId(request.itemId);
     const client = await this.#client(context);
     try {
@@ -325,7 +384,118 @@ export class ChowdeckAdapter implements MerchantAdapter {
     return first?.name ?? null;
   }
 
-  async startOrder(request: StartOrderRequest): Promise<MerchantOrderRef> {
+  /**
+   * The same item, priced by the store's own checkout.
+   *
+   * The store finds a vendor by what it sells, so the item's own name is what opens
+   * its page; the cart is then filled the way a person fills it and left for the
+   * checkout to price. Nothing here signs in — a guest cart is the store's default —
+   * which is what lets a card quote work before anyone has linked a session.
+   */
+  async #quoteOnWeb(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms> {
+    if (request.delivery.type !== 'address') {
+      throw new CommerceError('invalid_input', 'Chowdeck geocodes an address by text, so a browser quote needs a delivery address');
+    }
+    const { vendorId, productId } = parseChowdeckItemId(request.itemId);
+    const client = await this.#client(context);
+    const advertised = await (async () => {
+      try {
+        const products = toolData<ProductRow[]>(
+          await client.callTool('get_vendor_catalog', { vendor_id: vendorId }),
+          'get_vendor_catalog',
+        );
+        const product = products.find((entry) => entry.id === productId);
+        if (!product) throw new CommerceError('not_found', 'this vendor no longer lists that item');
+        return product;
+      } finally {
+        await client.close();
+      }
+    })();
+    const name = (advertised.name ?? '').trim();
+    if (name === '') {
+      throw new CommerceError('store_unavailable', 'the catalogue did not name this item, and the store finds it by name');
+    }
+    const currency = (advertised.currency ?? this.#currency) as Money['currency'];
+    const advertisedPrice = priceOf(advertised.price, advertised.currency ?? this.#currency);
+    const address = request.delivery.address;
+    const typed = [address.street, address.city].filter((part) => part.trim() !== '').join(', ');
+    const now = this.#now;
+
+    // The cart is the only place the chosen item survives, so the run that fills it
+    // is kept: startOrder opens the same cart instead of an empty one.
+    const priced = await this.#provider().run(this.#scope(context, true), async (run) => {
+      await setWebAddress(run, typed, { origin: this.#origin, timeoutMs: this.#webTimeout });
+      const pages = await searchWebVendors(run, name, { origin: this.#origin, timeoutMs: this.#webTimeout });
+      if (pages.length === 0) {
+        throw new CommerceError('not_found', 'the store listed no vendor selling this item', { item: name.slice(0, 80) });
+      }
+      let added = false;
+      for (const page of pages.slice(0, 3)) {
+        await run.open(page);
+        added = await addWebItem(run, name, request.quantity, { timeoutMs: this.#webTimeout });
+        if (added) break;
+      }
+      if (!added) {
+        throw new CommerceError('not_found', 'none of the vendors the store listed sell this item under its catalogue name', {
+          item: name.slice(0, 80),
+        });
+      }
+      const cart = await readWebCart(run);
+      if (cart.subtotal === null) {
+        throw new CommerceError('store_unavailable', 'the store kept no cart after the item was added', {
+          observed: cart.text.slice(-300),
+        });
+      }
+      const checkout = await openWebCheckout(run, { origin: this.#origin, timeoutMs: this.#webTimeout });
+      if (checkout.total === null) {
+        throw new CommerceError('store_unavailable', 'the checkout page stated no total', {
+          observed_url: run.page.url(),
+          wall: checkout.wall,
+        });
+      }
+      // The page is what a person would pay, so a difference from the catalogue is
+      // recorded rather than corrected: the customer is told the page's number.
+      if (advertisedPrice !== null && checkout.subtotal !== null && checkout.subtotal.units !== advertisedPrice.units * request.quantity) {
+        await run.audit('price_mismatch', {
+          item: request.itemId,
+          catalogue: advertisedPrice.units * request.quantity,
+          store: checkout.subtotal.units,
+        });
+      }
+      // The cart lives in the profile, so the profile is what is kept: the order
+      // step opens this cart rather than an empty one.
+      await run.saveSession(this.#sessionTtl);
+      return { checkout, cartSubtotal: cart.subtotal, total: checkout.total };
+    });
+
+    const checkout = priced.checkout;
+    const zero: Money = { currency, units: 0 };
+    const subtotal = checkout.subtotal ?? (advertisedPrice === null
+      ? priced.cartSubtotal
+      : addMoney(advertisedPrice, { currency, units: advertisedPrice.units * (request.quantity - 1) }));
+    const delivery = checkout.delivery ?? zero;
+    const service = checkout.service ?? zero;
+    const terms: QuoteTerms = {
+      merchant: this.id,
+      itemId: request.itemId,
+      title: checkout.vendor === null ? name : `${name} — ${checkout.vendor}`,
+      quantity: request.quantity,
+      unitPrice: advertisedPrice ?? priceOf(Math.round(subtotal.units / request.quantity), currency) ?? subtotal,
+      subtotal,
+      fees: { delivery, service, other: [] },
+      total: priced.total,
+      totalIsFinal: checkout.delivery !== null,
+      paymentMethod: 'vaulted_card',
+      mode: 'browser',
+      delivery: { summary: `${address.city}, ${address.state}`, targetHash: hashTerms(address) },
+      createdAt: now,
+      expiresAt: now + (this.#options.quoteTtlSeconds ?? 90) * 1000,
+    };
+    return terms;
+  }
+
+  async startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
+    if (request.terms.mode === 'browser') return this.#orderOnWeb(request, context);
     // Placing the order is `confirm_checkout(checkout_id, fingerprint, confirmed)`,
     // and the checkout shape has only ever been seen to refuse: the wallet was short
     // of the delivery fee. Rather than hand back a link and call it an order, this
@@ -335,6 +505,82 @@ export class ChowdeckAdapter implements MerchantAdapter {
       'merchant_unsupported',
       'ordering at Chowdeck is not enabled yet: its checkout has not answered with a quote, so the order it would place is unverified',
     );
+  }
+
+  /**
+   * The cart the quote filled, taken as far as the store will let a browser go.
+   *
+   * Past the checkout page the store wants a verified phone, or an account whose own
+   * payment methods it can offer; either way the next move is the person's. What is
+   * handed back here is the wall, named — never a pretend order.
+   */
+  async #orderOnWeb(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
+    parseChowdeckItemId(request.terms.itemId);
+    return this.#provider().run(this.#scope(context, true), async (run) => {
+      const checkout = await openWebCheckout(run, { origin: this.#origin, timeoutMs: this.#webTimeout });
+      if (checkout.blocked !== null) {
+        await run.audit('checkout_blocked', { blocked: checkout.blocked });
+        throw new CommerceError('merchant_blocked', `Chowdeck's checkout refused the browser: ${checkout.blocked}`, {
+          observed_url: run.page.url(),
+          blocked: checkout.blocked,
+        });
+      }
+      if (checkout.items === null || checkout.total === null) {
+        throw new CommerceError('store_unavailable', 'the checkout page held no cart to pay for', {
+          observed_url: run.page.url(),
+        });
+      }
+      if (checkout.wall === 'login') {
+        throw this.#loginRequired('the store offers its payment methods only to a signed-in account');
+      }
+      if (checkout.wall === 'phone') {
+        throw this.#loginRequired(
+          "the checkout verifies a guest by phone, and the check it runs behind that refused this browser; a linked sign-in carries the account's own number instead",
+        );
+      }
+      await run.saveSession(this.#sessionTtl);
+      await run.audit('checkout_reached', { total: checkout.total.units, options: checkout.paymentOptions });
+      return { merchantOrderId: `browser_${hashTerms(request.terms).slice(0, 20)}`, url: run.page.url() };
+    });
+  }
+
+  #loginRequired(detail: string): CommerceError {
+    const handoff = this.loginHandoff();
+    return new CommerceError('approval_required', `${detail}; the person signs in once at chowdeck.com and links that session`, {
+      login_required: true,
+      login_url: handoff.url,
+      reconnect_url: handoff.url,
+      link_session: {
+        method: 'POST',
+        path: `/v1/sessions/${this.id}`,
+        body: { storage_state: '<Playwright storage state from the signed-in browser>' },
+      },
+    });
+  }
+
+  /**
+   * The login handoff. The store's own checkout is the only place a card exists, and
+   * it wants an account for the payment step; the person signs in themselves and we
+   * keep only the browser state that produces, encrypted and expiring.
+   */
+  loginHandoff(): LoginHandoff {
+    return {
+      url: `${this.#origin}${CHOWDECK_STORE_PATH}/login`,
+      instructions:
+        'Open Chowdeck, click Login and sign in with your own phone number and the code Chowdeck sends you. Then export the browser storage state and POST it to /v1/sessions/chowdeck. Never send a password, PIN or one-time code.',
+    };
+  }
+
+  async linkSession(state: unknown, context: MerchantContext): Promise<LinkedSession> {
+    const provider = this.#provider();
+    if (!provider.link) throw new CommerceError('merchant_unsupported', 'this browser provider cannot keep a linked login');
+    return provider.link(this.#scope(context, true), state, this.#sessionTtl);
+  }
+
+  async unlinkSession(context: MerchantContext): Promise<boolean> {
+    const provider = this.#provider();
+    if (!provider.unlink) return false;
+    return provider.unlink(this.#scope(context, true));
   }
 
   async getStatus(): Promise<MerchantStatus | null> {

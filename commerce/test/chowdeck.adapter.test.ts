@@ -186,7 +186,10 @@ describe('chowdeck adapter over a fake server', async () => {
         ),
         (error: Error & { code?: string }) => {
           assert.equal(error.code, 'payment_failed');
-          assert.match(error.message, /Insufficient funds in wallet/);
+          // The refusal is restated in words a person can act on: what the wallet is
+          // short by, and the two ways to fix it.
+          assert.match(error.message, /wallet is ₦5,820 short/);
+          assert.match(error.message, /Top it up in the Chowdeck app, or add a card there/);
           return true;
         },
       );
@@ -217,7 +220,7 @@ describe('chowdeck adapter over a fake server', async () => {
       context,
     );
     await assert.rejects(
-      konga.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }),
+      konga.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context),
       /ordering at Chowdeck is not enabled yet/,
     );
   });
