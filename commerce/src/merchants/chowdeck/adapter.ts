@@ -1,0 +1,344 @@
+/**
+ * Chowdeck, as a merchant.
+ *
+ * Everything here runs through the customer's own connection, so a search is their
+ * saved address, a cart is their cart, and an order is placed and paid from their
+ * wallet — not from us. The adapter never holds a credential and never invents a
+ * price: every amount comes back from a tool that says it.
+ *
+ * Shape notes, from the live server rather than the docs:
+ * - a search result is `chowdeck:<vendor_id>:<product_id>`, priced per product;
+ * - cart items are `{ item_id, quantity, type: "menu" }`;
+ * - `update_cart` replaces the vendor's active cart, and refuses an empty list, so
+ *   there is no way to clear a cart through the API — overwriting is the closest.
+ */
+import type {
+  AddOn,
+  ItemDetail,
+  MerchantAdapter,
+  MerchantContext,
+  MerchantOrderRef,
+  MerchantRailId,
+  MerchantStatus,
+  OrderMode,
+  QuoteRequest,
+  QuoteTerms,
+  SearchInput,
+  SearchResult,
+  StartOrderRequest,
+  Variant,
+} from '../../core/merchant.ts';
+import { CommerceError } from '../../core/errors.ts';
+import { addMoney, moneyFromUnits, type Money } from '../../core/money.ts';
+import { hashTerms } from '../../core/ids.ts';
+import { ChowdeckMcpClient } from './client.ts';
+import type { ChowdeckTokens } from './oauth.ts';
+
+export const CHOWDECK_MERCHANT = 'chowdeck';
+export const CHOWDECK_ITEM_PREFIX = `${CHOWDECK_MERCHANT}:`;
+
+export interface ChowdeckAdapterOptions {
+  /** The MCP endpoint this adapter speaks to. */
+  readonly endpoint: string;
+  /** The customer's tokens, or null when they have not connected. */
+  readonly tokens: (userRefHash: string) => Promise<ChowdeckTokens | null>;
+  readonly fetchImpl?: typeof fetch;
+  readonly now?: () => number;
+  readonly quoteTtlSeconds?: number;
+  /** The currency to assume when a tool does not state one. */
+  readonly currency?: string;
+}
+
+interface VendorRow {
+  readonly id: number;
+  readonly name?: string;
+  readonly slug?: string;
+  readonly vendor_type?: string;
+  readonly is_open?: boolean;
+  readonly minimum_order_amount?: number;
+  readonly delivery_price?: number;
+  readonly currency?: string;
+  readonly logo_url?: string;
+  readonly products?: readonly ProductRow[];
+}
+
+interface ProductRow {
+  readonly id: number;
+  readonly vendor_id?: number;
+  readonly name?: string;
+  readonly price?: number;
+  readonly currency?: string;
+  readonly in_stock?: boolean;
+  readonly images?: ReadonlyArray<{ path?: string }>;
+  readonly description?: string;
+}
+
+interface AddressRow {
+  readonly id: number;
+  readonly pretty_name?: string;
+  readonly city?: string;
+  readonly state?: string;
+  readonly street?: string;
+}
+
+interface CartRow {
+  readonly id: number;
+  readonly vendor_id?: number;
+  readonly address_id?: number;
+  readonly total_price?: number;
+  readonly currency?: string;
+  readonly cart_items?: ReadonlyArray<{ item_id?: number; name?: string; quantity?: number; price_per_quantity?: number }>;
+}
+
+export function chowdeckItemId(vendorId: number, productId: number): string {
+  return `${CHOWDECK_ITEM_PREFIX}${vendorId}:${productId}`;
+}
+
+export function parseChowdeckItemId(itemId: string): { vendorId: number; productId: number } {
+  if (!itemId.startsWith(CHOWDECK_ITEM_PREFIX)) {
+    throw new CommerceError('invalid_input', 'a Chowdeck item id starts with chowdeck:');
+  }
+  const [vendor, product] = itemId.slice(CHOWDECK_ITEM_PREFIX.length).split(':');
+  const vendorId = Number(vendor);
+  const productId = Number(product);
+  if (!Number.isSafeInteger(vendorId) || vendorId <= 0 || !Number.isSafeInteger(productId) || productId <= 0) {
+    throw new CommerceError('invalid_input', 'a Chowdeck item id carries a vendor and a product, as chowdeck:<vendor>:<product>');
+  }
+  return { vendorId, productId };
+}
+
+/** The `data` a tool returned, or a refusal carrying what the store said. */
+function toolData<T>(result: { structured?: unknown; content: readonly { text?: string }[] }, tool: string): T {
+  const structured = result.structured as { data?: T; message?: string; status?: string } | undefined;
+  if (structured && structured.data !== undefined) return structured.data;
+  const said = result.content.map((entry) => entry.text ?? '').join(' ').trim();
+  throw new CommerceError('store_unavailable', `Chowdeck's ${tool} answered without data`, { said: said.slice(0, 300) });
+}
+
+function priceOf(units: number | undefined, currency: string): Money | null {
+  if (units === undefined || !Number.isSafeInteger(units) || units <= 0) return null;
+  try {
+    return moneyFromUnits(units, currency as Money['currency']);
+  } catch {
+    return null;
+  }
+}
+
+export class ChowdeckAdapter implements MerchantAdapter {
+  readonly id = CHOWDECK_MERCHANT;
+  /** The person completes checkout on Chowdeck; the card rail is theirs, not ours. */
+  readonly modes: readonly OrderMode[] = ['handoff'];
+  /** The order is paid from the customer's own wallet or saved card at Chowdeck. */
+  readonly rails: readonly MerchantRailId[] = [];
+  /** No browser: every read is a tool call against the connected customer. */
+  readonly allowlist: readonly string[] = [];
+  readonly #options: ChowdeckAdapterOptions;
+
+  constructor(options: ChowdeckAdapterOptions) {
+    this.#options = options;
+  }
+
+  get #now(): number {
+    return (this.#options.now ?? Date.now)();
+  }
+
+  get #currency(): string {
+    return this.#options.currency ?? 'NGN';
+  }
+
+  async #client(context: MerchantContext): Promise<ChowdeckMcpClient> {
+    const tokens = await this.#options.tokens(context.userId);
+    if (!tokens) {
+      throw new CommerceError('approval_required', 'this person has not connected their Chowdeck account yet', {
+        connect: { provider: CHOWDECK_MERCHANT, path: '/v1/connections/chowdeck/start' },
+      });
+    }
+    return new ChowdeckMcpClient({
+      endpoint: this.#options.endpoint,
+      accessToken: tokens.accessToken,
+      ...(this.#options.fetchImpl ? { fetchImpl: this.#options.fetchImpl } : {}),
+    });
+  }
+
+  /** The saved address a search runs against: the city asked for, else the first. */
+  async #address(client: ChowdeckMcpClient, city: string): Promise<AddressRow> {
+    const addresses = toolData<AddressRow[]>(await client.callTool('get_saved_addresses', {}), 'get_saved_addresses');
+    if (addresses.length === 0) {
+      throw new CommerceError('merchant_unsupported', 'this Chowdeck account has no saved delivery address; add one in the app first');
+    }
+    const wanted = city.trim().toLowerCase();
+    const match = addresses.find((address) =>
+      (address.city ?? '').toLowerCase().includes(wanted) || (address.state ?? '').toLowerCase().includes(wanted));
+    return match ?? (addresses[0] as AddressRow);
+  }
+
+  async search(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
+    const client = await this.#client(context);
+    try {
+      const address = await this.#address(client, context.city);
+      const vendors = toolData<VendorRow[]>(
+        await client.callTool('search_products', {
+          query: input.query,
+          address_id: address.id,
+          per_page: Math.min(Math.max(input.limit, 1), 20),
+        }),
+        'search_products',
+      );
+      const items = vendors.flatMap((vendor) =>
+        (vendor.products ?? []).flatMap((product) => {
+          const price = priceOf(product.price, product.currency ?? vendor.currency ?? this.#currency);
+          if (price === null || product.name === undefined) return [];
+          return [{
+            id: chowdeckItemId(vendor.id, product.id),
+            merchant: this.id,
+            title: product.name,
+            price,
+            image: product.images?.[0]?.path ?? vendor.logo_url ?? '',
+            url: vendor.slug ? `https://chowdeck.com/${vendor.slug}` : 'https://chowdeck.com',
+          }];
+        }),
+      );
+      return { items: items.slice(0, Math.min(Math.max(input.limit, 1), 20)), cached: false };
+    } finally {
+      await client.close();
+    }
+  }
+
+  async item(id: string, context: MerchantContext): Promise<ItemDetail> {
+    const { vendorId, productId } = parseChowdeckItemId(id);
+    const client = await this.#client(context);
+    try {
+      const products = toolData<ProductRow[]>(
+        await client.callTool('get_vendor_catalog', { vendor_id: vendorId }),
+        'get_vendor_catalog',
+      );
+      const product = products.find((entry) => entry.id === productId);
+      if (!product) throw new CommerceError('not_found', 'this vendor no longer lists that item');
+      const price = priceOf(product.price, product.currency ?? this.#currency);
+      if (price === null) throw new CommerceError('store_unavailable', 'this item stated no price');
+      const variants: readonly Variant[] = [];
+      const addOns: readonly AddOn[] = [];
+      return {
+        id,
+        merchant: this.id,
+        title: product.name ?? 'Chowdeck item',
+        price,
+        image: product.images?.[0]?.path ?? '',
+        url: `https://chowdeck.com`,
+        variants,
+        addOns,
+      };
+    } finally {
+      await client.close();
+    }
+  }
+
+  async quote(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms> {
+    if (!Number.isInteger(request.quantity) || request.quantity < 1 || request.quantity > 20) {
+      throw new CommerceError('invalid_input', 'quantity must be a whole number from 1 to 20');
+    }
+    const { vendorId, productId } = parseChowdeckItemId(request.itemId);
+    const client = await this.#client(context);
+    try {
+      const address = await this.#address(client, context.city);
+      // Overwrite the vendor's cart rather than adding: a cart cannot be cleared
+      // through the API, so one cart per vendor is what keeps leftovers bounded.
+      await client.callTool('update_cart', {
+        vendor_id: vendorId,
+        address_id: address.id,
+        items: [{ item_id: productId, quantity: request.quantity, type: 'menu' }],
+      }).catch(async (error: unknown) => {
+        // No active cart yet is the one case that needs create.
+        const message = error instanceof Error ? error.message : '';
+        if (!/cart/i.test(message)) throw error;
+        await client.callTool('create_cart', {
+          vendor_id: vendorId,
+          address_id: address.id,
+          items: [{ item_id: productId, quantity: request.quantity, type: 'menu' }],
+        });
+      });
+
+      const cart = toolData<CartRow>(await client.callTool('get_cart', { vendor_id: vendorId }), 'get_cart');
+      const currency = cart.currency ?? this.#currency;
+      const subtotal = priceOf(cart.total_price, currency);
+      if (subtotal === null) throw new CommerceError('store_unavailable', 'the cart stated no total');
+
+      // The store's own checkout is where delivery and any fee are stated. It refuses
+      // before answering when the wallet cannot cover it, which is information the
+      // person needs, not a failure to hide.
+      let total = subtotal;
+      let delivery: Money | null = null;
+      let totalIsFinal = false;
+      const prepared = await client.callTool('prepare_checkout', {
+        cart_id: cart.id,
+        address_id: address.id,
+        payment_method: 'wallet',
+      }).catch((error: unknown) => {
+        const said = error instanceof Error ? error.message : 'the store could not price this checkout';
+        throw new CommerceError('payment_failed', `Chowdeck could not price this checkout: ${said}`, { vendor_id: vendorId });
+      });
+      const quoteData = toolData<Record<string, unknown>>(prepared, 'prepare_checkout');
+      const statedTotal = Number(quoteData.total ?? quoteData.total_price ?? quoteData.amount ?? NaN);
+      const statedDelivery = Number(quoteData.delivery_fee ?? quoteData.delivery_price ?? NaN);
+      if (Number.isSafeInteger(statedTotal) && statedTotal > 0) {
+        total = priceOf(statedTotal, currency) ?? total;
+        delivery = Number.isSafeInteger(statedDelivery) && statedDelivery >= 0
+          ? (statedDelivery === 0 ? { currency: currency as Money['currency'], units: 0 } : priceOf(statedDelivery, currency))
+          : null;
+        // Final only when the store stated both what it charges and what it delivers for.
+        totalIsFinal = delivery !== null;
+      }
+      const zero: Money = { currency: currency as Money['currency'], units: 0 };
+      const now = this.#now;
+      const target = request.delivery.type === 'address'
+        ? {
+            summary: `${request.delivery.address.city}, ${request.delivery.address.state}`,
+            targetHash: hashTerms(request.delivery.address),
+          }
+        : {
+            summary: `${request.delivery.coordinates.latitude.toFixed(4)}, ${request.delivery.coordinates.longitude.toFixed(4)}`,
+            targetHash: hashTerms(request.delivery.coordinates),
+          };
+      return {
+        merchant: this.id,
+        itemId: request.itemId,
+        title: this.#titleFromCart(cart) ?? 'Chowdeck order',
+        quantity: request.quantity,
+        unitPrice: priceOf(Math.round(subtotal.units / request.quantity), currency) ?? subtotal,
+        subtotal,
+        fees: { delivery: delivery ?? zero, service: zero, other: [] },
+        total: totalIsFinal ? total : addMoney(subtotal, delivery ?? zero),
+        totalIsFinal,
+        paymentMethod: 'merchant_checkout',
+        mode: 'handoff',
+        delivery: target,
+        createdAt: now,
+        expiresAt: now + (this.#options.quoteTtlSeconds ?? 90) * 1000,
+      };
+    } finally {
+      await client.close();
+    }
+  }
+
+  #titleFromCart(cart: CartRow): string | null {
+    const first = cart.cart_items?.[0];
+    return first?.name ?? null;
+  }
+
+  async startOrder(request: StartOrderRequest): Promise<MerchantOrderRef> {
+    // Placing the order is `confirm_checkout(checkout_id, fingerprint, confirmed)`,
+    // and the checkout shape has only ever been seen to refuse: the wallet was short
+    // of the delivery fee. Rather than hand back a link and call it an order, this
+    // says plainly that ordering waits on that shape being observed.
+    parseChowdeckItemId(request.terms.itemId);
+    throw new CommerceError(
+      'merchant_unsupported',
+      'ordering at Chowdeck is not enabled yet: its checkout has not answered with a quote, so the order it would place is unverified',
+    );
+  }
+
+  async getStatus(): Promise<MerchantStatus | null> {
+    // Every status read needs an order id the person's own checkout produced.
+    return null;
+  }
+}
