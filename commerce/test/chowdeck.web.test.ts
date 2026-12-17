@@ -418,6 +418,26 @@ describe('chowdeck on the store own checkout', async () => {
     );
   });
 
+  it('refuses a payment choice browser mode cannot honour, and takes the card it can', async () => {
+    await assert.rejects(
+      adapter().quote(
+        { itemId: ITEM, quantity: 1, mode: 'browser', paymentMethod: 'wallet', delivery: { type: 'address', address } },
+        context,
+      ),
+      (error: Error & { code?: string }) => {
+        assert.equal(error.code, 'merchant_unsupported');
+        // The store's own wallet is a handoff; saying which mode it needs is the fix.
+        assert.match(error.message, /needs handoff mode/);
+        return true;
+      },
+    );
+    const terms = await adapter().quote(
+      { itemId: ITEM, quantity: 1, mode: 'browser', paymentMethod: 'card', delivery: { type: 'address', address } },
+      { ...context, userId: 'card-choice-user' },
+    );
+    assert.equal(terms.paymentMethod, 'vaulted_card');
+  });
+
   it('hands the person the phone wall rather than calling it an order', async () => {
     const chowdeck = adapter();
     const signedOut = { ...context, userId: 'guest-order-user' };

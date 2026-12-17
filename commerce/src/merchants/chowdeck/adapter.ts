@@ -448,6 +448,17 @@ export class ChowdeckAdapter implements MerchantAdapter {
     if (request.delivery.type !== 'address') {
       throw new CommerceError('invalid_input', 'Chowdeck geocodes an address by text, so a browser quote needs a delivery address');
     }
+    // Handoff honours the store's own payment options; browser mode has exactly one,
+    // the vault card. Refusing here is the same promise #109 made for that path —
+    // never quietly pay with something the person did not choose — and 'card' is
+    // accepted because a card is what this rail is.
+    if (request.paymentMethod !== undefined && request.paymentMethod.trim().toLowerCase() !== 'card') {
+      throw new CommerceError(
+        'merchant_unsupported',
+        `browser mode pays with the vault card; ${request.paymentMethod} is the store's own option and needs handoff mode`,
+        { asked: request.paymentMethod, offered: ['card'] },
+      );
+    }
     const { vendorId, productId } = parseChowdeckItemId(request.itemId);
     const client = await this.#client(context);
     const advertised = await (async () => {
