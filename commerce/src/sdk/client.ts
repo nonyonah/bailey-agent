@@ -73,6 +73,17 @@ export interface QuoteView {
   readonly total_is_final: boolean;
   readonly payment_method: string;
   readonly mode: 'handoff' | 'browser';
+  /** The ways this store can be paid, named for who pays rather than for the code. */
+  readonly payment_modes?: ReadonlyArray<{
+    readonly mode: 'handoff' | 'browser';
+    readonly name: string;
+    readonly who_pays: 'you' | 'Bailey';
+    readonly one_liner: string;
+    readonly you_need: string;
+    readonly how_it_ends: string;
+  }>;
+  /** A sentence offering them, ready to send as it stands. */
+  readonly say_this?: string;
   readonly expires_at: string;
 }
 
@@ -362,10 +373,21 @@ export class CommerceClient {
     }>(`/v1/items/${encodeURIComponent(id)}`);
   }
 
-  quote(itemId: string, delivery: Delivery, options: { quantity?: number; mode?: 'handoff' | 'browser'; userRef?: string } = {}) {
+  quote(
+    itemId: string,
+    delivery: Delivery,
+    options: { quantity?: number; mode?: 'handoff' | 'browser'; userRef?: string; paymentMethod?: string } = {},
+  ) {
+    const { paymentMethod, userRef, ...rest } = options;
     return this.#call<QuoteView>('/v1/quote', {
       method: 'POST',
-      body: JSON.stringify({ item_id: itemId, delivery, ...options, user_ref: options.userRef }),
+      body: JSON.stringify({
+        item_id: itemId,
+        delivery,
+        ...rest,
+        ...(paymentMethod ? { payment_method: paymentMethod } : {}),
+        user_ref: userRef,
+      }),
     });
   }
 
