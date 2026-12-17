@@ -1,0 +1,54 @@
+#!/bin/sh
+# Refuse a push that does not compile.
+#
+# There is no CI in this repository that runs the compiler — the workflow in
+# .github/workflows/commerce-typecheck.yml waits on Actions minutes that are not
+# being allocated — and two type errors reached a merge button that way. This is the
+# guard that actually runs: it checks commerce/ when the push touches it.
+#
+#   git config core.hooksPath .githooks    # once per clone
+#
+# Skip it when you mean to: GIT_SKIP_TYPECHECK=1 git push
+set -u
+
+if [ "${GIT_SKIP_TYPECHECK:-0}" = "1" ]; then
+  echo "pre-push: typecheck skipped (GIT_SKIP_TYPECHECK=1)" >&2
+  exit 0
+fi
+
+root=$(git rev-parse --show-toplevel)
+zero=$(git rev-parse --verify --quiet 0000000000000000000000000000000000000000 || true)
+
+touches_commerce=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ "$local_sha" = "$zero" ]; then
+    continue # a branch deletion has nothing to check
+  fi
+  if [ "$remote_sha" = "$zero" ] || [ -z "$remote_sha" ]; then
+    changed=$(git diff --name-only "$local_sha" -- commerce 2>/dev/null | head -1)
+  else
+    changed=$(git diff --name-only "$remote_sha..$local_sha" -- commerce 2>/dev/null | head -1)
+  fi
+  [ -n "$changed" ] && touches_commerce=1
+done
+
+if [ "$touches_commerce" = "0" ]; then
+  exit 0
+fi
+
+if [ ! -d "$root/commerce/node_modules" ]; then
+  echo "pre-push: commerce/node_modules is missing, so the typecheck cannot run." >&2
+  echo "pre-push: run 'npm ci' in commerce/, or skip once with GIT_SKIP_TYPECHECK=1." >&2
+  exit 1
+fi
+
+echo "pre-push: typechecking commerce/ …" >&2
+if (cd "$root/commerce" && npx tsc --noEmit -p .); then
+  echo "pre-push: clean" >&2
+  exit 0
+fi
+
+echo "" >&2
+echo "pre-push: the push was stopped because commerce/ does not compile." >&2
+echo "pre-push: fix the errors above, or push anyway with GIT_SKIP_TYPECHECK=1." >&2
+exit 1
