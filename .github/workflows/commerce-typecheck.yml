@@ -1,0 +1,33 @@
+# A green check that means it compiles.
+#
+# Two changes reached a merge button with type errors that no check caught, so this
+# runs the compiler on every pull request that touches the commerce service. It is
+# deliberately only the typecheck: the suites that drive a browser need Playwright's
+# binaries and belong in a job of their own when that cost is worth paying.
+name: commerce typecheck
+
+on:
+  pull_request:
+    paths:
+      - 'commerce/**'
+      - '.github/workflows/**'
+  push:
+    branches: [main]
+    paths:
+      - 'commerce/**'
+
+jobs:
+  typecheck:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: commerce
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: commerce/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npx tsc --noEmit -p .
