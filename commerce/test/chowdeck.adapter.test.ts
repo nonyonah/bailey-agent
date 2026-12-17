@@ -217,7 +217,7 @@ describe('chowdeck adapter over a fake server', async () => {
       context,
     );
     await assert.rejects(
-      konga.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context),
+      konga.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }),
       /ordering at Chowdeck is not enabled yet/,
     );
   });
