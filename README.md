@@ -290,6 +290,19 @@ python3 -m unittest discover -s tests -v
 for script in deploy/*.sh; do bash -n "$script" || exit; done
 ```
 
+### The commerce service must compile
+
+There is no CI runner for this repository, so the compiler is a git hook instead:
+
+```bash
+git config core.hooksPath .githooks    # once per clone
+GIT_SKIP_TYPECHECK=1 git push          # when skipping is deliberate
+```
+
+A push that touches `commerce/` runs `npx tsc --noEmit -p .` there and is refused if
+it fails. Two type errors reached merged pull requests before this existed: the only
+check on a pull request is GitGuardian's secret scan.
+
 Sixty-three local tests cover owner restrictions, endpoint/config drift, secret
 permissions, credential-preserving migration, schedules, SQLite, personal tasks,
 bounded account reads, write approval/expiry/tamper/duplicate handling and backup-failure
