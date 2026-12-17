@@ -2508,7 +2508,15 @@ export function createApiServer(options: ApiOptions) {
               throw new CommerceError('merchant_unsupported', `${merchant} does not support ${mode} mode`);
             }
             return viaQueue(merchant, () => adapter.quote(
-              { itemId, quantity: typeof body.quantity === 'number' ? body.quantity : 1, delivery, mode },
+              {
+                itemId,
+                quantity: typeof body.quantity === 'number' ? body.quantity : 1,
+                delivery,
+                mode,
+                ...(typeof body.payment_method === 'string' && body.payment_method.trim() !== ''
+                  ? { paymentMethod: body.payment_method.trim() }
+                  : {}),
+              },
               contextOf(developer.id, ref, delivery.type === 'address' ? delivery.address.city : undefined),
             ));
           })();
