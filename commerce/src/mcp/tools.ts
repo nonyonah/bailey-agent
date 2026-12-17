@@ -52,7 +52,12 @@ export const schemas = {
       item_id: z.string().min(1),
       delivery: deliverySchema,
       quantity: z.number().int().min(1).max(10).optional(),
-      mode: z.enum(['handoff', 'browser']).optional(),
+      mode: z
+        .enum(['handoff', 'browser'])
+        .optional()
+        .describe(
+          'How the person pays. handoff (the default) leaves payment to them in the store’s own app. browser has Bailey fill the store’s own website and pay with the vault card; Chowdeck is the store this exists for, and its checkout wants a linked website sign-in before it will take a card.',
+        ),
     }),
   },
   buy: {
@@ -65,7 +70,12 @@ export const schemas = {
       max_spend: z.object({ amount: z.string().regex(/^\d+(?:\.\d{1,2})?$/), currency: z.enum(['NGN', 'USDC', 'USD']) }),
       idempotency_key: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/),
       quantity: z.number().int().min(1).max(10).optional(),
-      mode: z.enum(['handoff', 'browser']).optional(),
+      mode: z
+        .enum(['handoff', 'browser'])
+        .optional()
+        .describe(
+          'How the person pays. handoff (the default) leaves payment to them in the store’s own app. browser has Bailey fill the store’s own website and pay with the vault card; Chowdeck is the store this exists for, and its checkout wants a linked website sign-in before it will take a card.',
+        ),
     }),
   },
   store_resolve: {

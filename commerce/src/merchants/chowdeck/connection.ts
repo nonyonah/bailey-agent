@@ -6,7 +6,7 @@
  * hour and refresh tokens rotate, so a read near expiry refreshes and stores the
  * new pair together — the old refresh token is dead the moment it is used.
  */
-import { createCipheriv, createDecipheriv, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from 'node:crypto';
 import { CommerceError } from '../../core/errors.ts';
 import type { Store } from '../../core/store.ts';
 import {
@@ -25,7 +25,10 @@ export const CHOWDECK_PROVIDER = 'chowdeck';
 
 /** Refresh this long before the hour is up, so a call never races the expiry. */
 const REFRESH_MARGIN_MS = 60_000;
-const PENDING_TTL_MS = 10 * 60_000;
+// A chat link is opened later than a form on the same page: ten minutes expired
+// under people who read the message first. The code is still one-use and the
+// exchange still needs the consent that produced it.
+const PENDING_TTL_MS = 30 * 60_000;
 
 /** Where a connection is kept: the three methods this class needs, nothing more. */
 export type ConnectionStore = Pick<Store, 'saveOauthConnection' | 'oauthConnection' | 'deleteOauthConnection'>;
@@ -46,13 +49,22 @@ export interface ChowdeckConnectionOptions {
 interface Pending {
   readonly userRefHash: string;
   readonly verifier: string;
-  readonly server: AuthorizationServerMetadata;
   readonly expiresAt: number;
+}
+
+/** What the state itself carries, so a callback does not depend on this process. */
+interface Ticket {
+  readonly userRefHash: string;
+  readonly verifier: string;
+  readonly issuedAt: number;
 }
 
 export class ChowdeckConnections {
   readonly #options: ChowdeckConnectionOptions;
+  /** Fast path and replay guard for this process; the state carries its own copy. */
   readonly #pending = new Map<string, Pending>();
+  readonly #used = new Map<string, number>();
+  #server: AuthorizationServerMetadata | null = null;
 
   constructor(options: ChowdeckConnectionOptions) {
     if (!Buffer.isBuffer(options.key) || options.key.length !== 32) throw new Error('connection key must be 32 bytes');
@@ -67,36 +79,76 @@ export class ChowdeckConnections {
     return this.#options.scopes ?? CHOWDECK_SCOPES;
   }
 
-  /** A signed state, so a callback cannot be replayed for someone else. */
-  #sign(userRefHash: string, nonce: string, issuedAt: number): string {
-    return createHmac('sha256', this.#options.key)
-      .update(`${userRefHash}|${nonce}|${issuedAt}`)
-      .digest('base64url');
+  async #discover(): Promise<AuthorizationServerMetadata> {
+    if (this.#server !== null) return this.#server;
+    const { server } = await discover(this.#options.environment, this.#options.fetchImpl ?? fetch);
+    this.#server = server;
+    return server;
+  }
+
+  /**
+   * The state, sealed rather than signed: it carries the person and their PKCE
+   * verifier so a callback that lands on a restarted instance — or another
+   * instance — still completes the sign-in the person already did.
+   */
+  #seal(ticket: Ticket): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.#options.key, iv);
+    const data = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(ticket), 'utf8')), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), data]).toString('base64url');
+  }
+
+  #open(state: string): Ticket | null {
+    try {
+      const raw = Buffer.from(state, 'base64url');
+      if (raw.length <= 28) return null;
+      const decipher = createDecipheriv('aes-256-gcm', this.#options.key, raw.subarray(0, 12));
+      decipher.setAuthTag(raw.subarray(12, 28));
+      const parsed = JSON.parse(Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8')) as Ticket;
+      if (typeof parsed.userRefHash !== 'string' || typeof parsed.verifier !== 'string' || typeof parsed.issuedAt !== 'number') return null;
+      return parsed;
+    } catch {
+      return null;
+    }
   }
 
   #verify(state: string): Pending {
+    const now = this.#now;
     const pending = this.#pending.get(state);
-    if (!pending) throw new CommerceError('invalid_input', 'this authorization is unknown or already used; start again');
-    if (pending.expiresAt <= this.#now) {
+    if (pending) {
       this.#pending.delete(state);
-      throw new CommerceError('quote_expired', 'this authorization expired; start again');
+      this.#used.set(state, pending.expiresAt);
+      if (pending.expiresAt <= now) throw new CommerceError('quote_expired', 'this authorization expired; start again');
+      return pending;
     }
-    return pending;
+    if ((this.#used.get(state) ?? 0) > now) {
+      throw new CommerceError('invalid_input', 'this authorization is unknown or already used; start again');
+    }
+    // The map is per process. A restart between the link and the callback must not
+    // throw away a sign-in the person has already completed, so the sealed state is
+    // the fallback — and a replayed code is still refused by the store itself.
+    const ticket = this.#open(state);
+    if (ticket === null) throw new CommerceError('invalid_input', 'this authorization is unknown or already used; start again');
+    const expiresAt = ticket.issuedAt + PENDING_TTL_MS;
+    if (expiresAt <= now) throw new CommerceError('quote_expired', 'this authorization expired; start again');
+    this.#used.set(state, expiresAt);
+    return { userRefHash: ticket.userRefHash, verifier: ticket.verifier, expiresAt };
   }
 
   /** Where the person signs in, and the state the callback comes back with. */
   async start(userRefHash: string): Promise<{ url: string; state: string; expiresAt: number }> {
-    const { server } = await discover(this.#options.environment, this.#options.fetchImpl ?? fetch);
+    const server = await this.#discover();
     const proof = pkce();
-    const nonce = randomBytes(16).toString('base64url');
     const issuedAt = this.#now;
-    const state = `${nonce}.${issuedAt}.${this.#sign(userRefHash, nonce, issuedAt)}`;
+    const state = this.#seal({ userRefHash, verifier: proof.verifier, issuedAt });
     this.#pending.set(state, {
       userRefHash,
       verifier: proof.verifier,
-      server,
       expiresAt: issuedAt + PENDING_TTL_MS,
     });
+    // Forget sign-ins nobody came back for, so the guard cannot grow without bound.
+    for (const [key, entry] of this.#pending) if (entry.expiresAt <= issuedAt) this.#pending.delete(key);
+    for (const [key, until] of this.#used) if (until <= issuedAt) this.#used.delete(key);
     return {
       url: authorizationUrl({
         server,
@@ -118,7 +170,7 @@ export class ChowdeckConnections {
     // One use only: a replayed callback must not mint a second connection.
     this.#pending.delete(input.state);
     const tokens = await exchangeCode({
-      server: pending.server,
+      server: await this.#discover(),
       resource: this.#options.environment.resource,
       clientId: this.#options.clientId,
       redirectUri: this.#options.redirectUri,
