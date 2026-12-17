@@ -228,6 +228,36 @@ describe('chowdeck adapter over a fake server', async () => {
     assert.equal(prepareArgs?.payment_method_id, 91);
   });
 
+  it('honours the instrument the person asked for, and names the one that will pay', async () => {
+    const question = {
+      itemId: 'chowdeck:160308:4603940',
+      quantity: 1,
+      mode: 'handoff' as const,
+      delivery: { type: 'coordinates' as const, coordinates: { latitude: 6.5, longitude: 3.3 } },
+    };
+    const byWallet = await adapter().quote({ ...question, paymentMethod: 'wallet' }, context);
+    assert.equal(byWallet.paymentMethod, 'chowdeck:wallet');
+
+    savedCard = true;
+    try {
+      const byCard = await adapter().quote({ ...question, paymentMethod: 'card' }, context);
+      assert.equal(byCard.paymentMethod, 'chowdeck:card');
+      assert.equal(prepareArgs?.payment_method_id, 91);
+    } finally {
+      savedCard = false;
+    }
+
+    // Asking for a card the store does not have is refused, and says what it does have.
+    await assert.rejects(
+      adapter().quote({ ...question, paymentMethod: 'card' }, context),
+      (error: Error & { message: string; details?: { offered?: string[] } }) => {
+        assert.match(error.message, /does not offer card for this order\. It offers: wallet\./);
+        assert.deepEqual(error.details?.offered, ['wallet']);
+        return true;
+      },
+    );
+  });
+
   it('asks for a connection before any read, instead of pretending', async () => {
     await assert.rejects(
       adapter(async () => null).search({ query: 'rice', limit: 5 }, context),

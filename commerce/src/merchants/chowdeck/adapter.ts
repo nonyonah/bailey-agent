@@ -269,7 +269,7 @@ export class ChowdeckAdapter implements MerchantAdapter {
       let total = subtotal;
       let delivery: Money | null = null;
       let totalIsFinal = false;
-      const option = await this.#paymentOption(client, subtotal.units, currency);
+      const option = await this.#paymentOption(client, subtotal.units, currency, request.paymentMethod);
       const prepared = await client.callTool('prepare_checkout', {
         cart_id: cart.id,
         address_id: address.id,
@@ -311,7 +311,8 @@ export class ChowdeckAdapter implements MerchantAdapter {
         fees: { delivery: delivery ?? zero, service: zero, other: [] },
         total: totalIsFinal ? total : addMoney(subtotal, delivery ?? zero),
         totalIsFinal,
-        paymentMethod: 'merchant_checkout',
+        // The instrument that will actually pay, as the store named it.
+        paymentMethod: `${CHOWDECK_MERCHANT}:${option.method}`,
         mode: 'handoff',
         delivery: target,
         createdAt: now,
@@ -333,14 +334,38 @@ export class ChowdeckAdapter implements MerchantAdapter {
     client: ChowdeckMcpClient,
     amount: number,
     currency: string,
+    wanted?: string,
   ): Promise<{ method: string; id?: number; label: string }> {
     const options = toolData<Array<{ type?: string; pretty_name?: string; id?: number }>>(
       await client.callTool('get_payment_options', { currency, amount }),
       'get_payment_options',
     );
     const card = options.find((option) => /card/i.test(String(option.type ?? '')) && Number.isSafeInteger(option.id));
-    if (card) return { method: String(card.type), id: card.id as number, label: card.pretty_name ?? 'card' };
     const wallet = options.find((option) => /wallet/i.test(String(option.type ?? '')));
+    if (wanted !== undefined) {
+      // The person said which one. Honour it, or say plainly what the store offers —
+      // never quietly pay with something else.
+      const ask = wanted.trim().toLowerCase();
+      const chosen = ask === 'card'
+        ? card
+        : ask === 'wallet'
+          ? wallet
+          : options.find((option) => String(option.type ?? '').toLowerCase() === ask);
+      if (!chosen) {
+        const offered = options.map((option) => String(option.type ?? 'unknown'));
+        throw new CommerceError(
+          'merchant_unsupported',
+          `Chowdeck does not offer ${wanted} for this order. It offers: ${offered.join(', ')}.`,
+          { offered, asked: wanted },
+        );
+      }
+      return {
+        method: String(chosen.type),
+        ...(Number.isSafeInteger(chosen.id) ? { id: chosen.id as number } : {}),
+        label: chosen.pretty_name ?? String(chosen.type),
+      };
+    }
+    if (card) return { method: String(card.type), id: card.id as number, label: card.pretty_name ?? 'card' };
     if (wallet) return { method: String(wallet.type), label: wallet.pretty_name ?? 'wallet' };
     const first = options[0];
     if (first?.type) return { method: String(first.type), label: first.pretty_name ?? String(first.type) };
