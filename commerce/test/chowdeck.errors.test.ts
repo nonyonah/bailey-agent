@@ -49,7 +49,7 @@ before(async () => {
         response.writeHead(202);
         return response.end();
       }
-      const reply = replies[message.params?.name ?? 'plain'] ?? replies.plain;
+      const reply = replies[message.params?.name ?? 'plain'] ?? replies.plain ?? { text: 'failed', isError: true };
       return send({
         jsonrpc: '2.0',
         id: message.id,
