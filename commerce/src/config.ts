@@ -19,8 +19,9 @@ import { PlaywrightProvider, SqlSessionStore, sessionKeyFromEnv } from './browse
 import { browserFromEnv } from './browser/remote.ts';
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { KongaAdapter } from './merchants/konga/adapter.ts';
+import { ChowdeckAdapter } from './merchants/chowdeck/adapter.ts';
 import { ChowdeckConnections } from './merchants/chowdeck/connection.ts';
-import { CHOWDECK_PRODUCTION, CHOWDECK_SANDBOX } from './merchants/chowdeck/oauth.ts';
+import { CHOWDECK_PRODUCTION, CHOWDECK_SANDBOX, type ChowdeckEnvironment } from './merchants/chowdeck/oauth.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
 import { AgentcardVaultSessions, vaultSessionsFromEnv } from './payments/vaultsession.ts';
 import { AgentcardVaultPresets, vaultPresetsFromEnv } from './payments/vaultpreset.ts';
@@ -179,6 +180,11 @@ export function guestFromEnv(env: NodeJS.ProcessEnv, publicUrl: string): { secre
  * metadata document this API serves, so without a public url there is nothing to
  * name and the connection stays off.
  */
+/** Which Chowdeck this deployment is pointed at: production only when it says so. */
+export function chowdeckEnvironmentFromEnv(env: NodeJS.ProcessEnv): ChowdeckEnvironment {
+  return String(env.CHOWDECK_ENV ?? '').trim().toLowerCase() === 'production' ? CHOWDECK_PRODUCTION : CHOWDECK_SANDBOX;
+}
+
 export function chowdeckFromEnv(env: NodeJS.ProcessEnv, store: Store): ChowdeckConnections | null {
   const publicUrl = String(env.COMMERCE_MCP_PUBLIC_URL ?? '').trim().replace(/\/$/, '');
   const configured = String(env.CHOWDECK_CLIENT_ID ?? '').trim();
@@ -186,9 +192,7 @@ export function chowdeckFromEnv(env: NodeJS.ProcessEnv, store: Store): ChowdeckC
   const redirectUri = String(env.CHOWDECK_REDIRECT_URI ?? '').trim()
     || (publicUrl !== '' ? `${publicUrl}/oauth/callback` : '');
   if (clientId === '' || redirectUri === '') return null;
-  const environment = String(env.CHOWDECK_ENV ?? '').trim().toLowerCase() === 'production'
-    ? CHOWDECK_PRODUCTION
-    : CHOWDECK_SANDBOX;
+  const environment = chowdeckEnvironmentFromEnv(env);
   return new ChowdeckConnections({
     store,
     key: sessionKeyFromEnv(env),
@@ -353,6 +357,19 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   // A store a person connects themselves. Off unless the deployment can name itself
   // by a public url, because the client id is that url.
   const chowdeck = chowdeckFromEnv(env, store);
+  if (chowdeck !== null) {
+    // Both of Chowdeck's surfaces need the customer's own connection, so the adapter
+    // is only reachable once this deployment can name a client.
+    registry.register(
+      new ChowdeckAdapter({
+        endpoint: chowdeckEnvironmentFromEnv(env).resource,
+        tokens: (userRefHash: string) => chowdeck.tokens(userRefHash),
+        provider,
+        sessionTtlSeconds: Number(env.COMMERCE_SESSION_TTL_SECONDS ?? 43_200),
+        webTimeoutMs: Number(env.COMMERCE_WEB_TIMEOUT_MS ?? 20_000),
+      }),
+    );
+  }
 
   return {
     store,
