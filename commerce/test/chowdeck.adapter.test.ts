@@ -14,6 +14,9 @@ import { ChowdeckAdapter, chowdeckItemId, parseChowdeckItemId } from '../src/mer
 let server: Server;
 let endpoint: string;
 let insufficientFunds = false;
+let savedCard = false;
+/** What the last prepare_checkout was asked for, so the choice can be asserted. */
+let prepareArgs: Record<string, unknown> | null = null;
 
 const context = { userId: 'user-hash-1', city: 'Lagos', device: 'desktop' as const };
 
@@ -94,7 +97,16 @@ before(async () => {
           },
         });
       }
+      if (name === 'get_payment_options') {
+        return reply({
+          status: 'success',
+          data: savedCard
+            ? [{ type: 'wallet', pretty_name: 'Wallet' }, { type: 'card', pretty_name: 'Visa •••• 4242', id: 91 }]
+            : [{ type: 'wallet', pretty_name: 'Wallet' }],
+        });
+      }
       if (name === 'prepare_checkout') {
+        prepareArgs = (message.params?.arguments ?? null) as Record<string, unknown> | null;
         if (insufficientFunds) {
           return send({
             jsonrpc: '2.0',
@@ -186,13 +198,67 @@ describe('chowdeck adapter over a fake server', async () => {
         ),
         (error: Error & { code?: string }) => {
           assert.equal(error.code, 'payment_failed');
-          assert.match(error.message, /Insufficient funds in wallet/);
+          // The refusal is restated in words a person can act on: what the wallet is
+          // short by, and the two ways to fix it.
+          assert.match(error.message, /wallet is ₦5,820 short/);
+          assert.match(error.message, /Top it up in the Chowdeck app, or add a card there/);
           return true;
         },
       );
     } finally {
       insufficientFunds = false;
     }
+  });
+
+  it('pays the way the store offers: a saved card when there is one, otherwise the wallet', async () => {
+    const question = {
+      itemId: 'chowdeck:160308:4603940',
+      quantity: 1,
+      mode: 'handoff' as const,
+      delivery: { type: 'coordinates' as const, coordinates: { latitude: 6.5, longitude: 3.3 } },
+    };
+    await adapter().quote(question, context);
+    assert.equal(prepareArgs?.payment_method, 'wallet');
+    assert.equal(prepareArgs?.payment_method_id, undefined);
+
+    savedCard = true;
+    try {
+      await adapter().quote(question, context);
+    } finally {
+      savedCard = false;
+    }
+    assert.equal(prepareArgs?.payment_method, 'card');
+    assert.equal(prepareArgs?.payment_method_id, 91);
+  });
+
+  it('honours the instrument the person asked for, and names the one that will pay', async () => {
+    const question = {
+      itemId: 'chowdeck:160308:4603940',
+      quantity: 1,
+      mode: 'handoff' as const,
+      delivery: { type: 'coordinates' as const, coordinates: { latitude: 6.5, longitude: 3.3 } },
+    };
+    const byWallet = await adapter().quote({ ...question, paymentMethod: 'wallet' }, context);
+    assert.equal(byWallet.paymentMethod, 'chowdeck:wallet');
+
+    savedCard = true;
+    try {
+      const byCard = await adapter().quote({ ...question, paymentMethod: 'card' }, context);
+      assert.equal(byCard.paymentMethod, 'chowdeck:card');
+      assert.equal(prepareArgs?.payment_method_id, 91);
+    } finally {
+      savedCard = false;
+    }
+
+    // Asking for a card the store does not have is refused, and says what it does have.
+    await assert.rejects(
+      adapter().quote({ ...question, paymentMethod: 'card' }, context),
+      (error: Error & { message: string; details?: { offered?: string[] } }) => {
+        assert.match(error.message, /does not offer card for this order\. It offers: wallet\./);
+        assert.deepEqual(error.details?.offered, ['wallet']);
+        return true;
+      },
+    );
   });
 
   it('asks for a connection before any read, instead of pretending', async () => {
@@ -217,7 +283,7 @@ describe('chowdeck adapter over a fake server', async () => {
       context,
     );
     await assert.rejects(
-      konga.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }),
+      konga.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context),
       /ordering at Chowdeck is not enabled yet/,
     );
   });

@@ -83,6 +83,12 @@ export interface QuoteRequest {
   readonly quantity: number;
   readonly delivery: DeliveryTarget;
   readonly mode: OrderMode;
+  /**
+   * Optional: which of the store's own payment options the person wants. A store
+   * that offers several states them back in the quote; one that offers none of this
+   * refuses rather than quietly choosing another.
+   */
+  readonly paymentMethod?: string;
 }
 
 export interface QuoteFees {
