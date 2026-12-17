@@ -75,6 +75,20 @@ function recorder() {
         note: '',
       };
     },
+    async startStoreConnection(provider: string, userRef: string) {
+      seen.push({ tool: 'startStoreConnection', userRef });
+      return {
+        provider,
+        connect_url: `https://api.chowdeck.com/authorize?response_type=code&resource=mcp&state=${'a'.repeat(24)}`,
+        state: 'a'.repeat(24),
+        expires_at: '2026-12-19T00:00:00.000Z',
+        next_step: 'Send connect_url to the person.',
+      };
+    },
+    async storeConnection(provider: string, userRef: string) {
+      seen.push({ tool: 'storeConnection', userRef });
+      return { provider, connected: false };
+    },
   };
   return { seen, client: client as unknown as CommerceClient };
 }
@@ -436,5 +450,38 @@ describe('the passkey link, asked from a signed-in client', async () => {
     assert.equal(seen[0]?.userRef, 'person-7');
     assert.match(String(body.url), /\/passkey\?/);
     assert.equal(body.enrolled, false);
+  });
+});
+
+describe('a store connection asked for over chat', async () => {
+  it('starts it for the signed-in person and hands back the link they open', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const result = await handlers.storeConnect({ store: 'chowdeck' });
+    assert.equal((result as { isError?: boolean }).isError, undefined);
+    assert.deepEqual(seen, [{ tool: 'startStoreConnection', userRef: 'person-7' }]);
+    const body = text(result) as { connect_url: string; next_step: string };
+    assert.match(body.connect_url, /^https:\/\/api\.chowdeck\.com\/authorize/);
+    // The link is the person's to open, and the instruction must not invite a secret.
+    assert.match(body.next_step, /Never ask for their password, PIN or one-time code/);
+    // The connection is filed under this ref, so saying so is what stops a mismatch.
+    assert.match(body.next_step, /same user_ref/);
+  });
+
+  it('refuses when there is nobody to connect for, instead of filing it under nobody', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client });
+    const result = (await handlers.storeConnect({ store: 'chowdeck', action: 'status' })) as { isError?: boolean };
+    assert.equal(result.isError, true);
+    assert.match((text(result as never) as { message?: string }).message ?? '', /signed-in person/);
+    assert.deepEqual(seen, [], 'nothing is asked of the API without a person');
+  });
+
+  it('says whether the connection still holds', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const body = text(await handlers.storeConnect({ store: 'chowdeck', action: 'status' })) as { connected: boolean };
+    assert.equal(body.connected, false);
+    assert.deepEqual(seen, [{ tool: 'storeConnection', userRef: 'person-7' }]);
   });
 });

@@ -45,6 +45,15 @@ export const schemas = {
       user_ref: z.string().min(1).max(200).optional().describe('Your own reference for this person; we store only a salted hash.'),
     }),
   },
+  store_connect: {
+    description:
+      'Connect a store the person authorizes themselves, or ask whether that connection still holds. Chowdeck is the store this exists for: its connection expires and has to be re-authorized, and every read and price goes through it. Start returns a link the person opens in their own browser to sign in and consent; nothing here ever sees their password, PIN or one-time code.',
+    inputSchema: z.object({
+      store: z.enum(['chowdeck']),
+      action: z.enum(['start', 'status']).optional().describe('start (the default) returns a fresh link; status says whether the connection still holds.'),
+      user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
+    }),
+  },
   quote: {
     description:
       'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds.',
@@ -350,6 +359,23 @@ export function createToolHandlers(options: {
       try {
         const userRef = input.user_ref ?? options.defaultUserRef;
         return ok(await options.client.search(input.query, { category: input.category, limit: input.limit, ...(userRef ? { userRef } : {}) }));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async storeConnect(input: { store: 'chowdeck'; action?: 'start' | 'status'; user_ref?: string }): Promise<ToolResult> {
+      try {
+        // The connection is filed under the person, so this is one call that cannot
+        // act for nobody: a different ref would reconnect a different account.
+        const userRef = who(input.user_ref);
+        if (input.action === 'status') return ok(await options.client.storeConnection(input.store, userRef));
+        const started = await options.client.startStoreConnection(input.store, userRef);
+        return ok({
+          ...started,
+          next_step:
+            'Send connect_url to the person as a message of its own. They sign in to the store themselves and consent, and the store sends them back to the callback, which stores the connection. Never ask for their password, PIN or one-time code. The connection is filed under the same user_ref this call used, so a reconnect under a different ref leaves this one unconnected.',
+        });
       } catch (error) {
         return fail(error);
       }
