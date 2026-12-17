@@ -383,6 +383,26 @@ export class CommerceClient {
     }>(`/v1/stores/resolve?store=${encodeURIComponent(store)}`);
   }
 
+  /**
+   * A store connection the person authorizes themselves. The answer carries the
+   * link they open; nothing here sees a password or a one-time code.
+   */
+  startStoreConnection(provider: 'chowdeck', userRef: string) {
+    return this.#call<{
+      provider: string;
+      connect_url: string;
+      state: string;
+      expires_at: string;
+      next_step: string;
+    }>(`/v1/connections/${provider}`, { method: 'POST', body: JSON.stringify({ user_ref: userRef }) });
+  }
+
+  storeConnection(provider: 'chowdeck', userRef: string) {
+    return this.#call<{ provider: string; connected: boolean; expires_at?: string; scope?: string | null }>(
+      `/v1/connections/${provider}?user_ref=${encodeURIComponent(userRef)}`,
+    );
+  }
+
   quoteStore(url: string, options: { city?: string } = {}) {
     const query = new URLSearchParams({ url, ...(options.city ? { city: options.city } : {}) });
     return this.#call<{

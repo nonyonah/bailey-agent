@@ -28,6 +28,7 @@ export function createMcpServer(options: McpOptions): McpServer {
   const server = new McpServer({ name: 'bailey-commerce', version: '0.1.0' });
 
   server.registerTool('search', schemas.search, async (input) => handlers.search(input));
+  server.registerTool('store_connect', schemas.store_connect, async (input) => handlers.storeConnect(input));
   server.registerTool('quote', schemas.quote, async (input) => handlers.quote(input));
   server.registerTool('buy', schemas.buy, async (input) => handlers.buy(input));
   server.registerTool('status', schemas.status, async (input) => handlers.status(input));
