@@ -27,6 +27,8 @@ const NOT_A_VENDOR = new Set(['search', 'section', 'checkout', 'support', 'login
 export interface WebOptions {
   readonly origin?: string;
   readonly timeoutMs?: number;
+  /** The shelf a supermarket files an item under; the page shows one shelf at a time. */
+  readonly category?: string;
 }
 
 export interface WebAddress {
@@ -257,6 +259,34 @@ export async function addWebItem(run: Run, productName: string, quantity: number
   const page = run.page;
   if (quantity < 1) return false;
 
+  // A supermarket shows one shelf at a time, so the chip it filed the item under is
+  // opened first; without it the card is simply not on the page.
+  const category = options.category?.trim() ?? '';
+  if (category !== '') {
+    const pattern = category.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // The shelf chips draw with the page, so the chip is waited for before it is
+    // pressed; a page that has not drawn them yet simply has no chips to press.
+    await page
+      .waitForFunction(
+        (source) => Array.from(document.querySelectorAll('button')).some((button) => new RegExp(source, 'i').test(button.textContent ?? '')),
+        pattern,
+        { timeout },
+      )
+      .catch(() => undefined);
+    const chip = page.getByRole('button', { name: new RegExp(pattern, 'i') }).first();
+    if ((await chip.count().catch(() => 0)) > 0) {
+      await chip.scrollIntoViewIfNeeded({ timeout }).catch(() => undefined);
+      await chip.click({ timeout }).catch(() => undefined);
+      await page.waitForTimeout(2_500);
+    }
+  }
+
+  // The shelf draws after the page settles, so the name is waited for before the
+  // card is looked for; a supermarket can take several seconds to render its grid.
+  await page
+    .waitForFunction((name) => (document.body.innerText ?? '').toUpperCase().includes(name), productName.toUpperCase(), { timeout })
+    .catch(() => undefined);
+
   // A menu card that carries its own Add button: a restaurant's dishes.
   const card = page
     .locator('div')
@@ -280,23 +310,41 @@ export async function addWebItem(run: Run, productName: string, quantity: number
   // where the quantity and the add live. The sheet closes after each add, so the
   // quantity is reached one add at a time rather than through a stepper whose
   // markup is not named.
-  let added = 0;
-  for (let step = 0; step < quantity; step += 1) {
-    const shelf = page.locator('div.cursor-pointer').filter({ hasText: productName }).last();
-    if ((await shelf.count().catch(() => 0)) === 0) break;
-    await shelf.click({ timeout }).catch(() => undefined);
-    const dialog = page.locator('[role="dialog"]').filter({ hasText: productName }).last();
-    const opened = await dialog.waitFor({ state: 'visible', timeout }).then(() => true).catch(() => false);
-    if (!opened) break;
-    const add = dialog.getByRole('button', { name: /add to cart/i }).first();
-    if ((await add.count().catch(() => 0)) === 0) break;
-    await add.click({ timeout });
-    added += 1;
-    await page.waitForTimeout(700);
+  // The sheet adds one, and the card's own increment raises it from there. The
+  // increment is watched against the cart rather than counted, because the first
+  // press after the sheet closes is swallowed while the card redraws.
+  const shelf = page.locator('div.cursor-pointer').filter({ hasText: productName }).last();
+  if ((await shelf.count().catch(() => 0)) === 0) return false;
+  await shelf.click({ timeout }).catch(() => undefined);
+  const dialog = page.locator('[role="dialog"]').filter({ hasText: productName }).last();
+  const opened = await dialog.waitFor({ state: 'visible', timeout }).then(() => true).catch(() => false);
+  if (!opened) return false;
+  const add = dialog.getByRole('button', { name: /add to cart/i }).first();
+  if ((await add.count().catch(() => 0)) === 0) return false;
+  await add.click({ timeout });
+  await page.waitForTimeout(1_200);
+  if (quantity === 1) {
+    await run.audit('web_item_added', { product: productName.slice(0, 60), quantity, via: 'shelf' });
+    return true;
   }
-  if (added === 0) return false;
-  if (added < quantity) {
-    throw new CommerceError('merchant_unsupported', `the store took ${added} of ${quantity} of this item and offered no more`, {
+
+  const total = async () => (await readWebCart(run)).subtotal?.units ?? null;
+  let reached = 1;
+  let seen = await total();
+  const attempts = (quantity - 1) * 4 + 4;
+  for (let step = 0; step < attempts && reached < quantity; step += 1) {
+    const more = page.locator('div.cursor-pointer').filter({ hasText: productName }).last().locator('button').last();
+    if ((await more.count().catch(() => 0)) === 0) break;
+    await more.click({ timeout }).catch(() => undefined);
+    await page.waitForTimeout(1_200);
+    const now = await total();
+    if (now !== null && (seen === null || now > seen)) {
+      reached += 1;
+      seen = now;
+    }
+  }
+  if (reached < quantity) {
+    throw new CommerceError('merchant_unsupported', `the store took ${reached} of ${quantity} of this item and offered no more`, {
       product: productName.slice(0, 60),
     });
   }
