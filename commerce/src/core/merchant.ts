@@ -37,6 +37,8 @@ export interface SearchInput {
   readonly query: string;
   readonly category?: string;
   readonly limit: number;
+  /** Where to deliver, when the store prices against a street rather than a city. */
+  readonly address?: string;
 }
 
 export interface SearchItem {

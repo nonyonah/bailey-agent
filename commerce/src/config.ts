@@ -368,6 +368,10 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
         provider,
         sessionTtlSeconds: Number(env.COMMERCE_SESSION_TTL_SECONDS ?? 43_200),
         webTimeoutMs: Number(env.COMMERCE_WEB_TIMEOUT_MS ?? 20_000),
+        // The store's agent connection is off by default: it answers only for a
+        // connected account, while the store's own website API answers a guest and
+        // is what a search needs. CHOWDECK_MCP=true brings the old path back.
+        mcp: (env.CHOWDECK_MCP ?? '').trim().toLowerCase() === 'true',
       }),
     );
   }

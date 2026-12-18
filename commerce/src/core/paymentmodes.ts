@@ -81,7 +81,7 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
   if (choices.length === 1) {
     const only = choices[0] as PaymentModeChoice;
     return only.mode === 'browser'
-      ? `At ${store}, Bailey pays: it fills ${store}'s own website and pays with the card in your vault, and you approve once with your passkey.`
+      ? `At ${store}, Bailey pays: it fills ${store}'s own website and pays with the card in your vault — you sign in there once, and approve once with your passkey.`
       : `At ${store} you pay in the app yourself — your wallet, or the card you already keep there.`;
   }
   return [
@@ -100,6 +100,6 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
 export function paymentModeStatement(merchant: string, mode: OrderMode): string {
   const store = merchantLabel(merchant);
   return mode === 'browser'
-    ? `Bailey is paying ${store} with the card in your vault; you approve once with your passkey.`
+    ? `Bailey is paying ${store} with the card in your vault; you sign in to ${store} once, then approve once with your passkey.`
     : `You are paying in ${store}'s own app — from your wallet, or the card you already keep there.`;
 }

@@ -136,6 +136,7 @@ function adapter(tokens: ((hash: string) => Promise<{ accessToken: string } | nu
   return new ChowdeckAdapter({
     endpoint,
     tokens: (hash: string) => (tokens ? tokens(hash) : Promise.resolve(null)) as Promise<never>,
+    mcp: true,
   });
 }
 

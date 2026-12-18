@@ -362,7 +362,7 @@ export class CommerceClient {
 
   search(
     query: string,
-    options: { category?: string; limit?: number; userRef?: string; city?: string; merchant?: string } = {},
+    options: { category?: string; limit?: number; userRef?: string; city?: string; address?: string; merchant?: string } = {},
   ) {
     return this.#call<{ items: SearchItem[]; cached: boolean; merchant?: string }>('/v1/search', {
       method: 'POST',

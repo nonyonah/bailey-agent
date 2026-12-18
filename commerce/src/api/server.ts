@@ -2470,10 +2470,11 @@ export function createApiServer(options: ApiOptions) {
       const query = typeof body.query === 'string' ? body.query.trim() : '';
       if (query.length === 0 || query.length > 200) throw new CommerceError('invalid_input', 'query is required');
       const asked = typeof body.merchant === 'string' && body.merchant.trim() !== '' ? body.merchant.trim() : '';
-      // Which shop answers a plain search. Supermart is the default while Jumia's
-      // bot wall is unsolved: it publishes a catalogue a request can read, and it
-      // is the store the checkout path already drives.
-      const preferred = (process.env.SEARCH_MERCHANT ?? '').trim() || 'supermart';
+      // Which shop answers a plain search. Chowdeck is the default: its website API
+      // answers a guest and its catalogue is priced against the place the person
+      // names. Supermart still answers when asked by name, and still ignores the
+      // city, which is why it is no longer what an unqualified search means.
+      const preferred = (process.env.SEARCH_MERCHANT ?? '').trim() || 'chowdeck';
       const merchant = asked || preferred;
       if (merchant === 'jumia' && process.env.JUMIA_ENABLED !== 'true') {
         throw new CommerceError('merchant_blocked', 'Jumia is switched off on this deployment while its bot wall is solved; searching Supermart instead', { merchant: 'supermart' });
@@ -2483,6 +2484,10 @@ export function createApiServer(options: ApiOptions) {
       // what the delivery fee is; a search that assumes Lagos is wrong everywhere else.
       const city = typeof body.city === 'string' ? body.city.trim() : '';
       if (city.length > 80) throw new CommerceError('invalid_input', 'city must be 80 characters or fewer');
+      // A street and area is what the store geocodes into somewhere it delivers to;
+      // a city alone is an outline it prices nothing against.
+      const address = typeof body.address === 'string' ? body.address.trim() : '';
+      if (address.length > 200) throw new CommerceError('invalid_input', 'address must be 200 characters or fewer');
       if (merchant === 'supermart') {
         const result = await searchSupermart(query, typeof body.limit === 'number' ? body.limit : 10);
         if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
@@ -2498,7 +2503,12 @@ export function createApiServer(options: ApiOptions) {
         return;
       }
       const result = await viaQueue(merchant, () => options.registry.get(merchant).search(
-        { query, category: typeof body.category === 'string' ? body.category : undefined, limit: typeof body.limit === 'number' ? body.limit : 10 },
+        {
+          query,
+          category: typeof body.category === 'string' ? body.category : undefined,
+          limit: typeof body.limit === 'number' ? body.limit : 10,
+          ...(address !== '' ? { address } : {}),
+        },
         contextOf(developer.id, ref, city === '' ? undefined : city),
       ));
       if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
@@ -2543,7 +2553,7 @@ export function createApiServer(options: ApiOptions) {
       const body = await readBody(request);
       const itemId = typeof body.item_id === 'string' ? body.item_id : '';
       if (!itemId) throw new CommerceError('invalid_input', 'item_id is required');
-      const mode: OrderMode = body.mode === 'browser' ? 'browser' : 'handoff';
+      const asked: OrderMode = body.mode === 'browser' ? 'browser' : 'handoff';
       const delivery = deliveryOf(body);
       const ref = userRefOf(body, false);
       // A searched item from a store we reach through the browser answers with its
@@ -2562,6 +2572,9 @@ export function createApiServer(options: ApiOptions) {
         : await (async () => {
             const merchant = merchantOf(itemId);
             const adapter = options.registry.get(merchant);
+            // A store that cannot hand off is quoted on its own website instead of
+            // being refused: the caller asked for a price, not for a rail.
+            const mode: OrderMode = asked === 'handoff' && !adapter.modes.includes('handoff') ? 'browser' : asked;
             if (!adapter.modes.includes(mode)) {
               throw new CommerceError('merchant_unsupported', `${merchant} does not support ${mode} mode`);
             }
@@ -2578,7 +2591,7 @@ export function createApiServer(options: ApiOptions) {
               contextOf(developer.id, ref, delivery.type === 'address' ? delivery.address.city : undefined),
             ));
           })();
-      const quoteId = `qte_${hashTerms({ itemId, quantity: terms.quantity, mode, total: terms.total, at }).slice(0, 24)}`;
+      const quoteId = `qte_${hashTerms({ itemId, quantity: terms.quantity, mode: terms.mode, total: terms.total, at }).slice(0, 24)}`;
       await store.rememberQuote(developer.id, quoteId, terms, at);
       if (ref) report(developer.id, client, ref, 'quote', terms.merchant, terms.total, null);
       // What the person can choose between, named for who pays rather than for the
@@ -2620,7 +2633,9 @@ export function createApiServer(options: ApiOptions) {
       }
       const maxSpend = parseMoney(maxSpendRaw.amount, maxSpendRaw.currency as Currency);
       const terms: QuoteTerms = await store.quote(developer.id, quoteId, at);
-      const mode: OrderMode = body.mode === 'browser' ? 'browser' : 'handoff';
+      // A caller that names no mode follows the quote it is paying for, rather than
+      // being told the two disagree.
+      const mode: OrderMode = body.mode === 'browser' ? 'browser' : body.mode === 'handoff' ? 'handoff' : terms.mode;
       if (mode !== terms.mode) {
         throw new CommerceError('approval_changed', 'the mode no longer matches the quote; prepare a fresh quote');
       }
