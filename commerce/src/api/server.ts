@@ -2493,6 +2493,7 @@ export function createApiServer(options: ApiOptions) {
           })),
           cached: result.cached,
           merchant,
+          ...(result.items.length === 0 ? { note: 'the store matched nothing for that query; its search reads product names, so try a product word (rice, milk, tomatoes) or another store' } : {}),
         });
         return;
       }
@@ -2512,6 +2513,7 @@ export function createApiServer(options: ApiOptions) {
         })),
         cached: result.cached,
         merchant,
+        ...(result.items.length === 0 ? { note: 'the store matched nothing for that query; its search reads product names, so try a product word (rice, milk, tomatoes) or another store' } : {}),
       });
       return;
     }

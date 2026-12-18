@@ -37,9 +37,9 @@ export function toDelivery(input: DeliveryInput) {
 export const schemas = {
   search: {
     description:
-      'Search one store for what the person wants, with prices read from the store itself. Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu; Supermart answers a plain search by default; Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty. Put the intent in the query in the person’s own words — "groceries for the week", "rice and stew", "malaria tablets" — and pass city whenever you know where they are: the store picks the saved address, the branches that deliver and the delivery fee from it.',
+      'Search one store for what the person wants, with prices read from the store itself. Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu; Supermart answers a plain search by default; Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty. Name the store when the person names one — pass merchant: "chowdeck" for groceries around Enugu rather than letting the default answer. Search matches what a shop sells, so give it a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category: a word like "groceries" names no product and matches no shelf. When a whole basket is wanted, search the staples one at a time. Pass city whenever you know where they are: the store picks the saved address, the branches that deliver and the delivery fee from it.',
     inputSchema: z.object({
-      query: z.string().min(1).max(200).describe('What the person wants, in their own words.'),
+      query: z.string().min(1).max(200).describe('What the person wants, as a word the shop can match — a product ("rice", "milk", "tomatoes") or the shop’s own name — not a whole request.'),
       merchant: z
         .string()
         .min(1)

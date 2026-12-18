@@ -35,6 +35,7 @@ import type {
   QuoteRequest,
   QuoteTerms,
   SearchInput,
+  SearchItem,
   SearchResult,
   StartOrderRequest,
   Variant,
@@ -234,32 +235,61 @@ export class ChowdeckAdapter implements MerchantAdapter {
     const client = await this.#client(context);
     try {
       const address = await this.#address(client, context.city);
+      const limit = Math.min(Math.max(input.limit, 1), 20);
       const vendors = toolData<VendorRow[]>(
         await client.callTool('search_products', {
           query: input.query,
           address_id: address.id,
-          per_page: Math.min(Math.max(input.limit, 1), 20),
+          per_page: limit,
         }),
         'search_products',
       );
-      const items = vendors.flatMap((vendor) =>
-        (vendor.products ?? []).flatMap((product) => {
-          const price = priceOf(product.price, product.currency ?? vendor.currency ?? this.#currency);
-          if (price === null || product.name === undefined) return [];
-          return [{
-            id: chowdeckItemId(vendor.id, product.id),
-            merchant: this.id,
-            title: product.name,
-            price,
-            image: product.images?.[0]?.path ?? vendor.logo_url ?? '',
-            url: vendor.slug ? `https://chowdeck.com/${vendor.slug}` : 'https://chowdeck.com',
-          }];
-        }),
-      );
-      return { items: items.slice(0, Math.min(Math.max(input.limit, 1), 20)), cached: false };
+      const items = vendors.flatMap((vendor) => (vendor.products ?? []).flatMap((product) => {
+        const item = this.#itemOf(vendor, product);
+        return item === null ? [] : [item];
+      }));
+      // The store matched shops rather than products: a category word like
+      // "groceries" names no product, so the shelf it returns is empty while the
+      // shops are not. Ask those shops what they sell instead of reporting a
+      // bare nothing.
+      if (items.length === 0 && vendors.length > 0) {
+        for (const vendor of vendors.slice(0, 3)) {
+          const catalogue = toolData<ProductRow[]>(
+            await client.callTool('get_vendor_catalog', { vendor_id: vendor.id }),
+            'get_vendor_catalog',
+          );
+          for (const product of catalogue) {
+            const item = this.#itemOf(vendor, product);
+            if (item !== null) items.push(item);
+            if (items.length >= limit) break;
+          }
+          if (items.length >= limit) break;
+        }
+      }
+      if (items.length === 0) {
+        throw new CommerceError(
+          'not_found',
+          `Chowdeck found nothing for "${input.query}": its search matches product names, so search a product word (rice, milk, tomatoes, bread) or name the shop you want`,
+          { merchant: this.id, query: input.query.slice(0, 80) },
+        );
+      }
+      return { items: items.slice(0, limit), cached: false };
     } finally {
       await client.close();
     }
+  }
+
+  #itemOf(vendor: VendorRow, product: ProductRow): SearchItem | null {
+    const price = priceOf(product.price, product.currency ?? vendor.currency ?? this.#currency);
+    if (price === null || product.name === undefined) return null;
+    return {
+      id: chowdeckItemId(vendor.id, product.id),
+      merchant: this.id,
+      title: product.name,
+      price,
+      image: product.images?.[0]?.path ?? vendor.logo_url ?? '',
+      url: vendor.slug ? `https://chowdeck.com/${vendor.slug}` : 'https://chowdeck.com',
+    };
   }
 
   async item(id: string, context: MerchantContext): Promise<ItemDetail> {
