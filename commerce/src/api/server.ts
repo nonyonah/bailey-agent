@@ -2552,7 +2552,18 @@ export function createApiServer(options: ApiOptions) {
     if (method === 'POST' && path === '/v1/quote') {
       const body = await readBody(request);
       const itemId = typeof body.item_id === 'string' ? body.item_id : '';
-      if (!itemId) throw new CommerceError('invalid_input', 'item_id is required');
+      // A basket names its lines instead of one item; the first line is the item the
+      // quote is filed under, and every line is priced by the store's own checkout.
+      const items = Array.isArray(body.items)
+        ? body.items.flatMap((entry) => {
+            const row = (typeof entry === 'object' && entry !== null ? entry : {}) as { item_id?: unknown; quantity?: unknown };
+            const id = typeof row.item_id === 'string' ? row.item_id.trim() : '';
+            if (id === '') return [];
+            return [{ itemId: id, quantity: typeof row.quantity === 'number' ? row.quantity : 1 }];
+          })
+        : [];
+      const first = items[0]?.itemId ?? itemId;
+      if (!first) throw new CommerceError('invalid_input', 'item_id is required, or items for a basket');
       const asked: OrderMode = body.mode === 'browser' ? 'browser' : 'handoff';
       const delivery = deliveryOf(body);
       const ref = userRefOf(body, false);
@@ -2578,10 +2589,14 @@ export function createApiServer(options: ApiOptions) {
             if (!adapter.modes.includes(mode)) {
               throw new CommerceError('merchant_unsupported', `${merchant} does not support ${mode} mode`);
             }
+            if (items.length > 1 && adapter.baskets !== true) {
+              throw new CommerceError('merchant_unsupported', `${merchant} quotes one item at a time`);
+            }
             return viaQueue(merchant, () => adapter.quote(
               {
-                itemId,
+                itemId: first,
                 quantity: typeof body.quantity === 'number' ? body.quantity : 1,
+                ...(items.length > 1 ? { items } : {}),
                 delivery,
                 mode,
                 ...(typeof body.payment_method === 'string' && body.payment_method.trim() !== ''
@@ -2591,7 +2606,7 @@ export function createApiServer(options: ApiOptions) {
               contextOf(developer.id, ref, delivery.type === 'address' ? delivery.address.city : undefined),
             ));
           })();
-      const quoteId = `qte_${hashTerms({ itemId, quantity: terms.quantity, mode: terms.mode, total: terms.total, at }).slice(0, 24)}`;
+      const quoteId = `qte_${hashTerms({ itemId: first, quantity: terms.quantity, mode: terms.mode, total: terms.total, at }).slice(0, 24)}`;
       await store.rememberQuote(developer.id, quoteId, terms, at);
       if (ref) report(developer.id, client, ref, 'quote', terms.merchant, terms.total, null);
       // What the person can choose between, named for who pays rather than for the

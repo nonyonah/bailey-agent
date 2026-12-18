@@ -256,22 +256,75 @@ export async function addWebItem(run: Run, productName: string, quantity: number
   const timeout = options.timeoutMs ?? 20_000;
   const page = run.page;
   if (quantity < 1) return false;
+
+  // A menu card that carries its own Add button: a restaurant's dishes.
   const card = page
     .locator('div')
     .filter({ has: page.getByRole('button', { name: 'Add', exact: true }) })
     .filter({ hasText: productName })
     .last();
-  if ((await card.count().catch(() => 0)) === 0) return false;
-  await card.getByRole('button', { name: 'Add', exact: true }).first().click({ timeout });
-  for (let step = 1; step < quantity; step += 1) {
-    const more = card.getByRole('button', { name: /^[+＋]$/ }).first();
-    if ((await more.count().catch(() => 0)) === 0) {
-      throw new CommerceError('merchant_unsupported', 'the store did not offer a way past the first of this item');
+  if ((await card.count().catch(() => 0)) > 0) {
+    await card.getByRole('button', { name: 'Add', exact: true }).first().click({ timeout });
+    for (let step = 1; step < quantity; step += 1) {
+      const more = card.getByRole('button', { name: /^[+＋]$/ }).first();
+      if ((await more.count().catch(() => 0)) === 0) {
+        throw new CommerceError('merchant_unsupported', 'the store did not offer a way past the first of this item');
+      }
+      await more.click({ timeout });
     }
-    await more.click({ timeout });
+    await run.audit('web_item_added', { product: productName.slice(0, 60), quantity, via: 'menu' });
+    return true;
   }
-  await run.audit('web_item_added', { product: productName.slice(0, 60), quantity });
+
+  // A shelf card: a supermarket's product opens its own sheet, and the sheet is
+  // where the quantity and the add live. The sheet closes after each add, so the
+  // quantity is reached one add at a time rather than through a stepper whose
+  // markup is not named.
+  let added = 0;
+  for (let step = 0; step < quantity; step += 1) {
+    const shelf = page.locator('div.cursor-pointer').filter({ hasText: productName }).last();
+    if ((await shelf.count().catch(() => 0)) === 0) break;
+    await shelf.click({ timeout }).catch(() => undefined);
+    const dialog = page.locator('[role="dialog"]').filter({ hasText: productName }).last();
+    const opened = await dialog.waitFor({ state: 'visible', timeout }).then(() => true).catch(() => false);
+    if (!opened) break;
+    const add = dialog.getByRole('button', { name: /add to cart/i }).first();
+    if ((await add.count().catch(() => 0)) === 0) break;
+    await add.click({ timeout });
+    added += 1;
+    await page.waitForTimeout(700);
+  }
+  if (added === 0) return false;
+  if (added < quantity) {
+    throw new CommerceError('merchant_unsupported', `the store took ${added} of ${quantity} of this item and offered no more`, {
+      product: productName.slice(0, 60),
+    });
+  }
+  await run.audit('web_item_added', { product: productName.slice(0, 60), quantity, via: 'shelf' });
   return true;
+}
+
+/**
+ * Empty the cart the store is holding.
+ *
+ * The cart lives in the browser profile, so a cart from an earlier run is still
+ * there. Filling a basket on top of it would price someone else's shopping, which
+ * is why every basket starts by clearing.
+ */
+export async function clearWebCart(run: Run, options: WebOptions = {}): Promise<boolean> {
+  const timeout = options.timeoutMs ?? 20_000;
+  const page = run.page;
+  const clear = page.getByRole('button', { name: /^clear cart$/i }).first();
+  if ((await clear.count().catch(() => 0)) === 0) return false;
+  await clear.click({ timeout }).catch(() => undefined);
+  const confirm = page.getByRole('button', { name: /^(yes, )?clear( cart)?$|^remove all$/i }).last();
+  if ((await confirm.count().catch(() => 0)) > 0) await confirm.click({ timeout }).catch(() => undefined);
+  const emptied = await page
+    .waitForFunction(() => /your cart is empty|cart is empty/i.test(document.body.innerText ?? ''), undefined, { timeout })
+    .then(() => true)
+    .catch(() => false);
+  await run.audit('web_cart_cleared', { emptied });
+  return emptied;
 }
 
 /** The cart drawer, with whatever it is holding, as text. */

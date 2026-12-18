@@ -383,15 +383,23 @@ export class CommerceClient {
   quote(
     itemId: string,
     delivery: Delivery,
-    options: { quantity?: number; mode?: 'handoff' | 'browser'; userRef?: string; paymentMethod?: string } = {},
+    options: {
+      quantity?: number;
+      mode?: 'handoff' | 'browser';
+      userRef?: string;
+      paymentMethod?: string;
+      /** A basket from one shop; the first line is the item the quote is filed under. */
+      items?: Array<{ itemId: string; quantity: number }>;
+    } = {},
   ) {
-    const { paymentMethod, userRef, ...rest } = options;
+    const { paymentMethod, userRef, items, ...rest } = options;
     return this.#call<QuoteView>('/v1/quote', {
       method: 'POST',
       body: JSON.stringify({
         item_id: itemId,
         delivery,
         ...rest,
+        ...(items && items.length > 0 ? { items: items.map((line) => ({ item_id: line.itemId, quantity: line.quantity })) } : {}),
         ...(paymentMethod ? { payment_method: paymentMethod } : {}),
         user_ref: userRef,
       }),

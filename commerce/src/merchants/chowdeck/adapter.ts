@@ -52,6 +52,7 @@ import {
   CHOWDECK_WEB_ALLOWLIST,
   CHOWDECK_WEB_ORIGIN,
   addWebItem,
+  clearWebCart,
   openWebCheckout,
   readWebCart,
   searchWebVendors,
@@ -248,6 +249,8 @@ export class ChowdeckAdapter implements MerchantAdapter {
   }
   /** The vault card, for a cart paid on chowdeck.com's own checkout. */
   readonly rails: readonly MerchantRailId[] = ['card_vault'];
+  /** The store's cart is one shop's cart, and it holds as many lines as it is given. */
+  readonly baskets = true;
   readonly allowlist: readonly string[] = [...CHOWDECK_WEB_ALLOWLIST];
   readonly #options: ChowdeckAdapterOptions;
   readonly #origin: string;
@@ -725,40 +728,92 @@ export class ChowdeckAdapter implements MerchantAdapter {
         { asked: request.paymentMethod, offered: ['card'] },
       );
     }
-    const { vendorId, productId } = parseChowdeckItemId(request.itemId);
-    const advertised = await this.#advertised(vendorId, productId, context);
-    const name = advertised.name.trim();
-    if (name === '') {
-      throw new CommerceError('store_unavailable', 'the catalogue did not name this item, and the store finds it by name');
+    // A basket is the same shop's cart filled with several lines; the store's cart is
+    // one shop's cart, so a basket that spans shops is refused rather than split.
+    const asked = request.items !== undefined && request.items.length > 0
+      ? request.items
+      : [{ itemId: request.itemId, quantity: request.quantity }];
+    if (asked.length > 10) {
+      throw new CommerceError('invalid_input', 'a Chowdeck basket holds up to 10 lines');
     }
-    const currency = (advertised.currency || this.#currency) as Money['currency'];
-    const advertisedPrice = advertised.price;
+    const lines: Array<{ vendorId: number; productId: number; quantity: number }> = [];
+    for (const line of asked) {
+      if (!Number.isInteger(line.quantity) || line.quantity < 1 || line.quantity > 20) {
+        throw new CommerceError('invalid_input', 'quantity must be a whole number from 1 to 20');
+      }
+      const parsed = parseChowdeckItemId(line.itemId);
+      lines.push({ ...parsed, quantity: line.quantity });
+    }
+    const vendorId = (lines[0] as { vendorId: number }).vendorId;
+    if (lines.some((line) => line.vendorId !== vendorId)) {
+      throw new CommerceError(
+        'invalid_input',
+        'one Chowdeck cart holds one shop, so a basket has to come from the same vendor; quote each shop separately',
+      );
+    }
+    const advertised: Array<{ itemId: string; title: string; quantity: number; unitPrice: Money | null; currency: string }> = [];
+    for (const line of lines) {
+      const found = await this.#advertised(line.vendorId, line.productId, context);
+      if (found.name.trim() === '') {
+        throw new CommerceError('store_unavailable', 'the catalogue did not name this item, and the store finds it by name');
+      }
+      advertised.push({
+        itemId: chowdeckItemId(line.vendorId, line.productId),
+        title: found.name.trim(),
+        quantity: line.quantity,
+        unitPrice: found.price,
+        currency: found.currency || this.#currency,
+      });
+    }
+    const first = advertised[0] as { itemId: string; title: string; quantity: number; unitPrice: Money | null; currency: string };
+    const currency = first.currency as Money['currency'];
     const address = request.delivery.address;
     const typed = [address.street, address.city].filter((part) => part.trim() !== '').join(', ');
     const now = this.#now;
+    const catalogueSubtotal = advertised.reduce<Money | null>((sum, line) => {
+      if (line.unitPrice === null) return sum;
+      const lineTotal: Money = { currency, units: line.unitPrice.units * line.quantity };
+      return sum === null ? lineTotal : addMoney(sum, lineTotal);
+    }, null);
 
-    // The cart is the only place the chosen item survives, so the run that fills it
-    // is kept: startOrder opens the same cart instead of an empty one.
+    // The cart is the only place the basket survives, so the run that fills it is
+    // kept: startOrder opens the same cart instead of an empty one.
     const priced = await this.#provider().run(this.#scope(context, true), async (run) => {
       await setWebAddress(run, typed, { origin: this.#origin, timeoutMs: this.#webTimeout });
-      const pages = await searchWebVendors(run, name, { origin: this.#origin, timeoutMs: this.#webTimeout });
-      if (pages.length === 0) {
-        throw new CommerceError('not_found', 'the store listed no vendor selling this item', { item: name.slice(0, 80) });
-      }
-      let added = false;
-      for (const page of pages.slice(0, 3)) {
-        await run.open(page);
-        added = await addWebItem(run, name, request.quantity, { timeoutMs: this.#webTimeout });
-        if (added) break;
-      }
-      if (!added) {
-        throw new CommerceError('not_found', 'none of the vendors the store listed sell this item under its catalogue name', {
-          item: name.slice(0, 80),
-        });
+      // A cart from an earlier run is still in the profile; a basket fills its own.
+      await clearWebCart(run, { timeoutMs: this.#webTimeout });
+      let shop: string | null = null;
+      for (const line of advertised) {
+        let added = false;
+        // Every line of a basket comes from the same shop, so its page is tried
+        // first and the store is only searched again when the item is not there.
+        if (shop !== null) {
+          await run.open(shop);
+          added = await addWebItem(run, line.title, line.quantity, { timeoutMs: this.#webTimeout });
+        }
+        if (!added) {
+          const pages = await searchWebVendors(run, line.title, { origin: this.#origin, timeoutMs: this.#webTimeout });
+          if (pages.length === 0) {
+            throw new CommerceError('not_found', 'the store listed no vendor selling this item', { item: line.title.slice(0, 80) });
+          }
+          for (const page of pages.slice(0, 3)) {
+            await run.open(page);
+            if (await addWebItem(run, line.title, line.quantity, { timeoutMs: this.#webTimeout })) {
+              shop = page;
+              added = true;
+              break;
+            }
+          }
+        }
+        if (!added) {
+          throw new CommerceError('not_found', 'none of the vendors the store listed sell this item under its catalogue name', {
+            item: line.title.slice(0, 80),
+          });
+        }
       }
       const cart = await readWebCart(run);
       if (cart.subtotal === null) {
-        throw new CommerceError('store_unavailable', 'the store kept no cart after the item was added', {
+        throw new CommerceError('store_unavailable', 'the store kept no cart after the basket was added', {
           observed: cart.text.slice(-300),
         });
       }
@@ -771,10 +826,10 @@ export class ChowdeckAdapter implements MerchantAdapter {
       }
       // The page is what a person would pay, so a difference from the catalogue is
       // recorded rather than corrected: the customer is told the page's number.
-      if (advertisedPrice !== null && checkout.subtotal !== null && checkout.subtotal.units !== advertisedPrice.units * request.quantity) {
+      if (catalogueSubtotal !== null && checkout.subtotal !== null && checkout.subtotal.units !== catalogueSubtotal.units) {
         await run.audit('price_mismatch', {
-          item: request.itemId,
-          catalogue: advertisedPrice.units * request.quantity,
+          lines: advertised.length,
+          catalogue: catalogueSubtotal.units,
           store: checkout.subtotal.units,
         });
       }
@@ -786,17 +841,18 @@ export class ChowdeckAdapter implements MerchantAdapter {
 
     const checkout = priced.checkout;
     const zero: Money = { currency, units: 0 };
-    const subtotal = checkout.subtotal ?? (advertisedPrice === null
-      ? priced.cartSubtotal
-      : addMoney(advertisedPrice, { currency, units: advertisedPrice.units * (request.quantity - 1) }));
+    const subtotal = checkout.subtotal ?? catalogueSubtotal ?? priced.cartSubtotal;
     const delivery = checkout.delivery ?? zero;
     const service = checkout.service ?? zero;
+    const quantity = advertised.reduce((count, line) => count + line.quantity, 0);
     const terms: QuoteTerms = {
       merchant: this.id,
-      itemId: request.itemId,
-      title: checkout.vendor === null ? name : `${name} — ${checkout.vendor}`,
-      quantity: request.quantity,
-      unitPrice: advertisedPrice ?? priceOf(Math.round(subtotal.units / request.quantity), currency) ?? subtotal,
+      itemId: first.itemId,
+      title: advertised.length === 1
+        ? (checkout.vendor === null ? first.title : `${first.title} — ${checkout.vendor}`)
+        : `${advertised.length} items${checkout.vendor === null ? '' : ` from ${checkout.vendor}`}`,
+      quantity: first.quantity,
+      unitPrice: first.unitPrice ?? priceOf(Math.round(subtotal.units / Math.max(quantity, 1)), currency) ?? subtotal,
       subtotal,
       fees: { delivery, service, other: [] },
       total: priced.total,
@@ -806,6 +862,16 @@ export class ChowdeckAdapter implements MerchantAdapter {
       delivery: { summary: `${address.city}, ${address.state}`, targetHash: hashTerms(address) },
       createdAt: now,
       expiresAt: now + (this.#options.quoteTtlSeconds ?? 90) * 1000,
+      ...(advertised.length > 1
+        ? {
+            lines: advertised.map((line) => ({
+              itemId: line.itemId,
+              title: line.title,
+              quantity: line.quantity,
+              unitPrice: line.unitPrice ?? zero,
+            })),
+          }
+        : {}),
     };
     return terms;
   }
