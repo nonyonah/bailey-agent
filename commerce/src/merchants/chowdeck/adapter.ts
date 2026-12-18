@@ -676,11 +676,11 @@ export class ChowdeckAdapter implements MerchantAdapter {
     vendorId: number,
     productId: number,
     context: MerchantContext,
-  ): Promise<{ name: string; price: Money | null; currency: string }> {
+  ): Promise<{ name: string; price: Money | null; currency: string; category: string }> {
     if (this.#options.mcp !== true) {
       const product = (await this.#api().menu(vendorId)).find((entry) => entry.id === productId);
       if (!product) throw new CommerceError('not_found', 'this shop no longer lists that item');
-      return { name: product.name, price: priceOf(product.units, product.currency), currency: product.currency };
+      return { name: product.name, price: priceOf(product.units, product.currency), currency: product.currency, category: product.category };
     }
     const client = await this.#client(context);
     try {
@@ -694,6 +694,7 @@ export class ChowdeckAdapter implements MerchantAdapter {
         name: product.name ?? '',
         price: priceOf(product.price, product.currency ?? this.#currency),
         currency: product.currency ?? this.#currency,
+        category: '',
       };
     } finally {
       await client.close();
@@ -751,7 +752,7 @@ export class ChowdeckAdapter implements MerchantAdapter {
         'one Chowdeck cart holds one shop, so a basket has to come from the same vendor; quote each shop separately',
       );
     }
-    const advertised: Array<{ itemId: string; title: string; quantity: number; unitPrice: Money | null; currency: string }> = [];
+    const advertised: Array<{ itemId: string; title: string; quantity: number; unitPrice: Money | null; currency: string; category: string }> = [];
     for (const line of lines) {
       const found = await this.#advertised(line.vendorId, line.productId, context);
       if (found.name.trim() === '') {
@@ -763,6 +764,7 @@ export class ChowdeckAdapter implements MerchantAdapter {
         quantity: line.quantity,
         unitPrice: found.price,
         currency: found.currency || this.#currency,
+        category: found.category,
       });
     }
     const first = advertised[0] as { itemId: string; title: string; quantity: number; unitPrice: Money | null; currency: string };
@@ -782,14 +784,23 @@ export class ChowdeckAdapter implements MerchantAdapter {
       await setWebAddress(run, typed, { origin: this.#origin, timeoutMs: this.#webTimeout });
       // A cart from an earlier run is still in the profile; a basket fills its own.
       await clearWebCart(run, { timeoutMs: this.#webTimeout });
-      let shop: string | null = null;
+      // The item id carries the shop, so the shop's own page is opened directly
+      // rather than searched for by a product name the store does not search by.
+      // Only the website catalogue knows a shop's page; with the MCP on, the store is
+      // found by what it sells, which is the path that fixture models.
+      const shopVendor = this.#options.mcp === true ? null : await this.#api().vendor(vendorId).catch(() => null);
+      let shop: string | null = shopVendor === null ? null : vendorUrl(shopVendor);
+      if (shop !== null) {
+        await run.open(shop);
+        await run.page.waitForTimeout(1_500);
+      }
       for (const line of advertised) {
         let added = false;
         // Every line of a basket comes from the same shop, so its page is tried
         // first and the store is only searched again when the item is not there.
         if (shop !== null) {
           await run.open(shop);
-          added = await addWebItem(run, line.title, line.quantity, { timeoutMs: this.#webTimeout });
+          added = await addWebItem(run, line.title, line.quantity, { timeoutMs: this.#webTimeout, category: line.category });
         }
         if (!added) {
           const pages = await searchWebVendors(run, line.title, { origin: this.#origin, timeoutMs: this.#webTimeout });
@@ -798,7 +809,7 @@ export class ChowdeckAdapter implements MerchantAdapter {
           }
           for (const page of pages.slice(0, 3)) {
             await run.open(page);
-            if (await addWebItem(run, line.title, line.quantity, { timeoutMs: this.#webTimeout })) {
+            if (await addWebItem(run, line.title, line.quantity, { timeoutMs: this.#webTimeout, category: line.category })) {
               shop = page;
               added = true;
               break;

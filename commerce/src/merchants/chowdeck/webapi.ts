@@ -53,6 +53,8 @@ export interface WebProduct {
   readonly currency: string;
   readonly image: string;
   readonly inStock: boolean;
+  /** The shelf the store files it under, which is the chip the page shows it behind. */
+  readonly category: string;
 }
 
 interface Envelope<T> {
@@ -146,7 +148,7 @@ export class ChowdeckWebApi {
     return places;
   }
 
-  #products(raw: unknown, vendorId: number): WebProduct[] {
+  #products(raw: unknown, vendorId: number, category: string): WebProduct[] {
     return (Array.isArray(raw) ? raw : []).flatMap((entry) => {
       const item = asRecord(entry);
       const id = asId(item.id);
@@ -162,6 +164,7 @@ export class ChowdeckWebApi {
         currency: asString(item.currency) || 'NGN',
         image: asString(item.image) || asString(asRecord(images[0]).path),
         inStock: item.in_stock !== false,
+        category,
       }];
     });
   }
@@ -183,9 +186,28 @@ export class ChowdeckWebApi {
         isOpen: row.is_open === true,
         currency: asString(row.currency) || 'NGN',
         logo: asString(row.logo_url),
-        products: this.#products(row.products, id),
+        products: this.#products(row.products, id, ''),
       }];
     });
+  }
+
+  /** One shop, by its id: the name and the page its own site builds for it. */
+  async vendor(vendorId: number): Promise<WebVendor | null> {
+    const row = asRecord(await this.#data<unknown>(`/customer/vendor/${vendorId}`));
+    const id = asId(row.id) ?? vendorId;
+    const name = asString(row.name);
+    if (name === '') return null;
+    return {
+      id,
+      name,
+      slug: asString(row.slug),
+      type: asString(row.vendor_type),
+      location: asString(row.location),
+      isOpen: row.is_open !== false,
+      currency: asString(row.currency) || 'NGN',
+      logo: asString(row.logo_url),
+      products: [],
+    };
   }
 
   /** Everything a shop sells, with the price it states for each item. */
@@ -193,7 +215,7 @@ export class ChowdeckWebApi {
     const categories = await this.#data<unknown[]>(`/customer/vendor/${vendorId}/menu-category/summary`);
     return (Array.isArray(categories) ? categories : []).flatMap((entry) => {
       const items = Array.isArray(asRecord(entry).items) ? (asRecord(entry).items as unknown[]) : [];
-      return this.#products(items, vendorId);
+      return this.#products(items, vendorId, asString(asRecord(entry).name));
     });
   }
 }
