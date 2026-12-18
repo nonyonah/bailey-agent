@@ -80,9 +80,21 @@ export interface ItemDetail {
   readonly addOns: readonly AddOn[];
 }
 
+export interface QuoteLine {
+  readonly itemId: string;
+  readonly title: string;
+  readonly quantity: number;
+  readonly unitPrice: Money;
+}
+
 export interface QuoteRequest {
   readonly itemId: string;
   readonly quantity: number;
+  /**
+   * A basket instead of one item: every line has to come from the same shop,
+   * because the store's cart is one shop's cart.
+   */
+  readonly items?: readonly { readonly itemId: string; readonly quantity: number }[];
   readonly delivery: DeliveryTarget;
   readonly mode: OrderMode;
   /**
@@ -123,6 +135,12 @@ export interface QuoteTerms {
   readonly delivery: { readonly summary: string; readonly targetHash: string };
   readonly createdAt: number;
   readonly expiresAt: number;
+  /**
+   * Every line the quote covers. Absent on a single-item quote, where the fields
+   * above already say everything; present on a basket, where they describe the
+   * first line and this describes the rest.
+   */
+  readonly lines?: readonly QuoteLine[];
 }
 
 export interface StartOrderRequest {
@@ -168,6 +186,8 @@ export interface MerchantAdapter {
   readonly rails: readonly MerchantRailId[];
   /** Domains this adapter may open in a browser. Anything else is refused. */
   readonly allowlist: readonly string[];
+  /** True when the store's cart holds several lines and a basket can be quoted. */
+  readonly baskets?: boolean;
   search(input: SearchInput, context: MerchantContext): Promise<SearchResult>;
   item(id: string, context: MerchantContext): Promise<ItemDetail>;
   quote(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms>;

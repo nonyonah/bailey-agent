@@ -43,7 +43,9 @@ const STORE_SCRIPT = `<script>
     const items = cart();
     const lines = document.getElementById('cart-lines');
     if (lines) {
-      lines.innerHTML = items.map((item) => '<div>' + item.name + '</div><div>' + money(item.price) + '</div><div>' + item.quantity + '</div>').join('');
+      lines.innerHTML = items.length === 0
+        ? 'Your cart is empty'
+        : items.map((item) => '<div>' + item.name + '</div><div>' + money(item.price) + '</div><div>' + item.quantity + '</div>').join('');
       document.getElementById('cart-subtotal').textContent = money(items.reduce((sum, item) => sum + item.price * item.quantity, 0));
       document.getElementById('cart-count').textContent = String(items.reduce((sum, item) => sum + item.quantity, 0));
     }
@@ -113,6 +115,8 @@ const STORE_SCRIPT = `<script>
       document.getElementById('pick').textContent = 'Delivery to ' + chosen;
     };
   }
+  const clear = document.getElementById('clear-cart');
+  if (clear) clear.onclick = () => { localStorage.setItem('fixture_cart', '[]'); draw(); };
   const go = document.getElementById('to-checkout');
   if (go) go.onclick = () => { window.location.href = '/store/checkout'; };
   draw();
@@ -122,8 +126,9 @@ const STORE_SCRIPT = `<script>
 const drawer = `<aside id="cart">
   <div>YOUR CART FROM</div>
   <div id="cart-count">0</div>
-  <div id="cart-lines"></div>
+  <div id="cart-lines">Your cart is empty</div>
   <div>Subtotal</div><div id="cart-subtotal">₦0</div>
+  <button id="clear-cart">Clear Cart</button>
   <button id="to-checkout">Continue to checkout</button>
 </aside>`;
 
@@ -249,7 +254,10 @@ before(async () => {
         return response.end();
       }
       if (message.params?.name === 'get_vendor_catalog') {
-        const data = [{ id: 4603940, name: PRODUCT, price: 450000, currency: 'NGN' }];
+        const data = [
+          { id: 4603940, name: PRODUCT, price: 450000, currency: 'NGN' },
+          { id: 4603941, name: 'Flatbread Standard', price: 290000, currency: 'NGN' },
+        ];
         return send({
           jsonrpc: '2.0',
           id: message.id,
@@ -393,6 +401,51 @@ describe('chowdeck on the store own checkout', async () => {
     );
     assert.deepEqual(terms.subtotal, { currency: 'NGN', units: 900_000 });
     assert.deepEqual(terms.total, { currency: 'NGN', units: 900_000 });
+  });
+
+  it('fills one shop\'s cart with a basket and prices the whole basket', async () => {
+    const terms = await adapter().quote(
+      {
+        itemId: ITEM,
+        quantity: 2,
+        items: [
+          { itemId: ITEM, quantity: 2 },
+          { itemId: 'chowdeck:160308:4603941', quantity: 1 },
+        ],
+        mode: 'browser',
+        delivery: { type: 'address', address },
+      },
+      { ...context, userId: 'basket-user' },
+    );
+    assert.deepEqual(terms.lines?.map((line) => [line.title, line.quantity]), [[PRODUCT, 2], ['Flatbread Standard', 1]]);
+    assert.equal(terms.title, '2 items from Panarottis Pizza - Orchid');
+    assert.equal(terms.quantity, 2);
+    assert.deepEqual(terms.subtotal, { currency: 'NGN', units: 1_190_000 });
+    assert.deepEqual(terms.total, { currency: 'NGN', units: 1_190_000 });
+  });
+
+  it('refuses a basket that spans two shops', async () => {
+    await assert.rejects(
+      adapter().quote(
+        {
+          itemId: ITEM,
+          quantity: 1,
+          items: [
+            { itemId: ITEM, quantity: 1 },
+            { itemId: 'chowdeck:999:4603941', quantity: 1 },
+          ],
+          mode: 'browser',
+          delivery: { type: 'address', address },
+        },
+        { ...context, userId: 'basket-split-user' },
+      ),
+      (error: unknown) => {
+        const refused = error as { code?: string; message?: string };
+        assert.equal(refused.code, 'invalid_input');
+        assert.match(refused.message ?? '', /one shop/);
+        return true;
+      },
+    );
   });
 
   it('refuses an address the store cannot geocode instead of pricing another', async () => {

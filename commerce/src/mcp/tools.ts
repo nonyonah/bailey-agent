@@ -76,7 +76,13 @@ export const schemas = {
     description:
       'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds.',
     inputSchema: z.object({
-      item_id: z.string().min(1),
+      item_id: z.string().min(1).optional().describe('The one item to quote, unless items names a basket.'),
+      items: z
+        .array(z.object({ item_id: z.string().min(1), quantity: z.number().int().min(1).max(20) }))
+        .min(1)
+        .max(10)
+        .optional()
+        .describe('A basket instead of one item, all from the same shop — a store\'s cart is one shop\'s cart. Each line carries its own quantity; item_id above is then ignored.'),
       delivery: deliverySchema,
       quantity: z.number().int().min(1).max(10).optional(),
       mode: z
@@ -91,7 +97,13 @@ export const schemas = {
     description:
       'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat.',
     inputSchema: z.object({
-      item_id: z.string().min(1),
+      item_id: z.string().min(1).optional().describe('The one item to buy, unless items names a basket.'),
+      items: z
+        .array(z.object({ item_id: z.string().min(1), quantity: z.number().int().min(1).max(20) }))
+        .min(1)
+        .max(10)
+        .optional()
+        .describe('A basket instead of one item, all from the same shop — a store\'s cart is one shop\'s cart. Each line carries its own quantity; item_id above is then ignored.'),
       delivery: deliverySchema,
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
       max_spend: z.object({ amount: z.string().regex(/^\d+(?:\.\d{1,2})?$/), currency: z.enum(['NGN', 'USDC', 'USD']) }),
@@ -384,14 +396,30 @@ export function createToolHandlers(options: {
     }): Promise<ToolResult> {
       try {
         const userRef = input.user_ref ?? options.defaultUserRef;
-        return ok(await options.client.search(input.query, {
+        const found = await options.client.search(input.query, {
           category: input.category,
           limit: input.limit,
           ...(input.merchant ? { merchant: input.merchant } : {}),
           ...(input.city ? { city: input.city } : {}),
           ...(input.address ? { address: input.address } : {}),
           ...(userRef ? { userRef } : {}),
-        }));
+        });
+        // Choosing is the person's job, and it happens here rather than on a page of
+        // its own: the items come back with what a picker needs, and the basket goes
+        // back through quote with the lines they chose.
+        return ok({
+          ...found,
+          ...(found.items.length > 0
+            ? {
+                selection: {
+                  ask: 'Which of these, and how many of each?',
+                  items: found.items.map((item) => ({ item_id: item.id, title: item.title, price: item.price })),
+                  next_step:
+                    'Show these as a numbered list with their prices and ask which ones and how many of each. When they answer, call quote with items: [{ item_id, quantity }, …]. Every line has to come from the same shop, so when the list spans several, ask which shop first.',
+                },
+              }
+            : {}),
+        });
       } catch (error) {
         return fail(error);
       }
@@ -571,11 +599,22 @@ export function createToolHandlers(options: {
       }
     },
 
-    async quote(input: { item_id: string; delivery: DeliveryInput; quantity?: number; mode?: 'handoff' | 'browser'; payment_method?: string }): Promise<ToolResult> {
+    async quote(input: {
+      item_id?: string;
+      items?: Array<{ item_id: string; quantity: number }>;
+      delivery: DeliveryInput;
+      quantity?: number;
+      mode?: 'handoff' | 'browser';
+      payment_method?: string;
+    }): Promise<ToolResult> {
       try {
-        const view = await options.client.quote(input.item_id, toDelivery(input.delivery), {
+        const basket = (input.items ?? []).map((line) => ({ itemId: line.item_id, quantity: line.quantity }));
+        const itemId = input.item_id ?? basket[0]?.itemId;
+        if (!itemId) throw new CommerceError('invalid_input', 'quote needs item_id, or items for a basket');
+        const view = await options.client.quote(itemId, toDelivery(input.delivery), {
           quantity: input.quantity,
           mode: input.mode,
+          ...(basket.length > 0 ? { items: basket } : {}),
           ...(input.payment_method ? { paymentMethod: input.payment_method } : {}),
         });
         // The quote knows how this store can be paid and which way this one is being
@@ -598,7 +637,8 @@ export function createToolHandlers(options: {
     },
 
     async buy(input: {
-      item_id: string;
+      item_id?: string;
+      items?: Array<{ item_id: string; quantity: number }>;
       delivery: DeliveryInput;
       user_ref?: string;
       max_spend: { amount: string; currency: 'NGN' | 'USDC' | 'USD' };
@@ -608,9 +648,13 @@ export function createToolHandlers(options: {
       payment_method?: string;
     }): Promise<ToolResult> {
       try {
-        const quote = await options.client.quote(input.item_id, toDelivery(input.delivery), {
+        const basket = (input.items ?? []).map((line) => ({ itemId: line.item_id, quantity: line.quantity }));
+        const itemId = input.item_id ?? basket[0]?.itemId;
+        if (!itemId) throw new CommerceError('invalid_input', 'buy needs item_id, or items for a basket');
+        const quote = await options.client.quote(itemId, toDelivery(input.delivery), {
           quantity: input.quantity,
           mode: input.mode,
+          ...(basket.length > 0 ? { items: basket } : {}),
           ...(input.payment_method ? { paymentMethod: input.payment_method } : {}),
           userRef: who(input.user_ref),
         });
