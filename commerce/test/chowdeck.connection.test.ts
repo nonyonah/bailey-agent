@@ -156,6 +156,42 @@ describe('a chowdeck connection', async () => {
     await assert.rejects(chowdeck.finish({ code: 'code-1', state: forged }), /unknown or already used/);
   });
 
+  it('remakes an expired link for the same person, while it is still theirs to remake', async () => {
+    const minted = await connections().start('user-hash-7');
+    // Forty minutes on: past the link's own life, inside the day it may be remade.
+    const later = () => Date.now() + 40 * 60_000;
+    const fresh = await connections(later).restart(minted.state);
+    assert.ok(fresh !== null);
+    assert.notEqual(fresh.state, minted.state);
+    assert.equal(new URL(fresh.url).searchParams.get('state'), fresh.state);
+    // The remade link finishes on an instance that never saw either one.
+    const done = await connections(later).finish({ code: 'code-1', state: fresh.state });
+    assert.equal(done.userRefHash, 'user-hash-7');
+  });
+
+  it('refuses to remake a link it did not send, or one that is a stale message by now', async () => {
+    const minted = await connections().start('user-hash-8');
+    assert.equal(await connections().restart('not-a-state-we-sent'), null);
+    // Two days on, a link is an old message rather than a person still looking.
+    assert.equal(await connections(() => Date.now() + 2 * 24 * 3600_000).restart(minted.state), null);
+  });
+
+  it('keeps a link alive when the store fails the exchange, so the person can retry', async () => {
+    const chowdeck = connections();
+    const minted = await chowdeck.start('user-hash-10');
+    await assert.rejects(chowdeck.finish({ code: 'not-a-real-code', state: minted.state }));
+    // The store blinked; the link is still the person's to finish.
+    const done = await chowdeck.finish({ code: 'code-1', state: minted.state });
+    assert.equal(done.userRefHash, 'user-hash-10');
+  });
+
+  it('refuses to remake a link that has already been used', async () => {
+    const chowdeck = connections();
+    const minted = await chowdeck.start('user-hash-9');
+    await chowdeck.finish({ code: 'code-1', state: minted.state });
+    assert.equal(await chowdeck.restart(minted.state), null);
+  });
+
   it('refreshes near expiry and keeps the rotated pair', async () => {
     const first = connections();
     const started = await first.start('user-hash-4');

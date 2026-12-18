@@ -16,7 +16,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { ChowdeckConnections } from '../src/merchants/chowdeck/connection.ts';
 import { FileConnectionStore } from '../src/merchants/chowdeck/filestore.ts';
-import { CHOWDECK_PRODUCTION, CHOWDECK_SANDBOX, clientMetadataDocument } from '../src/merchants/chowdeck/oauth.ts';
+import { CHOWDECK_CALLBACK_PATH, CHOWDECK_PRODUCTION, CHOWDECK_SANDBOX, clientMetadataDocument } from '../src/merchants/chowdeck/oauth.ts';
 
 const workDir = path.join(homedir(), '.capy', 'work');
 const keyFile = process.env.CHOWDECK_KEY_FILE ?? path.join(workDir, 'chowdeck.key');
@@ -51,7 +51,7 @@ const connections = new ChowdeckConnections({
   key: await key(),
   environment,
   clientId: `${publicUrl}/oauth/client-metadata.json`,
-  redirectUri: `${publicUrl}/oauth/callback`,
+  redirectUri: `${publicUrl}${CHOWDECK_CALLBACK_PATH}`,
 });
 
 const server = createServer(async (request, response) => {
@@ -65,10 +65,10 @@ const server = createServer(async (request, response) => {
       return send(200, 'application/json', JSON.stringify(clientMetadataDocument({
         clientId: `${publicUrl}/oauth/client-metadata.json`,
         clientName: 'Bailey',
-        redirectUris: [`${publicUrl}/oauth/callback`],
+        redirectUris: [`${publicUrl}${CHOWDECK_CALLBACK_PATH}`],
       })));
     }
-    if (url.pathname === '/oauth/callback') {
+    if (url.pathname === CHOWDECK_CALLBACK_PATH) {
       const refused = url.searchParams.get('error') ?? '';
       const code = url.searchParams.get('code') ?? '';
       const state = url.searchParams.get('state') ?? '';

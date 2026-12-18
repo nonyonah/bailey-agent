@@ -15,7 +15,7 @@ import path from 'node:path';
 import { ChowdeckConnections } from '../src/merchants/chowdeck/connection.ts';
 import { FileConnectionStore } from '../src/merchants/chowdeck/filestore.ts';
 import { ChowdeckMcpClient } from '../src/merchants/chowdeck/client.ts';
-import { CHOWDECK_PRODUCTION, CHOWDECK_SANDBOX } from '../src/merchants/chowdeck/oauth.ts';
+import { CHOWDECK_CALLBACK_PATH, CHOWDECK_PRODUCTION, CHOWDECK_SANDBOX } from '../src/merchants/chowdeck/oauth.ts';
 
 const workDir = path.join(homedir(), '.capy', 'work');
 const keyFile = process.env.CHOWDECK_KEY_FILE ?? path.join(workDir, 'chowdeck.key');
@@ -36,7 +36,7 @@ const connections = new ChowdeckConnections({
   key: await readFile(keyFile),
   environment,
   clientId: `${publicUrl}/oauth/client-metadata.json`,
-  redirectUri: `${publicUrl}/oauth/callback`,
+  redirectUri: `${publicUrl}${CHOWDECK_CALLBACK_PATH}`,
 });
 
 // The token is read per request, so a refresh mid-session is picked up.

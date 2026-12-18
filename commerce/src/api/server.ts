@@ -13,7 +13,7 @@ import { paymentModeChoices, paymentModeStatement, paymentModesLine } from '../c
 import { searchSupermart } from '../merchants/supermart/search.ts';
 import { isSupermartItemId, supermartQuote, type SupermartQuoteInput } from '../merchants/supermart/quote.ts';
 import { readDelivery } from '../merchants/browser/shipping.ts';
-import { clientMetadataDocument } from '../merchants/chowdeck/oauth.ts';
+import { CHOWDECK_CALLBACK_PATH, clientMetadataDocument } from '../merchants/chowdeck/oauth.ts';
 import type { ChowdeckConnections } from '../merchants/chowdeck/connection.ts';
 import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '../core/merchant.ts';
 import { processorRail, type PayoutRail, type ProcessorRail } from '../payments/rails.ts';
@@ -695,6 +695,9 @@ export function createApiServer(options: ApiOptions) {
         ok: true,
         at: new Date(at).toISOString(),
         ...(options.signIn ? { sign_in: options.signIn } : {}),
+        // Which build answered. A host sets this; without it there is no way from
+        // outside to tell a fix that has not deployed from a fix that did not work.
+        ...(process.env.RENDER_GIT_COMMIT ? { commit: process.env.RENDER_GIT_COMMIT.slice(0, 7) } : {}),
       });
       return;
     }
@@ -708,7 +711,7 @@ export function createApiServer(options: ApiOptions) {
       send(response, 200, clientMetadataDocument({
         clientId: `${publicUrl}/oauth/client-metadata.json`,
         clientName: 'Bailey',
-        redirectUris: [`${publicUrl}/oauth/callback`],
+        redirectUris: [`${publicUrl}${CHOWDECK_CALLBACK_PATH}`],
       }));
       return;
     }
@@ -1358,7 +1361,7 @@ export function createApiServer(options: ApiOptions) {
 
     // The store sends the person back here after they sign in and consent. No key:
     // the browser is the caller, and the state is what proves which connection it is.
-    if (method === 'GET' && path === '/oauth/callback') {
+    if (method === 'GET' && (path === CHOWDECK_CALLBACK_PATH || path === '/oauth/callback')) {
       const chowdeck = options.chowdeck ?? null;
       if (!chowdeck) throw new CommerceError('not_found', 'this deployment has no store connection configured');
       const refused = url.searchParams.get('error') ?? '';
@@ -1366,15 +1369,60 @@ export function createApiServer(options: ApiOptions) {
       const state = url.searchParams.get('state') ?? '';
       const page = (title: string, body: string) =>
         `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body style="font-family:system-ui;max-width:34rem;margin:4rem auto;line-height:1.5"><h1>${title}</h1><p>${body}</p></body></html>`;
+      const pageWithLink = (title: string, body: string, linkUrl: string) =>
+        `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body style="font-family:system-ui;max-width:34rem;margin:4rem auto;line-height:1.5"><h1>${title}</h1><p>${body}</p><p><a href="${linkUrl}" style="display:inline-block;padding:12px 20px;border-radius:999px;background:#0b1015;color:#fff;text-decoration:none">Open the fresh link</a></p></body></html>`;
       if (refused !== '') {
         response.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
         response.end(page('Not connected', 'The store did not authorize this connection. You can close this page and try again.'));
         return;
       }
       if (code === '' || state === '') throw new CommerceError('invalid_input', 'the callback needs a code and a state');
-      const done = await chowdeck.finish({ code, state });
-      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      response.end(page('Connected', `Chowdeck is connected until ${new Date(done.expiresAt).toISOString()}. You can close this page.`));
+      try {
+        const done = await chowdeck.finish({ code, state });
+        response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        response.end(page('Connected', `Chowdeck is connected until ${new Date(done.expiresAt).toISOString()}. You can close this page.`));
+      } catch {
+        // An expired link is a person who read the message late, not a fault. The
+        // state is ours and still names them, so a fresh one costs one tap here
+        // instead of a trip back to the conversation to ask again.
+        const fresh = await chowdeck.restart(state).catch(() => null);
+        if (fresh !== null) {
+          response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+          response.end(
+            pageWithLink(
+              'That link had expired',
+              'Chowdeck took longer than the link is good for. Here is a fresh one, remade for the same account — open it to finish.',
+              fresh.url,
+            ),
+          );
+          return;
+        }
+        response.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
+        response.end(
+          page(
+            'That link is no longer valid',
+            'The sign-in link expired and cannot be remade. Ask Bailey to reconnect Chowdeck — it takes one tap — and you can close this page.',
+          ),
+        );
+      }
+      return;
+    }
+
+    // The same remaking, for a page that links here before the callback is reached.
+    if (method === 'GET' && path === '/v1/connections/chowdeck/restart') {
+      const chowdeck = options.chowdeck ?? null;
+      if (!chowdeck) throw new CommerceError('not_found', 'this deployment has no store connection configured');
+      const state = url.searchParams.get('state') ?? '';
+      const fresh = state === '' ? null : await chowdeck.restart(state).catch(() => null);
+      if (fresh === null) {
+        response.writeHead(410, { 'content-type': 'text/html; charset=utf-8' });
+        response.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>That link is no longer valid</title></head><body style="font-family:system-ui;max-width:34rem;margin:4rem auto;line-height:1.5"><h1>That link is no longer valid</h1><p>Ask Bailey to reconnect Chowdeck — it takes one tap. You can close this page.</p></body></html>`,
+        );
+        return;
+      }
+      response.writeHead(302, { location: fresh.url });
+      response.end();
       return;
     }
 
@@ -1415,7 +1463,7 @@ export function createApiServer(options: ApiOptions) {
         connect_url: started.url,
         state: started.state,
         expires_at: new Date(started.expiresAt).toISOString(),
-        next_step: 'Send connect_url to the person. They sign in to Chowdeck themselves and consent; the store sends them back to /oauth/callback, which stores the connection. Never ask for their password or one-time code.',
+        next_step: 'Send connect_url to the person. They sign in to Chowdeck themselves and consent; the store sends them back to /oauth/chowdeck/callback, which stores the connection. Never ask for their password or one-time code.',
       });
       return;
     }

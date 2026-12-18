@@ -20,6 +20,7 @@ import { browserFromEnv } from './browser/remote.ts';
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { KongaAdapter } from './merchants/konga/adapter.ts';
 import { ChowdeckAdapter } from './merchants/chowdeck/adapter.ts';
+import { CHOWDECK_CALLBACK_PATH } from './merchants/chowdeck/oauth.ts';
 import { ChowdeckConnections } from './merchants/chowdeck/connection.ts';
 import { CHOWDECK_PRODUCTION, CHOWDECK_SANDBOX, type ChowdeckEnvironment } from './merchants/chowdeck/oauth.ts';
 import { jforceFromEnv, type AffiliateConfig } from './merchants/jumia/affiliate.ts';
@@ -190,7 +191,7 @@ export function chowdeckFromEnv(env: NodeJS.ProcessEnv, store: Store): ChowdeckC
   const configured = String(env.CHOWDECK_CLIENT_ID ?? '').trim();
   const clientId = configured !== '' ? configured : publicUrl !== '' ? `${publicUrl}/oauth/client-metadata.json` : '';
   const redirectUri = String(env.CHOWDECK_REDIRECT_URI ?? '').trim()
-    || (publicUrl !== '' ? `${publicUrl}/oauth/callback` : '');
+    || (publicUrl !== '' ? `${publicUrl}${CHOWDECK_CALLBACK_PATH}` : '');
   if (clientId === '' || redirectUri === '') return null;
   const environment = chowdeckEnvironmentFromEnv(env);
   return new ChowdeckConnections({
