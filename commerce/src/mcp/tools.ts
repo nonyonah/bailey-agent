@@ -52,6 +52,12 @@ export const schemas = {
         .max(80)
         .optional()
         .describe('Where the person is, such as "Lekki" or "Enugu". Decides the address, availability and delivery price, so ask once rather than assuming Lagos.'),
+      address: z
+        .string()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe('Their street and area, such as "Ogui Road, Enugu". Chowdeck prices against a real address; a bare city is an outline it delivers nothing to, so pass this whenever you know it.'),
       category: z.string().max(80).optional(),
       limit: z.number().int().min(1).max(20).optional(),
       user_ref: z.string().min(1).max(200).optional().describe('Your own reference for this person; we store only a salted hash.'),
@@ -59,7 +65,7 @@ export const schemas = {
   },
   store_connect: {
     description:
-      'Connect a store the person authorizes themselves, or ask whether that connection still holds. Chowdeck is the store this exists for: its connection expires and has to be re-authorized, and every read and price goes through it. Start returns a link the person opens in their own browser to sign in and consent; nothing here ever sees their password, PIN or one-time code.',
+      'Connect a store the person authorizes themselves, or ask whether that connection still holds. Chowdeck is the store this exists for, and its agent connection is off by default: searching, pricing and buying there run on the store’s own website, which needs no connection, and the connection only restores paying inside the Chowdeck app. Start returns a link the person opens in their own browser to sign in and consent; nothing here ever sees their password, PIN or one-time code.',
     inputSchema: z.object({
       store: z.enum(['chowdeck']),
       action: z.enum(['start', 'status']).optional().describe('start (the default) returns a fresh link; status says whether the connection still holds.'),
@@ -77,7 +83,7 @@ export const schemas = {
         .enum(['handoff', 'browser'])
         .optional()
         .describe(
-          'How the person pays. handoff (the default) leaves payment to them in the store’s own app. browser has Bailey fill the store’s own website and pay with the vault card; Chowdeck is the store this exists for, and its checkout wants a linked website sign-in before it will take a card.',
+          'How the person pays. browser fills the store’s own website and pays with the vault card; Chowdeck runs this way while its agent connection is off, and its checkout wants the person signed in at chowdeck.com once before it takes a card. handoff leaves payment to them in the store’s own app and needs that agent connection, so it is refused while the connection is off.',
         ),
     }),
   },
@@ -95,7 +101,7 @@ export const schemas = {
         .enum(['handoff', 'browser'])
         .optional()
         .describe(
-          'How the person pays. handoff (the default) leaves payment to them in the store’s own app. browser has Bailey fill the store’s own website and pay with the vault card; Chowdeck is the store this exists for, and its checkout wants a linked website sign-in before it will take a card.',
+          'How the person pays. browser fills the store’s own website and pays with the vault card; Chowdeck runs this way while its agent connection is off, and its checkout wants the person signed in at chowdeck.com once before it takes a card. handoff leaves payment to them in the store’s own app and needs that agent connection, so it is refused while the connection is off.',
         ),
       payment_method: z
         .string()
@@ -373,6 +379,7 @@ export function createToolHandlers(options: {
       limit?: number;
       user_ref?: string;
       city?: string;
+      address?: string;
       merchant?: string;
     }): Promise<ToolResult> {
       try {
@@ -382,6 +389,7 @@ export function createToolHandlers(options: {
           limit: input.limit,
           ...(input.merchant ? { merchant: input.merchant } : {}),
           ...(input.city ? { city: input.city } : {}),
+          ...(input.address ? { address: input.address } : {}),
           ...(userRef ? { userRef } : {}),
         }));
       } catch (error) {

@@ -86,6 +86,7 @@ after(async () => {
 function adapter() {
   return new ChowdeckAdapter({
     endpoint,
+    mcp: true,
     tokens: () => Promise.resolve({
       accessToken: 'access-1',
       refreshToken: null,

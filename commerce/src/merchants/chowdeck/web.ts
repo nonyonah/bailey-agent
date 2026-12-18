@@ -183,7 +183,17 @@ export async function setWebAddress(run: Run, address: string, options: WebOptio
   if (current !== null && sameAddress(current.pretty, address)) return current;
 
   const control = page.getByRole('button', { name: /select an address|delivery to/i }).first();
-  if ((await control.count().catch(() => 0)) === 0) {
+  // The store draws its address control after the page hydrates, so a cold load
+  // needs the wait rather than an immediate count.
+  const offered = await page
+    .waitForFunction(
+      () => Array.from(document.querySelectorAll('button')).some((button) => /select an address|delivery to/i.test(button.textContent ?? '')),
+      undefined,
+      { timeout },
+    )
+    .then(() => true)
+    .catch(() => false);
+  if (!offered || (await control.count().catch(() => 0)) === 0) {
     throw new CommerceError('store_unavailable', 'the Chowdeck store did not offer an address to change');
   }
   await control.click({ timeout });

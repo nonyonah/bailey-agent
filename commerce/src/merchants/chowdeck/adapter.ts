@@ -41,6 +41,7 @@ import type {
   Variant,
 } from '../../core/merchant.ts';
 import type { BrowserProvider, RunContext } from '../../browser/session.ts';
+import { ChowdeckWebApi, type WebPlace, type WebProduct, type WebVendor } from './webapi.ts';
 import { CommerceError } from '../../core/errors.ts';
 import { addMoney, moneyFromUnits, type Money } from '../../core/money.ts';
 import { hashTerms } from '../../core/ids.ts';
@@ -79,6 +80,14 @@ export interface ChowdeckAdapterOptions {
   readonly sessionTtlSeconds?: number;
   /** How long a browser step may take before it is called unanswered. */
   readonly webTimeoutMs?: number;
+  /**
+   * Speak to the store's agent surface (MCP) for the catalogue. Off by default:
+   * the MCP answers only for a connected account, and the store's own website
+   * API answers a guest, which is what a search needs.
+   */
+  readonly mcp?: boolean;
+  /** The store's website API; tests pass one, production builds the default. */
+  readonly api?: ChowdeckWebApi;
 }
 
 interface VendorRow {
@@ -156,13 +165,87 @@ function priceOf(units: number | undefined, currency: string): Money | null {
   }
 }
 
+/** Words a shelf can be matched on: a request word like "for" matches nothing. */
+const SEARCH_STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'from', 'some', 'any', 'that', 'this', 'want', 'need', 'please']);
+
+function searchWords(query: string): string[] {
+  const words = query
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((word) => word.length >= 3 && !SEARCH_STOP_WORDS.has(word));
+  return words;
+}
+
+/** How many of the words a name carries; a category word carries none, by design. */
+function matchScore(words: readonly string[], name: string): number {
+  const haystack = name.toLowerCase();
+  return words.reduce((score, word) => (haystack.includes(word) ? score + 1 : score), 0);
+}
+
+/**
+ * What the store calls a whole aisle.
+ *
+ * The store searches what a shop sells, so "groceries" matches nothing — no shop
+ * sells a thing by that name. The word a person uses for an aisle is turned into
+ * the word the store uses for the kind of shop that stocks it.
+ */
+const AISLE_TERMS: ReadonlyArray<{ readonly ask: RegExp; readonly term: string }> = [
+  { ask: /grocer|supermarket|provision|shopping|staple|basket|foodstuff/i, term: 'supermarket' },
+  { ask: /pharmac|medicine|drug|chemist|tablet/i, term: 'pharmacy' },
+  { ask: /restaurant|takeaway|takeout|jollof|fast food/i, term: 'restaurant' },
+];
+
+/** What a grocery run is actually made of, so an aisle does not answer with the bar. */
+const STAPLES = [
+  'rice', 'beans', 'oil', 'milk', 'bread', 'egg', 'tomato', 'pepper', 'onion', 'garri',
+  'flour', 'sugar', 'salt', 'water', 'soap', 'detergent', 'noodle', 'pasta', 'spaghetti',
+  'cereal', 'butter', 'margarine', 'yam', 'plantain', 'chicken', 'fish', 'meat', 'tin',
+  'biscuit', 'juice', 'tea', 'coffee', 'seasoning', 'maggi', 'crayfish', 'vegetable',
+];
+
+function stapleScore(name: string): number {
+  const haystack = name.toLowerCase();
+  return STAPLES.reduce((score, word) => (haystack.includes(word) ? score + 1 : score), 0);
+}
+
+function aisleTerm(query: string): string | null {
+  for (const entry of AISLE_TERMS) if (entry.ask.test(query)) return entry.term;
+  return null;
+}
+
+function webSlug(value: string): string {
+  return value.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+/** The segment the store's own vendor URLs use for a kind of shop. */
+function vendorTypePath(type: string): string {
+  const clean = webSlug(type);
+  if (clean === 'supermarket' || clean === 'supermarkets') return 'supermarkets';
+  if (clean === 'restaurant' || clean === 'restaurants') return 'restaurants';
+  if (clean === 'pharmacy' || clean === 'pharmacies') return 'pharmacies';
+  if (clean === 'local-market' || clean === 'local-markets') return 'local-market';
+  return clean;
+}
+
+/** The shop's own page, built the way the store builds it. */
+function vendorUrl(vendor: WebVendor): string {
+  const city = webSlug(vendor.location);
+  const type = vendorTypePath(vendor.type);
+  return city !== '' && type !== '' && vendor.slug !== ''
+    ? `https://chowdeck.com/store/${city}/${type}/${vendor.slug}`
+    : 'https://chowdeck.com/store';
+}
+
 export class ChowdeckAdapter implements MerchantAdapter {
   readonly id = CHOWDECK_MERCHANT;
   /**
-   * Handoff pays in the Chowdeck app from the customer's own wallet or saved card.
-   * Browser pays on the store's own checkout, which is where a card exists at all.
+   * Handoff pays in the Chowdeck app from the customer's own wallet or saved card,
+   * and needs the store's agent connection. Browser pays on the store's own
+   * checkout, which is where a card exists at all and where a guest can shop.
    */
-  readonly modes: readonly OrderMode[] = ['handoff', 'browser'];
+  get modes(): readonly OrderMode[] {
+    return this.#options.mcp === true ? ['handoff', 'browser'] : ['browser'];
+  }
   /** The vault card, for a cart paid on chowdeck.com's own checkout. */
   readonly rails: readonly MerchantRailId[] = ['card_vault'];
   readonly allowlist: readonly string[] = [...CHOWDECK_WEB_ALLOWLIST];
@@ -170,6 +253,7 @@ export class ChowdeckAdapter implements MerchantAdapter {
   readonly #origin: string;
   readonly #sessionTtl: number;
   readonly #webTimeout: number;
+  #web: ChowdeckWebApi | undefined;
 
   constructor(options: ChowdeckAdapterOptions) {
     this.#options = options;
@@ -205,6 +289,11 @@ export class ChowdeckAdapter implements MerchantAdapter {
     return this.#options.currency ?? 'NGN';
   }
 
+  #api(): ChowdeckWebApi {
+    this.#web ??= this.#options.api ?? new ChowdeckWebApi();
+    return this.#web;
+  }
+
   async #client(context: MerchantContext): Promise<ChowdeckMcpClient> {
     const tokens = await this.#options.tokens(context.userId);
     if (!tokens) {
@@ -232,6 +321,7 @@ export class ChowdeckAdapter implements MerchantAdapter {
   }
 
   async search(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
+    if (this.#options.mcp !== true) return this.#searchOnWeb(input, context);
     const client = await this.#client(context);
     try {
       const address = await this.#address(client, context.city);
@@ -292,8 +382,112 @@ export class ChowdeckAdapter implements MerchantAdapter {
     };
   }
 
+  /**
+   * The store's own catalogue, read the way its website reads it.
+   *
+   * The place decides the answer: the store lists the shops that deliver there, so
+   * a search for Enugu answers with Enugu shops instead of whatever the default
+   * city happens to be. A query that names a shop rather than a product still
+   * answers with that shop's shelf, which is what "groceries" means.
+   */
+  async #searchOnWeb(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
+    const limit = Math.min(Math.max(input.limit, 1), 20);
+    const api = this.#api();
+    const places = await api.places(input.address ?? context.city);
+    // The city on its own geocodes to the city's outline, which the store prices
+    // nothing against; the street does. Ask each place in turn which has shops.
+    const ask = async (query: string): Promise<{ vendors: WebVendor[]; place: WebPlace }> => {
+      for (const candidate of places.slice(0, 3)) {
+        const found = await api.vendors(candidate.id, query);
+        if (found.length > 0) return { vendors: found, place: candidate };
+      }
+      return { vendors: [], place: places[0] as WebPlace };
+    };
+    let { vendors, place } = await ask(input.query);
+    if (vendors.length === 0) {
+      // An aisle word matches no shop, so the shop that stocks the aisle answers.
+      const term = aisleTerm(input.query);
+      if (term !== null) ({ vendors, place } = await ask(term));
+    }
+    if (vendors.length === 0) {
+      throw new CommerceError(
+        'not_found',
+        `Chowdeck has no shop for "${input.query}" delivering to "${input.address ?? context.city}": it prices against a street and area, so ask the person where exactly they are`,
+        { query: input.query.slice(0, 80), place: input.address ?? context.city },
+      );
+    }
+    // A closed shop cannot be bought from, but it is still what the person asked
+    // for, so it only answers when nothing open does.
+    const open = vendors.filter((vendor) => vendor.isOpen);
+    const shops = (open.length > 0 ? open : vendors).slice(0, 3);
+    const words = searchWords(input.query);
+    const found: Array<{ item: SearchItem; score: number }> = [];
+    const aisle = aisleTerm(input.query) !== null;
+    for (const vendor of shops) {
+      // The search states what it matched, so a menu is only needed when it did not.
+      const stated = vendor.products.filter((product) => product.inStock);
+      const products = stated.length > 0 ? stated : (await api.menu(vendor.id)).filter((product) => product.inStock);
+      const scored = products.map((product) => ({
+        product,
+        score: matchScore(words, product.name),
+        staple: aisle ? stapleScore(product.name) : 0,
+      }));
+      const matched = scored.filter((entry) => entry.score > 0);
+      // An aisle asks for a shop's staples, not for whatever it lists first.
+      const shelf = (matched.length > 0
+        ? matched
+        : scored.slice().sort((left, right) => right.staple - left.staple).slice(0, limit)
+      ).slice(0, limit);
+      for (const entry of shelf) {
+        const item = this.#webItem(vendor, entry.product);
+        if (item !== null) found.push({ item, score: entry.score + entry.staple });
+      }
+      if (found.length >= limit) break;
+    }
+    if (found.length === 0) {
+      throw new CommerceError(
+        'not_found',
+        `Chowdeck found nothing for "${input.query}" near ${place.pretty}: the shops it matched list no items right now`,
+        { query: input.query.slice(0, 80), place: place.pretty },
+      );
+    }
+    found.sort((left, right) => right.score - left.score);
+    return { items: found.slice(0, limit).map((entry) => entry.item), cached: false };
+  }
+
+  #webItem(vendor: WebVendor, product: WebProduct): SearchItem | null {
+    const price = priceOf(product.units, product.currency || this.#currency);
+    if (price === null) return null;
+    return {
+      id: chowdeckItemId(vendor.id, product.id),
+      merchant: this.id,
+      title: product.name,
+      price,
+      image: product.image || vendor.logo,
+      url: vendorUrl(vendor),
+    };
+  }
+
   async item(id: string, context: MerchantContext): Promise<ItemDetail> {
     const { vendorId, productId } = parseChowdeckItemId(id);
+    if (this.#options.mcp !== true) {
+      const product = (await this.#api().menu(vendorId)).find((entry) => entry.id === productId);
+      if (!product) throw new CommerceError('not_found', 'this shop no longer lists that item');
+      const price = priceOf(product.units, product.currency);
+      if (price === null) throw new CommerceError('store_unavailable', 'this item stated no price');
+      const variants: readonly Variant[] = [];
+      const addOns: readonly AddOn[] = [];
+      return {
+        id,
+        merchant: this.id,
+        title: product.name,
+        price,
+        image: product.image,
+        url: 'https://chowdeck.com/store',
+        variants,
+        addOns,
+      };
+    }
     const client = await this.#client(context);
     try {
       const products = toolData<ProductRow[]>(
@@ -326,6 +520,13 @@ export class ChowdeckAdapter implements MerchantAdapter {
       throw new CommerceError('invalid_input', 'quantity must be a whole number from 1 to 20');
     }
     if (request.mode === 'browser') return this.#quoteOnWeb(request, context);
+    if (this.#options.mcp !== true) {
+      throw new CommerceError(
+        'merchant_unsupported',
+        'Chowdeck is bought on its own website while its agent connection is off: quote with mode "browser", which prices the store’s own cart',
+        { modes: ['browser'] },
+      );
+    }
     const { vendorId, productId } = parseChowdeckItemId(request.itemId);
     const client = await this.#client(context);
     try {
@@ -461,6 +662,41 @@ export class ChowdeckAdapter implements MerchantAdapter {
     throw new CommerceError('payment_failed', 'Chowdeck offers no way to pay this order; add a card or top up the wallet in the app');
   }
 
+  /**
+   * What the store calls this item and what it charges.
+   *
+   * The site finds an item by its name, so the name is what a browser quote needs;
+   * the website API states it with nobody connected, which is what lets the browser
+   * path run while the agent connection is off.
+   */
+  async #advertised(
+    vendorId: number,
+    productId: number,
+    context: MerchantContext,
+  ): Promise<{ name: string; price: Money | null; currency: string }> {
+    if (this.#options.mcp !== true) {
+      const product = (await this.#api().menu(vendorId)).find((entry) => entry.id === productId);
+      if (!product) throw new CommerceError('not_found', 'this shop no longer lists that item');
+      return { name: product.name, price: priceOf(product.units, product.currency), currency: product.currency };
+    }
+    const client = await this.#client(context);
+    try {
+      const products = toolData<ProductRow[]>(
+        await client.callTool('get_vendor_catalog', { vendor_id: vendorId }),
+        'get_vendor_catalog',
+      );
+      const product = products.find((entry) => entry.id === productId);
+      if (!product) throw new CommerceError('not_found', 'this vendor no longer lists that item');
+      return {
+        name: product.name ?? '',
+        price: priceOf(product.price, product.currency ?? this.#currency),
+        currency: product.currency ?? this.#currency,
+      };
+    } finally {
+      await client.close();
+    }
+  }
+
   #titleFromCart(cart: CartRow): string | null {
     const first = cart.cart_items?.[0];
     return first?.name ?? null;
@@ -490,26 +726,13 @@ export class ChowdeckAdapter implements MerchantAdapter {
       );
     }
     const { vendorId, productId } = parseChowdeckItemId(request.itemId);
-    const client = await this.#client(context);
-    const advertised = await (async () => {
-      try {
-        const products = toolData<ProductRow[]>(
-          await client.callTool('get_vendor_catalog', { vendor_id: vendorId }),
-          'get_vendor_catalog',
-        );
-        const product = products.find((entry) => entry.id === productId);
-        if (!product) throw new CommerceError('not_found', 'this vendor no longer lists that item');
-        return product;
-      } finally {
-        await client.close();
-      }
-    })();
-    const name = (advertised.name ?? '').trim();
+    const advertised = await this.#advertised(vendorId, productId, context);
+    const name = advertised.name.trim();
     if (name === '') {
       throw new CommerceError('store_unavailable', 'the catalogue did not name this item, and the store finds it by name');
     }
-    const currency = (advertised.currency ?? this.#currency) as Money['currency'];
-    const advertisedPrice = priceOf(advertised.price, advertised.currency ?? this.#currency);
+    const currency = (advertised.currency || this.#currency) as Money['currency'];
+    const advertisedPrice = advertised.price;
     const address = request.delivery.address;
     const typed = [address.street, address.city].filter((part) => part.trim() !== '').join(', ');
     const now = this.#now;

@@ -286,6 +286,7 @@ function adapter() {
     endpoint,
     origin,
     provider,
+    mcp: true,
     tokens: async () => ({ accessToken: 'access-1' }) as never,
     webTimeoutMs: 8_000,
   });
