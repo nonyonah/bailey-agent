@@ -75,6 +75,10 @@ function recorder() {
         note: '',
       };
     },
+    async search(query: string, options: { merchant?: string; city?: string; userRef?: string } = {}) {
+      seen.push({ tool: 'search', userRef: options.userRef ?? '' });
+      return { items: [], cached: false, merchant: options.merchant ?? 'supermart', city: options.city ?? null, query };
+    },
     async startStoreConnection(provider: string, userRef: string) {
       seen.push({ tool: 'startStoreConnection', userRef });
       return {
@@ -483,5 +487,27 @@ describe('a store connection asked for over chat', async () => {
     const body = text(await handlers.storeConnect({ store: 'chowdeck', action: 'status' })) as { connected: boolean };
     assert.equal(body.connected, false);
     assert.deepEqual(seen, [{ tool: 'storeConnection', userRef: 'person-7' }]);
+  });
+});
+
+describe('a search asked where the person is', async () => {
+  it('passes the store and the place through, and says which store answered', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const body = text(await handlers.search({ query: 'groceries for the week', merchant: 'chowdeck', city: 'Enugu' })) as {
+      merchant: string;
+      city: string;
+    };
+    assert.equal(body.merchant, 'chowdeck');
+    assert.equal(body.city, 'Enugu');
+    assert.deepEqual(seen, [{ tool: 'search', userRef: 'person-7' }]);
+  });
+
+  it('leaves both alone when the caller does not know them, rather than guessing Lagos', async () => {
+    const { client } = recorder();
+    const handlers = createToolHandlers({ client });
+    const body = text(await handlers.search({ query: 'rice' })) as { merchant: string; city: string | null };
+    assert.equal(body.merchant, 'supermart');
+    assert.equal(body.city, null);
   });
 });

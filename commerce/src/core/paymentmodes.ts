@@ -91,3 +91,15 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
     'Which one?',
   ].join(' ');
 }
+
+/**
+ * Which mode is in force, said plainly, for a quote or an order. The person chose
+ * between two things once; every step that follows repeats which one they are in,
+ * so nobody has to remember the earlier message to know who is paying.
+ */
+export function paymentModeStatement(merchant: string, mode: OrderMode): string {
+  const store = merchantLabel(merchant);
+  return mode === 'browser'
+    ? `Bailey is paying ${store} with the card in your vault; you approve once with your passkey.`
+    : `You are paying in ${store}'s own app — from your wallet, or the card you already keep there.`;
+}

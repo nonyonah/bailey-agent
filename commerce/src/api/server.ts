@@ -9,7 +9,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { CommerceError, asCommerceError } from '../core/errors.ts';
-import { paymentModeChoices, paymentModesLine } from '../core/paymentmodes.ts';
+import { paymentModeChoices, paymentModeStatement, paymentModesLine } from '../core/paymentmodes.ts';
 import { searchSupermart } from '../merchants/supermart/search.ts';
 import { isSupermartItemId, supermartQuote, type SupermartQuoteInput } from '../merchants/supermart/quote.ts';
 import { readDelivery } from '../merchants/browser/shipping.ts';
@@ -1681,6 +1681,7 @@ export function createApiServer(options: ApiOptions) {
       notify(stored);
       send(response, 201, {
         ...orderView(stored),
+        paying: paymentModeStatement(stored.merchant, terms.mode),
         checkout_url: productUrl,
         approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${stored.id}&terms=${encodeURIComponent(hashTerms(terms))}&sig=${approvalSignature(options.approvalSecret, stored.id, hashTerms(terms))}`,
         next_step: 'The person approves this ceiling on the link. Then POST /v1/orders/:id/place-transfer drives the store, places the order and hands back the account and order number to pay from their own bank.',
@@ -2430,6 +2431,10 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('merchant_blocked', 'Jumia is switched off on this deployment while its bot wall is solved; searching Supermart instead', { merchant: 'supermart' });
       }
       const ref = userRefOf(body, false);
+      // Where the person is decides which saved address, which branches deliver and
+      // what the delivery fee is; a search that assumes Lagos is wrong everywhere else.
+      const city = typeof body.city === 'string' ? body.city.trim() : '';
+      if (city.length > 80) throw new CommerceError('invalid_input', 'city must be 80 characters or fewer');
       if (merchant === 'supermart') {
         const result = await searchSupermart(query, typeof body.limit === 'number' ? body.limit : 10);
         if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
@@ -2439,12 +2444,13 @@ export function createApiServer(options: ApiOptions) {
             price: asAmount(item.price), image: item.image, url: item.url,
           })),
           cached: result.cached,
+          merchant,
         });
         return;
       }
       const result = await viaQueue(merchant, () => options.registry.get(merchant).search(
         { query, category: typeof body.category === 'string' ? body.category : undefined, limit: typeof body.limit === 'number' ? body.limit : 10 },
-        contextOf(developer.id, ref),
+        contextOf(developer.id, ref, city === '' ? undefined : city),
       ));
       if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
       send(response, 200, {
@@ -2457,6 +2463,7 @@ export function createApiServer(options: ApiOptions) {
           url: item.url,
         })),
         cached: result.cached,
+        merchant,
       });
       return;
     }
@@ -2546,6 +2553,7 @@ export function createApiServer(options: ApiOptions) {
         mode: terms.mode,
         payment_modes: paymentModeChoices(terms.merchant, modes),
         say_this: paymentModesLine(terms.merchant, modes),
+        paying: paymentModeStatement(terms.merchant, terms.mode),
         expires_at: new Date(terms.expiresAt).toISOString(),
       });
       return;
@@ -2600,6 +2608,7 @@ export function createApiServer(options: ApiOptions) {
       notify(stored);
       send(response, 201, {
         ...orderView(stored),
+        paying: paymentModeStatement(stored.merchant, mode),
         approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${stored.id}&terms=${encodeURIComponent(termsHash)}&sig=${approvalSignature(options.approvalSecret, stored.id, termsHash)}`,
       });
       return;

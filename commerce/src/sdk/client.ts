@@ -84,10 +84,14 @@ export interface QuoteView {
   }>;
   /** A sentence offering them, ready to send as it stands. */
   readonly say_this?: string;
+  /** Which way this one is being paid, said plainly. */
+  readonly paying?: string;
   readonly expires_at: string;
 }
 
 export interface OrderView {
+  /** Which way this is being paid, said plainly. */
+  readonly paying?: string;
   readonly order_id: string;
   readonly status: string;
   readonly merchant: string;
@@ -356,8 +360,11 @@ export class CommerceClient {
     return parsed as T;
   }
 
-  search(query: string, options: { category?: string; limit?: number; userRef?: string } = {}) {
-    return this.#call<{ items: SearchItem[]; cached: boolean }>('/v1/search', {
+  search(
+    query: string,
+    options: { category?: string; limit?: number; userRef?: string; city?: string; merchant?: string } = {},
+  ) {
+    return this.#call<{ items: SearchItem[]; cached: boolean; merchant?: string }>('/v1/search', {
       method: 'POST',
       body: JSON.stringify({ query, ...options, user_ref: options.userRef }),
     });

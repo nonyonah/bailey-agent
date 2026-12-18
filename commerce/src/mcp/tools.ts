@@ -37,9 +37,21 @@ export function toDelivery(input: DeliveryInput) {
 export const schemas = {
   search: {
     description:
-      'Search the deployment’s shop for products, with prices read from the store itself. Supermart answers today and delivers in Lagos; Jumia is switched off while its bot wall is solved, and says so instead of pretending the catalogue is empty.',
+      'Search one store for what the person wants, with prices read from the store itself. Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu; Supermart answers a plain search by default; Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty. Put the intent in the query in the person’s own words — "groceries for the week", "rice and stew", "malaria tablets" — and pass city whenever you know where they are: the store picks the saved address, the branches that deliver and the delivery fee from it.',
     inputSchema: z.object({
-      query: z.string().min(1).max(200),
+      query: z.string().min(1).max(200).describe('What the person wants, in their own words.'),
+      merchant: z
+        .string()
+        .min(1)
+        .max(40)
+        .optional()
+        .describe('Which store to ask — chowdeck, supermart, jumia or konga. Omit to let this deployment’s default answer; ask the person which store they mean when they name one.'),
+      city: z
+        .string()
+        .min(1)
+        .max(80)
+        .optional()
+        .describe('Where the person is, such as "Lekki" or "Enugu". Decides the address, availability and delivery price, so ask once rather than assuming Lagos.'),
       category: z.string().max(80).optional(),
       limit: z.number().int().min(1).max(20).optional(),
       user_ref: z.string().min(1).max(200).optional().describe('Your own reference for this person; we store only a salted hash.'),
@@ -355,10 +367,23 @@ export function createToolHandlers(options: {
     return resolved;
   };
   return {
-    async search(input: { query: string; category?: string; limit?: number; user_ref?: string }): Promise<ToolResult> {
+    async search(input: {
+      query: string;
+      category?: string;
+      limit?: number;
+      user_ref?: string;
+      city?: string;
+      merchant?: string;
+    }): Promise<ToolResult> {
       try {
         const userRef = input.user_ref ?? options.defaultUserRef;
-        return ok(await options.client.search(input.query, { category: input.category, limit: input.limit, ...(userRef ? { userRef } : {}) }));
+        return ok(await options.client.search(input.query, {
+          category: input.category,
+          limit: input.limit,
+          ...(input.merchant ? { merchant: input.merchant } : {}),
+          ...(input.city ? { city: input.city } : {}),
+          ...(userRef ? { userRef } : {}),
+        }));
       } catch (error) {
         return fail(error);
       }
@@ -545,16 +570,19 @@ export function createToolHandlers(options: {
           mode: input.mode,
           ...(input.payment_method ? { paymentMethod: input.payment_method } : {}),
         });
-        // The quote knows how this store can be paid; the person is the one who has
-        // not been told yet. Saying it in the store's own terms is the tool's job.
+        // The quote knows how this store can be paid and which way this one is being
+        // paid; the person is the one who has not been told. Saying it is the tool's job.
         return ok({
           ...view,
-          ...(view.say_this
-            ? {
-                next_step:
-                  'When the person has not chosen a way to pay yet, send say_this as it stands: it names each option by who pays and asks. Do not invent a third option and do not describe a mode by its code name.',
-              }
-            : {}),
+          next_step: [
+            view.paying ? `Say which way this is being paid before anything else, in these words: “${view.paying}”` : '',
+            view.say_this
+              ? 'If the person has not chosen yet, send say_this as it stands: it names each option by who pays and asks.'
+              : '',
+            'Do not invent a third option and never describe a mode by its code name.',
+          ]
+            .filter((part) => part !== '')
+            .join(' '),
         });
       } catch (error) {
         return fail(error);
@@ -589,8 +617,12 @@ export function createToolHandlers(options: {
         await options.deliverLink?.({ orderId: order.order_id, url: order.approval_url });
         return ok({
           ...order,
-          next_step:
+          next_step: [
+            order.paying ? `Say which way this is being paid before the link: “${order.paying}”` : '',
             'Send this approval link to the person it is for and wait. The purchase is not paid until they approve with their passkey and complete the merchant checkout. Do not approve or pay from the agent.',
+          ]
+            .filter((part) => part !== '')
+            .join(' '),
         });
       } catch (error) {
         return fail(error);

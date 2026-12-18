@@ -219,6 +219,8 @@ describe('the quickstart, end to end', async () => {
     assert.deepEqual(quote.payment_modes?.map((mode) => mode.who_pays), ['you', 'Bailey']);
     assert.match(quote.say_this ?? '', /Jumia takes payment two ways/);
     assert.match(quote.say_this ?? '', /Which one\?$/);
+    // The mode in force, not the mode code: this quote is a handoff.
+    assert.match(quote.paying ?? '', /^You are paying in Jumia's own app/);
   });
 
   it('reports the funnel, consumers and per-merchant success', async () => {
