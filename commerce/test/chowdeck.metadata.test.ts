@@ -51,7 +51,7 @@ describe('the client metadata document', async () => {
       assert.match(response.headers.get('content-type') ?? '', /application\/json/);
       const document = (await response.json()) as Record<string, unknown>;
       assert.equal(document.client_id, 'https://commerce.example/oauth/client-metadata.json');
-      assert.deepEqual(document.redirect_uris, ['https://commerce.example/oauth/callback']);
+      assert.deepEqual(document.redirect_uris, ['https://commerce.example/oauth/chowdeck/callback']);
       assert.equal(document.token_endpoint_auth_method, 'none');
       assert.deepEqual(document.grant_types, ['authorization_code', 'refresh_token']);
       assert.equal(document.application_type, 'web');

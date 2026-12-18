@@ -36,6 +36,17 @@ export const CHOWDECK_PRODUCTION: ChowdeckEnvironment = {
   issuer: 'https://api.chowdeck.com',
 };
 
+/**
+ * Where the store sends the person back.
+ *
+ * Not `/oauth/callback`: this service is also an OAuth server for the agents that
+ * connect to Bailey, and that path belongs to it. Two flows sharing one callback
+ * meant the store's sign-in was answered by the agent sign-in's handler — which
+ * knew nothing of the state and refused every connection with "this sign-in link
+ * expired". One path per flow.
+ */
+export const CHOWDECK_CALLBACK_PATH = '/oauth/chowdeck/callback';
+
 export const CHOWDECK_SANDBOX: ChowdeckEnvironment = {
   resource: 'https://console-api.chowdeck.com/mcp',
   issuer: 'https://console-api.chowdeck.com',

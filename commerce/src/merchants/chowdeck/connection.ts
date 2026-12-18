@@ -30,6 +30,9 @@ const REFRESH_MARGIN_MS = 60_000;
 // exchange still needs the consent that produced it.
 const PENDING_TTL_MS = 30 * 60_000;
 
+/** How long an expired link may mint itself again, before it is only a stale message. */
+const RESTART_TTL_MS = 24 * 3600 * 1000;
+
 /** Where a connection is kept: the three methods this class needs, nothing more. */
 export type ConnectionStore = Pick<Store, 'saveOauthConnection' | 'oauthConnection' | 'deleteOauthConnection'>;
 
@@ -116,8 +119,6 @@ export class ChowdeckConnections {
     const now = this.#now;
     const pending = this.#pending.get(state);
     if (pending) {
-      this.#pending.delete(state);
-      this.#used.set(state, pending.expiresAt);
       if (pending.expiresAt <= now) throw new CommerceError('quote_expired', 'this authorization expired; start again');
       return pending;
     }
@@ -131,8 +132,29 @@ export class ChowdeckConnections {
     if (ticket === null) throw new CommerceError('invalid_input', 'this authorization is unknown or already used; start again');
     const expiresAt = ticket.issuedAt + PENDING_TTL_MS;
     if (expiresAt <= now) throw new CommerceError('quote_expired', 'this authorization expired; start again');
-    this.#used.set(state, expiresAt);
     return { userRefHash: ticket.userRefHash, verifier: ticket.verifier, expiresAt };
+  }
+
+  /** Spent only once the exchange succeeded, so a store that blinks is not a dead link. */
+  #spend(state: string, expiresAt: number): void {
+    this.#pending.delete(state);
+    this.#used.set(state, expiresAt);
+  }
+
+  /**
+   * A fresh link for a sign-in that expired on the way.
+   *
+   * The state is sealed with the same key that mints it, so a state we can open is
+   * a state we sent to that person — an expired link is not a security event, it is
+   * a person who read the message too late. Anything we cannot open, or one older
+   * than a day, is refused: a link that leaked months ago must not restart itself.
+   */
+  async restart(state: string): Promise<{ url: string; state: string; expiresAt: number } | null> {
+    if ((this.#used.get(state) ?? 0) > this.#now) return null;
+    const ticket = this.#open(state);
+    if (ticket === null) return null;
+    if (ticket.issuedAt + RESTART_TTL_MS <= this.#now) return null;
+    return this.start(ticket.userRefHash);
   }
 
   /** Where the person signs in, and the state the callback comes back with. */
@@ -167,8 +189,6 @@ export class ChowdeckConnections {
   /** The callback: exchange the code and keep the tokens encrypted. */
   async finish(input: { code: string; state: string }): Promise<{ userRefHash: string; expiresAt: number }> {
     const pending = this.#verify(input.state);
-    // One use only: a replayed callback must not mint a second connection.
-    this.#pending.delete(input.state);
     const tokens = await exchangeCode({
       server: await this.#discover(),
       resource: this.#options.environment.resource,
@@ -180,6 +200,9 @@ export class ChowdeckConnections {
       now: () => this.#now,
     });
     await this.#save(pending.userRefHash, tokens);
+    // One use only, and only after the exchange worked: a link that failed at the
+    // store's own token endpoint is still the person's to retry.
+    this.#spend(input.state, pending.expiresAt);
     return { userRefHash: pending.userRefHash, expiresAt: tokens.expiresAt };
   }
 
