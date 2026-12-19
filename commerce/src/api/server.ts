@@ -2469,12 +2469,29 @@ export function createApiServer(options: ApiOptions) {
       if (ref.length === 0) throw new CommerceError('invalid_input', "pass user_ref= to read a person's stored card");
       const userRefHash = store.userRefHash(ref, options.userSalt);
       const stored = await store.vaultUser(userRefHash);
-      // The page where they see the card and set what it may spend. It is theirs to
-      // open: the link names them by hash and nothing else.
-      const page = vaultPageLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
-      send(response, 200, stored
-        ? { linked: true, user_id: stored.userId, test_mode: stored.testMode, linked_at: new Date(stored.linkedAt).toISOString(), page_url: page.url, page_expires_at: page.expires_at }
-        : { linked: false, user_id: null, page_url: page.url, page_expires_at: page.expires_at });
+      // The card itself lives in the vault, and the vault's own page is where it is
+      // added, where its rules are set and where auto approval is turned on. That is
+      // the link a person gets; this service's page is the fallback for a deployment
+      // whose vault has no page of its own, and it stays reachable as the limits page.
+      const session = options.vaultSessions ? await options.vaultSessions.create().catch(() => null) : null;
+      if (session !== null) {
+        const expiresAt = Date.parse(session.expires_at);
+        await store.rememberVaultSession({
+          id: session.id, userRefHash, status: session.status, testMode: session.test_mode,
+          createdAt: at, expiresAt: Number.isFinite(expiresAt) ? expiresAt : at + 86_400_000,
+        });
+      }
+      const limits = vaultPageLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
+      const page = session !== null ? { url: session.url, expiresAt: session.expires_at } : { url: limits.url, expiresAt: limits.expires_at };
+      send(response, 200, {
+        ...(stored
+          ? { linked: true, user_id: stored.userId, test_mode: stored.testMode, linked_at: new Date(stored.linkedAt).toISOString() }
+          : { linked: false, user_id: null }),
+        page_url: page.url,
+        page_expires_at: page.expiresAt,
+        limits_url: limits.url,
+        limits_expires_at: limits.expires_at,
+      });
       return;
     }
 

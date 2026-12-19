@@ -295,7 +295,7 @@ export const schemas = {
   },
   vault_status: {
     description:
-      'Whether this person already has a card stored in the vault, and which vault user it belongs to. It also carries the vault page link — where the person sees their card, sets what it may spend, and sees the Bailey limits beside it. Send that link when they ask about their card or their limits. Read it before telling anyone they need to add a card, and say plainly that the card number itself is not visible here.',
+      'Whether this person already has a card stored in the vault, and which vault user it belongs to. It carries two links: page_url is the card vault\'s own page, where the person adds the card, sets its rules and turns auto approval on or off, so send that one when a card is needed or when they ask about their card; limits_url is this service\'s page for the Bailey limits, which bound a USDC transfer and a stock buy. Read it before telling anyone they need to add a card, and say plainly that the card number itself is not visible here.',
     inputSchema: z.object({
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
