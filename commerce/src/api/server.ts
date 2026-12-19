@@ -2722,7 +2722,16 @@ export function createApiServer(options: ApiOptions) {
       send(response, 201, {
         ...orderView(stored),
         paying: paymentModeStatement(stored.merchant, mode),
-        approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${stored.id}&terms=${encodeURIComponent(termsHash)}&sig=${approvalSignature(options.approvalSecret, stored.id, termsHash)}`,
+        // A card order is approved where the card is: the vault's own page asks for
+        // the person's passkey over this exact total, so there is no second approval
+        // link here and nothing to open before the card step.
+        ...(terms.paymentMethod === 'vaulted_card'
+          ? {
+              next_step: 'The vault card pays this order and the vault approves it: call POST /v1/orders/:id/pay-vault, which drives the store and returns the vault\'s own approval link. Send that link to the person; nothing is charged before they approve it there.',
+            }
+          : {
+              approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${stored.id}&terms=${encodeURIComponent(termsHash)}&sig=${approvalSignature(options.approvalSecret, stored.id, termsHash)}`,
+            }),
       });
       return;
     }
@@ -2900,7 +2909,12 @@ export function createApiServer(options: ApiOptions) {
       }
 
       const body = await readBody(request);
-      if (order.approval === null) {
+      // A card order is approved where the card is: the vault asks the person for
+      // their passkey over this exact amount, and that approval is the consent. The
+      // ceiling still holds, because the order's total was priced against max_spend
+      // when it was created and the vault is asked for that same total.
+      const terms = await store.quote(developer.id, order.quoteId);
+      if (order.approval === null && terms.paymentMethod !== 'vaulted_card') {
         throw new CommerceError('approval_required', 'the person has not approved this order yet');
       }
       if (recorded) {
@@ -2921,7 +2935,6 @@ export function createApiServer(options: ApiOptions) {
       const provider = options.provider;
       if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to drive a store with');
       if (!order.checkoutUrl) throw new CommerceError('merchant_unsupported', 'this order has no store page to drive');
-      const terms = await store.quote(developer.id, order.quoteId);
       if (terms.mode !== 'browser') throw new CommerceError('merchant_unsupported', 'this order is not a browser order');
       const address = readDeliveryAddress(body.address);
 

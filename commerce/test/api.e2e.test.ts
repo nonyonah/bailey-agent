@@ -119,6 +119,26 @@ describe('the quickstart, end to end', async () => {
     assert.match(order.approval_url, /\/approve\?order=ord_[0-9a-f]{24}&terms=[^&]+&sig=[0-9a-f]{40}$/);
   });
 
+  it('hands a card order the vault to approve, with no second approval page', async () => {
+    const client = new CommerceClient({ baseUrl, apiKey, client: 'sdk' });
+    const found = await client.search('notebook');
+    const item = found.items[0];
+    assert.ok(item);
+    const quote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 }, { mode: 'browser' });
+    assert.equal(quote.payment_method, 'vaulted_card');
+    const order = await client.createOrder({
+      quoteId: quote.quote_id,
+      mode: 'browser',
+      idempotencyKey: 'card-order-1',
+      maxSpend: { amount: '7000.00', currency: 'NGN' },
+      userRef: 'buyer-card',
+    });
+
+    // The card is approved where the card is, so there is no approval page here.
+    assert.equal(order.approval_url, undefined);
+    assert.match(String((order as unknown as { next_step?: string }).next_step), /pay-vault/);
+  });
+
   it('opens an order approval link as the order page, not the passkey shell', async () => {
     const client = new CommerceClient({ baseUrl, apiKey, client: 'sdk' });
     const found = await client.search('notebook');
