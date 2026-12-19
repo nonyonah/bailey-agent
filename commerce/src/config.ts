@@ -252,8 +252,7 @@ function cap(env: NodeJS.ProcessEnv, name: string, fallback: string): Money {
 }
 
 /** Refuses a transport that is not https: a webhook or review site over http leaks the payload. */
-function httpsUrl(env: NodeJS.ProcessEnv, name: string, fallback?: string): string {
-  const value = env[name] ?? fallback;
+function httpsUrl(value: string, name: string): string {
   if (typeof value !== 'string' || value.length === 0) throw new Error(`${name} is required`);
   let parsed: URL;
   try {
@@ -263,6 +262,30 @@ function httpsUrl(env: NodeJS.ProcessEnv, name: string, fallback?: string): stri
   }
   if (parsed.protocol !== 'https:') throw new Error(`${name} must be https`);
   return value.replace(/\/$/, '');
+}
+
+/** A placeholder host is a link that reaches nothing, which mid-payment is worse than none. */
+function isPlaceholderHost(value: string): boolean {
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || /(^|\.)example\.(com|test|org)$/.test(host);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Where an approval link points.
+ *
+ * The approval page is served by this service, so its own public origin is the
+ * review site a deployment means. A stated placeholder is the one value that
+ * cannot work, so the host's own origin stands in for it when the host states one.
+ */
+function reviewBase(env: NodeJS.ProcessEnv): string {
+  const stated = (env.COMMERCE_REVIEW_BASE_URL ?? '').trim();
+  const own = (env.RENDER_EXTERNAL_URL ?? '').trim();
+  if (stated !== '' && !isPlaceholderHost(stated)) return stated;
+  return own !== '' ? own : stated;
 }
 
 export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig {
@@ -287,7 +310,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   }
   const userSalt = required(env, 'COMMERCE_USER_SALT', 32);
   const approvalSecret = required(env, 'COMMERCE_APPROVAL_SECRET', 40);
-  const reviewBaseUrl = httpsUrl(env, 'COMMERCE_REVIEW_BASE_URL');
+  const reviewBaseUrl = httpsUrl(reviewBase(env), 'COMMERCE_REVIEW_BASE_URL');
 
   const caps: Caps = {
     perOrder: cap(env, 'COMMERCE_CAP_PER_ORDER', '50000.00'),

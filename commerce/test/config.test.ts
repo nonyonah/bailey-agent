@@ -83,4 +83,16 @@ describe('runtime config', async () => {
     assert.equal(config.affiliate?.tracker, '1hao9f64_1heefw7z');
     assert.equal(config.affiliate?.campaign, 'JF_Affiliate_NG');
   });
+
+  it('points an approval link at the service own origin rather than a placeholder', async () => {
+    const healed = boot(await env({ COMMERCE_REVIEW_BASE_URL: 'https://review.example.com', RENDER_EXTERNAL_URL: 'https://bailey-agent.onrender.com' }));
+    assert.equal(healed.reviewBaseUrl, 'https://bailey-agent.onrender.com');
+
+    const unstated = boot(await env({ COMMERCE_REVIEW_BASE_URL: undefined, RENDER_EXTERNAL_URL: 'https://bailey-agent.onrender.com' }));
+    assert.equal(unstated.reviewBaseUrl, 'https://bailey-agent.onrender.com');
+
+    // A host that states neither still refuses to boot with no review site at all.
+    const missing = await env({ COMMERCE_REVIEW_BASE_URL: undefined });
+    assert.throws(() => loadRuntimeConfig(missing as NodeJS.ProcessEnv), /COMMERCE_REVIEW_BASE_URL is required/);
+  });
 });

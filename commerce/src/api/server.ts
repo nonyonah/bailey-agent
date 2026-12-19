@@ -695,6 +695,15 @@ export function createApiServer(options: ApiOptions) {
         ok: true,
         at: new Date(at).toISOString(),
         ...(options.signIn ? { sign_in: options.signIn } : {}),
+        // Where an approval link points, so a placeholder left in the environment
+        // is visible from outside rather than only to a person mid-payment.
+        review_base: (() => {
+          try {
+            return new URL(options.reviewBaseUrl).host;
+          } catch {
+            return 'unusable';
+          }
+        })(),
         // Which build answered. A host sets this; without it there is no way from
         // outside to tell a fix that has not deployed from a fix that did not work.
         ...(process.env.RENDER_GIT_COMMIT ? { commit: process.env.RENDER_GIT_COMMIT.slice(0, 7) } : {}),
