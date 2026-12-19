@@ -665,16 +665,29 @@ export function createToolHandlers(options: {
           maxSpend: input.max_spend,
           userRef: who(input.user_ref),
         });
-        if (!order.approval_url) throw new Error('the API did not return an approval link');
-        await options.deliverLink?.({ orderId: order.order_id, url: order.approval_url });
+        // A card order is approved where the card is, so the order carries no link of
+        // its own: paying it starts the vault's authorization, and that is the link
+        // the person gets. Any other rail keeps the order's own approval page.
+        let approvalUrl = order.approval_url;
+        let vault: Awaited<ReturnType<typeof options.client.payVault>> | null = null;
+        if (approvalUrl === undefined && quote.payment_method === 'vaulted_card') {
+          vault = await options.client.payVault(order.order_id, addressOf(input.delivery));
+          approvalUrl = vault.approval_url ?? undefined;
+        }
+        if (approvalUrl === undefined && vault === null) throw new Error('the API did not return an approval link');
+        if (approvalUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: approvalUrl });
         return ok({
           ...order,
-          next_step: [
-            order.paying ? `Say which way this is being paid before the link: “${order.paying}”` : '',
-            'Send this approval link to the person it is for and wait. The purchase is not paid until they approve with their passkey and complete the merchant checkout. Do not approve or pay from the agent.',
-          ]
-            .filter((part) => part !== '')
-            .join(' '),
+          ...(vault === null ? {} : { vault }),
+          ...(approvalUrl === undefined ? {} : { approval_url: approvalUrl }),
+          next_step: approvalUrl !== undefined
+            ? [
+                order.paying ? `Say which way this is being paid before the link: “${order.paying}”` : '',
+                'Send this approval link to the person it is for and wait. The purchase is not paid until they approve with their passkey and complete the merchant checkout. Do not approve or pay from the agent.',
+              ]
+                .filter((part) => part !== '')
+                .join(' ')
+            : 'The vault approved this purchase itself, so there is no link to send. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
         });
       } catch (error) {
         return fail(error);

@@ -246,6 +246,26 @@ describe('the store path tools', () => {
           receipt: null, updated_at: '2026-12-15T12:00:00.000Z',
         };
       },
+      async quote(itemId: string, delivery: Record<string, unknown>, options: Record<string, unknown>) {
+        seen.push({ tool: 'quote', args: { itemId, delivery, options } });
+        return {
+          quote_id: 'qte_000000000000000000000001', merchant: 'chowdeck', title: 'Ofada + Asun',
+          quantity: 1, unit_price: { amount: '15236.95', currency: 'NGN' },
+          subtotal: { amount: '15236.95', currency: 'NGN' },
+          fees: { delivery: { amount: '0.00', currency: 'NGN' }, service: { amount: '0.00', currency: 'NGN' }, other: [] },
+          delivery: 'Lagos, Lagos', total: { amount: '15236.95', currency: 'NGN' }, total_is_final: true,
+          payment_method: 'vaulted_card', mode: 'browser',
+        };
+      },
+      async createOrder(input: Record<string, unknown>) {
+        seen.push({ tool: 'createOrder', args: input });
+        return {
+          order_id: 'ord_000000000000000000000002', status: 'awaiting_user', merchant: 'chowdeck',
+          title: 'Ofada + Asun', quantity: 1, total: { amount: '15236.95', currency: 'NGN' },
+          approval_required: true, approved: false, receipt: null, updated_at: '2026-12-19T00:00:00.000Z',
+          next_step: 'call pay-vault',
+        };
+      },
       async payVault(orderId: string, delivery: Record<string, unknown>) {
         seen.push({ tool: 'payVault', args: { orderId, delivery } });
         return {
@@ -360,6 +380,27 @@ describe('the store path tools', () => {
     assert.equal(cancelled.status, 'cancelled');
     assert.match(String(cancelled.next_step), /do not promise a refund/i);
     assert.equal(seen[0]?.args, 'ord_000000000000000000000001');
+  });
+
+  it('starts a card order and hands over the vault approval, with no page of ours', async () => {
+    const { client, seen } = storeRecorder();
+    const delivered: string[] = [];
+    const handlers = createToolHandlers({
+      client,
+      defaultUserRef: 'photon:+2348000000000',
+      deliverLink: async (link) => void delivered.push(link.url),
+    });
+    const bought = text(await handlers.buy({
+      item_id: 'chowdeck:123377:1732136',
+      delivery: { address: ADDRESS },
+      max_spend: { amount: '16000.00', currency: 'NGN' },
+      idempotency_key: 'k-card',
+    }));
+
+    assert.equal(bought.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
+    assert.deepEqual(delivered, ['https://vault.agentcard.sh/approve/coa_1']);
+    assert.deepEqual(seen.map((entry) => entry.tool), ['quote', 'createOrder', 'payVault']);
+    assert.match(String(bought.next_step), /approve with their passkey/i);
   });
 
   it('pays the store with the stored card and hands over the approval link', async () => {
