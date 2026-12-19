@@ -111,6 +111,15 @@ export function kongaItemId(slugPath: string): string {
   return `${KONGA_ITEM_PREFIX}${last}`;
 }
 
+/** The store's own sku, which its cart takes, out of a `konga:<slug-sku>` id. */
+export function kongaSkuOf(itemId: string): number | null {
+  const slug = itemId.startsWith(KONGA_ITEM_PREFIX) ? itemId.slice(KONGA_ITEM_PREFIX.length) : itemId;
+  const match = /-(\d{3,})$/.exec(slug.trim());
+  if (match === null) return null;
+  const sku = Number(match[1]);
+  return Number.isSafeInteger(sku) && sku > 0 ? sku : null;
+}
+
 /** The path we open for a `konga:<slug-sku>` id. */
 export function kongaProductPath(itemId: string): string {
   if (!itemId.startsWith(KONGA_ITEM_PREFIX)) {

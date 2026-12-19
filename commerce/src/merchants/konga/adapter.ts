@@ -39,6 +39,7 @@ import {
   KONGA_ORIGIN,
   kongaItemId,
   kongaProductPath,
+  kongaSkuOf,
   parseCard,
   parseCart,
   parseProduct,
@@ -158,8 +159,11 @@ export class KongaAdapter implements MerchantAdapter {
 
   #api(): KongaWebApi {
     // The store's own origin, so a fixture store answers the API the way it answers
-    // the browser, and a deployment asks www.konga.com.
-    this.#web ??= this.#injectedApi ?? new KongaWebApi({ webOrigin: this.#origin });
+    // the browser, and a deployment asks www.konga.com and api.konga.com.
+    this.#web ??= this.#injectedApi ?? new KongaWebApi({
+      webOrigin: this.#origin,
+      ...(this.#origin === KONGA_ORIGIN ? {} : { apiOrigin: this.#origin }),
+    });
     return this.#web;
   }
 
@@ -354,6 +358,37 @@ export class KongaAdapter implements MerchantAdapter {
     return raw;
   }
 
+  /**
+   * The basket priced by the store's own cart.
+   *
+   * Konga keeps a cart for a guest, so a price needs no account and no page: the
+   * cart states the subtotal and the total it adds up to. Delivery is priced at the
+   * store's own checkout, where it knows the address, so the total is a floor.
+   */
+  async #priceOnApi(
+    request: QuoteRequest,
+    base: Pick<QuoteTerms, 'merchant' | 'itemId' | 'quantity' | 'delivery' | 'createdAt' | 'expiresAt'>,
+  ): Promise<QuoteTerms | null> {
+    const sku = kongaSkuOf(request.itemId);
+    if (sku === null) return null;
+    const cart = await this.#api().addToCart({ sku, quantity: request.quantity });
+    const subtotal = cart.subtotal;
+    if (subtotal === null) return null;
+    const line = cart.items.find((entry) => entry.sku === sku);
+    const zero = { currency: subtotal.currency, units: 0 };
+    return {
+      ...base,
+      title: line?.name ?? `Konga item ${sku}`,
+      unitPrice: line?.price ?? { currency: subtotal.currency, units: Math.max(1, Math.round(subtotal.units / request.quantity)) },
+      subtotal,
+      fees: { delivery: zero, service: zero, other: [] },
+      total: cart.total ?? subtotal,
+      totalIsFinal: false,
+      paymentMethod: 'vaulted_card',
+      mode: 'browser',
+    };
+  }
+
   #loginRequired(detail: string): CommerceError {
     const handoff = this.loginHandoff();
     return new CommerceError('approval_required', detail, {
@@ -415,6 +450,12 @@ export class KongaAdapter implements MerchantAdapter {
         mode: 'handoff',
       };
     }
+
+    // The store's own cart prices the basket in one call and keeps it for a guest,
+    // so the quote is that cart's own total; the page is the fallback for a store
+    // that will not keep a cart without an account.
+    const priced = await this.#priceOnApi(request, base).catch(() => null);
+    if (priced !== null) return priced;
 
     return this.#provider.run(this.#scope(context, true), async (run) => {
       const product = await this.#fillCart(run, request.itemId, request.quantity);
