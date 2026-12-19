@@ -20,10 +20,11 @@ import { brandName, expiryText, type VaultPageData } from "@/lib/vault";
  * The card vault page: the card a person stored with their passkey, and the
  * limits Bailey answers to, in one place and told apart.
  *
- * The card's own budget is Agentcard's to set, on Agentcard's side: with auto
- * approval off, every charge waits for the person's passkey there, so a second
- * limit here would only be a number nobody enforces. What is left on this page is
- * what Bailey itself answers to — the wallet's transfers and stock buys.
+ * The card's own budget belongs to the vault that holds the card, set on the
+ * vault's side: with auto approval off, every charge waits for the person's
+ * passkey there, so a second limit here would only be a number nobody enforces.
+ * What is left on this page is what Bailey itself answers to — the wallet's
+ * transfers and stock buys.
  */
 type State =
   | { kind: "loading" }
@@ -277,7 +278,7 @@ export function VaultPage() {
           ) : (
             <>
               <p className="flow-help">
-                No card is stored yet. Add one once with your passkey on Agentcard's page; Bailey never
+                No card is stored yet. Add one once with your passkey on your vault's page; Bailey never
                 sees the number.
               </p>
               <FlowButtons>
@@ -324,8 +325,8 @@ export function VaultPage() {
           <div className="flow-section">
             <span className="flow-label">Your card</span>
             <p className="flow-help" style={{ color: "var(--flow-ink)" }}>
-              Agentcard holds it and authorises it, and its own budget for the card is set on
-              Agentcard's side. With auto approval off, every purchase waits for your passkey there.
+              Your card vault holds it and authorises it, and the card's own budget is set there.
+              With auto approval off, every purchase waits for your passkey.
             </p>
           </div>
           <div className="flow-section">
@@ -346,7 +347,7 @@ export function VaultPage() {
           </FlowButton>
         </FlowButtons>
         <p className="flow-foot">
-          Neither stands in for the other: a card purchase is judged by Agentcard, a wallet send or a
+          Neither stands in for the other: a card purchase is judged by the vault, a wallet send or a
           stock buy by Bailey.
         </p>
       </FlowCard>
