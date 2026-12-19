@@ -671,8 +671,19 @@ export function createToolHandlers(options: {
         let approvalUrl = order.approval_url;
         let vault: Awaited<ReturnType<typeof options.client.payVault>> | null = null;
         if (approvalUrl === undefined && quote.payment_method === 'vaulted_card') {
-          vault = await options.client.payVault(order.order_id, addressOf(input.delivery));
-          approvalUrl = vault.approval_url ?? undefined;
+          try {
+            vault = await options.client.payVault(order.order_id, addressOf(input.delivery));
+            approvalUrl = vault.approval_url ?? undefined;
+          } catch (error) {
+            const refused = error as { code?: string; message?: string };
+            if (refused.code !== 'merchant_unsupported') throw error;
+            // This store's checkout is not one the card path can drive. The basket is
+            // built and priced, so the person pays it in the store's own app.
+            return ok({
+              ...order,
+              next_step: `The basket is built and priced at ${quote.merchant}, but its checkout is not one the card path can drive, so nothing was paid and nothing was ordered. Send the person to ${quote.merchant}'s own app to pay it there, and do not say the order is placed.`,
+            });
+          }
         }
         if (approvalUrl === undefined && vault === null) throw new Error('the API did not return an approval link');
         if (approvalUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: approvalUrl });
