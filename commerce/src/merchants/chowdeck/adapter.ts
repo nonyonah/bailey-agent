@@ -728,6 +728,104 @@ export class ChowdeckAdapter implements MerchantAdapter {
    * checkout to price. Nothing here signs in — a guest cart is the store's default —
    * which is what lets a card quote work before anyone has linked a session.
    */
+  /**
+   * The basket priced by the store's own cart.
+   *
+   * A guest's cart lives on the store's server: writing it states the total and
+   * anything wrong with it, and the shop states its delivery fee for the address
+   * the cart was written for. That is the whole quote, in seconds, and it is the
+   * same cart the checkout reads.
+   */
+  async #quoteOnApi(
+    request: QuoteRequest,
+    lines: ReadonlyArray<{ vendorId: number; productId: number; quantity: number }>,
+    advertised: ReadonlyArray<{ itemId: string; title: string; quantity: number; unitPrice: Money | null; currency: string; category: string }>,
+    context: MerchantContext,
+  ): Promise<QuoteTerms> {
+    if (request.delivery.type !== 'address') {
+      throw new CommerceError('invalid_input', 'this path needs a delivery address, not coordinates');
+    }
+    const address = request.delivery.address;
+    const typed = [address.street, address.city].filter((part) => part.trim() !== '').join(', ');
+    const api = this.#api();
+    const place = await api.places(typed).then((places) => places[0] ?? null).catch(() => null);
+    if (place === null) {
+      throw new CommerceError('not_found', `Chowdeck could not place "${typed}"; a street and area are what it geocodes`, { address: typed });
+    }
+    const geometry = await api.details(String(place.id));
+    if (geometry === null) {
+      throw new CommerceError('store_unavailable', `Chowdeck found "${place.pretty}" but stated no coordinates for it`, { place: place.pretty });
+    }
+    const created = await api.createAddress({
+      placeId: String(place.id),
+      street: address.street.trim() === '' ? place.pretty : address.street,
+      pretty: geometry.formatted === '' ? place.pretty : geometry.formatted,
+      latitude: geometry.latitude,
+      longitude: geometry.longitude,
+      city: geometry.city === '' ? address.city : geometry.city,
+      state: geometry.state === '' ? address.state : geometry.state,
+      country: geometry.country === '' ? 'Nigeria' : geometry.country,
+      area: geometry.city === '' ? address.city : geometry.city,
+    });
+    const vendorId = (lines[0] as { vendorId: number }).vendorId;
+    const cart = await api.createCart({
+      vendorId,
+      items: lines.map((line) => ({ itemId: line.productId, quantity: line.quantity })),
+      addressId: created.id,
+    });
+    if (cart.issues.length > 0) {
+      throw new CommerceError('not_found', cart.issues[0] as string, { issues: cart.issues, item: advertised[0]?.title ?? null });
+    }
+    const vendor = await api.vendor(vendorId, created.id).catch(() => null);
+    const currency = (cart.currency || this.#currency) as Money['currency'];
+    const subtotal = priceOf(cart.total, currency);
+    if (subtotal === null) {
+      throw new CommerceError('store_unavailable', 'the store kept no total for this basket');
+    }
+    const minimum = vendor?.minimumOrder ?? null;
+    if (minimum !== null && cart.total < minimum) {
+      throw new CommerceError(
+        'invalid_input',
+        `${vendor?.name ?? 'This shop'} has a minimum order of ${(minimum / 100).toFixed(0)} ${currency}; this basket is ${(cart.total / 100).toFixed(0)} ${currency}`,
+        { minimum, basket: cart.total },
+      );
+    }
+    const zero: Money = { currency, units: 0 };
+    const delivery = priceOf(vendor?.deliveryPrice ?? undefined, currency);
+    const total = addMoney(subtotal, delivery ?? zero);
+    const first = advertised[0] as { itemId: string; title: string; quantity: number; unitPrice: Money | null };
+    const quantity = advertised.reduce((count, line) => count + line.quantity, 0);
+    const now = this.#now;
+    return {
+      merchant: this.id,
+      itemId: first.itemId,
+      title: advertised.length === 1
+        ? (vendor === null ? first.title : `${first.title} — ${vendor.name}`)
+        : `${advertised.length} items${vendor === null ? '' : ` from ${vendor.name}`}`,
+      quantity: first.quantity,
+      unitPrice: first.unitPrice ?? priceOf(Math.round(subtotal.units / Math.max(quantity, 1)), currency) ?? subtotal,
+      subtotal,
+      fees: { delivery: delivery ?? zero, service: zero, other: [] },
+      total,
+      totalIsFinal: delivery !== null,
+      paymentMethod: 'vaulted_card',
+      mode: 'browser',
+      delivery: { summary: `${address.city}, ${address.state}`, targetHash: hashTerms(address) },
+      createdAt: now,
+      expiresAt: now + (this.#options.quoteTtlSeconds ?? 90) * 1000,
+      ...(advertised.length > 1
+        ? {
+            lines: advertised.map((line) => ({
+              itemId: line.itemId,
+              title: line.title,
+              quantity: line.quantity,
+              unitPrice: line.unitPrice ?? zero,
+            })),
+          }
+        : {}),
+    };
+  }
+
   async #quoteOnWeb(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms> {
     if (request.delivery.type !== 'address') {
       throw new CommerceError(
@@ -785,6 +883,16 @@ export class ChowdeckAdapter implements MerchantAdapter {
       });
     }
     const first = advertised[0] as { itemId: string; title: string; quantity: number; unitPrice: Money | null; currency: string };
+    if (this.#options.mcp !== true) {
+      // The store keeps a guest's cart on its own server, so the basket is priced by
+      // the store itself in seconds. The page is only needed when that refuses.
+      try {
+        return await this.#quoteOnApi(request, lines, advertised, context);
+      } catch (error: unknown) {
+        const refused = error instanceof CommerceError ? error.code : 'store_unavailable';
+        if (refused !== 'store_unavailable') throw error;
+      }
+    }
     const currency = first.currency as Money['currency'];
     const address = request.delivery.address;
     const typed = [address.street, address.city].filter((part) => part.trim() !== '').join(', ');
