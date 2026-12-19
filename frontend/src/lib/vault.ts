@@ -8,7 +8,7 @@ export interface StoredCardView {
   expiry_year: number | null;
 }
 
-/** The one number a person sets on their card: what Agentcard will let it spend in a day. */
+/** The one number a person sets on their card: what the vault will let it spend in a day. */
 export interface CardLimitFieldView {
   key: "card_per_day";
   label: string;
