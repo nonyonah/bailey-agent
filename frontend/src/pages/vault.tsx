@@ -14,20 +14,16 @@ import {
   type LimitFieldView,
   type LimitKey,
 } from "@/lib/limits";
-import {
-  brandName,
-  expiryText,
-  type CardLimitFieldView,
-  type VaultPageData,
-} from "@/lib/vault";
+import { brandName, expiryText, type VaultPageData } from "@/lib/vault";
 
 /**
- * The card vault page: the card a person stored with their passkey, the limit the
- * vault puts on it, and the limits Bailey answers to, in one place and told apart.
+ * The card vault page: the card a person stored with their passkey, and the
+ * limits Bailey answers to, in one place and told apart.
  *
- * The two sets of numbers are not the same kind of thing, and the page says so:
- * the card limit is what Agentcard will authorise on the card, the Bailey limits
- * are what the person's own wallet may move and what stock buys may spend.
+ * The card's own budget is Agentcard's to set, on Agentcard's side: with auto
+ * approval off, every charge waits for the person's passkey there, so a second
+ * limit here would only be a number nobody enforces. What is left on this page is
+ * what Bailey itself answers to — the wallet's transfers and stock buys.
  */
 type State =
   | { kind: "loading" }
@@ -84,8 +80,7 @@ function LimitInput({
 export function VaultPage() {
   const [state, setState] = useState<State>({ kind: "loading" });
   const [values, setValues] = useState<Record<LimitKey, string> | null>(null);
-  const [cardLimit, setCardLimit] = useState("");
-  const [saved, setSaved] = useState<{ cardDay: string | null; lead: string } | null>(null);
+  const [saved, setSaved] = useState<{ lead: string } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [adding, setAdding] = useState(false);
@@ -119,7 +114,6 @@ export function VaultPage() {
             body.fields.map((field) => [field.key, amountText(field, numbers[field.key])]),
           ) as Record<LimitKey, string>,
         );
-        setCardLimit(Number(body.card_limit.per_day).toFixed(2));
       } catch {
         if (live) setState({ kind: "closed", reason: "Bailey could not be reached. Try again in a moment." });
       }
@@ -140,20 +134,14 @@ export function VaultPage() {
     setSaving(true);
     setProblem(null);
     try {
-      const linked = data.card.linked;
       const response = await fetch("/vault", {
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify({
-          ...signedFields(),
-          values,
-          ...(linked ? { card_limit: { per_day: cardLimit } } : {}),
-        }),
+        body: JSON.stringify({ ...signedFields(), values }),
       });
       const answer = (await response.json()) as {
         saved?: boolean;
         limits?: VaultPageData["limits"];
-        card_limit?: { per_day: string };
         message?: string;
       };
       if (!response.ok || !answer.saved) {
@@ -165,19 +153,17 @@ export function VaultPage() {
         data.fields.map((field) => [field.key, amountText(field, next[field.key])]),
       ) as Record<LimitKey, string>;
       if (answer.limits) setValues(nextValues);
-      const perDay = answer.card_limit?.per_day ?? null;
-      if (perDay) setCardLimit(Number(perDay).toFixed(2));
       const lead = data.fields
         .filter((field) => field.key === "send_usdc" || field.key === "buy_per_usd")
         .map((field) => `${field.label}: $${nextValues[field.key]} ${field.unit}`)
         .join(" · ");
-      setSaved({ cardDay: perDay, lead });
+      setSaved({ lead });
     } catch {
       setProblem("Bailey could not be reached, so nothing was saved.");
     } finally {
       setSaving(false);
     }
-  }, [state, values, cardLimit, signedFields]);
+  }, [state, values, signedFields]);
 
   const addCard = useCallback(async () => {
     setAdding(true);
@@ -226,15 +212,14 @@ export function VaultPage() {
     );
   }
 
-  const { card, card_limit: limit } = state.data;
-  const limitField: CardLimitFieldView = limit.field;
+  const { card } = state.data;
 
   if (saved) {
     return (
       <FlowShell dismissible={false} onDismiss={() => undefined}>
         <FlowCard title="Saved" lede="Your card and your limits answer to these from now on." tall>
           <FlowDone title="These are the numbers in force">
-            {[saved.cardDay ? `Card: $${saved.cardDay} a day` : "", saved.lead].filter((part) => part !== "").join(" · ")}
+            {saved.lead}
           </FlowDone>
           <FlowButtons>
             <FlowButton variant="quiet" onClick={() => window.close()}>
@@ -262,7 +247,7 @@ export function VaultPage() {
     <FlowShell dismissible={!saving && !adding} onDismiss={() => setCancelled(true)}>
       <FlowCard
         title="Your card vault"
-        lede="The card you stored, what the vault lets it spend, and the limits Bailey answers to."
+        lede="The card you stored, and the limits Bailey answers to."
         tall
       >
         {problem ? <FlowProblem>{problem}</FlowProblem> : null}
@@ -307,24 +292,6 @@ export function VaultPage() {
 
         <div className="flow-section">
           <h2 className="flow-value" style={{ fontSize: 16, lineHeight: "20px", fontWeight: 600 }}>
-            Card limit
-          </h2>
-          <p className="flow-help">{limitField.help}</p>
-          <LimitInput
-            field={limitField}
-            value={cardLimit}
-            disabled={saving || !card.linked}
-            caption="Max per day on your card"
-            onChange={setCardLimit}
-          />
-          {limit.summary ? <p className="flow-help">Agentcard's rule: {limit.summary}</p> : null}
-          {!card.linked ? (
-            <p className="flow-help">The limit applies to the card you add to the vault.</p>
-          ) : null}
-        </div>
-
-        <div className="flow-section">
-          <h2 className="flow-value" style={{ fontSize: 16, lineHeight: "20px", fontWeight: 600 }}>
             Bailey limits
           </h2>
           <p className="flow-help">
@@ -357,15 +324,15 @@ export function VaultPage() {
           <div className="flow-section">
             <span className="flow-label">Your card</span>
             <p className="flow-help" style={{ color: "var(--flow-ink)" }}>
-              Agentcard holds it and authorises it. It refuses any purchase above the card limit, and
-              your passkey at the vault approves each purchase.
+              Agentcard holds it and authorises it, and its own budget for the card is set on
+              Agentcard's side. With auto approval off, every purchase waits for your passkey there.
             </p>
           </div>
           <div className="flow-section">
             <span className="flow-label">Bailey's own limits</span>
             <p className="flow-help" style={{ color: "var(--flow-ink)" }}>
               They bound your own Bailey wallet: a USDC transfer, and tokenized stock buys. They never
-              cap your card, and the card's limit never caps your wallet.
+              cap your card.
             </p>
           </div>
         </div>
