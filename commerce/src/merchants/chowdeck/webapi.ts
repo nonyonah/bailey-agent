@@ -41,8 +41,31 @@ export interface WebVendor {
   readonly isOpen: boolean;
   readonly currency: string;
   readonly logo: string;
+  /** What the store charges to deliver from this shop to the address it was asked about. */
+  readonly deliveryPrice: number | null;
+  readonly minimumOrder: number | null;
   /** What the search itself matched, when the store states it inline. */
   readonly products: readonly WebProduct[];
+}
+
+/** A place the store geocoded, with the coordinates an address needs. */
+export interface WebGeometry {
+  readonly latitude: number;
+  readonly longitude: number;
+  readonly formatted: string;
+  readonly city: string;
+  readonly state: string;
+  readonly country: string;
+}
+
+/** The store's own cart, which is what it prices. */
+export interface WebCart {
+  readonly id: number;
+  readonly guestId: string;
+  readonly total: number;
+  readonly currency: string;
+  /** What the store says is wrong with it, such as an item that went out of stock. */
+  readonly issues: readonly string[];
 }
 
 export interface WebProduct {
@@ -61,6 +84,18 @@ interface Envelope<T> {
   readonly status?: string;
   readonly message?: string;
   readonly data?: T | null;
+}
+
+/** The store's own complaints about a cart, as sentences. */
+function issuesOf(raw: unknown): string[] {
+  const packs = Array.isArray(raw) ? raw : [];
+  return packs.flatMap((pack) => {
+    const issues = Array.isArray(asRecord(pack).issues) ? (asRecord(pack).issues as unknown[]) : [];
+    return issues.flatMap((issue) => {
+      const said = asString(asRecord(issue).message);
+      return said === '' ? [] : [said];
+    });
+  });
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -89,13 +124,38 @@ export class ChowdeckWebApi {
     return (this.#options.origin ?? CHOWDECK_API_ORIGIN).replace(/\/$/, '');
   }
 
-  async #json(path: string): Promise<unknown> {
+  async #send(path: string, body: unknown): Promise<unknown> {
     const fetchImpl = this.#options.fetchImpl ?? fetch;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.#options.timeoutMs ?? 20_000);
     try {
       const response = await fetchImpl(`${this.#origin}${path}`, {
-        headers: { accept: 'application/json' },
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const said = await response.text().catch(() => '');
+        throw new CommerceError('store_unavailable', `Chowdeck refused ${path.split('?')[0]}: ${said.slice(0, 200)}`, { status: response.status });
+      }
+      return await response.json();
+    } catch (error: unknown) {
+      if (error instanceof CommerceError) throw error;
+      const said = error instanceof Error ? error.message : 'the store did not answer';
+      throw new CommerceError('store_unavailable', `Chowdeck's website did not answer: ${said}`, { path: path.split('?')[0] });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async #json(path: string, headers: Record<string, string> = {}): Promise<unknown> {
+    const fetchImpl = this.#options.fetchImpl ?? fetch;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.#options.timeoutMs ?? 20_000);
+    try {
+      const response = await fetchImpl(`${this.#origin}${path}`, {
+        headers: { accept: 'application/json', ...headers },
         signal: controller.signal,
       });
       if (!response.ok) {
@@ -187,14 +247,17 @@ export class ChowdeckWebApi {
         isOpen: row.is_open === true,
         currency: asString(row.currency) || 'NGN',
         logo: asString(row.logo_url),
+        deliveryPrice: asId(row.delivery_price),
+        minimumOrder: asId(row.minimum_order_amount),
         products: this.#products(row.products, id, ''),
       }];
     });
   }
 
-  /** One shop, by its id: the name and the page its own site builds for it. */
-  async vendor(vendorId: number): Promise<WebVendor | null> {
-    const row = asRecord(await this.#data<unknown>(`/customer/vendor/${vendorId}`));
+  /** One shop, by its id: the name, the page its own site builds for it, and its delivery fee. */
+  async vendor(vendorId: number, addressId?: number): Promise<WebVendor | null> {
+    const query = addressId === undefined ? '' : `?address_id=${addressId}`;
+    const row = asRecord(await this.#data<unknown>(`/customer/vendor/${vendorId}${query}`));
     const id = asId(row.id) ?? vendorId;
     const name = asString(row.name);
     if (name === '') return null;
@@ -207,7 +270,113 @@ export class ChowdeckWebApi {
       isOpen: row.is_open !== false,
       currency: asString(row.currency) || 'NGN',
       logo: asString(row.logo_url),
+      deliveryPrice: asId(row.delivery_price),
+      minimumOrder: asId(row.minimum_order_amount),
       products: [],
+    };
+  }
+
+  /** The coordinates and components an address is created from. */
+  async details(placeId: string): Promise<WebGeometry | null> {
+    const body = asRecord(await this.#json(`/place/details/json?placeid=${encodeURIComponent(placeId)}&fields=geometry,formatted_address,address_components`));
+    const result = asRecord(body.result);
+    const location = asRecord(asRecord(result.geometry).location);
+    const latitude = Number(location.lat);
+    const longitude = Number(location.lng);
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+    const component = (type: string): string => {
+      const list = Array.isArray(result.address_components) ? result.address_components : [];
+      const hit = list.map((entry) => asRecord(entry)).find((entry) => Array.isArray(entry.types) && (entry.types as unknown[]).includes(type));
+      return asString(hit?.long_name);
+    };
+    return {
+      latitude,
+      longitude,
+      formatted: asString(result.formatted_address),
+      city: component('locality') || component('sublocality') || component('administrative_area_level_2'),
+      state: component('administrative_area_level_1'),
+      country: component('country'),
+    };
+  }
+
+  /** The store's own address record, which is what a cart and a delivery fee hang off. */
+  async createAddress(input: {
+    readonly placeId: string;
+    readonly street: string;
+    readonly pretty: string;
+    readonly latitude: number;
+    readonly longitude: number;
+    readonly city: string;
+    readonly state: string;
+    readonly country: string;
+    readonly area?: string;
+  }): Promise<{ id: number; pretty: string }> {
+    const body = await this.#send('/customer/address', {
+      place_id: input.placeId,
+      house_no: '',
+      street: input.street,
+      pretty_name: input.pretty,
+      longitude: input.longitude,
+      latitude: input.latitude,
+      city: input.city,
+      state: input.state,
+      country: input.country,
+      area: input.area ?? input.city,
+    });
+    const data = asRecord(asRecord(body).data);
+    const id = asId(data.id);
+    if (id === null) throw new CommerceError('store_unavailable', 'the store did not keep the delivery address it was given');
+    return { id, pretty: asString(data.pretty_name) || input.pretty };
+  }
+
+  /**
+   * Fill the store's own cart.
+   *
+   * The cart lives on the store's server for a guest as well as an account — the
+   * guest is named by the id the store answers with, and every later read carries
+   * it — so a basket is priced by the store in seconds rather than by driving its
+   * page.
+   */
+  async createCart(input: {
+    readonly vendorId: number;
+    readonly items: ReadonlyArray<{ readonly itemId: number; readonly quantity: number }>;
+    readonly addressId?: number;
+  }): Promise<WebCart> {
+    const body = asRecord(await this.#send('/customer/cart', {
+      source: 'web',
+      app_version: '3.0.7',
+      vendor_id: input.vendorId,
+      items: input.items.map((line) => ({ item_id: line.itemId, quantity: line.quantity, type: 'menu' })),
+      class: 'delivery',
+      ...(input.addressId === undefined ? {} : { address_id: input.addressId }),
+    }));
+    const data = asRecord(body.data);
+    const id = asId(data.id);
+    if (id === null) throw new CommerceError('store_unavailable', 'the store did not keep the cart it was given');
+    const cart: WebCart = {
+      id,
+      guestId: asString(data.guest_id),
+      total: asId(data.total_price) ?? 0,
+      currency: asString(data.currency) || 'NGN',
+      issues: issuesOf(data.validation_result),
+    };
+    // The written cart states its lines but not always its total, so the cart is read
+    // back the way the site reads it before anything is priced.
+    return cart.total > 0 ? cart : this.cart(input.vendorId, cart.guestId);
+  }
+
+  /** The cart the store is holding for this guest, with the total it states. */
+  async cart(vendorId: number, guestId: string): Promise<WebCart> {
+    const body = asRecord(await this.#json(`/customer/cart/vendor/${vendorId}`, { 'x-guest-id': guestId }));
+    const data = asRecord(body.data);
+    const id = asId(data.id);
+    if (id === null) throw new CommerceError('store_unavailable', 'the store kept no cart for this basket');
+    return {
+      id,
+      guestId: asString(data.guest_id) || guestId,
+      total: asId(data.total_price) ?? 0,
+      currency: asString(data.currency) || 'NGN',
+      issues: issuesOf(data.validation_result),
     };
   }
 

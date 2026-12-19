@@ -31,6 +31,10 @@ services:
       - key: COMMERCE_REVIEW_BASE_URL
         sync: false
       # Tokenized stocks: the mock network buys nothing real.
+      # Jumia is behind a bot wall; switched on so the agent can try it and say
+      # plainly when the wall refuses rather than reporting an empty shelf.
+      - key: JUMIA_ENABLED
+        value: 'true'
       - key: STOCKS_ENABLED
         value: 'true'
       - key: NETWORK
