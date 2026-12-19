@@ -310,7 +310,9 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   }
   const userSalt = required(env, 'COMMERCE_USER_SALT', 32);
   const approvalSecret = required(env, 'COMMERCE_APPROVAL_SECRET', 40);
-  const reviewBaseUrl = httpsUrl(reviewBase(env), 'COMMERCE_REVIEW_BASE_URL');
+  // Every link appends its own path (`/approve`, `/swap`, `/signin/<token>`), so a
+  // base that already names `/approve` would answer `/approve/approve`.
+  const reviewBaseUrl = httpsUrl(reviewBase(env), 'COMMERCE_REVIEW_BASE_URL').replace(/\/approve$/, '');
 
   const caps: Caps = {
     perOrder: cap(env, 'COMMERCE_CAP_PER_ORDER', '50000.00'),

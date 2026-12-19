@@ -72,7 +72,7 @@ before(async () => {
     registry,
     userSalt,
     approvalSecret,
-    reviewBaseUrl: 'https://review.bailey.test/approve',
+    reviewBaseUrl: 'https://review.bailey.test',
     caps: () => caps,
   });
   await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
@@ -117,6 +117,28 @@ describe('the quickstart, end to end', async () => {
     assert.ok(order.approval_url);
     assert.equal(links[0]?.url, order.approval_url);
     assert.match(order.approval_url, /\/approve\?order=ord_[0-9a-f]{24}&terms=[^&]+&sig=[0-9a-f]{40}$/);
+  });
+
+  it('opens an order approval link as the order page, not the passkey shell', async () => {
+    const client = new CommerceClient({ baseUrl, apiKey, client: 'sdk' });
+    const found = await client.search('notebook');
+    const item = found.items[0];
+    assert.ok(item);
+    const quote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 });
+    const order = await client.createOrder({
+      quoteId: quote.quote_id,
+      mode: 'handoff',
+      idempotencyKey: 'approval-page-1',
+      maxSpend: { amount: '7000.00', currency: 'NGN' },
+      userRef: 'buyer-1',
+    });
+
+    const link = new URL(String(order.approval_url));
+    const page = await fetch(`${baseUrl}${link.pathname}${link.search}`);
+    const html = await page.text();
+    assert.equal(page.status, 200);
+    assert.match(html, /Approve this purchase/);
+    assert.doesNotMatch(html, /a transfer needs a chain/);
   });
 
   it('records an approval only when the review site signs the exact terms', async () => {

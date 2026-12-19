@@ -91,6 +91,10 @@ describe('runtime config', async () => {
     const unstated = boot(await env({ COMMERCE_REVIEW_BASE_URL: undefined, RENDER_EXTERNAL_URL: 'https://bailey-agent.onrender.com' }));
     assert.equal(unstated.reviewBaseUrl, 'https://bailey-agent.onrender.com');
 
+    // A base that already names the page would answer /approve/approve.
+    const doubled = boot(await env({ COMMERCE_REVIEW_BASE_URL: 'https://review.bailey.test/approve' }));
+    assert.equal(doubled.reviewBaseUrl, 'https://review.bailey.test');
+
     // A host that states neither still refuses to boot with no review site at all.
     const missing = await env({ COMMERCE_REVIEW_BASE_URL: undefined });
     assert.throws(() => loadRuntimeConfig(missing as NodeJS.ProcessEnv), /COMMERCE_REVIEW_BASE_URL is required/);
