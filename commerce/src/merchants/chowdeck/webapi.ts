@@ -156,6 +156,7 @@ export class ChowdeckWebApi {
       const units = asId(item.price);
       if (id === null || name === '' || units === null) return [];
       const images = Array.isArray(item.images) ? item.images : [];
+      const shelf = asString(asRecord(item.category).name) || category;
       return [{
         id,
         vendorId: asId(item.vendor_id) ?? vendorId,
@@ -164,7 +165,7 @@ export class ChowdeckWebApi {
         currency: asString(item.currency) || 'NGN',
         image: asString(item.image) || asString(asRecord(images[0]).path),
         inStock: item.in_stock !== false,
-        category,
+        category: shelf,
       }];
     });
   }
@@ -210,12 +211,23 @@ export class ChowdeckWebApi {
     };
   }
 
-  /** Everything a shop sells, with the price it states for each item. */
+  /**
+   * Everything a shop sells, with the price it states for each item.
+   *
+   * The menu endpoint is the whole shelf — a big supermarket lists thousands of
+   * items — while the category summary is a preview of a few hundred. A quote is
+   * for one item out of the whole shop, so the whole shop is read, and the summary
+   * is only a fallback for a shop whose menu endpoint says nothing.
+   */
   async menu(vendorId: number): Promise<WebProduct[]> {
+    const items = await this.#data<unknown[]>(`/customer/vendor/${vendorId}/menu`).catch(() => null);
+    if (Array.isArray(items) && items.length > 0) {
+      return this.#products(items, vendorId, '');
+    }
     const categories = await this.#data<unknown[]>(`/customer/vendor/${vendorId}/menu-category/summary`);
     return (Array.isArray(categories) ? categories : []).flatMap((entry) => {
-      const items = Array.isArray(asRecord(entry).items) ? (asRecord(entry).items as unknown[]) : [];
-      return this.#products(items, vendorId, asString(asRecord(entry).name));
+      const listed = Array.isArray(asRecord(entry).items) ? (asRecord(entry).items as unknown[]) : [];
+      return this.#products(listed, vendorId, asString(asRecord(entry).name));
     });
   }
 }

@@ -409,8 +409,17 @@ export async function openWebCheckout(run: Run, options: WebOptions = {}): Promi
       { timeout },
     )
     .catch(() => undefined);
-  const text = (await page.evaluate(() => document.body.innerText ?? '')) as string;
-  const checkout = parseCheckout(text);
+  let text = (await page.evaluate(() => document.body.innerText ?? '')) as string;
+  let checkout = parseCheckout(text);
+  // A supermarket's checkout draws its summary after the page settles; when the
+  // first read states no total, the money is waited for and the page read again.
+  if (checkout.total === null) {
+    await page
+      .waitForFunction(() => /total\s*\n?\s*₦/i.test(document.body.innerText ?? ''), undefined, { timeout })
+      .catch(() => undefined);
+    text = (await page.evaluate(() => document.body.innerText ?? '')) as string;
+    checkout = parseCheckout(text);
+  }
   await run.audit('web_checkout_read', {
     url: page.url(),
     total: checkout.total?.units ?? null,
