@@ -34,6 +34,7 @@ import { CommerceError } from '../../core/errors.ts';
 import { addMoney } from '../../core/money.ts';
 import { hashTerms } from '../../core/ids.ts';
 import type { BrowserProvider, Run, RunContext } from '../../browser/session.ts';
+import { KongaWebApi } from './webapi.ts';
 import {
   KONGA_ORIGIN,
   kongaItemId,
@@ -50,6 +51,8 @@ import {
 
 export interface KongaOptions {
   readonly provider: BrowserProvider;
+  /** The store's own two surfaces; tests pass one, production builds the default. */
+  readonly api?: KongaWebApi;
   /** Store origin. Tests point this at a local fixture store. */
   readonly origin?: string;
   readonly cache?: SearchCache;
@@ -129,6 +132,7 @@ export class KongaAdapter implements MerchantAdapter {
   readonly rails: readonly MerchantRailId[] = ['bank_transfer'];
   readonly allowlist: readonly string[] = ['www.konga.com', 'konga.com'];
   readonly #provider: BrowserProvider;
+  readonly #injectedApi: KongaWebApi | undefined;
   readonly #origin: string;
   readonly #cache: SearchCache;
   readonly #cacheTtl: number;
@@ -137,9 +141,11 @@ export class KongaAdapter implements MerchantAdapter {
   readonly #productTimeout: number;
   readonly #sessionTtl: number;
   readonly #now: () => number;
+  #web: KongaWebApi | undefined;
 
   constructor(options: KongaOptions) {
     this.#provider = options.provider;
+    this.#injectedApi = options.api;
     this.#origin = (options.origin ?? KONGA_ORIGIN).replace(/\/$/, '');
     this.#cache = options.cache ?? new MemorySearchCache();
     this.#cacheTtl = options.cacheTtlSeconds ?? DEFAULT_CACHE_TTL_SECONDS;
@@ -148,6 +154,13 @@ export class KongaAdapter implements MerchantAdapter {
     this.#productTimeout = options.productTimeoutMs ?? DEFAULT_PRODUCT_TIMEOUT_MS;
     this.#sessionTtl = options.sessionTtlSeconds ?? DEFAULT_SESSION_TTL_SECONDS;
     this.#now = options.now ?? (() => Date.now());
+  }
+
+  #api(): KongaWebApi {
+    // The store's own origin, so a fixture store answers the API the way it answers
+    // the browser, and a deployment asks www.konga.com.
+    this.#web ??= this.#injectedApi ?? new KongaWebApi({ webOrigin: this.#origin });
+    return this.#web;
   }
 
   #scope(context: MerchantContext, saveSession = false): RunContext {
@@ -166,6 +179,31 @@ export class KongaAdapter implements MerchantAdapter {
     const cached = this.#cache.get(key);
     if (cached) return cached;
     const limit = Math.min(Math.max(input.limit, 1), 20);
+    // The search page renders its own product list into the payload, so the same
+    // answer a browser would read arrives in one GET. A store that answers nothing
+    // this way falls through to the page, which stays the authority on the markup.
+    const listed = await this.#api().search(input.query, limit).catch(() => []);
+    const items = listed.flatMap((product) =>
+      product.price === null
+        ? []
+        : [
+            {
+              id: kongaItemId(product.url),
+              merchant: this.id,
+              title: product.brand !== '' && !product.name.toLowerCase().includes(product.brand.toLowerCase())
+                ? `${product.brand} ${product.name}`
+                : product.name,
+              price: product.price,
+              image: product.image,
+              url: product.url,
+            },
+          ],
+    );
+    if (items.length > 0) {
+      const result: SearchResult = { items, cached: false };
+      this.#cache.set(key, result, this.#cacheTtl);
+      return result;
+    }
     const seen: { page: PageInspection | null } = { page: null };
     const found = await this.#provider.run(this.#scope(context), async (run) => {
       await run.open(`${this.#origin}/search?search=${encodeURIComponent(input.query)}`);
