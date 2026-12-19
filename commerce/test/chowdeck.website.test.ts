@@ -37,6 +37,12 @@ const VENDORS = [
   },
 ];
 
+/** The whole menu: a big shop lists thousands, and the preview lists a few. */
+const FULL_MENU = [
+  { id: 1732136, vendor_id: 116143, name: 'BIG BULL RICE 25KG', price: 3839900, currency: 'NGN', in_stock: true, category: { id: 112863, name: 'COMMODITIES' } },
+  { id: 1009665, vendor_id: 116143, name: 'BIG BULL PARBOILED RICE 750G', price: 165500, currency: 'NGN', in_stock: true, category: { id: 74290, name: 'STAPLES & PULSES & OIL' } },
+];
+
 const MENU = [
   {
     name: 'STAPLES & PULSES & OIL',
@@ -49,7 +55,7 @@ const MENU = [
   },
 ];
 
-function api(options: { vendors?: unknown[]; byQuery?: Record<string, unknown[]>; places?: unknown; calls?: string[] } = {}) {
+function api(options: { vendors?: unknown[]; byQuery?: Record<string, unknown[]>; places?: unknown; calls?: string[]; fullMenu?: boolean } = {}) {
   const calls = options.calls ?? [];
   const fetchImpl = (async (input: string | URL | Request) => {
     const url = String(input);
@@ -61,13 +67,15 @@ function api(options: { vendors?: unknown[]; byQuery?: Record<string, unknown[]>
         ? { status: 'success', data: options.byQuery?.[decodeURIComponent(asked)] ?? options.vendors ?? VENDORS }
         : url.includes('/menu-category/summary')
           ? { status: 'success', data: MENU }
-          : { status: 'success', data: null };
+          : /\/customer\/vendor\/\d+\/menu$/.test(url)
+            ? { status: 'success', data: options.fullMenu === true ? FULL_MENU : [] }
+            : { status: 'success', data: null };
     return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
   }) as unknown as typeof fetch;
   return new ChowdeckWebApi({ fetchImpl });
 }
 
-function adapter(options: { vendors?: unknown[]; byQuery?: Record<string, unknown[]>; places?: unknown; calls?: string[] } = {}) {
+function adapter(options: { vendors?: unknown[]; byQuery?: Record<string, unknown[]>; places?: unknown; calls?: string[]; fullMenu?: boolean } = {}) {
   return new ChowdeckAdapter({ endpoint: 'https://example.invalid/mcp', tokens: async () => null, api: api(options) });
 }
 
@@ -117,6 +125,19 @@ describe('chowdeck over its own website', async () => {
         return true;
       },
     );
+  });
+
+  it('finds an item the category preview never listed', async () => {
+    const detail = await adapter({ fullMenu: true }).item('chowdeck:116143:1732136', context);
+
+    assert.equal(detail.title, 'BIG BULL RICE 25KG');
+    assert.deepEqual(detail.price, { currency: 'NGN', units: 3_839_900 });
+  });
+
+  it('falls back to the category preview when the menu answers nothing', async () => {
+    const found = await adapter().search({ query: 'rice', limit: 5 }, context);
+
+    assert.deepEqual(found.items.map((item) => item.title).slice(0, 1), ['BIG BULL PARBOILED RICE 750G']);
   });
 
   it('names an item from the shop menu', async () => {

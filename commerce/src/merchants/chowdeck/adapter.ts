@@ -676,11 +676,24 @@ export class ChowdeckAdapter implements MerchantAdapter {
     vendorId: number,
     productId: number,
     context: MerchantContext,
-  ): Promise<{ name: string; price: Money | null; currency: string; category: string }> {
+  ): Promise<{ name: string; price: Money | null; currency: string; category: string; inStock: boolean }> {
     if (this.#options.mcp !== true) {
       const product = (await this.#api().menu(vendorId)).find((entry) => entry.id === productId);
       if (!product) throw new CommerceError('not_found', 'this shop no longer lists that item');
-      return { name: product.name, price: priceOf(product.units, product.currency), currency: product.currency, category: product.category };
+      // The shelf says whether it is there; a cart cannot be filled with something
+      // the shop has marked out of stock, so the quote says so rather than trying.
+      if (!product.inStock) {
+        throw new CommerceError('not_found', `${product.name} is out of stock at this shop right now`, {
+          item: product.name.slice(0, 80),
+        });
+      }
+      return {
+        name: product.name,
+        price: priceOf(product.units, product.currency),
+        currency: product.currency,
+        category: product.category,
+        inStock: product.inStock,
+      };
     }
     const client = await this.#client(context);
     try {
@@ -695,6 +708,7 @@ export class ChowdeckAdapter implements MerchantAdapter {
         price: priceOf(product.price, product.currency ?? this.#currency),
         currency: product.currency ?? this.#currency,
         category: '',
+        inStock: product.in_stock !== false,
       };
     } finally {
       await client.close();
@@ -716,7 +730,10 @@ export class ChowdeckAdapter implements MerchantAdapter {
    */
   async #quoteOnWeb(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms> {
     if (request.delivery.type !== 'address') {
-      throw new CommerceError('invalid_input', 'Chowdeck geocodes an address by text, so a browser quote needs a delivery address');
+      throw new CommerceError(
+        'invalid_input',
+        'Chowdeck geocodes an address by text, so a browser quote needs a delivery address; a latitude and longitude cannot be used here',
+      );
     }
     // Handoff honours the store's own payment options; browser mode has exactly one,
     // the vault card. Refusing here is the same promise #109 made for that path —
@@ -771,6 +788,13 @@ export class ChowdeckAdapter implements MerchantAdapter {
     const currency = first.currency as Money['currency'];
     const address = request.delivery.address;
     const typed = [address.street, address.city].filter((part) => part.trim() !== '').join(', ');
+    // The store geocodes text, so the address is resolved to the place it knows
+    // before the browser types anything: an address it cannot place is named here,
+    // with the address in the message, instead of failing inside the page.
+    const place = this.#options.mcp === true
+      ? null
+      : await this.#api().places(typed).then((places) => places[0] ?? null).catch(() => null);
+    const typedAddress = place?.pretty ?? typed;
     const now = this.#now;
     const catalogueSubtotal = advertised.reduce<Money | null>((sum, line) => {
       if (line.unitPrice === null) return sum;
@@ -781,7 +805,7 @@ export class ChowdeckAdapter implements MerchantAdapter {
     // The cart is the only place the basket survives, so the run that fills it is
     // kept: startOrder opens the same cart instead of an empty one.
     const priced = await this.#provider().run(this.#scope(context, true), async (run) => {
-      await setWebAddress(run, typed, { origin: this.#origin, timeoutMs: this.#webTimeout });
+      await setWebAddress(run, typedAddress, { origin: this.#origin, timeoutMs: this.#webTimeout });
       // A cart from an earlier run is still in the profile; a basket fills its own.
       await clearWebCart(run, { timeoutMs: this.#webTimeout });
       // The item id carries the shop, so the shop's own page is opened directly
