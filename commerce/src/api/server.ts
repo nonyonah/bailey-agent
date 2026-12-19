@@ -2469,12 +2469,29 @@ export function createApiServer(options: ApiOptions) {
       if (ref.length === 0) throw new CommerceError('invalid_input', "pass user_ref= to read a person's stored card");
       const userRefHash = store.userRefHash(ref, options.userSalt);
       const stored = await store.vaultUser(userRefHash);
-      // The page where they see the card and set what it may spend. It is theirs to
-      // open: the link names them by hash and nothing else.
-      const page = vaultPageLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
-      send(response, 200, stored
-        ? { linked: true, user_id: stored.userId, test_mode: stored.testMode, linked_at: new Date(stored.linkedAt).toISOString(), page_url: page.url, page_expires_at: page.expires_at }
-        : { linked: false, user_id: null, page_url: page.url, page_expires_at: page.expires_at });
+      // The card itself lives in the vault, and the vault's own page is where it is
+      // added, where its rules are set and where auto approval is turned on. That is
+      // the link a person gets; this service's page is the fallback for a deployment
+      // whose vault has no page of its own, and it stays reachable as the limits page.
+      const session = options.vaultSessions ? await options.vaultSessions.create().catch(() => null) : null;
+      if (session !== null) {
+        const expiresAt = Date.parse(session.expires_at);
+        await store.rememberVaultSession({
+          id: session.id, userRefHash, status: session.status, testMode: session.test_mode,
+          createdAt: at, expiresAt: Number.isFinite(expiresAt) ? expiresAt : at + 86_400_000,
+        });
+      }
+      const limits = vaultPageLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
+      const page = session !== null ? { url: session.url, expiresAt: session.expires_at } : { url: limits.url, expiresAt: limits.expires_at };
+      send(response, 200, {
+        ...(stored
+          ? { linked: true, user_id: stored.userId, test_mode: stored.testMode, linked_at: new Date(stored.linkedAt).toISOString() }
+          : { linked: false, user_id: null }),
+        page_url: page.url,
+        page_expires_at: page.expiresAt,
+        limits_url: limits.url,
+        limits_expires_at: limits.expires_at,
+      });
       return;
     }
 
@@ -2705,7 +2722,16 @@ export function createApiServer(options: ApiOptions) {
       send(response, 201, {
         ...orderView(stored),
         paying: paymentModeStatement(stored.merchant, mode),
-        approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${stored.id}&terms=${encodeURIComponent(termsHash)}&sig=${approvalSignature(options.approvalSecret, stored.id, termsHash)}`,
+        // A card order is approved where the card is: the vault's own page asks for
+        // the person's passkey over this exact total, so there is no second approval
+        // link here and nothing to open before the card step.
+        ...(terms.paymentMethod === 'vaulted_card'
+          ? {
+              next_step: 'The vault card pays this order and the vault approves it: call POST /v1/orders/:id/pay-vault, which drives the store and returns the vault\'s own approval link. Send that link to the person; nothing is charged before they approve it there.',
+            }
+          : {
+              approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${stored.id}&terms=${encodeURIComponent(termsHash)}&sig=${approvalSignature(options.approvalSecret, stored.id, termsHash)}`,
+            }),
       });
       return;
     }
@@ -2883,7 +2909,12 @@ export function createApiServer(options: ApiOptions) {
       }
 
       const body = await readBody(request);
-      if (order.approval === null) {
+      // A card order is approved where the card is: the vault asks the person for
+      // their passkey over this exact amount, and that approval is the consent. The
+      // ceiling still holds, because the order's total was priced against max_spend
+      // when it was created and the vault is asked for that same total.
+      const terms = await store.quote(developer.id, order.quoteId);
+      if (order.approval === null && terms.paymentMethod !== 'vaulted_card') {
         throw new CommerceError('approval_required', 'the person has not approved this order yet');
       }
       if (recorded) {
@@ -2904,7 +2935,6 @@ export function createApiServer(options: ApiOptions) {
       const provider = options.provider;
       if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to drive a store with');
       if (!order.checkoutUrl) throw new CommerceError('merchant_unsupported', 'this order has no store page to drive');
-      const terms = await store.quote(developer.id, order.quoteId);
       if (terms.mode !== 'browser') throw new CommerceError('merchant_unsupported', 'this order is not a browser order');
       const address = readDeliveryAddress(body.address);
 

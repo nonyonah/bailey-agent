@@ -306,14 +306,17 @@ describe('the vault page, with a card stored', () => {
     const body = (await response.json()) as Record<string, any>;
     assert.equal(response.status, 200, JSON.stringify(body));
     assert.equal(body.linked, true);
-    assert.match(String(body.page_url), /\/vault\?u=u_/);
-    const url = new URL(body.page_url);
+    // The card lives in the vault, so the vault's own page is the link a person gets.
+    assert.equal(body.page_url, 'https://vault.agentcard.test/v?vs=test');
+    // Bailey's own page stays reachable, as the limits page.
+    assert.match(String(body.limits_url), /\/vault\?u=u_/);
+    const url = new URL(body.limits_url);
     const read = readVaultPageLink({
       secret: SECRET,
       userRefHash: url.searchParams.get('u'),
       until: url.searchParams.get('until'),
       sig: url.searchParams.get('sig'),
     });
-    assert.equal(read.ok, true, 'the page link the agent hands over is one the page accepts');
+    assert.equal(read.ok, true, 'the limits link the agent hands over is one the page accepts');
   });
 });
