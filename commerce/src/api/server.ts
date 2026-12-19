@@ -802,7 +802,11 @@ export function createApiServer(options: ApiOptions) {
     // The limits page is the React app; these two routes are everything it
     // needs. The link is the credential, so neither asks for an API key.
     if ((path === '/' || path === '/limits' || path === '/approve' || path === '/passkey' || path === '/vault') && method === 'GET') {
-      return sendShell(response);
+      // An order's approval link is the server-rendered page further down; the
+      // shell is for the passkey flows, which read their own terms out of the
+      // query. Serving the shell for an order is what answered a card payment
+      // with "a transfer needs a chain of base or solana".
+      if (path !== '/approve' || url.searchParams.get('order') === null) return sendShell(response);
     }
 
     // A transfer's approval page: the person's own passkey, on a link signed
