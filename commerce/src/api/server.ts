@@ -2476,8 +2476,11 @@ export function createApiServer(options: ApiOptions) {
       // city, which is why it is no longer what an unqualified search means.
       const preferred = (process.env.SEARCH_MERCHANT ?? '').trim() || 'chowdeck';
       const merchant = asked || preferred;
-      if (merchant === 'jumia' && process.env.JUMIA_ENABLED !== 'true') {
-        throw new CommerceError('merchant_blocked', 'Jumia is switched off on this deployment while its bot wall is solved; searching Supermart instead', { merchant: 'supermart' });
+      // Jumia is on unless this deployment says otherwise: its bot wall is the store's
+      // answer, and a store that refuses is a different thing from a store we pretend
+      // does not exist. Set JUMIA_ENABLED=false to take it out of the rotation.
+      if (merchant === 'jumia' && (process.env.JUMIA_ENABLED ?? '').trim().toLowerCase() === 'false') {
+        throw new CommerceError('merchant_blocked', 'Jumia is switched off on this deployment; searching Chowdeck instead', { merchant: 'chowdeck' });
       }
       const ref = userRefOf(body, false);
       // Where the person is decides which saved address, which branches deliver and
