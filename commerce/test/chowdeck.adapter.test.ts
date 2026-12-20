@@ -17,6 +17,12 @@ let insufficientFunds = false;
 let savedCard = false;
 /** What the last prepare_checkout was asked for, so the choice can be asserted. */
 let prepareArgs: Record<string, unknown> | null = null;
+/** Every search_products the adapter asked for, so the shop kinds can be asserted. */
+let searchArgs: Array<Record<string, unknown>> = [];
+/** The addresses the fake account holds, as saves add to them. */
+let savedAddresses: Array<Record<string, unknown>> = [];
+/** What resolve_address answers, so a named street can be saved. */
+let resolved: Record<string, unknown> = {};
 
 const context = { userId: 'user-hash-1', city: 'Lagos', device: 'desktop' as const };
 
@@ -54,9 +60,44 @@ before(async () => {
       const reply = (result: unknown) => send({ jsonrpc: '2.0', id: message.id, ...tool(result) });
 
       if (name === 'get_saved_addresses') {
-        return reply({ status: 'success', data: [{ id: 190644, pretty_name: 'Soloki Street, Lagos', city: 'Ijesha Tedo', state: 'Lagos' }] });
+        return reply({ status: 'success', data: savedAddresses });
+      }
+      if (name === 'search_addresses') {
+        return reply({
+          status: 'success',
+          data: [{ place_id: 'place_enugu_1', description: 'Nsukka Road, Enugu, Nigeria' }],
+        });
+      }
+      if (name === 'resolve_address') {
+        return reply({ status: 'success', data: resolved });
+      }
+      if (name === 'save_address') {
+        const fields = (message.params?.arguments ?? {}) as Record<string, unknown>;
+        const row = { id: 190645, ...fields };
+        savedAddresses = savedAddresses.concat([row]);
+        return reply({ status: 'success', data: row });
       }
       if (name === 'search_products') {
+        const asked = (message.params?.arguments ?? {}) as Record<string, unknown>;
+        searchArgs.push(asked);
+        // Groceries are stocked by a supermarket in Enugu, which is the shop the
+        // kind of shop asked for brings back: its shelf is produce, not a menu.
+        if (asked.vendor_type === 'supermarket') {
+          return reply({
+            status: 'success',
+            data: [{
+              id: 116143,
+              name: 'Spar - Enugu',
+              slug: 'spar-enugu',
+              vendor_type: 'supermarket',
+              currency: 'NGN',
+              products: [
+                { id: 4700100, vendor_id: 116143, name: 'Basmati Rice 5kg', price: 8900000, currency: 'NGN' },
+                { id: 4700101, vendor_id: 116143, name: 'Sunflower Oil 3L', price: 6400000, currency: 'NGN' },
+              ],
+            }],
+          });
+        }
         return reply({
           status: 'success',
           data: [{
@@ -126,6 +167,8 @@ before(async () => {
   const address = server.address();
   if (address === null || typeof address === 'string') throw new Error('the fake Chowdeck server did not start');
   endpoint = `http://127.0.0.1:${address.port}/mcp`;
+  savedAddresses = [{ id: 190644, pretty_name: 'Soloki Street, Lagos', city: 'Ijesha Tedo', state: 'Lagos' }];
+  resolved = { street: 'Nsukka Road', pretty_name: 'Nsukka Road, Enugu', city: 'Enugu', state: 'Enugu', country: 'Nigeria', latitude: 6.44, longitude: 7.49 };
 });
 
 after(async () => {
@@ -158,6 +201,44 @@ describe('chowdeck adapter over a fake server', async () => {
     assert.equal(item.title, 'NODDLES AND EGGS WITH PLANTAIN AND DRINKS');
     assert.deepEqual(item.price, { currency: 'NGN', units: 450_000 });
     assert.equal(item.image, 'https://files.example/noodles.png');
+  });
+
+  it('searches a grocery run as the kind of shop that stocks it', async () => {
+    searchArgs = [];
+    const found = await adapter().search({ query: 'groceries', limit: 5 }, context);
+    // The store was asked for a supermarket, against the saved address it was
+    // given, rather than for a product called "groceries".
+    assert.equal(searchArgs[0]?.vendor_type, 'supermarket');
+    assert.equal(searchArgs[0]?.address_id, 190644);
+    assert.deepEqual(found.items.map((item) => item.title), ['Basmati Rice 5kg', 'Sunflower Oil 3L']);
+    assert.equal(found.items[0]?.id, 'chowdeck:116143:4700100');
+    assert.deepEqual(found.items[0]?.price, { currency: 'NGN', units: 8_900_000 });
+  });
+
+  it('saves the street a person names in a city the account has no address in', async () => {
+    searchArgs = [];
+    savedAddresses = savedAddresses.filter((row) => row.city !== 'Enugu');
+    const found = await adapter().search({ query: 'groceries', limit: 5, address: 'Nsukka Road' }, { ...context, city: 'Enugu' });
+    // The named street was resolved and saved to the person's own account, which is
+    // what lets the store price Enugu at all; the search ran against its id.
+    const enugu = savedAddresses.find((row) => row.city === 'Enugu');
+    assert.ok(enugu);
+    assert.equal(enugu.confirmed, true);
+    assert.equal(enugu.latitude, 6.44);
+    assert.equal(searchArgs[0]?.address_id, enugu.id);
+    assert.equal(found.items.length, 2);
+  });
+
+  it('names the cities the account does have instead of pricing the wrong one', async () => {
+    savedAddresses = savedAddresses.filter((row) => row.city !== 'Enugu');
+    await assert.rejects(
+      adapter().search({ query: 'rice', limit: 5 }, { ...context, city: 'Enugu' }),
+      (error: Error & { details?: { saved_cities?: string[] } }) => {
+        assert.match(error.message, /no saved address in Enugu: it has Ijesha Tedo/);
+        assert.deepEqual(error.details?.saved_cities, ['Ijesha Tedo']);
+        return true;
+      },
+    );
   });
 
   it('reads one item off the vendor catalogue', async () => {

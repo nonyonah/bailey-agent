@@ -214,6 +214,36 @@ function aisleTerm(query: string): string | null {
   return null;
 }
 
+/**
+ * The kinds of shop an aisle is stocked by.
+ *
+ * The store knows the kinds it sells from, so an aisle is asked for as the kinds
+ * of shop that hold it: groceries are a supermarket first, then the local market
+ * and the store's own warehouse, in the order a person would look.
+ */
+const AISLE_KINDS: Readonly<Record<string, readonly string[]>> = {
+  supermarket: ['supermarket', 'local-market', 'chowstore'],
+  pharmacy: ['pharmacy'],
+  restaurant: ['restaurant'],
+};
+
+function aisleKinds(query: string): readonly string[] {
+  const term = aisleTerm(query);
+  return term === null ? [] : (AISLE_KINDS[term] ?? []);
+}
+
+/** Whether a saved address is in the city or state asked for. */
+function matchesPlace(row: AddressRow, wanted: string): boolean {
+  return (row.city ?? '').toLowerCase().includes(wanted) || (row.state ?? '').toLowerCase().includes(wanted);
+}
+
+/** Whether a saved address is the street the person named, by its own words. */
+function matchesStreet(row: AddressRow, street: string): boolean {
+  const words = searchWords(street);
+  if (words.length === 0) return false;
+  return matchScore(words, `${row.street ?? ''} ${row.pretty_name ?? ''}`) >= Math.min(2, words.length);
+}
+
 function webSlug(value: string): string {
   return value.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 }
@@ -311,32 +341,102 @@ export class ChowdeckAdapter implements MerchantAdapter {
     });
   }
 
-  /** The saved address a search runs against: the city asked for, else the first. */
-  async #address(client: ChowdeckMcpClient, city: string): Promise<AddressRow> {
-    const addresses = toolData<AddressRow[]>(await client.callTool('get_saved_addresses', {}), 'get_saved_addresses');
-    if (addresses.length === 0) {
-      throw new CommerceError('merchant_unsupported', 'this Chowdeck account has no saved delivery address; add one in the app first');
-    }
+  /**
+   * The address a search or cart runs against.
+   *
+   * The place decides the shops that deliver, so a search in Enugu runs against
+   * an Enugu address. The store prices against one saved to the customer's own
+   * account, and a city the account has no address in is not a dead end: a street
+   * the person names is resolved and saved, which is what naming it asks for.
+   */
+  async #address(client: ChowdeckMcpClient, city: string, address?: string): Promise<AddressRow> {
+    const saved = toolData<AddressRow[]>(await client.callTool('get_saved_addresses', {}), 'get_saved_addresses');
     const wanted = city.trim().toLowerCase();
-    const match = addresses.find((address) =>
-      (address.city ?? '').toLowerCase().includes(wanted) || (address.state ?? '').toLowerCase().includes(wanted));
-    return match ?? (addresses[0] as AddressRow);
+    const street = (address ?? '').trim();
+    const inCity = wanted === '' ? saved : saved.filter((row) => matchesPlace(row, wanted));
+    if (street !== '') {
+      const named = inCity.find((row) => matchesStreet(row, street));
+      if (named !== undefined) return named;
+    }
+    if (inCity.length > 0) return inCity[0] as AddressRow;
+    if (street !== '') return this.#saveAddress(client, city, street);
+    const cities = [...new Set(saved.map((row) => (row.city ?? '').trim()).filter((value) => value !== ''))];
+    throw new CommerceError(
+      'merchant_unsupported',
+      cities.length === 0
+        ? 'this Chowdeck account has no saved delivery address; name the street to deliver to and it is saved to the account, or add one in the Chowdeck app'
+        : `this Chowdeck account has no saved address in ${city}: it has ${cities.join(', ')}. Name a street in ${city} and it is saved to the account, or add one in the Chowdeck app`,
+      { city, saved_cities: cities },
+    );
+  }
+
+  /**
+   * A street the person named, resolved and saved to their own account.
+   *
+   * Chowdeck asks a save to be confirmed, and naming the street in the order is
+   * that confirmation: the person chose where it goes. Nothing is invented — the
+   * store's own resolver states the city, state and coordinates that are saved.
+   */
+  async #saveAddress(client: ChowdeckMcpClient, city: string, street: string): Promise<AddressRow> {
+    const query = street.toLowerCase().includes(city.trim().toLowerCase()) ? street : `${street}, ${city}`;
+    const places = toolData<Array<{ place_id?: string; description?: string }>>(
+      await client.callTool('search_addresses', { query }),
+      'search_addresses',
+    );
+    const place = places.find((entry) => typeof entry.place_id === 'string' && entry.place_id !== '');
+    if (place?.place_id === undefined) {
+      throw new CommerceError('not_found', `Chowdeck has no address matching "${query}": name the street and area the way the store has them`, { query });
+    }
+    const resolved = toolData<Record<string, unknown>>(
+      await client.callTool('resolve_address', { place_id: place.place_id }),
+      'resolve_address',
+    );
+    const latitude = Number(resolved.latitude);
+    const longitude = Number(resolved.longitude);
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+      throw new CommerceError('store_unavailable', 'Chowdeck resolved the address without coordinates', { query });
+    }
+    const savedCity = String(resolved.city ?? city).trim() || city;
+    const savedState = String(resolved.state ?? '').trim() || savedCity;
+    return toolData<AddressRow>(await client.callTool('save_address', {
+      street: String(resolved.street ?? street).trim() || street,
+      pretty_name: String(resolved.pretty_name ?? place.description ?? street).trim() || street,
+      city: savedCity,
+      state: savedState,
+      country: String(resolved.country ?? 'Nigeria').trim() || 'Nigeria',
+      latitude,
+      longitude,
+      confirmed: true,
+    }), 'save_address');
   }
 
   async search(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
     if (this.#options.mcp !== true) return this.#searchOnWeb(input, context);
     const client = await this.#client(context);
     try {
-      const address = await this.#address(client, context.city);
+      const address = await this.#address(client, context.city, input.address);
       const limit = Math.min(Math.max(input.limit, 1), 20);
-      const vendors = toolData<VendorRow[]>(
+      const ask = async (vendorType?: string): Promise<VendorRow[]> => toolData<VendorRow[]>(
         await client.callTool('search_products', {
           query: input.query,
           address_id: address.id,
           per_page: limit,
+          ...(vendorType === undefined ? {} : { vendor_type: vendorType }),
         }),
         'search_products',
       );
+      // An aisle word is a kind of shop, not a product: the store is asked for the
+      // kinds that stock it, in the order a person would look, until one answers.
+      const kinds = aisleKinds(input.query);
+      let vendors = kinds.length === 0 ? await ask() : [];
+      for (const kind of kinds) {
+        const found = await ask(kind);
+        vendors = vendors.concat(found);
+        if (found.some((vendor) => (vendor.products?.length ?? 0) > 0)) break;
+      }
+      if (kinds.length > 0 && vendors.length === 0) vendors = await ask();
+      // A shop can answer for more than one kind of shop; it is still one shop.
+      vendors = [...new Map(vendors.map((vendor) => [vendor.id, vendor])).values()];
       const items = vendors.flatMap((vendor) => (vendor.products ?? []).flatMap((product) => {
         const item = this.#itemOf(vendor, product);
         return item === null ? [] : [item];
@@ -344,14 +444,21 @@ export class ChowdeckAdapter implements MerchantAdapter {
       // The store matched shops rather than products: a category word like
       // "groceries" names no product, so the shelf it returns is empty while the
       // shops are not. Ask those shops what they sell instead of reporting a
-      // bare nothing.
+      // bare nothing, and for an aisle take its staples rather than the bar.
       if (items.length === 0 && vendors.length > 0) {
+        const aisle = aisleTerm(input.query) !== null;
         for (const vendor of vendors.slice(0, 3)) {
           const catalogue = toolData<ProductRow[]>(
             await client.callTool('get_vendor_catalog', { vendor_id: vendor.id }),
             'get_vendor_catalog',
           );
-          for (const product of catalogue) {
+          const shelf = aisle
+            ? catalogue
+                .map((product) => ({ product, score: stapleScore(product.name ?? '') }))
+                .sort((left, right) => right.score - left.score)
+                .map((entry) => entry.product)
+            : catalogue;
+          for (const product of shelf) {
             const item = this.#itemOf(vendor, product);
             if (item !== null) items.push(item);
             if (items.length >= limit) break;
@@ -533,7 +640,8 @@ export class ChowdeckAdapter implements MerchantAdapter {
     const { vendorId, productId } = parseChowdeckItemId(request.itemId);
     const client = await this.#client(context);
     try {
-      const address = await this.#address(client, context.city);
+      const named = request.delivery.type === 'address' ? request.delivery.address : null;
+      const address = await this.#address(client, named?.city ?? context.city, named?.street);
       // Overwrite the vendor's cart rather than adding: a cart cannot be cleared
       // through the API, so one cart per vendor is what keeps leftovers bounded.
       await client.callTool('update_cart', {
