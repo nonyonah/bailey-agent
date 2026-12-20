@@ -677,8 +677,24 @@ export function createToolHandlers(options: {
           } catch (error) {
             const refused = error as { code?: string; message?: string };
             if (refused.code !== 'merchant_unsupported') throw error;
-            // This store's checkout is not one the card path can drive. The basket is
-            // built and priced, so the person pays it in the store's own app.
+            // The generic card path could not drive this store, so the store's own
+            // card step is asked instead: it fills the same vault card into the
+            // processor's fields on the merchant's page.
+            const byMerchant = await options.client.payCard(order.order_id).catch(() => null);
+            if (byMerchant !== null && byMerchant.status !== 'failed') {
+              approvalUrl = byMerchant.approval_url ?? undefined;
+              if (approvalUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: approvalUrl });
+              return ok({
+                ...order,
+                card_transaction: byMerchant.card_transaction,
+                ...(approvalUrl === undefined ? {} : { approval_url: approvalUrl }),
+                next_step: approvalUrl !== undefined
+                  ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in the vault, and the card pays the store then; nothing is paid before that.'
+                  : 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+              });
+            }
+            // Neither card route can drive this store. The basket is built and priced,
+            // so the person pays it in the store's own app.
             return ok({
               ...order,
               next_step: `The basket is built and priced at ${quote.merchant}, but its checkout is not one the card path can drive, so nothing was paid and nothing was ordered. Send the person to ${quote.merchant}'s own app to pay it there, and do not say the order is placed.`,

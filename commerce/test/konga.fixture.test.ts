@@ -10,6 +10,9 @@ import { KongaAdapter, kongaItemFromUrl } from '../src/merchants/konga/adapter.t
 import { kongaItemId, kongaProductPath, parseCard, parseCart, parseProduct } from '../src/merchants/konga/parse.ts';
 import { PlaywrightProvider, SessionStore } from '../src/browser/session.ts';
 import { MemorySearchCache } from '../src/core/merchant.ts';
+import { parseMoney } from '../src/core/money.ts';
+import type { CardVault } from '../src/payments/vault.ts';
+import type { StoredOrder } from '../src/core/store.ts';
 
 let server: Server;
 let origin: string;
@@ -57,8 +60,13 @@ const cartPage = (empty: boolean) =>
 const checkoutPage = () =>
   `<!doctype html><html><head><title>Checkout | Konga</title></head><body>
     <div>Delivery address</div>
-    <div>Pay with card</div>
-    <button>Pay Now</button>
+    <button>Pay with card</button>
+    <form onsubmit="event.preventDefault();document.title='Paid | Konga';">
+      <input name="cardnumber" autocomplete="cc-number" />
+      <input name="expiry" autocomplete="cc-exp" />
+      <input name="cvc" autocomplete="cc-csc" />
+      <button>Pay Now</button>
+    </form>
   </body></html>`;
 
 function adapter(cache = new MemorySearchCache()) {
@@ -148,6 +156,43 @@ after(async () => {
   await browser.close();
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await rm(directory, { recursive: true, force: true });
+});
+
+describe('konga card payment', async () => {
+  it('fills the processor own fields with the vault card and pays', async () => {
+    const konga = adapter();
+    const user = { ...context, userId: 'card-user' };
+    await konga.linkSession(linkedSession(), user);
+    const vault: CardVault = {
+      id: 'agentcard',
+      enabled: true,
+      merchantCheck: async () => 'supported',
+      prepare: async () => ({ transactionId: 'card_1', nextAction: 'payment_ready' }),
+      placeholder: async () => ({ number: '4242424242424242', expMonth: '12', expYear: '2028', cvc: '123', injectionRef: 'card_1' }),
+      status: async () => 'paid',
+    };
+    const order = {
+      id: `ord_${'a'.repeat(24)}`,
+      merchant: 'konga',
+      title: 'QASA High Power Blender & Grinder - 2L',
+      quantity: 1,
+      total: parseMoney('119499.00', 'NGN'),
+      maxSpend: parseMoney('120000.00', 'NGN'),
+      approval: { challengeId: 'challenge-1', verifiedAt: Date.now(), termsHash: 'hash' },
+      checkoutUrl: `${origin}/checkout`,
+      userRefHash: 'card-user',
+      city: 'Enugu',
+      device: 'desktop' as const,
+    } as unknown as StoredOrder;
+
+    const result = await konga.payByCard(order, user, vault);
+
+    assert.equal(result.kind, 'paid');
+    if (result.kind === 'paid') {
+      assert.equal(result.transactionId, 'card_1');
+      assert.ok(result.injection.filled.length > 0);
+    }
+  });
 });
 
 describe('konga item ids', async () => {
@@ -395,6 +440,7 @@ describe('konga adapter over a local store', async () => {
       user,
     );
     assert.equal(terms.mode, 'browser');
+    // The vault card pays this through Konga's own card step.
     assert.equal(terms.paymentMethod, 'vaulted_card');
     assert.equal(terms.title, 'QASA High Power Blender & Grinder - 2L');
     assert.deepEqual(terms.unitPrice, { currency: 'NGN', units: 11_500_000 });

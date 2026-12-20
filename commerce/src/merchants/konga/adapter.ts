@@ -34,6 +34,9 @@ import { CommerceError } from '../../core/errors.ts';
 import { addMoney } from '../../core/money.ts';
 import { hashTerms } from '../../core/ids.ts';
 import type { BrowserProvider, Run, RunContext } from '../../browser/session.ts';
+import { payByCard, type CardCheckoutResult } from '../../payments/cardcheckout.ts';
+import type { CardVault } from '../../payments/vault.ts';
+import type { StoredOrder } from '../../core/store.ts';
 import { KongaWebApi } from './webapi.ts';
 import {
   KONGA_ORIGIN,
@@ -384,6 +387,7 @@ export class KongaAdapter implements MerchantAdapter {
       fees: { delivery: zero, service: zero, other: [] },
       total: cart.total ?? subtotal,
       totalIsFinal: false,
+      // The vault card pays this at the store's own checkout, through its card step.
       paymentMethod: 'vaulted_card',
       mode: 'browser',
     };
@@ -486,6 +490,7 @@ export class KongaAdapter implements MerchantAdapter {
         total: read.total,
         // Final only when the cart stated both the delivery and the total it adds to.
         totalIsFinal: read.delivery !== null,
+        // The vault card pays this at the store's own checkout, through its card step.
         paymentMethod: 'vaulted_card',
         mode: 'browser',
       };
@@ -504,26 +509,81 @@ export class KongaAdapter implements MerchantAdapter {
       };
     }
     return this.#provider.run(this.#scope(context, true), async (run) => {
-      const cart = await this.#readCartPage(run);
-      if (cart.empty) {
-        throw this.#loginRequired('the saved cart is empty; the person signs in and links that session');
-      }
-      const checkout = run.page
-        .locator('[data-test-id="cart-checkout"], button:has-text("Proceed to Checkout"), button:has-text("Checkout"), a:has-text("Checkout")')
-        .first();
-      if ((await checkout.count().catch(() => 0)) === 0) {
-        throw new CommerceError('merchant_unsupported', 'the cart has no checkout control');
-      }
-      await checkout.click({ timeout: 10_000 });
-      await run.page.waitForLoadState('domcontentloaded').catch(() => undefined);
-      await run.page.waitForTimeout(2_000);
-      const landing = new URL(run.page.url());
-      if (/\/login|\/account\/login|\/signin/i.test(landing.pathname)) {
-        throw this.#loginRequired('the store needs a signed-in session before checkout');
-      }
-      await run.audit('checkout_reached', { observed_url: run.page.url() });
+      const url = await this.#reachCheckout(run);
       await run.saveSession(this.#sessionTtl);
-      return { merchantOrderId: `browser_${hashTerms(request.terms).slice(0, 20)}`, url: run.page.url() };
+      return { merchantOrderId: `browser_${hashTerms(request.terms).slice(0, 20)}`, url };
+    });
+  }
+
+  /**
+   * The checkout page, reached from the cart the person's session holds.
+   *
+   * Konga keeps a cart only for an account, so an empty cart here is the store
+   * asking who the person is; a cart that has been emptied since the quote is
+   * filled again from the item the order names.
+   */
+  async #reachCheckout(run: Run, item?: { readonly id: string; readonly quantity: number }): Promise<string> {
+    let cart = await this.#readCartPage(run);
+    if (cart.empty && item !== undefined) {
+      await this.#fillCart(run, item.id, item.quantity);
+      cart = await this.#readCartPage(run);
+    }
+    if (cart.empty) {
+      throw this.#loginRequired('the saved cart is empty; the person signs in and links that session');
+    }
+    const checkout = run.page
+      .locator('[data-test-id="cart-checkout"], button:has-text("Proceed to Checkout"), button:has-text("Checkout"), a:has-text("Checkout")')
+      .first();
+    if ((await checkout.count().catch(() => 0)) === 0) {
+      throw new CommerceError('merchant_unsupported', 'the cart has no checkout control');
+    }
+    await checkout.click({ timeout: 10_000 });
+    await run.page.waitForLoadState('domcontentloaded').catch(() => undefined);
+    await run.page.waitForTimeout(2_000);
+    const landing = new URL(run.page.url());
+    if (/\/login|\/account\/login|\/signin/i.test(landing.pathname)) {
+      throw this.#loginRequired('the store needs a signed-in session before checkout');
+    }
+    await run.audit('checkout_reached', { observed_url: run.page.url() });
+    return run.page.url();
+  }
+
+  /**
+   * The card step. Konga takes cards through its own payment options — Paystack,
+   * Flutterwave or Konga Pay behind them — so the form is the processor's and the
+   * injection searches frames. Only Konga's own pay control is clicked.
+   */
+  async payByCard(
+    order: StoredOrder,
+    context: MerchantContext,
+    vault: CardVault,
+    item?: { readonly id: string; readonly quantity: number },
+  ): Promise<CardCheckoutResult> {
+    return this.#provider.run(this.#scope(context, true), async (run) => {
+      const url = order.checkoutUrl ?? (await this.#reachCheckout(run, item));
+      if (order.checkoutUrl) await run.open(url);
+      const domain = new URL(url).hostname;
+      // The card fields render only once the card option is chosen.
+      const cardOption = run.page
+        .getByRole('button', { name: /pay with card|card payment|debit.{0,3}credit card/i })
+        .first();
+      if ((await cardOption.count().catch(() => 0)) > 0) {
+        await cardOption.click({ timeout: 5_000 }).catch(() => undefined);
+        await run.page.waitForTimeout(1_500);
+      }
+      return payByCard({
+        run,
+        vault,
+        order,
+        domain,
+        submit: async () => {
+          const pay = run.page
+            .getByRole('button', { name: /pay now|place order|complete order|make payment|confirm order/i })
+            .first();
+          if ((await pay.count().catch(() => 0)) > 0) await pay.click({ timeout: 10_000 }).catch(() => undefined);
+          await run.page.waitForTimeout(4_000);
+        },
+      });
     });
   }
 
