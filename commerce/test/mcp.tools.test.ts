@@ -266,6 +266,10 @@ describe('the store path tools', () => {
           next_step: 'call pay-vault',
         };
       },
+      async payCard(orderId: string) {
+        seen.push({ tool: 'payCard', args: orderId });
+        return { order_id: orderId, status: 'failed' as const, card_transaction: 'card_x' };
+      },
       async payVault(orderId: string, delivery: Record<string, unknown>) {
         seen.push({ tool: 'payVault', args: { orderId, delivery } });
         return {
@@ -422,6 +426,36 @@ describe('the store path tools', () => {
     assert.equal(bought.approval_url, undefined);
     assert.match(String(bought.next_step), /not one the card path can drive/i);
     assert.match(String(bought.next_step), /do not say the order is placed/i);
+  });
+
+  it('falls back to the store own card step when the generic one cannot drive it', async () => {
+    const { client, seen } = storeRecorder();
+    const driving = {
+      ...client,
+      async payVault() {
+        throw Object.assign(new Error('this order has no store page to drive'), { code: 'merchant_unsupported' });
+      },
+      async payCard(orderId: string) {
+        seen.push({ tool: 'payCard', args: orderId });
+        return { order_id: orderId, status: 'pending' as const, card_transaction: 'card_2', approval_url: 'https://vault.agentcard.sh/approve/coa_2' };
+      },
+    } as unknown as typeof client;
+    const delivered: string[] = [];
+    const handlers = createToolHandlers({
+      client: driving,
+      defaultUserRef: 'photon:+2348000000000',
+      deliverLink: async (link) => void delivered.push(link.url),
+    });
+    const bought = text(await handlers.buy({
+      item_id: 'chowdeck:123377:1732136',
+      delivery: { address: ADDRESS },
+      max_spend: { amount: '16000.00', currency: 'NGN' },
+      idempotency_key: 'k-card-3',
+    }));
+
+    assert.equal(bought.approval_url, 'https://vault.agentcard.sh/approve/coa_2');
+    assert.deepEqual(delivered, ['https://vault.agentcard.sh/approve/coa_2']);
+    assert.match(String(bought.next_step), /approve the store and the amount/i);
   });
 
   it('pays the store with the stored card and hands over the approval link', async () => {

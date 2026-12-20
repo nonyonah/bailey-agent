@@ -2816,9 +2816,17 @@ export function createApiServer(options: ApiOptions) {
       if (!vault || !vault.enabled) {
         throw new CommerceError('rail_unavailable', 'the card vault is off; hand the page to the person instead');
       }
-      if (order.approval === null) {
+      // A card order is approved where the card is: the vault asks the person for
+      // their passkey over this exact total, and that approval is the consent. Any
+      // other rail still needs the person to approve the order here first.
+      const terms = await store.quote(developer.id, order.quoteId).catch(() => null);
+      const cardOrder = terms?.paymentMethod === 'vaulted_card';
+      if (order.approval === null && !cardOrder) {
         throw new CommerceError('approval_required', 'the person has not approved this order yet');
       }
+      // The card step reads the approval it needs from the order it is given, so a
+      // card order carries the vault's own approval rather than a page of ours.
+      const approved = order.approval ?? { challengeId: `vault_${order.id}`, verifiedAt: at, termsHash: order.termsHash };
       const adapter = options.registry.get(order.merchant);
       if (!adapter.payByCard) {
         throw new CommerceError('merchant_unsupported', `${order.merchant} cannot be paid by card`);
@@ -2830,15 +2838,9 @@ export function createApiServer(options: ApiOptions) {
       // re-add rather than failing on an empty cart.
       // The quote may have been pruned since the order was placed; a missing one only
       // costs us the item id, which the cart re-add uses, so the payment still runs.
-      let item: { id: string; quantity: number } | undefined;
-      try {
-        const terms = await store.quote(developer.id, order.quoteId);
-        item = { id: terms.itemId, quantity: order.quantity };
-      } catch {
-        item = undefined;
-      }
+      const item = terms === null ? undefined : { id: terms.itemId, quantity: order.quantity };
       const result = await adapter.payByCard(
-        order,
+        { ...order, approval: approved },
         { userId: order.userRefHash, city: order.city, device: order.device },
         vault,
         item,

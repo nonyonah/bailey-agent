@@ -565,6 +565,21 @@ export class CommerceClient {
     });
   }
 
+  /**
+   * Pay a store's own checkout with the card the person stored, through the
+   * merchant's own card step. The answer is the vault's approval link when the
+   * person still has to approve, and the store's own page is the witness after.
+   */
+  payCard(orderId: string) {
+    return this.#call<{
+      readonly order_id: string;
+      readonly status: 'paid' | 'pending' | 'failed';
+      readonly card_transaction: string;
+      readonly approval_url?: string;
+      readonly filled?: readonly string[];
+    }>(`/v1/orders/${encodeURIComponent(orderId)}/pay-card`, { method: 'POST', body: JSON.stringify({}) });
+  }
+
   /** Where a vault payment stands, without opening the store again. */
   vaultPayment(orderId: string) {
     return this.#call<VaultPaymentView>(`/v1/orders/${encodeURIComponent(orderId)}/pay-vault`);
