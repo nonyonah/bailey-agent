@@ -393,10 +393,11 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
         provider,
         sessionTtlSeconds: Number(env.COMMERCE_SESSION_TTL_SECONDS ?? 43_200),
         webTimeoutMs: Number(env.COMMERCE_WEB_TIMEOUT_MS ?? 20_000),
-        // The store's agent connection is off by default: it answers only for a
-        // connected account, while the store's own website API answers a guest and
-        // is what a search needs. CHOWDECK_MCP=true brings the old path back.
-        mcp: (env.CHOWDECK_MCP ?? '').trim().toLowerCase() === 'true',
+        // The store's agent connection is the path: it is the store's own official
+        // surface, and it is the only one that searches and orders as the customer.
+        // CHOWDECK_MCP=false falls back to the website API for a deployment that
+        // has no connection configured.
+        mcp: (env.CHOWDECK_MCP ?? 'true').trim().toLowerCase() !== 'false',
       }),
     );
   }
