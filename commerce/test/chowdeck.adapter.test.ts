@@ -23,6 +23,10 @@ let searchArgs: Array<Record<string, unknown>> = [];
 let savedAddresses: Array<Record<string, unknown>> = [];
 /** What resolve_address answers, so a named street can be saved. */
 let resolved: Record<string, unknown> = {};
+/** Answer a search with shop rows dressed as products, the way the live store did. */
+let sentinelRows = false;
+/** Answer get_vendor_catalog with nothing, so only the shop rows are left. */
+let emptyCatalogue = false;
 
 const context = { userId: 'user-hash-1', city: 'Lagos', device: 'desktop' as const };
 
@@ -80,6 +84,20 @@ before(async () => {
       if (name === 'search_products') {
         const asked = (message.params?.arguments ?? {}) as Record<string, unknown>;
         searchArgs.push(asked);
+        if (sentinelRows) {
+          // The live shape: one row per shop, titled with the aisle word, its price
+          // the int32 sentinel in kobo, and its id the shop's own.
+          return reply({
+            status: 'success',
+            data: ['supermarket', 'supermarket', 'supermarket'].map((title, index) => ({
+              id: 500 + index,
+              name: `Shop ${500 + index}`,
+              slug: `shop-${500 + index}`,
+              currency: 'NGN',
+              products: [{ id: 500 + index, name: title, price: 2_147_483_647, currency: 'NGN' }],
+            })),
+          });
+        }
         // Groceries are stocked by a supermarket in Enugu, which is the shop the
         // kind of shop asked for brings back: its shelf is produce, not a menu.
         if (asked.vendor_type === 'supermarket') {
@@ -118,6 +136,7 @@ before(async () => {
         });
       }
       if (name === 'get_vendor_catalog') {
+        if (emptyCatalogue) return reply({ status: 'success', data: [] });
         return reply({
           status: 'success',
           data: [{ id: 4603940, name: 'NODDLES AND EGGS WITH PLANTAIN AND DRINKS', price: 450000, currency: 'NGN' }],
@@ -343,11 +362,64 @@ describe('chowdeck adapter over a fake server', async () => {
     );
   });
 
-  it('asks for a connection before any read, instead of pretending', async () => {
+  it('never prices a shop row as a product, expanding it instead', async () => {
+    sentinelRows = true;
+    try {
+      const found = await adapter().search({ query: 'supermarket', limit: 5 }, context);
+      // The sentinel is an absence, not a price: nothing carries ₦21,474,836.47.
+      for (const item of found.items) {
+        assert.notEqual(item.price.units, 2_147_483_647);
+        assert.notEqual(item.title.toLowerCase(), 'supermarket');
+      }
+      // The shops came back empty, so their own catalogues were read for real lines.
+      assert.ok(found.items.length > 0);
+      assert.equal(found.items[0]?.title, 'NODDLES AND EGGS WITH PLANTAIN AND DRINKS');
+    } finally {
+      sentinelRows = false;
+    }
+  });
+
+  it('says the store answered with shops when nothing under them is priced', async () => {
+    sentinelRows = true;
+    emptyCatalogue = true;
+    try {
+      await assert.rejects(
+        adapter().search({ query: 'supermarket', limit: 5 }, context),
+        (error: Error & { code?: string; details?: { shops?: number[] } }) => {
+          assert.equal(error.code, 'not_found');
+          assert.match(error.message, /answered "supermarket" with shops/);
+          assert.match(error.message, /no priced products under them/);
+          assert.deepEqual(error.details?.shops, [500, 501, 502]);
+          return true;
+        },
+      );
+    } finally {
+      sentinelRows = false;
+      emptyCatalogue = false;
+    }
+  });
+
+  it('asks for a connection before any read, and names the lookup it made', async () => {
+    await assert.rejects(
+      adapter(async () => null).search({ query: 'rice', limit: 5 }, { ...context, userRef: 'person-7' }),
+      (error: Error & { code?: string; details?: { connection?: { user_ref?: string; connection_key?: string } } }) => {
+        assert.equal(error.code, 'approval_required');
+        // The reference and the key it hashed to are named, so a status that says
+        // connected can be reconciled with a refusal from here.
+        assert.match(error.message, /no connection is filed under "person-7"/);
+        assert.equal(error.details?.connection?.user_ref, 'person-7');
+        assert.equal(error.details?.connection?.connection_key, 'user-has');
+        return true;
+      },
+    );
+  });
+
+  it('names the caller own key when no person was passed', async () => {
     await assert.rejects(
       adapter(async () => null).search({ query: 'rice', limit: 5 }, context),
-      (error: Error & { code?: string }) => {
-        assert.equal(error.code, 'approval_required');
+      (error: Error & { details?: { connection?: { user_ref?: string | null } } }) => {
+        assert.match(error.message, /named no person/);
+        assert.equal(error.details?.connection?.user_ref, null);
         return true;
       },
     );

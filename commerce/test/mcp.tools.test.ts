@@ -91,7 +91,11 @@ function recorder() {
     },
     async storeConnection(provider: string, userRef: string) {
       seen.push({ tool: 'storeConnection', userRef });
-      return { provider, connected: false };
+      return { provider, connected: false, user_ref: userRef, connection_key: 'a1b2c3d4' };
+    },
+    async disconnectStoreConnection(provider: string, userRef: string) {
+      seen.push({ tool: 'disconnectStoreConnection', userRef });
+      return { provider, disconnected: true };
     },
   };
   return { seen, client: client as unknown as CommerceClient };
@@ -577,12 +581,31 @@ describe('a store connection asked for over chat', async () => {
     assert.deepEqual(seen, [], 'nothing is asked of the API without a person');
   });
 
-  it('says whether the connection still holds', async () => {
+  it('says whether the connection still holds, and which key it looked under', async () => {
     const { seen, client } = recorder();
     const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
-    const body = text(await handlers.storeConnect({ store: 'chowdeck', action: 'status' })) as { connected: boolean };
+    const body = text(await handlers.storeConnect({ store: 'chowdeck', action: 'status' })) as {
+      connected: boolean;
+      connection_key: string;
+      next_step: string;
+    };
     assert.equal(body.connected, false);
+    // The key is named so a refusal from a merchant call can be compared with it.
+    assert.equal(body.connection_key, 'a1b2c3d4');
     assert.deepEqual(seen, [{ tool: 'storeConnection', userRef: 'person-7' }]);
+    assert.match(body.next_step, /same user_ref|exact user_ref/);
+  });
+
+  it('clears a connection filed under the wrong reference', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const body = text(await handlers.storeConnect({ store: 'chowdeck', action: 'disconnect' })) as {
+      disconnected: boolean;
+      next_step: string;
+    };
+    assert.equal(body.disconnected, true);
+    assert.deepEqual(seen, [{ tool: 'disconnectStoreConnection', userRef: 'person-7' }]);
+    assert.match(body.next_step, /call store_connect start with the same user_ref/i);
   });
 });
 

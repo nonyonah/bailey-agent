@@ -435,8 +435,21 @@ export class CommerceClient {
   }
 
   storeConnection(provider: 'chowdeck', userRef: string) {
-    return this.#call<{ provider: string; connected: boolean; expires_at?: string; scope?: string | null }>(
+    return this.#call<{
+      provider: string;
+      connected: boolean;
+      user_ref?: string | null;
+      connection_key?: string;
+      expires_at?: string;
+      scope?: string | null;
+    }>(`/v1/connections/${provider}?user_ref=${encodeURIComponent(userRef)}`);
+  }
+
+  /** Retire a stored connection, so a bad filing can be cleared without waiting it out. */
+  disconnectStoreConnection(provider: 'chowdeck', userRef: string) {
+    return this.#call<{ provider: string; disconnected: boolean }>(
       `/v1/connections/${provider}?user_ref=${encodeURIComponent(userRef)}`,
+      { method: 'DELETE' },
     );
   }
 

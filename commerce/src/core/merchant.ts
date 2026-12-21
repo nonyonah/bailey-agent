@@ -31,6 +31,14 @@ export interface MerchantContext {
   readonly city: string;
   readonly device: 'desktop' | 'mobile';
   readonly coordinates?: Coordinates;
+  /**
+   * The reference the caller named this person by, before it was hashed.
+   *
+   * Only ever used to name a lookup in a refusal, so a connection filed under a
+   * different reference is diagnosable instead of silent. It is the caller's own
+   * text and is never stored.
+   */
+  readonly userRef?: string | null;
 }
 
 export interface SearchInput {
