@@ -217,6 +217,11 @@ export interface MerchantAdapter {
     Promise<import('../payments/cardcheckout.ts').CardCheckoutResult>;
   linkSession?(state: unknown, context: MerchantContext): Promise<LinkedSession>;
   unlinkSession?(context: MerchantContext): Promise<boolean>;
+  /**
+   * Empty the cart this shop holds for the person, for a store whose cart survives
+   * between quotes. A cart that cannot be cleared prices the last basket again.
+   */
+  clearCart?(context: MerchantContext, vendorId: number): Promise<{ cleared: number }>;
 }
 
 /** Short-lived search results, keyed per store, query and city. Quotes are never cached. */

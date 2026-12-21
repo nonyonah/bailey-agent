@@ -63,6 +63,16 @@ export const schemas = {
       user_ref: z.string().min(1).max(200).optional().describe('Your own reference for this person; we store only a salted hash.'),
     }),
   },
+  clear_cart: {
+    description:
+      'Empty the cart a store is holding for this person, so a basket from an earlier quote is not priced into the next one. A store cart belongs to one shop, so name the shop: pass item_id (any item from that shop, such as one a search returned) or vendor_id. Answers how many lines were removed.',
+    inputSchema: z.object({
+      merchant: z.string().min(1).max(40).describe('Which store — chowdeck, konga, supermart or jumia.'),
+      item_id: z.string().min(1).max(200).optional().describe('Any item from the shop whose cart should be emptied; the shop is read from it.'),
+      vendor_id: z.number().int().positive().optional().describe('The shop id, when it is already known.'),
+      user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
+    }),
+  },
   store_connect: {
     description:
       'Connect a store the person authorizes themselves, or ask whether that connection still holds. Chowdeck is the store this exists for, and its agent connection is off by default: searching, pricing and buying there run on the store’s own website, which needs no connection, and the connection only restores paying inside the Chowdeck app. Start returns a link the person opens in their own browser to sign in and consent; nothing here ever sees their password, PIN or one-time code.',
@@ -442,6 +452,34 @@ export function createToolHandlers(options: {
                 },
               }
             : {}),
+        });
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async clearCart(input: {
+      merchant: string;
+      item_id?: string;
+      vendor_id?: number;
+      user_ref?: string;
+    }): Promise<ToolResult> {
+      try {
+        // The shop is the cart's owner, so an item id names it as well as a vendor id.
+        const vendorId = input.vendor_id ?? (input.item_id ? Number(input.item_id.split(':')[1]) : NaN);
+        if (!Number.isSafeInteger(vendorId) || vendorId <= 0) {
+          throw new CommerceError('invalid_input', 'clear_cart needs item_id from the shop, or its vendor_id');
+        }
+        const ref = (input.user_ref ?? options.defaultUserRef ?? '').trim();
+        const cleared = await options.client.clearCart(input.merchant, {
+          vendorId,
+          ...(ref === '' ? {} : { userRef: ref }),
+        });
+        return ok({
+          ...cleared,
+          next_step: cleared.cleared === 0
+            ? 'That cart was already empty, so nothing was removed. Quote the basket again to fill it.'
+            : `Removed ${cleared.cleared} line${cleared.cleared === 1 ? '' : 's'} from the cart. Quote the basket again to fill it with what the person wants now.`,
         });
       } catch (error) {
         return fail(error);

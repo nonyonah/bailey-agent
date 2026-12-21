@@ -41,8 +41,8 @@ function handoff(store: string): PaymentModeChoice {
     mode: 'handoff',
     name: 'Pay from your wallet in the app',
     who_pays: 'you',
-    one_liner: `Bailey places the order at ${store} for you and it comes out of your ${store} wallet; the app asks for your PIN to release it.`,
-    you_need: `a ${store} account with money in its wallet`,
+    one_liner: `Bailey places the order at ${store} for you, paid from your ${store} wallet or the card you keep there; the app asks for your PIN to release it.`,
+    you_need: `a ${store} account with money in its wallet or a card saved in it`,
     how_it_ends: `${store} confirms the order, and the app shows you its delivery PIN.`,
   };
 }
@@ -82,7 +82,7 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
     const only = choices[0] as PaymentModeChoice;
     return only.mode === 'browser'
       ? `At ${store}, Bailey pays by card: it fills ${store}'s own checkout and pays with the card in your vault — you sign in there once, and approve once with your passkey.`
-      : `At ${store} you pay from your wallet in the app — Bailey places the order and the app asks for your PIN.`;
+      : `At ${store} you pay from your own account in the app — your wallet or the card you keep there; Bailey places the order and the app asks for your PIN.`;
   }
   return [
     `${store} takes payment two ways.`,
@@ -101,5 +101,5 @@ export function paymentModeStatement(merchant: string, mode: OrderMode): string 
   const store = merchantLabel(merchant);
   return mode === 'browser'
     ? `Bailey is paying ${store} by card at its own checkout, with the card in your vault; you sign in to ${store} once, then approve once with your passkey, and the order PIN comes back here.`
-    : `You are paying ${store} from your wallet in its app — Bailey places the order and the app asks for your PIN.`;
+    : `You are paying ${store} from your own account in its app — your wallet or the card you keep there; Bailey places the order and the app asks for your PIN.`;
 }

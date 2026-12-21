@@ -48,7 +48,7 @@ describe('payment modes as a person reads them', async () => {
 
     const onlyHandoff = paymentModesLine('konga', ['handoff']);
     assert.ok(!onlyHandoff.includes('Which one?'));
-    assert.match(onlyHandoff, /you pay from your wallet in the app/);
+    assert.match(onlyHandoff, /you pay from your own account in the app/);
 
     const onlyBrowser = paymentModesLine('konga', ['browser']);
     assert.match(onlyBrowser, /Bailey pays by card/);
@@ -62,7 +62,7 @@ describe('which mode is in force', async () => {
   it('says it plainly, naming the store and who pays', () => {
     assert.equal(
       paymentModeStatement('chowdeck', 'handoff'),
-      "You are paying Chowdeck from your wallet in its app — Bailey places the order and the app asks for your PIN.",
+      "You are paying Chowdeck from your own account in its app — your wallet or the card you keep there; Bailey places the order and the app asks for your PIN.",
     );
     const browser = paymentModeStatement('chowdeck', 'browser');
     assert.match(browser, /^Bailey is paying Chowdeck by card at its own checkout/);

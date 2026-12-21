@@ -18,8 +18,6 @@ import { randomBytes } from 'node:crypto';
 import { chromium, type Browser } from 'playwright';
 import { ChowdeckAdapter } from '../src/merchants/chowdeck/adapter.ts';
 import { parseOrderPin } from '../src/merchants/chowdeck/web.ts';
-import type { CardVault } from '../src/payments/vault.ts';
-import type { StoredOrder } from '../src/core/store.ts';
 import { parseCheckout, vendorPaths } from '../src/merchants/chowdeck/web.ts';
 import { PlaywrightProvider, SessionStore } from '../src/browser/session.ts';
 
@@ -433,196 +431,29 @@ describe('chowdeck checkout page parsing', async () => {
   });
 });
 
-describe('chowdeck on the store own checkout', async () => {
-  it('prices the cart the store keeps, without anyone signed in', async () => {
-    const terms = await adapter().quote({ itemId: ITEM, quantity: 1, mode: 'browser', delivery: { type: 'address', address } }, context);
-    assert.deepEqual(terms.subtotal, { currency: 'NGN', units: 450_000 });
-    assert.deepEqual(terms.fees.delivery, { currency: 'NGN', units: 0 });
-    assert.deepEqual(terms.total, { currency: 'NGN', units: 450_000 });
-    assert.equal(terms.totalIsFinal, true);
-    assert.equal(terms.paymentMethod, 'vaulted_card');
-    assert.equal(terms.mode, 'browser');
-    assert.equal(terms.delivery.summary, 'Lekki, Lagos');
-  });
-
-  it('adds the quantity the person asked for', async () => {
-    const terms = await adapter().quote(
-      { itemId: ITEM, quantity: 2, mode: 'browser', delivery: { type: 'address', address } },
-      { ...context, userId: 'quantity-user' },
-    );
-    assert.deepEqual(terms.subtotal, { currency: 'NGN', units: 900_000 });
-    assert.deepEqual(terms.total, { currency: 'NGN', units: 900_000 });
-  });
-
-  it('fills one shop\'s cart with a basket and prices the whole basket', async () => {
-    const terms = await adapter().quote(
-      {
-        itemId: ITEM,
-        quantity: 2,
-        items: [
-          { itemId: ITEM, quantity: 2 },
-          { itemId: 'chowdeck:160308:4603941', quantity: 1 },
-        ],
-        mode: 'browser',
-        delivery: { type: 'address', address },
-      },
-      { ...context, userId: 'basket-user' },
-    );
-    assert.deepEqual(terms.lines?.map((line) => [line.title, line.quantity]), [[PRODUCT, 2], ['Flatbread Standard', 1]]);
-    assert.equal(terms.title, '2 items from Panarottis Pizza - Orchid');
-    assert.equal(terms.quantity, 2);
-    assert.deepEqual(terms.subtotal, { currency: 'NGN', units: 1_190_000 });
-    assert.deepEqual(terms.total, { currency: 'NGN', units: 1_190_000 });
-  });
-
-  it('refuses a basket that spans two shops', async () => {
+describe('chowdeck pays from the person own account', async () => {
+  it('refuses browser mode outright, because the store is paid in its own app', async () => {
     await assert.rejects(
       adapter().quote(
-        {
-          itemId: ITEM,
-          quantity: 1,
-          items: [
-            { itemId: ITEM, quantity: 1 },
-            { itemId: 'chowdeck:999:4603941', quantity: 1 },
-          ],
-          mode: 'browser',
-          delivery: { type: 'address', address },
-        },
-        { ...context, userId: 'basket-split-user' },
-      ),
-      (error: unknown) => {
-        const refused = error as { code?: string; message?: string };
-        assert.equal(refused.code, 'invalid_input');
-        assert.match(refused.message ?? '', /one shop/);
-        return true;
-      },
-    );
-  });
-
-  it('refuses an address the store cannot geocode instead of pricing another', async () => {
-    await assert.rejects(
-      adapter().quote(
-        { itemId: ITEM, quantity: 1, mode: 'browser', delivery: { type: 'address', address: { ...address, street: 'nowhere at all', city: 'zzz' } } },
-        { ...context, userId: 'bad-address-user' },
-      ),
-      (error: Error & { code?: string }) => {
-        assert.equal(error.code, 'not_found');
-        assert.match(error.message, /could not find that delivery address/);
-        return true;
-      },
-    );
-  });
-
-  it('refuses coordinates, which the store cannot geocode', async () => {
-    await assert.rejects(
-      adapter().quote(
-        { itemId: ITEM, quantity: 1, mode: 'browser', delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 3.3 } } },
-        context,
-      ),
-      /needs a delivery address/,
-    );
-  });
-
-  it('pays by card at the store checkout when the account keeps no card there', async () => {
-    // The person asked for a card and the store offers only its wallet: the card that
-    // pays is the vault's, on the store's own checkout — not a wallet refusal.
-    const terms = await adapter().quote(
-      { itemId: ITEM, quantity: 1, mode: 'handoff', paymentMethod: 'card', delivery: { type: 'address', address } },
-      { ...context, userId: 'card-only-user' },
-    );
-    assert.equal(terms.mode, 'browser');
-    assert.equal(terms.paymentMethod, 'vaulted_card');
-    assert.deepEqual(terms.total, { currency: 'NGN', units: 450_000 });
-  });
-
-  it('refuses a payment choice browser mode cannot honour, and takes the card it can', async () => {
-    await assert.rejects(
-      adapter().quote(
-        { itemId: ITEM, quantity: 1, mode: 'browser', paymentMethod: 'wallet', delivery: { type: 'address', address } },
+        { itemId: ITEM, quantity: 1, mode: 'browser', delivery: { type: 'address', address } },
         context,
       ),
       (error: Error & { code?: string }) => {
         assert.equal(error.code, 'merchant_unsupported');
-        // The store's own wallet is a handoff; saying which mode it needs is the fix.
-        assert.match(error.message, /needs handoff mode/);
-        return true;
-      },
-    );
-    const terms = await adapter().quote(
-      { itemId: ITEM, quantity: 1, mode: 'browser', paymentMethod: 'card', delivery: { type: 'address', address } },
-      { ...context, userId: 'card-choice-user' },
-    );
-    assert.equal(terms.paymentMethod, 'vaulted_card');
-  });
-
-  it('hands the person the phone wall rather than calling it an order', async () => {
-    const chowdeck = adapter();
-    const signedOut = { ...context, userId: 'guest-order-user' };
-    // The order runs against a cart the quote filled, and a guest cart is priced
-    // without a sign-in, so the wall is the only thing left to meet.
-    await chowdeck.quote({ itemId: ITEM, quantity: 1, mode: 'browser', delivery: { type: 'address', address } }, signedOut);
-    await assert.rejects(
-      chowdeck.startOrder(
-        order(),
-        signedOut,
-      ),
-      (error: Error & { code?: string; details?: Record<string, unknown> }) => {
-        assert.equal(error.code, 'approval_required');
-        assert.equal(error.details?.login_required, true);
-        assert.equal(error.details?.login_url, `${origin}/store/login`);
+        assert.match(error.message, /paid from the person own account in its app/);
         return true;
       },
     );
   });
 
-  it('reaches the checkout once the person has linked their sign-in', async () => {
+  it('declares one way to pay, and has no browser checkout or card driver', async () => {
     const chowdeck = adapter();
-    const user = { ...context, userId: 'linked-order-user' };
-    const linked = await chowdeck.linkSession(linkedSession(), user);
-    assert.ok(linked.expiresAt > linked.savedAt);
-    await chowdeck.quote({ itemId: ITEM, quantity: 1, mode: 'browser', delivery: { type: 'address', address } }, user);
-    const ref = await chowdeck.startOrder(order(), user);
-    assert.match(ref.merchantOrderId, /^browser_/);
-    assert.equal(ref.url, `${origin}/store/checkout`);
-    assert.equal(await chowdeck.unlinkSession(user), true);
-  });
-
-  it('pays the checkout with the vault card and hands back the order PIN', async () => {
-    const chowdeck = adapter();
-    const user = { ...context, userId: 'card-pay-user' };
-    await chowdeck.linkSession(linkedSession(), user);
-    const vault: CardVault = {
-      id: 'agentcard',
-      enabled: true,
-      merchantCheck: async () => 'supported',
-      prepare: async () => ({ transactionId: 'card_1', nextAction: 'payment_ready' }),
-      placeholder: async () => ({ number: '4242424242424242', expMonth: '12', expYear: '2028', cvc: '123', injectionRef: 'card_1' }),
-      status: async () => 'paid',
-    };
-    const stored = {
-      id: `ord_${'b'.repeat(24)}`,
-      merchant: 'chowdeck',
-      title: PRODUCT,
-      quantity: 1,
-      total: { currency: 'NGN', units: 450_000 },
-      maxSpend: { currency: 'NGN', units: 450_000 },
-      approval: { challengeId: 'challenge-1', verifiedAt: Date.now(), termsHash: 'hash' },
-      checkoutUrl: `${origin}/store/checkout?card=1`,
-      userRefHash: 'card-pay-user',
-      city: 'Lagos',
-      device: 'desktop' as const,
-    } as unknown as StoredOrder;
-
-    const result = await chowdeck.payByCard(stored, user, vault);
-
-    assert.equal(result.kind, 'paid');
-    if (result.kind === 'paid') {
-      assert.equal(result.transactionId, 'card_1');
-      assert.ok(result.injection.filled.length > 0);
-      // The PIN is what the rider asks for at the door, so it comes back with the payment.
-      assert.equal(result.orderPin, '4821');
-    }
-    await chowdeck.unlinkSession(user);
+    assert.deepEqual(chowdeck.modes, ['handoff']);
+    assert.deepEqual(chowdeck.rails, []);
+    assert.equal((chowdeck as { payByCard?: unknown }).payByCard, undefined);
+    assert.deepEqual(chowdeck.allowlist, ['chowdeck.com', 'www.chowdeck.com']);
+    assert.match(chowdeck.loginHandoff().url, /\/store\/login$/);
+    assert.match(chowdeck.loginHandoff().instructions, /Never send a password, PIN or one-time code/);
   });
 
   it('reads the order PIN off the page, and says nothing when the page states none', () => {
@@ -631,14 +462,5 @@ describe('chowdeck on the store own checkout', async () => {
     assert.equal(parseOrderPin('Order confirmed. Total ₦4,500'), null);
     // A phone number is not a PIN, however many digits it has.
     assert.equal(parseOrderPin('Call 08031234567 for support'), null);
-  });
-
-  it('declares the vault card and both modes, and names where a person signs in', async () => {
-    const chowdeck = adapter();
-    assert.deepEqual(chowdeck.rails, ['card_vault']);
-    assert.deepEqual(chowdeck.modes, ['handoff', 'browser']);
-    assert.deepEqual(chowdeck.allowlist, ['chowdeck.com', 'www.chowdeck.com']);
-    assert.match(chowdeck.loginHandoff().url, /\/store\/login$/);
-    assert.match(chowdeck.loginHandoff().instructions, /Never send a password, PIN or one-time code/);
   });
 });

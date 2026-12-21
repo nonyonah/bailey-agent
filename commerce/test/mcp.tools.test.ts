@@ -104,6 +104,10 @@ function recorder() {
       seen.push({ tool: 'storeConnection', userRef });
       return { provider, connected: false, user_ref: userRef, connection_key: 'a1b2c3d4' };
     },
+    async clearCart(merchant: string, input: { vendorId: number; userRef?: string }) {
+      seen.push({ tool: 'clearCart', userRef: input.userRef, args: { merchant, vendorId: input.vendorId } });
+      return { merchant, cleared: 2 };
+    },
     async placeOrder(orderId: string) {
       seen.push({ tool: 'placeOrder', args: orderId });
       return {
@@ -641,6 +645,28 @@ describe('placing an order the store pays from the person own account', async ()
     assert.deepEqual(seen, [{ tool: 'placeOrder', args: 'ord_1' }]);
     // The app asks for the PIN, so the person is told before it happens.
     assert.match(body.next_step, /ask for their PIN/);
+  });
+});
+
+describe('clearing a cart a store is holding', async () => {
+  it('names the shop from the item and reports what it removed', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const body = text(await handlers.clearCart({ merchant: 'chowdeck', item_id: 'chowdeck:160308:4603940' })) as {
+      cleared: number;
+      next_step: string;
+    };
+    assert.equal(body.cleared, 2);
+    assert.deepEqual(seen, [{ tool: 'clearCart', userRef: 'person-7', args: { merchant: 'chowdeck', vendorId: 160308 } }]);
+    assert.match(body.next_step, /Removed 2 lines/);
+  });
+
+  it('refuses when it cannot tell which shop cart to empty', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const result = (await handlers.clearCart({ merchant: 'chowdeck' })) as { isError?: boolean };
+    assert.equal(result.isError, true);
+    assert.deepEqual(seen, []);
   });
 });
 
