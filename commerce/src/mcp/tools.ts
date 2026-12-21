@@ -96,6 +96,14 @@ export const schemas = {
         .describe(
           'How the person pays. browser fills the store’s own website and pays with the vault card; Chowdeck runs this way while its agent connection is off, and its checkout wants the person signed in at chowdeck.com once before it takes a card. handoff leaves payment to them in the store’s own app and needs that agent connection, so it is refused while the connection is off.',
         ),
+      user_ref: z
+        .string()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe(
+          'Who this is for. A store connection is filed under one reference, so a quote for a connected account has to name the same one store_connect used; omit it only when the client is already signed in as them.',
+        ),
     }),
   },
   buy: {
@@ -632,16 +640,22 @@ export function createToolHandlers(options: {
       quantity?: number;
       mode?: 'handoff' | 'browser';
       payment_method?: string;
+      user_ref?: string;
     }): Promise<ToolResult> {
       try {
         const basket = (input.items ?? []).map((line) => ({ itemId: line.item_id, quantity: line.quantity }));
         const itemId = input.item_id ?? basket[0]?.itemId;
         if (!itemId) throw new CommerceError('invalid_input', 'quote needs item_id, or items for a basket');
+        // A quote is priced as the person, because a store connection is filed under
+        // their reference: without it the store is asked as the caller and answers
+        // "not connected" for an account that plainly is.
+        const ref = (input.user_ref ?? options.defaultUserRef ?? '').trim();
         const view = await options.client.quote(itemId, toDelivery(input.delivery), {
           quantity: input.quantity,
           mode: input.mode,
           ...(basket.length > 0 ? { items: basket } : {}),
           ...(input.payment_method ? { paymentMethod: input.payment_method } : {}),
+          ...(ref === '' ? {} : { userRef: ref }),
         });
         // The quote knows how this store can be paid and which way this one is being
         // paid; the person is the one who has not been told. Saying it is the tool's job.
