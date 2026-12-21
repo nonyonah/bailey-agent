@@ -590,12 +590,31 @@ export class CommerceClient {
       readonly card_transaction: string;
       readonly approval_url?: string;
       readonly filled?: readonly string[];
+      /** The store's own delivery PIN, when it states one after taking the money. */
+      readonly order_pin?: string;
     }>(`/v1/orders/${encodeURIComponent(orderId)}/pay-card`, { method: 'POST', body: JSON.stringify({}) });
   }
 
   /** Where a vault payment stands, without opening the store again. */
   vaultPayment(orderId: string) {
     return this.#call<VaultPaymentView>(`/v1/orders/${encodeURIComponent(orderId)}/pay-vault`);
+  }
+
+  /**
+   * Place an approved order the store pays from the person's own account.
+   *
+   * The store's flow is prepare-then-confirm, and confirming is what creates and
+   * pays the order; the person has already approved the ceiling, and the store's
+   * app asks them for their PIN to release the money.
+   */
+  placeOrder(orderId: string) {
+    return this.#call<{
+      order_id: string;
+      status: string;
+      merchant_order_ref: string | null;
+      already?: boolean;
+      next_step: string;
+    }>(`/v1/orders/${encodeURIComponent(orderId)}/place`, { method: 'POST', body: '{}' });
   }
 
   /** Ask the store's own page what happened, now, rather than at the next tick. */

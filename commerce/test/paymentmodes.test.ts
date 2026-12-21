@@ -21,7 +21,7 @@ describe('payment modes as a person reads them', async () => {
 
   it('names each choice by who pays, and keeps our words out of the copy', () => {
     const choices = paymentModeChoices('chowdeck', ['handoff', 'browser']);
-    assert.deepEqual(choices.map((choice) => choice.name), ['Pay in the app', 'Bailey pays']);
+    assert.deepEqual(choices.map((choice) => choice.name), ['Pay from your wallet in the app', 'Pay by card at checkout']);
     assert.deepEqual(choices.map((choice) => choice.who_pays), ['you', 'Bailey']);
     for (const choice of choices) {
       const said = `${choice.name} ${choice.one_liner} ${choice.you_need} ${choice.how_it_ends}`;
@@ -31,23 +31,27 @@ describe('payment modes as a person reads them', async () => {
 
   it('offers only what the store can actually do', () => {
     assert.deepEqual(paymentModeChoices('konga', ['handoff']).map((choice) => choice.mode), ['handoff']);
-    assert.deepEqual(paymentModeChoices('konga', ['browser']).map((choice) => choice.name), ['Bailey pays']);
+    assert.deepEqual(paymentModeChoices('konga', ['browser']).map((choice) => choice.name), ['Pay by card at checkout']);
     assert.deepEqual(paymentModeChoices('konga', []), []);
   });
 
   it('asks a question only when there is something to choose', () => {
     const both = paymentModesLine('chowdeck', ['handoff', 'browser']);
     assert.match(both, /Chowdeck takes payment two ways/);
-    assert.match(both, /\*\*Pay in the app\*\*/);
-    assert.match(both, /\*\*Bailey pays\*\*/);
+    assert.match(both, /\*\*Pay from your wallet in the app\*\*/);
+    assert.match(both, /\*\*Pay by card at checkout\*\*/);
+    // The two things a person actually has to know: the PIN in the app, and the
+    // order PIN that comes back from the card path.
+    assert.match(both, /asks for your PIN/);
+    assert.match(both, /order PIN comes back/);
     assert.match(both, /Which one\?$/);
 
     const onlyHandoff = paymentModesLine('konga', ['handoff']);
     assert.ok(!onlyHandoff.includes('Which one?'));
-    assert.match(onlyHandoff, /you pay in the app yourself/);
+    assert.match(onlyHandoff, /you pay from your wallet in the app/);
 
     const onlyBrowser = paymentModesLine('konga', ['browser']);
-    assert.match(onlyBrowser, /Bailey pays/);
+    assert.match(onlyBrowser, /Bailey pays by card/);
     assert.ok(!onlyBrowser.includes('Which one?'));
 
     assert.match(paymentModesLine('konga', []), /no way to pay/);
@@ -58,11 +62,12 @@ describe('which mode is in force', async () => {
   it('says it plainly, naming the store and who pays', () => {
     assert.equal(
       paymentModeStatement('chowdeck', 'handoff'),
-      "You are paying in Chowdeck's own app — from your wallet, or the card you already keep there.",
+      "You are paying Chowdeck from your wallet in its app — Bailey places the order and the app asks for your PIN.",
     );
     const browser = paymentModeStatement('chowdeck', 'browser');
-    assert.match(browser, /^Bailey is paying Chowdeck with the card in your vault/);
+    assert.match(browser, /^Bailey is paying Chowdeck by card at its own checkout/);
     assert.match(browser, /approve once with your passkey/);
+    assert.match(browser, /order PIN comes back here/);
   });
 
   it('keeps the code names out of it, which is the whole point of saying it again', () => {

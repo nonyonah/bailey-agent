@@ -39,22 +39,22 @@ export function merchantLabel(merchant: string): string {
 function handoff(store: string): PaymentModeChoice {
   return {
     mode: 'handoff',
-    name: 'Pay in the app',
+    name: 'Pay from your wallet in the app',
     who_pays: 'you',
-    one_liner: `You finish at ${store} yourself — your wallet, or the card you already keep there.`,
-    you_need: `a ${store} account that can pay`,
-    how_it_ends: `${store} confirms the order and the receipt is theirs.`,
+    one_liner: `Bailey places the order at ${store} for you and it comes out of your ${store} wallet; the app asks for your PIN to release it.`,
+    you_need: `a ${store} account with money in its wallet`,
+    how_it_ends: `${store} confirms the order, and the app shows you its delivery PIN.`,
   };
 }
 
 function browser(store: string): PaymentModeChoice {
   return {
     mode: 'browser',
-    name: 'Bailey pays',
+    name: 'Pay by card at checkout',
     who_pays: 'Bailey',
-    one_liner: `Bailey fills ${store}'s own website and pays with the card in your vault.`,
+    one_liner: `Bailey fills ${store}'s own checkout and pays with the card in your vault, through the processor the page uses.`,
     you_need: `a card in your vault, and one sign-in to ${store}`,
-    how_it_ends: 'You approve once with your passkey, and the order shows up in your account.',
+    how_it_ends: 'You approve once with your passkey; the card pays the page, and your order PIN comes back here.',
   };
 }
 
@@ -81,13 +81,13 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
   if (choices.length === 1) {
     const only = choices[0] as PaymentModeChoice;
     return only.mode === 'browser'
-      ? `At ${store}, Bailey pays: it fills ${store}'s own website and pays with the card in your vault — you sign in there once, and approve once with your passkey.`
-      : `At ${store} you pay in the app yourself — your wallet, or the card you already keep there.`;
+      ? `At ${store}, Bailey pays by card: it fills ${store}'s own checkout and pays with the card in your vault — you sign in there once, and approve once with your passkey.`
+      : `At ${store} you pay from your wallet in the app — Bailey places the order and the app asks for your PIN.`;
   }
   return [
     `${store} takes payment two ways.`,
-    `**Pay in the app** — you finish at ${store} yourself, with your wallet or the card you already keep there.`,
-    `**Bailey pays** — Bailey fills ${store}'s own website and pays with the card in your vault, and you approve once with your passkey.`,
+    `**Pay from your wallet in the app** — Bailey places the order for you and it comes out of your ${store} wallet; the app asks for your PIN to release it.`,
+    `**Pay by card at checkout** — Bailey fills ${store}'s own checkout and pays with the card in your vault through the page's processor; you approve once with your passkey, and your order PIN comes back here.`,
     'Which one?',
   ].join(' ');
 }
@@ -100,6 +100,6 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
 export function paymentModeStatement(merchant: string, mode: OrderMode): string {
   const store = merchantLabel(merchant);
   return mode === 'browser'
-    ? `Bailey is paying ${store} with the card in your vault; you sign in to ${store} once, then approve once with your passkey.`
-    : `You are paying in ${store}'s own app — from your wallet, or the card you already keep there.`;
+    ? `Bailey is paying ${store} by card at its own checkout, with the card in your vault; you sign in to ${store} once, then approve once with your passkey, and the order PIN comes back here.`
+    : `You are paying ${store} from your wallet in its app — Bailey places the order and the app asks for your PIN.`;
 }

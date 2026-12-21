@@ -54,11 +54,15 @@ import {
   addWebItem,
   clearWebCart,
   openWebCheckout,
+  readOrderPin,
   readWebCart,
   searchWebVendors,
   setWebAddress,
   type WebCheckout,
 } from './web.ts';
+import { payByCard, type CardCheckoutResult } from '../../payments/cardcheckout.ts';
+import type { CardVault } from '../../payments/vault.ts';
+import type { StoredOrder } from '../../core/store.ts';
 
 export const CHOWDECK_MERCHANT = 'chowdeck';
 export const CHOWDECK_ITEM_PREFIX = `${CHOWDECK_MERCHANT}:`;
@@ -1180,15 +1184,110 @@ export class ChowdeckAdapter implements MerchantAdapter {
 
   async startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
     if (request.terms.mode === 'browser') return this.#orderOnWeb(request, context);
-    // Placing the order is `confirm_checkout(checkout_id, fingerprint, confirmed)`,
-    // and the checkout shape has only ever been seen to refuse: the wallet was short
-    // of the delivery fee. Rather than hand back a link and call it an order, this
-    // says plainly that ordering waits on that shape being observed.
-    parseChowdeckItemId(request.terms.itemId);
-    throw new CommerceError(
-      'merchant_unsupported',
-      'ordering at Chowdeck is not enabled yet: its checkout has not answered with a quote, so the order it would place is unverified',
-    );
+    return this.#orderOnHandoff(request, context);
+  }
+
+  /**
+   * The order placed for the person, paid from their own Chowdeck wallet.
+   *
+   * The store's own flow is prepare-then-confirm: preparing states the quote and a
+   * short-lived fingerprint, and confirming is what creates and pays the order. The
+   * person has already approved this ceiling on our page, so confirming here is the
+   * step they approved — and the app asks them for their PIN to release the money.
+   * The fingerprint is passed back exactly as the store stated it: a quote that
+   * changed under us is refused by the store rather than paid at a new price.
+   */
+  async #orderOnHandoff(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
+    const { vendorId, productId } = parseChowdeckItemId(request.terms.itemId);
+    const client = await this.#client(context);
+    try {
+      const address = await this.#address(client, context.city);
+      const items = [{ item_id: productId, quantity: request.terms.quantity, type: 'menu' }];
+      await client.callTool('update_cart', { vendor_id: vendorId, address_id: address.id, items }).catch(async (error: unknown) => {
+        const message = error instanceof Error ? error.message : '';
+        if (!/cart/i.test(message)) throw error;
+        await client.callTool('create_cart', { vendor_id: vendorId, address_id: address.id, items });
+      });
+      const cart = toolData<CartRow>(await client.callTool('get_cart', { vendor_id: vendorId }), 'get_cart');
+      const currency = cart.currency ?? this.#currency;
+      const subtotal = priceOf(cart.total_price, currency);
+      if (subtotal === null) throw new CommerceError('store_unavailable', 'the cart stated no total');
+      // The instrument the quote named, so the person pays the way they were told.
+      const wanted = request.terms.paymentMethod.startsWith(`${CHOWDECK_MERCHANT}:`)
+        ? request.terms.paymentMethod.slice(CHOWDECK_MERCHANT.length + 1)
+        : undefined;
+      const option = await this.#paymentOption(client, subtotal.units, currency, wanted);
+      const prepared = toolData<Record<string, unknown>>(
+        await client.callTool('prepare_checkout', {
+          cart_id: cart.id,
+          address_id: address.id,
+          payment_method: option.method,
+          ...(option.id !== undefined ? { payment_method_id: option.id } : {}),
+        }),
+        'prepare_checkout',
+      );
+      const checkoutId = prepared.checkout_id ?? prepared.id;
+      const quote = (prepared.quote ?? {}) as Record<string, unknown>;
+      const fingerprint = quote.fingerprint ?? prepared.fingerprint;
+      if (typeof checkoutId !== 'string' || checkoutId === '' || typeof fingerprint !== 'string' || fingerprint === '') {
+        throw new CommerceError('store_unavailable', 'the store prepared no checkout to confirm', {
+          prepared: Object.keys(prepared).slice(0, 8),
+        });
+      }
+      const confirmed = toolData<Record<string, unknown>>(
+        await client.callTool('confirm_checkout', { checkout_id: checkoutId, fingerprint, confirmed: true }),
+        'confirm_checkout',
+      );
+      const orderId = confirmed.order_id ?? confirmed.id ?? confirmed.order?.toString?.() ?? checkoutId;
+      return { merchantOrderId: String(orderId) };
+    } finally {
+      await client.close();
+    }
+  }
+
+  /**
+   * Paying Chowdeck's own checkout with the card in the vault.
+   *
+   * Chowdeck takes cards through its checkout's own processor — Paystack — so the
+   * form is the processor's and the injection searches frames. Only Chowdeck's own
+   * pay control is clicked, and the order PIN the store shows afterwards is read
+   * back with the result: a delivery PIN the person never sees is an order they
+   * cannot receive.
+   */
+  async payByCard(
+    order: StoredOrder,
+    context: MerchantContext,
+    vault: CardVault,
+  ): Promise<CardCheckoutResult> {
+    return this.#provider().run(this.#scope(context, true), async (run) => {
+      const url = order.checkoutUrl ?? `${this.#origin}${CHOWDECK_STORE_PATH}/checkout`;
+      await run.open(url);
+      // The card fields render only once the card option is chosen.
+      const cardOption = run.page
+        .getByRole('button', { name: /pay with card|card payment|debit.{0,3}credit card|^card$/i })
+        .first();
+      if ((await cardOption.count().catch(() => 0)) > 0) {
+        await cardOption.click({ timeout: 5_000 }).catch(() => undefined);
+        await run.page.waitForTimeout(1_500);
+      }
+      const result = await payByCard({
+        run,
+        vault,
+        order,
+        domain: new URL(url).hostname,
+        submit: async () => {
+          const pay = run.page
+            .getByRole('button', { name: /pay now|place order|complete order|make payment|confirm order|pay ₦/i })
+            .first();
+          if ((await pay.count().catch(() => 0)) > 0) await pay.click({ timeout: 10_000 }).catch(() => undefined);
+          await run.page.waitForTimeout(4_000);
+        },
+      });
+      if (result.kind !== 'paid') return result;
+      const orderPin = await readOrderPin(run);
+      await run.audit('order_pin_read', { order: order.id, found: orderPin !== null });
+      return { ...result, orderPin };
+    });
   }
 
   /**

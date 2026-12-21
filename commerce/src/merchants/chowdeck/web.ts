@@ -429,6 +429,36 @@ export async function openWebCheckout(run: Run, options: WebOptions = {}): Promi
   return checkout;
 }
 
+/**
+ * The order PIN a store shows once it has taken the money.
+ *
+ * Chowdeck hands the person a short numeric PIN that the rider asks for at the
+ * door, and it is shown on the order page after payment. It is read from the page
+ * and never invented: a page that states no PIN answers null, and the caller says
+ * so rather than guessing four digits.
+ */
+export function parseOrderPin(text: string): string | null {
+  const labelled = /(?:delivery|order|drop-?off)\s*(?:pin|code)\s*[:#-]?\s*(\d{4,6})/i.exec(text);
+  if (labelled) return labelled[1] as string;
+  const bare = /\bpin\b\s*[:#-]?\s*(\d{4,6})/i.exec(text);
+  return bare ? (bare[1] as string) : null;
+}
+
+/** The PIN on the page the store landed on after paying, or null when it shows none. */
+export async function readOrderPin(run: Run): Promise<string | null> {
+  const marked = await run.page
+    .locator('[data-order-pin], [data-delivery-pin], [data-test-id="order-pin"]')
+    .first()
+    .textContent()
+    .catch(() => null);
+  if (marked !== null) {
+    const fromMarked = parseOrderPin(marked) ?? (/^\s*(\d{4,6})\s*$/.exec(marked)?.[1] ?? null);
+    if (fromMarked !== null) return fromMarked;
+  }
+  const text = (await run.page.evaluate(() => document.body.innerText ?? '').catch(() => '')) as string;
+  return parseOrderPin(text);
+}
+
 /** Does the checkout page state a total at all, or is it still drawing? */
 export function hasTotal(checkout: WebCheckout): boolean {
   return checkout.total !== null && AMOUNT_IN_TEXT.test(`₦${checkout.total.units}`);

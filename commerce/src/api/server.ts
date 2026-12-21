@@ -2871,6 +2871,9 @@ export function createApiServer(options: ApiOptions) {
         ...(result.kind !== 'failed' && 'injection' in result
           ? { filled: result.injection.filled }
           : {}),
+        // A store that hands out a delivery PIN states it after payment; it belongs
+        // to the person, so it travels with the answer rather than being dropped.
+        ...(result.kind === 'paid' && result.orderPin ? { order_pin: result.orderPin } : {}),
       });
       return;
     }
@@ -3082,6 +3085,64 @@ export function createApiServer(options: ApiOptions) {
           needs_otp: result.needsOtp,
           ...(result.message ? { message: result.message } : {}),
         },
+      });
+      return;
+    }
+
+    // Placing an order the store pays from the person's own account. The person has
+    // approved the ceiling; this is the step they approved, and the store's app asks
+    // them for their PIN to release the money.
+    const placeOrderMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/place$/.exec(path);
+    if (placeOrderMatch && method === 'POST') {
+      const id = placeOrderMatch[1] as string;
+      await readBody(request);
+      const order = await store.order(developer.id, id);
+      if (order.approval === null) {
+        throw new CommerceError('approval_required', 'the person has not approved this order yet');
+      }
+      if (order.merchantOrderRef) {
+        send(response, 200, {
+          order_id: id,
+          status: 'placed',
+          merchant_order_ref: order.merchantOrderRef,
+          already: true,
+          next_step: 'This order is already placed at the store; the same number pays it.',
+        });
+        return;
+      }
+      const terms = await store.quote(developer.id, order.quoteId);
+      if (terms.mode !== 'handoff') {
+        throw new CommerceError('merchant_unsupported', 'this order is not one the store pays from the person own account');
+      }
+      const adapter = options.registry.get(order.merchant);
+      const placed = await viaQueue(order.merchant, () => adapter.startOrder(
+        {
+          terms,
+          approvalUrl: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${id}`,
+          maxSpend: order.maxSpend,
+          userRefHash: order.userRefHash,
+        },
+        contextOf(developer.id, null, order.city, order.device),
+      ));
+      await store.setMerchantPlaced(id, { ref: placed.merchantOrderId, statusUrl: placed.url ?? null }, at);
+      // The store took the money and created the order in one step, so both events
+      // are true at once: the merchant is the witness to the payment, and to the
+      // order it made. The state machine still walks them in order.
+      const paid = await store.recordEvent(
+        developer.id,
+        id,
+        { type: 'payment_confirmed', actor: 'merchant' },
+        { now: at, receipt: `${order.merchant}:${placed.merchantOrderId}` },
+      );
+      notify(paid);
+      const confirmed = await store.recordEvent(developer.id, id, { type: 'merchant_confirmed', actor: 'merchant' }, { now: at });
+      notify(confirmed);
+      send(response, 200, {
+        order_id: id,
+        status: 'placed',
+        merchant_order_ref: placed.merchantOrderId,
+        ...(placed.url ? { status_url: placed.url } : {}),
+        next_step: 'The order is placed and pays from the person own store account. Tell them to expect the store app to ask for their PIN to release the money, and give them the order number.',
       });
       return;
     }

@@ -93,6 +93,15 @@ function recorder() {
       seen.push({ tool: 'storeConnection', userRef });
       return { provider, connected: false, user_ref: userRef, connection_key: 'a1b2c3d4' };
     },
+    async placeOrder(orderId: string) {
+      seen.push({ tool: 'placeOrder', args: orderId });
+      return {
+        order_id: orderId,
+        status: 'placed',
+        merchant_order_ref: '987654',
+        next_step: 'The order is placed.',
+      };
+    },
     async disconnectStoreConnection(provider: string, userRef: string) {
       seen.push({ tool: 'disconnectStoreConnection', userRef });
       return { provider, disconnected: true };
@@ -606,6 +615,21 @@ describe('a store connection asked for over chat', async () => {
     assert.equal(body.disconnected, true);
     assert.deepEqual(seen, [{ tool: 'disconnectStoreConnection', userRef: 'person-7' }]);
     assert.match(body.next_step, /call store_connect start with the same user_ref/i);
+  });
+});
+
+describe('placing an order the store pays from the person own account', async () => {
+  it('places it and tells the person to expect the PIN prompt', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const body = text(await handlers.placeOrder({ order_id: 'ord_1' })) as {
+      merchant_order_ref: string;
+      next_step: string;
+    };
+    assert.equal(body.merchant_order_ref, '987654');
+    assert.deepEqual(seen, [{ tool: 'placeOrder', args: 'ord_1' }]);
+    // The app asks for the PIN, so the person is told before it happens.
+    assert.match(body.next_step, /ask for their PIN/);
   });
 });
 
