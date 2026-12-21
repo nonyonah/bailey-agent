@@ -7,8 +7,13 @@
  */
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
-/** A week, so a link sent in a chat still works when the person gets to it. */
-export const LIMITS_TTL_SECONDS = 7 * 24 * 60 * 60;
+/**
+ * A month, so a link sent in a chat still works when the person gets to it.
+ *
+ * These links only let a person move their own sliders, and the cost of one that
+ * has run out is a dead end in a conversation, so they are long-lived.
+ */
+export const LIMITS_TTL_SECONDS = 30 * 24 * 60 * 60;
 
 /** The salted hash orders and wallets already use, never the person's own text. */
 const HASH = /^u_[A-Za-z0-9_-]{22}$/;

@@ -775,8 +775,12 @@ export class CommerceClient {
       user_id: string | null;
       test_mode?: boolean;
       linked_at?: string;
-      page_url: string;
-      page_expires_at: string;
+      /** The card vault's own page, or null when the vault did not open one. */
+      page_url: string | null;
+      page_expires_at: string | null;
+      page_error?: string;
+      limits_url: string;
+      limits_expires_at: string;
     }>(`/v1/vault/card?user_ref=${encodeURIComponent(userRef)}`);
   }
 

@@ -1,0 +1,149 @@
+/**
+ * A plain search asks both shelves.
+ *
+ * The person asking for rice should see the shop that delivers to them and the
+ * global stores opencommerce reaches, in one list, priced in the money they spend.
+ * The local answer is the fast one and decides what "local" means; the global one
+ * is a shopping call that runs 25–40s, so it gets a budget and a search is never
+ * held up by it.
+ */
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { createApiServer } from '../src/api/server.ts';
+import { AdapterRegistry, type MerchantAdapter, type SearchItem, type SearchResult } from '../src/core/merchant.ts';
+import { Store } from '../src/core/store.ts';
+
+const SALT = 'search-both-salt-0123456789abcdef';
+
+function shelf(id: string, items: SearchItem[], delayMs = 0): MerchantAdapter {
+  return {
+    id,
+    modes: ['handoff'],
+    rails: ['card_vault'],
+    allowlist: [],
+    async search(): Promise<SearchResult> {
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      return { items, cached: false };
+    },
+    async item() {
+      throw new Error('not used');
+    },
+    async quote() {
+      throw new Error('not used');
+    },
+    async startOrder() {
+      throw new Error('not used');
+    },
+    async getStatus() {
+      return null;
+    },
+  };
+}
+
+const LOCAL: SearchItem[] = [
+  { id: 'chowdeck:1:2', merchant: 'chowdeck', title: 'Mama Gold Rice 5kg', price: { currency: 'NGN', units: 850_000 }, image: '', url: '' },
+];
+
+const GLOBAL: SearchItem[] = [
+  { id: 'opencommerce:p_1@Amazon', merchant: 'opencommerce', title: 'Kindle Paperwhite', price: { currency: 'USD', units: 13_999 }, image: '', url: 'https://amazon.test/dp/1' },
+];
+
+let directory: string;
+let store: Store;
+let key: string;
+
+before(async () => {
+  directory = await mkdtemp(path.join(tmpdir(), 'bailey-search-both-'));
+  store = new Store(path.join(directory, 'search.db'));
+  key = (await store.registerDeveloper({ name: 'search-both', testMode: true })).apiKey;
+});
+
+after(async () => {
+  await store.close();
+  await rm(directory, { recursive: true, force: true });
+});
+
+async function withApi<T>(adapters: MerchantAdapter[], run: (base: string) => Promise<T>): Promise<T> {
+  const registry = new AdapterRegistry();
+  for (const adapter of adapters) registry.register(adapter);
+  const api = createApiServer({
+    store,
+    registry,
+    userSalt: SALT,
+    approvalSecret: 'a'.repeat(40),
+    reviewBaseUrl: 'https://review.bailey.test/approve',
+    caps: () => ({
+      perOrder: { currency: 'NGN', units: 5_000_000 },
+      daily: { currency: 'NGN', units: 20_000_000 },
+      weekly: { currency: 'NGN', units: 100_000_000 },
+      monthly: { currency: 'NGN', units: 200_000_000 },
+    }),
+  });
+  await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
+  try {
+    return await run(base);
+  } finally {
+    await new Promise<void>((resolve) => api.close(() => resolve()));
+  }
+}
+
+const search = (base: string, body: Record<string, unknown>) =>
+  fetch(`${base}/v1/search`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': key },
+    body: JSON.stringify(body),
+  });
+
+describe('a plain search asks both shelves', async () => {
+  it('merges the local shelf and the global one, in the money the person spends', async () => {
+    process.env.COMMERCE_NGN_PER_USD = '1600';
+    await withApi([shelf('chowdeck', LOCAL), shelf('opencommerce', GLOBAL)], async (base) => {
+      const response = await search(base, { query: 'rice', city: 'Enugu' });
+      const body = (await response.json()) as Record<string, any>;
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.equal(body.items.length, 2);
+      // The shop that delivers to them comes first.
+      assert.equal(body.items[0].merchant, 'chowdeck');
+      assert.deepEqual(body.items[0].price, { amount: '8500.00', currency: 'NGN' });
+      // The global price is converted, with the store's own number beside it.
+      assert.equal(body.items[1].merchant, 'opencommerce');
+      assert.deepEqual(body.items[1].price, { amount: '223984.00', currency: 'NGN' });
+      assert.deepEqual(body.items[1].price_original, { amount: '139.99', currency: 'USD' });
+      assert.deepEqual(body.sources.map((source: { merchant: string }) => source.merchant), ['chowdeck', 'opencommerce']);
+    });
+  });
+
+  it('answers with the local shelf when the global one is slow', async () => {
+    process.env.COMMERCE_OPENCOMMERCE_SEARCH_SECONDS = '0.05';
+    try {
+      await withApi([shelf('chowdeck', LOCAL), shelf('opencommerce', GLOBAL, 5_000)], async (base) => {
+        const started = Date.now();
+        const response = await search(base, { query: 'rice', city: 'Enugu' });
+        const body = (await response.json()) as Record<string, any>;
+        assert.equal(response.status, 200, JSON.stringify(body));
+        assert.ok(Date.now() - started < 3_000, 'the slow shelf did not hold the search');
+        assert.equal(body.items.length, 1);
+        assert.equal(body.items[0].merchant, 'chowdeck');
+        assert.equal(body.sources[1].timed_out, true);
+      });
+    } finally {
+      delete process.env.COMMERCE_OPENCOMMERCE_SEARCH_SECONDS;
+    }
+  });
+
+  it('asks one shop when the person names one', async () => {
+    await withApi([shelf('chowdeck', LOCAL), shelf('opencommerce', GLOBAL)], async (base) => {
+      const response = await search(base, { query: 'rice', merchant: 'opencommerce' });
+      const body = (await response.json()) as Record<string, any>;
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.equal(body.items.length, 1);
+      assert.equal(body.items[0].merchant, 'opencommerce');
+      assert.equal(body.sources, undefined, 'a named shop is not a fan-out');
+    });
+  });
+});

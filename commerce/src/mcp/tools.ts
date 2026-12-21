@@ -37,7 +37,7 @@ export function toDelivery(input: DeliveryInput) {
 export const schemas = {
   search: {
     description:
-      'Search one store for what the person wants, with prices read from the store itself. Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu; Supermart answers a plain search by default; Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty. Name the store when the person names one — pass merchant: "chowdeck" for groceries around Enugu rather than letting the default answer. opencommerce is the store for anything the Nigerian shops do not carry: a named global retailer (Amazon, Walmart, Target, Best Buy), a brand or model only sold abroad, or a flight. It reaches millions of stores through Agentcard, so pass merchant: "opencommerce" for those, and expect it to take 10–25 seconds — it is a shopping call, not a catalogue query. Never send a Nigerian grocery, restaurant or pharmacy request there: Chowdeck prices those against the person’s own address and is far faster. Search matches what a shop sells, so give it a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category: a word like "groceries" names no product and matches no shelf. When a whole basket is wanted, search the staples one at a time. Pass city whenever you know where they are: the store picks the saved address, the branches that deliver and the delivery fee from it.',
+      'Search for what the person wants to buy, with prices read from the stores themselves. An unqualified search asks both shelves at once: the local shops that deliver to the person (Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu) and the global stores opencommerce reaches (Amazon, Walmart, Target, Best Buy, and flights). Both come back in one list, each item tagged with its merchant, and the global prices are converted into the money the person spends with the store’s own price beside them. The local shelf answers first; the global one gets a short budget, so a search is never held up by a slow store. Search matches what a shop sells, so give it a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category: a word like "groceries" names no product and matches no shelf. When a whole basket is wanted, search the staples one at a time. Pass city whenever you know where they are: the local store picks the saved address, the branches that deliver and the delivery fee from it. Name a store only when the person names one: merchant: "chowdeck" for groceries around Enugu, merchant: "opencommerce" when they want only the global shelf (that one takes 25–40 seconds, because it is a shopping call rather than a catalogue query). Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty.',
     inputSchema: z.object({
       query: z.string().min(1).max(200).describe('What the person wants, as a word the shop can match — a product ("rice", "milk", "tomatoes") or the shop’s own name — not a whole request.'),
       merchant: z
@@ -45,7 +45,7 @@ export const schemas = {
         .min(1)
         .max(40)
         .optional()
-        .describe('Which store to ask — chowdeck, supermart, jumia, konga or opencommerce. Omit to let this deployment’s default answer; ask the person which store they mean when they name one.'),
+        .describe('Which store to ask — chowdeck, supermart, jumia, konga or opencommerce. Omit it for the usual case: the local shops and the global shelf are searched together and come back in one list. Name one only when the person names one.'),
       city: z
         .string()
         .min(1)
@@ -328,7 +328,7 @@ export const schemas = {
   },
   vault_status: {
     description:
-      'Whether this person already has a card stored in the vault, and which vault user it belongs to. It carries two links: page_url is the card vault\'s own page, where the person adds the card, sets its rules and turns auto approval on or off, so send that one when a card is needed or when they ask about their card; limits_url is this service\'s page for the Bailey limits, which bound a USDC transfer and a stock buy. Read it before telling anyone they need to add a card, and say plainly that the card number itself is not visible here.',
+      'Whether this person already has a card stored in the vault, and which vault user it belongs to. It carries two links, and they are not interchangeable. page_url is the card vault\'s own page, where the person adds the card, sets its rules and turns auto approval on or off: that is the one to send whenever a card is needed, or when they ask about their card. limits_url is this service\'s page for the Bailey limits, which bound a USDC transfer and a stock buy, and it cannot add a card — never send it for a card purchase. If page_url is null the vault did not open a page, and page_error says so: ask again rather than substituting the limits link. Read this before telling anyone they need to add a card, and say plainly that the card number itself is not visible here.',
     inputSchema: z.object({
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),

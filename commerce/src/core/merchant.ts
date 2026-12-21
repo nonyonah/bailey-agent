@@ -262,6 +262,11 @@ export class AdapterRegistry {
     return adapter;
   }
 
+  /** Whether a shop is configured here, so a fan-out can skip one that is not. */
+  has(id: string): boolean {
+    return this.#adapters.has(id);
+  }
+
   list(): readonly MerchantAdapter[] {
     return [...this.#adapters.values()];
   }
