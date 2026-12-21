@@ -287,6 +287,23 @@ before(async () => {
         response.writeHead(202);
         return response.end();
       }
+      if (message.params?.name === 'get_saved_addresses') {
+        const data = [{ id: 190644, pretty_name: '12 Admiralty Way, Lekki', city: 'Lekki', state: 'Lagos' }];
+        return send({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: { status: 'success', data } },
+        });
+      }
+      if (message.params?.name === 'get_payment_options') {
+        // The account keeps no card at the store: only the wallet is offered.
+        const data = [{ type: 'wallet', pretty_name: 'Wallet' }];
+        return send({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: { status: 'success', data } },
+        });
+      }
       if (message.params?.name === 'get_vendor_catalog') {
         const data = [
           { id: 4603940, name: PRODUCT, price: 450000, currency: 'NGN' },
@@ -504,6 +521,18 @@ describe('chowdeck on the store own checkout', async () => {
       ),
       /needs a delivery address/,
     );
+  });
+
+  it('pays by card at the store checkout when the account keeps no card there', async () => {
+    // The person asked for a card and the store offers only its wallet: the card that
+    // pays is the vault's, on the store's own checkout — not a wallet refusal.
+    const terms = await adapter().quote(
+      { itemId: ITEM, quantity: 1, mode: 'handoff', paymentMethod: 'card', delivery: { type: 'address', address } },
+      { ...context, userId: 'card-only-user' },
+    );
+    assert.equal(terms.mode, 'browser');
+    assert.equal(terms.paymentMethod, 'vaulted_card');
+    assert.deepEqual(terms.total, { currency: 'NGN', units: 450_000 });
   });
 
   it('refuses a payment choice browser mode cannot honour, and takes the card it can', async () => {

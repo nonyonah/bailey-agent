@@ -17,6 +17,8 @@ let insufficientFunds = false;
 let savedCard = false;
 /** What the last prepare_checkout was asked for, so the choice can be asserted. */
 let prepareArgs: Record<string, unknown> | null = null;
+/** What the cart was asked to hold, so leftovers can be asserted. */
+let cartArgs: Record<string, unknown> | null = null;
 /** What confirm_checkout was asked for, so the fingerprint can be asserted. */
 let confirmArgs: Record<string, unknown> | null = null;
 /** Every search_products the adapter asked for, so the shop kinds can be asserted. */
@@ -145,6 +147,7 @@ before(async () => {
         });
       }
       if (name === 'update_cart' || name === 'create_cart') {
+        cartArgs = (message.params?.arguments ?? null) as Record<string, unknown> | null;
         return reply({ status: 'success', message: 'Cart item(s) updated successfully', code: 200 });
       }
       if (name === 'get_cart') {
@@ -429,6 +432,25 @@ describe('chowdeck adapter over a fake server', async () => {
         return true;
       },
     );
+  });
+
+  it('clears the cart it found before filling it, so a second quote is not twice the basket', async () => {
+    cartArgs = null;
+    await adapter().quote(
+      {
+        itemId: 'chowdeck:160308:4603940',
+        quantity: 1,
+        mode: 'handoff',
+        delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 3.3 } },
+      },
+      context,
+    );
+    const sent = cartArgs as Record<string, unknown> | null;
+    const items = (sent?.items ?? []) as Array<{ item_id: number; quantity: number }>;
+    // The line the cart already held is zeroed first: an update that adds instead of
+    // replacing would price the person's last basket again.
+    assert.deepEqual(items[0], { item_id: 4603940, quantity: 0, type: 'menu' });
+    assert.deepEqual(items[items.length - 1], { item_id: 4603940, quantity: 1, type: 'menu' });
   });
 
   it('places the order the person approved, confirming the store own fingerprint', async () => {

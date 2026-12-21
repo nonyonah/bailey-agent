@@ -655,11 +655,17 @@ export class ChowdeckAdapter implements MerchantAdapter {
     }
     const client = await this.#client(context);
     try {
-      const products = toolData<ProductRow[]>(
-        await client.callTool('get_vendor_catalog', { vendor_id: vendorId }),
-        'get_vendor_catalog',
-      );
-      const product = products.find((entry) => entry.id === productId);
+      // The catalogue is paged, and a supermarket's runs to thousands of lines: one
+      // page would report a real item as missing.
+      let product: ProductRow | undefined;
+      for (let page = 1; page <= 20 && product === undefined; page += 1) {
+        const products = toolData<ProductRow[]>(
+          await client.callTool('get_vendor_catalog', { vendor_id: vendorId, page, per_page: 50 }),
+          'get_vendor_catalog',
+        );
+        product = products.find((entry) => entry.id === productId);
+        if (products.length < 50) break;
+      }
       if (!product) throw new CommerceError('not_found', 'this vendor no longer lists that item');
       const price = priceOf(product.price, product.currency ?? this.#currency);
       if (price === null) throw new CommerceError('store_unavailable', 'this item stated no price');
@@ -697,12 +703,31 @@ export class ChowdeckAdapter implements MerchantAdapter {
     try {
       const named = request.delivery.type === 'address' ? request.delivery.address : null;
       const address = await this.#address(client, named?.city ?? context.city, named?.street);
+      // The person asked for a card and this account keeps none at the store, so the
+      // card that pays is the vault's, on the store's own checkout. Pricing through
+      // the wallet would refuse for funds the person never meant to spend — the one
+      // case where a card matters most.
+      // Only an address can be driven on the website; coordinates keep the store's
+      // own answer, which names the instruments it does offer.
+      if (request.delivery.type === 'address' && await this.#cardOnlyThroughVault(client, request.paymentMethod)) {
+        await client.close();
+        return this.#quoteOnWeb({ ...request, mode: 'browser', paymentMethod: 'card' }, context);
+      }
       // Overwrite the vendor's cart rather than adding: a cart cannot be cleared
       // through the API, so one cart per vendor is what keeps leftovers bounded.
+      // Every line already in it is set to zero first, because an update that adds
+      // instead of replacing would price the person's last basket twice.
+      const existing = await client.callTool('get_cart', { vendor_id: vendorId }).catch(() => null);
+      const leftovers = existing === null
+        ? []
+        : toolData<CartRow>(existing, 'get_cart').cart_items ?? [];
+      const cleared = leftovers.flatMap((line) => (typeof line.item_id === 'number'
+        ? [{ item_id: line.item_id, quantity: 0, type: 'menu' }]
+        : []));
       await client.callTool('update_cart', {
         vendor_id: vendorId,
         address_id: address.id,
-        items: [{ item_id: productId, quantity: request.quantity, type: 'menu' }],
+        items: [...cleared, { item_id: productId, quantity: request.quantity, type: 'menu' }],
       }).catch(async (error: unknown) => {
         // No active cart yet is the one case that needs create.
         const message = error instanceof Error ? error.message : '';
@@ -780,6 +805,24 @@ export class ChowdeckAdapter implements MerchantAdapter {
   }
 
   /**
+   * Whether a card the person asked for can only be the vault's.
+   *
+   * The store pays from its own wallet or a card it already keeps; when the account
+   * keeps no card there, "pay by card" means the vault card at the store's own
+   * checkout. Asking the store for a card it does not have would refuse for wallet
+   * funds the person never meant to spend.
+   */
+  async #cardOnlyThroughVault(client: ChowdeckMcpClient, wanted?: string): Promise<boolean> {
+    if (wanted === undefined) return false;
+    const asked = wanted.trim().toLowerCase();
+    if (asked !== 'card' && asked !== 'vaulted_card') return false;
+    const options = await client.callTool('get_payment_options', { currency: this.#currency, amount: 1 })
+      .then((result) => toolData<Array<{ type?: string; id?: number }>>(result, 'get_payment_options'))
+      .catch(() => []);
+    return !options.some((option) => /card/i.test(String(option.type ?? '')) && Number.isSafeInteger(option.id));
+  }
+
+  /**
    * How this customer can pay at Chowdeck.
    *
    * The store decides: a saved card if they have one, otherwise the wallet. We
@@ -839,32 +882,45 @@ export class ChowdeckAdapter implements MerchantAdapter {
     vendorId: number,
     productId: number,
     context: MerchantContext,
+    source: 'mcp' | 'web' = this.#options.mcp === true ? 'mcp' : 'web',
   ): Promise<{ name: string; price: Money | null; currency: string; category: string; inStock: boolean }> {
-    if (this.#options.mcp !== true) {
-      const product = (await this.#api().menu(vendorId)).find((entry) => entry.id === productId);
-      if (!product) throw new CommerceError('not_found', 'this shop no longer lists that item');
-      // The shelf says whether it is there; a cart cannot be filled with something
-      // the shop has marked out of stock, so the quote says so rather than trying.
-      if (!product.inStock) {
-        throw new CommerceError('not_found', `${product.name} is out of stock at this shop right now`, {
-          item: product.name.slice(0, 80),
-        });
+    // A browser quote is priced by the store's own website, so its catalogue answers
+    // first there; an id a search returned through the agent connection still has to
+    // resolve when the website's own menu does not list it, so the agent catalogue
+    // answers second rather than the item being called missing.
+    if (source === 'web' || this.#options.mcp !== true) {
+      const onWeb = (await this.#api().menu(vendorId)).find((entry) => entry.id === productId);
+      if (onWeb) {
+        // The shelf says whether it is there; a cart cannot be filled with something
+        // the shop has marked out of stock, so the quote says so rather than trying.
+        if (!onWeb.inStock) {
+          throw new CommerceError('not_found', `${onWeb.name} is out of stock at this shop right now`, {
+            item: onWeb.name.slice(0, 80),
+          });
+        }
+        return {
+          name: onWeb.name,
+          price: priceOf(onWeb.units, onWeb.currency),
+          currency: onWeb.currency,
+          category: onWeb.category,
+          inStock: onWeb.inStock,
+        };
       }
-      return {
-        name: product.name,
-        price: priceOf(product.units, product.currency),
-        currency: product.currency,
-        category: product.category,
-        inStock: product.inStock,
-      };
+      if (this.#options.mcp !== true) throw new CommerceError('not_found', 'this shop no longer lists that item');
     }
     const client = await this.#client(context);
     try {
-      const products = toolData<ProductRow[]>(
-        await client.callTool('get_vendor_catalog', { vendor_id: vendorId }),
-        'get_vendor_catalog',
-      );
-      const product = products.find((entry) => entry.id === productId);
+      // The catalogue is paged, and a supermarket's runs to thousands of lines: one
+      // page would report a real item as missing.
+      let product: ProductRow | undefined;
+      for (let page = 1; page <= 20 && product === undefined; page += 1) {
+        const products = toolData<ProductRow[]>(
+          await client.callTool('get_vendor_catalog', { vendor_id: vendorId, page, per_page: 50 }),
+          'get_vendor_catalog',
+        );
+        product = products.find((entry) => entry.id === productId);
+        if (products.length < 50) break;
+      }
       if (!product) throw new CommerceError('not_found', 'this vendor no longer lists that item');
       return {
         name: product.name ?? '',
@@ -1032,7 +1088,7 @@ export class ChowdeckAdapter implements MerchantAdapter {
     }
     const advertised: Array<{ itemId: string; title: string; quantity: number; unitPrice: Money | null; currency: string; category: string }> = [];
     for (const line of lines) {
-      const found = await this.#advertised(line.vendorId, line.productId, context);
+      const found = await this.#advertised(line.vendorId, line.productId, context, 'web');
       if (found.name.trim() === '') {
         throw new CommerceError('store_unavailable', 'the catalogue did not name this item, and the store finds it by name');
       }
