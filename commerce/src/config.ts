@@ -20,6 +20,8 @@ import { browserFromEnv } from './browser/remote.ts';
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { KongaAdapter } from './merchants/konga/adapter.ts';
 import { ChowdeckAdapter } from './merchants/chowdeck/adapter.ts';
+import { OpencommerceAdapter } from './merchants/opencommerce/adapter.ts';
+import { OpencommerceClient } from './merchants/opencommerce/client.ts';
 import { CHOWDECK_CALLBACK_PATH } from './merchants/chowdeck/oauth.ts';
 import { ChowdeckConnections } from './merchants/chowdeck/connection.ts';
 import { CHOWDECK_PRODUCTION, CHOWDECK_SANDBOX, type ChowdeckEnvironment } from './merchants/chowdeck/oauth.ts';
@@ -370,6 +372,24 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
       quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
     }),
   );
+
+  // opencommerce buys from millions of stores, flights included, through the same
+  // Agentcard account the vault uses. It is registered only when that account is
+  // configured, because the credential is the whole surface.
+  const opencommerceId = String(env.AGENTCARD_CLIENT_ID ?? '').trim();
+  const opencommerceSecret = String(env.AGENTCARD_CLIENT_SECRET ?? '').trim();
+  if (opencommerceId !== '' && opencommerceSecret !== '') {
+    registry.register(
+      new OpencommerceAdapter({
+        client: new OpencommerceClient({
+          clientId: opencommerceId,
+          clientSecret: opencommerceSecret,
+          ...(env.OPENCOMMERCE_BASE_URL ? { baseUrl: env.OPENCOMMERCE_BASE_URL } : {}),
+        }),
+        quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
+      }),
+    );
+  }
 
   const webhookSecret = env.COMMERCE_WEBHOOK_SECRET ?? '';
   const webhooks = new WebhookSender({
