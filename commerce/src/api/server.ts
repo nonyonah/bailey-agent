@@ -15,7 +15,7 @@ import { isSupermartItemId, supermartQuote, type SupermartQuoteInput } from '../
 import { readDelivery } from '../merchants/browser/shipping.ts';
 import { CHOWDECK_CALLBACK_PATH, clientMetadataDocument } from '../merchants/chowdeck/oauth.ts';
 import type { ChowdeckConnections } from '../merchants/chowdeck/connection.ts';
-import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms } from '../core/merchant.ts';
+import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms, SearchItem } from '../core/merchant.ts';
 import { processorRail, type PayoutRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
 import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
@@ -517,6 +517,28 @@ export function createApiServer(options: ApiOptions) {
 
   const viaQueue = <T>(merchant: string, work: () => Promise<T>): Promise<T> =>
     options.queue ? options.queue.run(merchant, work) : work();
+
+  /**
+   * A promise that gives up after `ms`, so one slow shop cannot hold a search.
+   *
+   * It answers `{ ok: false }` rather than throwing: a shop that did not answer in
+   * time is a fact the caller states, not an error that loses the other shelf.
+   */
+  const within = async <T>(work: Promise<T>, ms: number): Promise<{ ok: true; value: T } | { ok: false }> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<{ ok: false }>((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false }), ms);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([
+        work.then((value) => ({ ok: true as const, value })).catch(() => ({ ok: false as const })),
+        deadline,
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
 
   const notify = async (order: StoredOrder) => {
     const developer = await store.developerById(order.developerId);
@@ -2519,13 +2541,18 @@ export function createApiServer(options: ApiOptions) {
         });
       }
       const limits = vaultPageLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
-      const page = session !== null ? { url: session.url, expiresAt: session.expires_at } : { url: limits.url, expiresAt: limits.expires_at };
       send(response, 200, {
         ...(stored
           ? { linked: true, user_id: stored.userId, test_mode: stored.testMode, linked_at: new Date(stored.linkedAt).toISOString() }
           : { linked: false, user_id: null }),
-        page_url: page.url,
-        page_expires_at: page.expiresAt,
+        // The card's own page, or nothing at all. Bailey's limits page is not a
+        // substitute: it moves the transfer and stock sliders, so handing it out for
+        // a card purchase lands the person on a page that cannot add their card.
+        page_url: session !== null ? session.url : null,
+        page_expires_at: session !== null ? session.expires_at : null,
+        ...(session === null
+          ? { page_error: 'the vault did not open a card page; ask again in a moment, and use limits_url only for the Bailey limits' }
+          : {}),
         limits_url: limits.url,
         limits_expires_at: limits.expires_at,
       });
@@ -2572,15 +2599,66 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
-      const result = await viaQueue(merchant, () => options.registry.get(merchant).search(
-        {
-          query,
-          category: typeof body.category === 'string' ? body.category : undefined,
-          limit: typeof body.limit === 'number' ? body.limit : 10,
-          ...(address !== '' ? { address } : {}),
-        },
-        contextOf(developer.id, ref, city === '' ? undefined : city),
-      ));
+      const context = contextOf(developer.id, ref, city === '' ? undefined : city);
+      const searchInput = {
+        query,
+        category: typeof body.category === 'string' ? body.category : undefined,
+        limit: typeof body.limit === 'number' ? body.limit : 10,
+        ...(address !== '' ? { address } : {}),
+      };
+      // A plain search asks both shelves at once: the shop that delivers to this
+      // person, and the millions of stores opencommerce reaches. The local answer is
+      // awaited because it is the fast one and it is what "local" means; the global
+      // one gets a budget, because it is a shopping call that runs 25–40s and nobody
+      // should wait that long to see rice.
+      if (asked === '' && merchant !== 'opencommerce' && options.registry.has('opencommerce')) {
+        const local = await viaQueue(merchant, () => options.registry.get(merchant).search(searchInput, context))
+          .catch(() => null);
+        const budget = Number(process.env.COMMERCE_OPENCOMMERCE_SEARCH_SECONDS ?? 15) * 1000;
+        const far = await within(
+          viaQueue('opencommerce', () => options.registry.get('opencommerce').search(searchInput, context)),
+          Number.isFinite(budget) && budget > 0 ? budget : 15_000,
+        );
+        // The local shelf states the money the person actually spends, so its
+        // currency is what the global shelf is converted into. The store's own
+        // number travels beside it, so nothing is hidden by the conversion.
+        const localCurrency = local?.items[0]?.price.currency ?? 'NGN';
+        const ngnPerUsd = Number(process.env.COMMERCE_NGN_PER_USD ?? 1_600);
+        const priced = (item: SearchItem): { item: SearchItem; original?: Money } => {
+          if (item.price.currency !== 'USD' || localCurrency !== 'NGN' || !Number.isFinite(ngnPerUsd) || ngnPerUsd <= 0) {
+            return { item };
+          }
+          return {
+            item: { ...item, price: { currency: 'NGN', units: Math.round(item.price.units * ngnPerUsd) } },
+            original: item.price,
+          };
+        };
+        const merged: Array<{ item: SearchItem; original?: Money }> = [
+          ...(local?.items ?? []).map((item) => ({ item })),
+          ...(far.ok ? far.value.items.map(priced) : []),
+        ];
+        if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
+        send(response, 200, {
+          items: merged.map(({ item, original }) => ({
+            id: item.id,
+            merchant: item.merchant,
+            title: item.title,
+            price: asAmount(item.price),
+            ...(original === undefined ? {} : { price_original: asAmount(original) }),
+            image: item.image,
+            url: item.url,
+          })),
+          cached: (local?.cached ?? false) || (far.ok ? far.value.cached : false),
+          merchant,
+          sources: [
+            { merchant, count: local?.items.length ?? 0, ...(local === null ? { failed: true } : {}) },
+            { merchant: 'opencommerce', count: far.ok ? far.value.items.length : 0, ...(far.ok ? {} : { timed_out: true }) },
+          ],
+          ...(merged.length === 0 ? { note: 'neither shelf matched that query; try a product word (rice, milk, tomatoes) or name the store' } : {}),
+        });
+        return;
+      }
+      const result = await viaQueue(merchant, () => options.registry.get(merchant).search(searchInput, context));
       if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
       send(response, 200, {
         items: result.items.map((item) => ({

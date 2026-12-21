@@ -86,7 +86,11 @@ function runtime(): StockRuntime {
   };
 }
 
-async function apiWith(options: { cards?: Array<{ id: string; brand: string; last4: string }> } = {}) {
+async function apiWith(options: {
+  cards?: Array<{ id: string; brand: string; last4: string }>;
+  /** The vault refuses to open a page, as it does when its own API is down. */
+  sessionFails?: boolean;
+} = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), 'commerce-vault-page-'));
   const store = new Store(path.join(directory, 'vault.db'));
   const developer = await store.registerDeveloper({ name: 'vault-page', testMode: true });
@@ -114,7 +118,10 @@ async function apiWith(options: { cards?: Array<{ id: string; brand: string; las
     }),
     stocks: runtime(),
     vaultSessions: {
-      create: async () => ({ ...session }),
+      create: async () => {
+        if (options.sessionFails === true) throw new Error('the vault is unreachable');
+        return { ...session };
+      },
       read: async (id: string) => ({ ...session, id, status: session.user_id ? 'linked' : 'pending' }),
     },
     vaultPresets: vault.presets,
@@ -318,5 +325,25 @@ describe('the vault page, with a card stored', () => {
       sig: url.searchParams.get('sig'),
     });
     assert.equal(read.ok, true, 'the limits link the agent hands over is one the page accepts');
+  });
+
+  it('never hands out the limits link as the card page', async () => {
+    // A card purchase needs the vault's page. When the vault cannot open one, the
+    // honest answer is nothing plus a reason — not Bailey's limits page, which
+    // cannot add a card and leaves the person on a dead end.
+    const api = await apiWith({ sessionFails: true });
+    try {
+      const response = await fetch(`${api.base}/v1/vault/card?user_ref=${encodeURIComponent(USER_REF)}`, {
+        headers: { 'x-api-key': api.key },
+      });
+      const body = (await response.json()) as Record<string, any>;
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.equal(body.page_url, null);
+      assert.equal(body.page_expires_at, null);
+      assert.match(String(body.page_error), /did not open a card page/);
+      assert.match(String(body.limits_url), /\/vault\?u=u_/);
+    } finally {
+      await api.close();
+    }
   });
 });

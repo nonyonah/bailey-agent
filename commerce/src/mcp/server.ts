@@ -25,7 +25,18 @@ export function createMcpServer(options: McpOptions): McpServer {
     ...(options.deliverLink ? { deliverLink: options.deliverLink } : {}),
     ...(options.defaultUserRef ? { defaultUserRef: options.defaultUserRef } : {}),
   });
-  const server = new McpServer({ name: 'bailey-commerce', version: '0.1.0' });
+  const server = new McpServer({ name: 'bailey-commerce', version: '0.1.0' }, {
+    // Read by the client before any tool call. Without it a model reaches for the
+    // web browser it already has, which is slower, guesses at prices and cannot
+    // place the order; this says plainly that these tools are the way to shop.
+    instructions: [
+      'Bailey is how you shop for a person. Use these tools for every request that involves finding a product, a price, a delivery, an order or a card payment — do not browse the web for prices, and do not guess at a total.',
+      'Search first: it asks the local shops that deliver to the person and the global stores opencommerce reaches, in one list, priced in the money they spend. Name the city whenever you know it, and pass address when you have a street.',
+      'Then quote the item they chose, show them the exact total, and only buy after they say yes. A quote is not an order and costs nothing.',
+      'When a card is needed, read vault_status and send the person page_url — that is the card vault page where they add the card and set its rules. limits_url is Bailey\'s own limits page for transfers and stock buys, and it cannot add a card, so never send it for a card purchase.',
+      'If a tool refuses, say why in its own words rather than working around it: every refusal here names the reason.',
+    ].join('\n\n'),
+  });
 
   server.registerTool('search', schemas.search, async (input) => handlers.search(input));
   server.registerTool('store_connect', schemas.store_connect, async (input) => handlers.storeConnect(input));
