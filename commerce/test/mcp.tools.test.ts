@@ -12,8 +12,19 @@ import { createToolHandlers } from '../src/mcp/tools.ts';
 
 /** A client that records what each call was asked to act for. */
 function recorder() {
-  const seen: Array<{ tool: string; userRef: string }> = [];
+  const seen: Array<{ tool: string; userRef?: string; args?: unknown }> = [];
   const client = {
+    async quote(itemId: string, delivery: Record<string, unknown>, options: Record<string, unknown>) {
+      seen.push({ tool: 'quote', args: { itemId, delivery, options } });
+      return {
+        quote_id: 'qte_000000000000000000000001', merchant: 'chowdeck', title: 'Ofada + Asun',
+        quantity: 1, unit_price: { amount: '15236.95', currency: 'NGN' },
+        subtotal: { amount: '15236.95', currency: 'NGN' },
+        fees: { delivery: { amount: '0.00', currency: 'NGN' }, service: { amount: '0.00', currency: 'NGN' }, other: [] },
+        delivery: 'Lagos, Lagos', total: { amount: '15236.95', currency: 'NGN' }, total_is_final: true,
+        payment_method: 'vaulted_card', mode: 'handoff',
+      };
+    },
     async stockWallets(userRef: string) {
       seen.push({ tool: 'stockWallets', userRef });
       return { network: 'sepolia' as const, base: { configured: true, address: `0x${'11'.repeat(20)}`, reason: null, asset: 'USDC on Base' }, solana: { configured: true, address: 'So1anaWa11etAddre55', reason: null, asset: 'USDC on Solana' }, note: '' };
@@ -606,6 +617,44 @@ describe('a store connection asked for over chat', async () => {
     assert.equal(body.disconnected, true);
     assert.deepEqual(seen, [{ tool: 'disconnectStoreConnection', userRef: 'person-7' }]);
     assert.match(body.next_step, /call store_connect start with the same user_ref/i);
+  });
+});
+
+describe('a quote for a connected store account', async () => {
+  const ADDRESS = { name: 'Nonso Onah', phone: '+2348012345678', street: '12 Admiralty Way', city: 'Lekki', state: 'Lagos' };
+
+  it('names the person, so the store is asked as them rather than as the caller', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    await handlers.quote({
+      item_id: 'chowdeck:160308:4603940',
+      delivery: { address: ADDRESS },
+      mode: 'handoff',
+    });
+    const asked = seen.find((entry) => entry.tool === 'quote') as { args: { options: { userRef?: string } } };
+    // The reference the connection was filed under, not the caller's own key.
+    assert.equal(asked.args.options.userRef, 'person-7');
+  });
+
+  it('takes the reference the caller names over the signed-in one', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    await handlers.quote({
+      item_id: 'chowdeck:160308:4603940',
+      delivery: { address: ADDRESS },
+      user_ref: 'someone-else',
+    });
+    const asked = seen.find((entry) => entry.tool === 'quote') as { args: { options: { userRef?: string } } };
+    assert.equal(asked.args.options.userRef, 'someone-else');
+  });
+
+  it('quotes without a person when nobody is named, instead of refusing', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client });
+    const result = await handlers.quote({ item_id: 'chowdeck:160308:4603940', delivery: { address: ADDRESS } });
+    assert.equal((result as { isError?: boolean }).isError, undefined);
+    const asked = seen.find((entry) => entry.tool === 'quote') as { args: { options: { userRef?: string } } };
+    assert.equal(asked.args.options.userRef, undefined);
   });
 });
 
