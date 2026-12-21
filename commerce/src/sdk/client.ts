@@ -586,12 +586,13 @@ export class CommerceClient {
   payCard(orderId: string) {
     return this.#call<{
       readonly order_id: string;
-      readonly status: 'paid' | 'pending' | 'failed';
-      readonly card_transaction: string;
+      readonly status: 'paying' | 'paid' | 'pending' | 'failed';
+      readonly card_transaction?: string;
       readonly approval_url?: string;
       readonly filled?: readonly string[];
       /** The store's own delivery PIN, when it states one after taking the money. */
       readonly order_pin?: string;
+      readonly reason?: string;
     }>(`/v1/orders/${encodeURIComponent(orderId)}/pay-card`, { method: 'POST', body: JSON.stringify({}) });
   }
 
@@ -615,6 +616,19 @@ export class CommerceClient {
       already?: boolean;
       next_step: string;
     }>(`/v1/orders/${encodeURIComponent(orderId)}/place`, { method: 'POST', body: '{}' });
+  }
+
+  /** Where a card payment on the store's own checkout stands, without starting one. */
+  cardPayment(orderId: string) {
+    return this.#call<{
+      order_id: string;
+      status: 'paying' | 'paid' | 'pending' | 'failed';
+      card_transaction?: string;
+      approval_url?: string;
+      filled?: readonly string[];
+      order_pin?: string;
+      reason?: string;
+    }>(`/v1/orders/${encodeURIComponent(orderId)}/pay-card`);
   }
 
   /** Ask the store's own page what happened, now, rather than at the next tick. */
