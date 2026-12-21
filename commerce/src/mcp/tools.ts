@@ -37,7 +37,7 @@ export function toDelivery(input: DeliveryInput) {
 export const schemas = {
   search: {
     description:
-      'Search one store for what the person wants, with prices read from the store itself. Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu; Supermart answers a plain search by default; Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty. Name the store when the person names one — pass merchant: "chowdeck" for groceries around Enugu rather than letting the default answer. Search matches what a shop sells, so give it a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category: a word like "groceries" names no product and matches no shelf. When a whole basket is wanted, search the staples one at a time. Pass city whenever you know where they are: the store picks the saved address, the branches that deliver and the delivery fee from it.',
+      'Search one store for what the person wants, with prices read from the store itself. Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu; Supermart answers a plain search by default; Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty. Name the store when the person names one — pass merchant: "chowdeck" for groceries around Enugu rather than letting the default answer. opencommerce is the store for anything the Nigerian shops do not carry: a named global retailer (Amazon, Walmart, Target, Best Buy), a brand or model only sold abroad, or a flight. It reaches millions of stores through Agentcard, so pass merchant: "opencommerce" for those, and expect it to take 10–25 seconds — it is a shopping call, not a catalogue query. Never send a Nigerian grocery, restaurant or pharmacy request there: Chowdeck prices those against the person’s own address and is far faster. Search matches what a shop sells, so give it a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category: a word like "groceries" names no product and matches no shelf. When a whole basket is wanted, search the staples one at a time. Pass city whenever you know where they are: the store picks the saved address, the branches that deliver and the delivery fee from it.',
     inputSchema: z.object({
       query: z.string().min(1).max(200).describe('What the person wants, as a word the shop can match — a product ("rice", "milk", "tomatoes") or the shop’s own name — not a whole request.'),
       merchant: z
@@ -45,7 +45,7 @@ export const schemas = {
         .min(1)
         .max(40)
         .optional()
-        .describe('Which store to ask — chowdeck, supermart, jumia or konga. Omit to let this deployment’s default answer; ask the person which store they mean when they name one.'),
+        .describe('Which store to ask — chowdeck, supermart, jumia, konga or opencommerce. Omit to let this deployment’s default answer; ask the person which store they mean when they name one.'),
       city: z
         .string()
         .min(1)

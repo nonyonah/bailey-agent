@@ -32,6 +32,7 @@ import {
   type OpencommerceAnswer,
   type OpencommerceBuyInput,
   type OpencommerceCart,
+  type OpencommerceProduct,
 } from './client.ts';
 
 export const OPENCOMMERCE_MERCHANT = 'opencommerce';
@@ -71,6 +72,17 @@ function moneyOf(cents: number | undefined, currency: string | undefined): Money
   }
 }
 
+const ORDINALS = [
+  'first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth',
+  'eleventh', 'twelfth', 'thirteenth', 'fourteenth', 'fifteenth', 'sixteenth', 'seventeenth',
+  'eighteenth', 'nineteenth', 'twentieth',
+] as const;
+
+/** How the server hears a position: a word it parses, or a number past twenty. */
+function ordinal(position: number): string {
+  return ORDINALS[position - 1] ?? `number ${position}`;
+}
+
 /** The cart a quote is about: the one holding the product, else the newest. */
 function cartFor(answer: OpencommerceAnswer, productId?: string): OpencommerceCart | null {
   if (answer.carts.length === 0) return null;
@@ -104,8 +116,15 @@ export class OpencommerceAdapter implements MerchantAdapter {
   readonly allowlist: readonly string[] = [];
   readonly baskets = true;
   readonly #options: OpencommerceAdapterOptions;
-  /** The open conversation per shopper thread, so a pick finds the shelf it saw. */
-  readonly #conversations = new Map<string, string>();
+  /**
+   * What each shopper thread is in the middle of: the conversation the last answer
+   * opened, and the shelf it showed, in order.
+   *
+   * Both are needed. The conversation is what makes a pick land on the list the
+   * person saw, and the shelf is what turns a product id back into the position the
+   * server understands — it picks by ordinal ("the second one"), not by id.
+   */
+  readonly #threads = new Map<string, { conversationId: string; products: readonly OpencommerceProduct[] }>();
 
   constructor(options: OpencommerceAdapterOptions) {
     this.#options = options;
@@ -132,14 +151,42 @@ export class OpencommerceAdapter implements MerchantAdapter {
     input: Omit<OpencommerceBuyInput, 'shopperId' | 'threadId' | 'conversationId'>,
   ): Promise<OpencommerceAnswer> {
     const threadId = this.#thread(context);
+    const open = this.#threads.get(threadId);
     const answer = await this.#options.client.buy({
       ...input,
       shopperId: context.userId,
       threadId,
-      ...(this.#conversations.has(threadId) ? { conversationId: this.#conversations.get(threadId) as string } : {}),
+      ...(open === undefined ? {} : { conversationId: open.conversationId }),
     });
-    if (answer.conversation_id !== null) this.#conversations.set(threadId, answer.conversation_id);
+    if (answer.conversation_id !== null) {
+      this.#threads.set(threadId, {
+        conversationId: answer.conversation_id,
+        // A pick answers with the cart and no shelf, so the last shelf stands.
+        products: answer.products.length > 0 ? answer.products : (open?.products ?? []),
+      });
+    }
     return answer;
+  }
+
+  /**
+   * The shopper's own words for "that one", in the form the server acts on.
+   *
+   * It picks by position in the list it just showed, so the shelf is read back to
+   * find where the product sits, and the quantity is stated in the same breath —
+   * otherwise the store repeats the quantity from the original request.
+   */
+  #pick(context: MerchantContext, productId: string, quantity: number): string {
+    const products = this.#threads.get(this.#thread(context))?.products ?? [];
+    const at = products.findIndex((product) => product.product_id === productId);
+    if (at === -1) {
+      throw new CommerceError(
+        'not_found',
+        'opencommerce no longer has that shelf in this chat; search again and pick from the new list',
+        { product_id: productId },
+      );
+    }
+    const count = Math.max(1, Math.trunc(quantity));
+    return `the ${ordinal(at + 1)} one, quantity ${count}`;
   }
 
   async search(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
@@ -170,16 +217,13 @@ export class OpencommerceAdapter implements MerchantAdapter {
   }
 
   async item(id: string, context: MerchantContext): Promise<ItemDetail> {
-    const { productId, storeId } = parseOpencommerceItemId(id);
-    const answer = await this.#ask(context, {
-      ask: `the product ${productId}`,
-      productId,
-      ...(storeId === undefined ? {} : { storeId }),
-    });
-    const product = answer.products.find((entry) => entry.product_id === productId) ?? answer.products[0];
+    const { productId } = parseOpencommerceItemId(id);
+    // The shelf the search showed is the product page: no second call, no waiting.
+    const products = this.#threads.get(this.#thread(context))?.products ?? [];
+    const product = products.find((entry) => entry.product_id === productId);
     const price = moneyOf(product?.price?.amount_cents, product?.price?.currency);
     if (product === undefined || price === null) {
-      throw new CommerceError('not_found', 'opencommerce no longer lists that product');
+      throw new CommerceError('not_found', 'opencommerce no longer lists that product; search again');
     }
     return {
       id,
@@ -194,20 +238,23 @@ export class OpencommerceAdapter implements MerchantAdapter {
   }
 
   async quote(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms> {
-    const { productId, storeId } = parseOpencommerceItemId(request.itemId);
+    const { productId } = parseOpencommerceItemId(request.itemId);
     // Picking the product is what puts it in the cart; nothing is confirmed here.
     const answer = await this.#ask(context, {
-      ask: `the product ${productId}`,
+      ask: this.#pick(context, productId, request.quantity),
       productId,
-      ...(storeId === undefined ? {} : { storeId }),
     });
     const cart = cartFor(answer, productId);
     const total = cart === null ? null : totalOf(cart);
     if (cart === null || total === null) {
-      throw new CommerceError('store_unavailable', 'opencommerce built no cart to price', {
-        status: answer.status,
-        next_action: answer.next_action,
-      });
+      // The store said why in its own words — a delivery minimum, a pickup-only
+      // item, a size it no longer has — and that is more use than a bare refusal.
+      const said = answer.reply.trim();
+      throw new CommerceError(
+        'store_unavailable',
+        said === '' ? 'opencommerce built no cart to price' : `opencommerce built no cart to price: ${said.slice(0, 300)}`,
+        { status: answer.status, next_action: answer.next_action },
+      );
     }
     const lines = (cart.items ?? []).flatMap((line) => {
       const unit = moneyOf(line.priceCents, cart.currency);
@@ -255,11 +302,10 @@ export class OpencommerceAdapter implements MerchantAdapter {
    * it is the only thing that books a seat or places an order.
    */
   async startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
-    const { productId, storeId } = parseOpencommerceItemId(request.terms.itemId);
+    const { productId } = parseOpencommerceItemId(request.terms.itemId);
     const answer = await this.#ask(context, {
-      ask: `the product ${productId}`,
+      ask: 'yes, place the order',
       productId,
-      ...(storeId === undefined ? {} : { storeId }),
       confirm: true,
     });
     if (answer.status === 'declined') {

@@ -3,9 +3,10 @@
  *
  * What is being checked is the seam: a search is the shopper's words, a quote is
  * the cart Agentcard built with the store's own total, and a confirmation is the
- * same call with `confirm: true` — never sent before the person approved. The
- * conversation id the first answer opens is carried on every call after it, or the
- * server reads a pick as the start of a new chat.
+ * same call with `confirm: true` — never sent before the person approved. Two
+ * details of the live server are load-bearing: it only finds the shelf it just
+ * showed when the conversation id comes back, and it picks by position in that
+ * shelf ("the second one"), not by product id.
  */
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -35,6 +36,15 @@ const CATALOG = {
       currency: 'usd',
       image_url: 'https://files.example/batteries.png',
       url: 'https://www.amazon.com/dp/B00NTCH52W',
+      store: { id: 'amazon', name: 'Amazon', domain: 'amazon.com' },
+    },
+    {
+      id: 'https://www.amazon.com/dp/B01N5IB20Q',
+      ref: 'p_second',
+      name: 'Duracell Coppertop AA Batteries, 6 Count',
+      priceCents: 1572,
+      currency: 'usd',
+      url: 'https://www.amazon.com/dp/B01N5IB20Q',
       store: { id: 'amazon', name: 'Amazon', domain: 'amazon.com' },
     },
     {
@@ -108,16 +118,22 @@ function adapter() {
   });
 }
 
-function quoteRequest() {
+function quoteRequest(itemId = 'opencommerce:p_0a02f4ebb745@Amazon', quantity = 2) {
   return {
-    itemId: 'opencommerce:p_0a02f4ebb745@Amazon',
-    quantity: 2,
+    itemId,
+    quantity,
     mode: 'handoff' as const,
     delivery: {
       type: 'address' as const,
       address: { name: 'A', phone: '+1', street: '1 Main', city: 'Austin', state: 'TX' },
     },
   };
+}
+
+/** A search, so the adapter knows the shelf a pick refers to. */
+async function shelf(one: OpencommerceAdapter) {
+  answer = { status: 'needs_input', reply: 'Here are three.', conversation_id: 'conv_1', catalog: CATALOG, cart: null, carts: [] };
+  await one.search({ query: 'AA batteries', limit: 10 }, context);
 }
 
 describe('opencommerce item ids', async () => {
@@ -133,35 +149,47 @@ describe('opencommerce item ids', async () => {
 describe('opencommerce as a merchant', async () => {
   it('searches with the shopper own words and prices what came back', async () => {
     asked = [];
-    answer = { status: 'needs_input', reply: 'Here are two.', conversation_id: 'conv_1', catalog: CATALOG, cart: null, carts: [] };
-    const found = await adapter().search({ query: 'two packs of AA batteries', limit: 5 }, context);
-    assert.equal(asked[0]?.ask, 'two packs of AA batteries');
+    const one = adapter();
+    await shelf(one);
+    assert.equal(asked[0]?.ask, 'AA batteries');
     assert.equal(asked[0]?.external_user_id, 'shopper-1');
-    assert.equal(found.items.length, 2);
+    // A flight is a product like any other, and carries no page.
+    const found = await one.search({ query: 'AA batteries', limit: 10 }, context);
+    assert.equal(found.items.length, 3);
     assert.equal(found.items[0]?.id, 'opencommerce:p_0a02f4ebb745@Amazon');
     assert.deepEqual(found.items[0]?.price, { currency: 'USD', units: 999 });
-    // A flight is a product like any other, and carries no page.
-    assert.equal(found.items[1]?.url, '');
+    assert.equal(found.items[2]?.url, '');
   });
 
   it('carries the conversation the last answer opened', async () => {
     asked = [];
     const one = adapter();
-    answer = { status: 'needs_input', reply: 'Here are two.', conversation_id: 'conv_7', catalog: CATALOG, cart: null, carts: [] };
-    await one.search({ query: 'batteries', limit: 5 }, context);
+    await shelf(one);
     assert.equal(asked[0]?.conversation_id, undefined, 'the first call opens the conversation');
-    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_7', catalog: CATALOG, cart: CART, carts: [CART] };
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
     await one.quote(quoteRequest(), context);
-    assert.equal(asked[1]?.conversation_id, 'conv_7', 'the pick finds the shelf it saw');
+    assert.equal(asked[1]?.conversation_id, 'conv_1', 'the pick finds the shelf it saw');
+  });
+
+  it('picks by position, with the quantity stated', async () => {
+    asked = [];
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    await one.quote(quoteRequest(), context);
+    assert.equal(asked[1]?.ask, 'the first one, quantity 2');
+    assert.equal(asked[1]?.product_id, 'p_0a02f4ebb745');
+
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    await one.quote(quoteRequest('opencommerce:p_second@Amazon', 1), context);
+    assert.equal(asked[2]?.ask, 'the second one, quantity 1');
   });
 
   it('quotes the cart the store built, with its own total and fees', async () => {
-    asked = [];
-    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_2', catalog: CATALOG, cart: CART, carts: [CART] };
-    const terms = await adapter().quote(quoteRequest(), context);
-    // Picking the product is what fills the cart; nothing is confirmed.
-    assert.equal(asked[0]?.product_id, 'p_0a02f4ebb745');
-    assert.equal(asked[0]?.confirm, undefined);
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    const terms = await one.quote(quoteRequest(), context);
     assert.deepEqual(terms.subtotal, { currency: 'USD', units: 1998 });
     assert.deepEqual(terms.fees.service, { currency: 'USD', units: 50 });
     assert.deepEqual(terms.total, { currency: 'USD', units: 2048 });
@@ -171,12 +199,23 @@ describe('opencommerce as a merchant', async () => {
     assert.equal(terms.mode, 'handoff');
   });
 
+  it('shows a product from the shelf it already has, without another call', async () => {
+    asked = [];
+    const one = adapter();
+    await shelf(one);
+    const detail = await one.item('opencommerce:p_second@Amazon', context);
+    assert.equal(asked.length, 1, 'the search is the only call');
+    assert.equal(detail.title, 'Duracell Coppertop AA Batteries, 6 Count');
+    assert.deepEqual(detail.price, { currency: 'USD', units: 1572 });
+  });
+
   it('confirms only when asked to, and hands back the store order id', async () => {
     asked = [];
-    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_3', catalog: CATALOG, cart: CART, carts: [CART] };
     const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
     const terms = await one.quote(quoteRequest(), context);
-    answer = { status: 'order_placed', reply: 'Order placed.', conversation_id: 'conv_3', order_id: 'ord_9', cart: CART, carts: [CART] };
+    answer = { status: 'order_placed', reply: 'Order placed.', conversation_id: 'conv_1', order_id: 'ord_9', cart: CART, carts: [CART] };
     const placed = await one.startOrder(
       { terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' },
       context,
@@ -184,21 +223,22 @@ describe('opencommerce as a merchant', async () => {
     assert.equal(placed.merchantOrderId, 'ord_9');
     const confirm = asked.find((entry) => entry.confirm === true);
     assert.ok(confirm, 'the confirmation carries confirm: true');
-    assert.equal(confirm?.conversation_id, 'conv_3');
+    assert.equal(confirm?.ask, 'yes, place the order');
+    assert.equal(confirm?.conversation_id, 'conv_1');
   });
 
   it('hands back the approval link instead of claiming an order', async () => {
+    const one = adapter();
+    await shelf(one);
     answer = {
       status: 'approval_sent',
       reply: 'Approve to pay.',
-      conversation_id: 'conv_4',
-      catalog: CATALOG,
+      conversation_id: 'conv_1',
       cart: CART,
       carts: [CART],
       approval_url: 'https://vault.agentcard.sh/approve/coa_1',
       order_id: null,
     };
-    const one = adapter();
     const terms = await one.quote(quoteRequest(), context);
     await assert.rejects(
       one.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context),
@@ -207,6 +247,13 @@ describe('opencommerce as a merchant', async () => {
         assert.equal(error.details?.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
         return true;
       },
+    );
+  });
+
+  it('refuses a pick from a shelf it no longer has', async () => {
+    await assert.rejects(
+      adapter().quote(quoteRequest(), context),
+      /search again and pick from the new list/,
     );
   });
 

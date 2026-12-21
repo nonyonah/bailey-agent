@@ -127,6 +127,13 @@ export interface OpencommerceOptions {
   readonly baseUrl?: string;
   readonly fetchImpl?: typeof fetch;
   readonly now?: () => number;
+  /**
+   * How long one shopper message may take. A search through Agentcard is a model
+   * call on their side and has been measured at 20–60s, so this is generous; it
+   * exists so a stuck call fails as a store error instead of holding a request
+   * open forever.
+   */
+  readonly timeoutMs?: number;
 }
 
 interface RawAnswer {
@@ -352,6 +359,7 @@ export class OpencommerceClient {
         'content-type': 'application/json',
         accept: 'application/json',
       },
+      signal: AbortSignal.timeout(this.#options.timeoutMs ?? 90_000),
       body: JSON.stringify({
         ask: input.ask,
         external_user_id: input.shopperId,
