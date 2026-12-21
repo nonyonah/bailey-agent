@@ -106,6 +106,22 @@ async function payCard(orderId: string) {
   return { status: response.status, body: (await response.json()) as Record<string, unknown> };
 }
 
+/** Where the run started by payCard stands, read the way a caller polls it. */
+async function readCardPayment(orderId: string) {
+  const response = await fetch(`${base}/v1/orders/${orderId}/pay-card`, { headers: { 'x-api-key': apiKey } });
+  return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+}
+
+/** Poll until the run settles, because a browser payment outlives one request. */
+async function settledCardPayment(orderId: string) {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const read = await readCardPayment(orderId);
+    if (read.body.status !== 'paying') return read;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return readCardPayment(orderId);
+}
+
 before(async () => {
   directory = await mkdtemp(path.join(tmpdir(), 'commerce-card-'));
   db = new Store(path.join(directory, 'card.db'));
@@ -148,7 +164,12 @@ describe('paying an approved order with the card vault', async () => {
     await startFresh({ adapter: paidAdapter(), vault: vault(true) });
 
     const orderId = await placedOrder(true);
-    const result = await payCard(orderId);
+    const started = await payCard(orderId);
+    assert.equal(started.status, 200);
+    // The run is answered at once: a store's checkout cannot be driven inside one
+    // request, so the caller reads it back rather than being told it failed.
+    assert.equal(started.body.status, 'paying');
+    const result = await settledCardPayment(orderId);
     assert.equal(result.status, 200);
     assert.equal(result.body.status, 'paid');
     assert.equal(result.body.card_transaction, 'card_1');

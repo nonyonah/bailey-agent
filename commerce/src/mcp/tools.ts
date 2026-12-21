@@ -200,6 +200,11 @@ export const schemas = {
       'After the person approved an order that pays from their own store account (Chowdeck wallet): place it at the store and return the order number. The store\'s app then asks them for their PIN to release the money, so tell them to expect that prompt. Calling it again answers the same order rather than placing a second one.',
     inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
   },
+  pay_card: {
+    description:
+      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid.',
+    inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
+  },
   cancel_order: {
     description:
       'Cancel an order that has not been paid: a quoted order, or one waiting for the person. It is refused once money has moved, once the store has already placed it, or while a card approval is still open on it — that approval can still pay, so it has to be answered or allowed to expire first. Cancelling is the person’s call: ask them before calling it, and tell them plainly when it is done.',
@@ -597,6 +602,28 @@ export function createToolHandlers(options: {
       }
     },
 
+    async payCard(input: { order_id: string }): Promise<ToolResult> {
+      try {
+        const paid = await options.client.payCard(input.order_id);
+        const orderPin = paid.order_pin ?? undefined;
+        return ok({
+          ...paid,
+          ...(orderPin === undefined ? {} : { order_pin: orderPin }),
+          next_step: paid.status === 'paying'
+            ? 'The card is paying the store. Call pay_card again with this order id in a few seconds; do not tell the person it is paid until it says paid.'
+            : paid.status === 'paid'
+              ? orderPin !== undefined
+                ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, with the confirmation — the rider asks for it at the door.`
+                : 'The vault card paid the store. Read the order to see it placed, and do not say the money moved until the order says paid.'
+              : paid.status === 'pending'
+                ? 'The store wants the person to finish on its own page. Send them the approval link and wait; nothing is paid until they do.'
+                : 'The card payment failed. Say so plainly, name the reason, and do not claim the order is placed.',
+        });
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
     async placeOrder(input: { order_id: string }): Promise<ToolResult> {
       try {
         const placed = await options.client.placeOrder(input.order_id);
@@ -749,13 +776,17 @@ export function createToolHandlers(options: {
                 card_transaction: byMerchant.card_transaction,
                 ...(approvalUrl === undefined ? {} : { approval_url: approvalUrl }),
                 ...(orderPin === undefined ? {} : { order_pin: orderPin }),
-                next_step: approvalUrl !== undefined
-                  ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in the vault, and the card pays the store then; nothing is paid before that.'
-                  : orderPin !== undefined
-                    // The PIN is what the rider asks for at the door: an order without
-                    // it is one the person cannot receive.
-                    ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, in the same message as the confirmation — the rider asks for it at the door.`
-                    : 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+                next_step: byMerchant.status === 'paying'
+                  // The store's checkout is driven in a browser and outlives a request:
+                  // the caller reads it again rather than being told it failed.
+                  ? 'The card is paying the store on its own checkout. Call pay_card with this order id in a few seconds to read the outcome; do not tell the person it is paid until it says paid.'
+                  : approvalUrl !== undefined
+                    ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in the vault, and the card pays the store then; nothing is paid before that.'
+                    : orderPin !== undefined
+                      // The PIN is what the rider asks for at the door: an order without
+                      // it is one the person cannot receive.
+                      ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, in the same message as the confirmation — the rider asks for it at the door.`
+                      : 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
               });
             }
             // Neither card route can drive this store. The basket is built and priced,

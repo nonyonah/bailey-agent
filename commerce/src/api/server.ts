@@ -293,6 +293,13 @@ export function createApiServer(options: ApiOptions) {
    * site exactly as an order approval is: a timestamped HMAC over the canonical
    * terms. The mock network skips this on purpose, so a first run needs no wallet.
    */
+  /**
+   * Card payments in flight, by order. A store's own checkout is driven in a browser
+   * and takes longer than a request will wait, so the run is started once and read
+   * back until it settles.
+   */
+  const cardPayments = new Map<string, Record<string, unknown>>();
+
   const requireApproval = (request: IncomingMessage, body: Record<string, unknown>, userRefHash: string, action: string) => {
     const header = String(request.headers['x-approval-signature'] ?? '');
     const payload = canonicalJson({ action, user_ref_hash: userRefHash, terms: body });
@@ -2816,9 +2823,32 @@ export function createApiServer(options: ApiOptions) {
     }
 
     const payCardMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/pay-card$/.exec(path);
+    if (payCardMatch && method === 'GET') {
+      // A card payment drives a store's own checkout, which takes longer than a
+      // caller will wait: the run is started once and read here until it settles.
+      const id = payCardMatch[1] as string;
+      const running = cardPayments.get(id);
+      if (!running) throw new CommerceError('not_found', 'no card payment has been started for this order');
+      send(response, 200, { order_id: id, ...running });
+      return;
+    }
     if (payCardMatch && method === 'POST') {
       const id = payCardMatch[1] as string;
       const order = await store.order(developer.id, id);
+      // Asking again answers the run already in flight rather than paying twice.
+      const running = cardPayments.get(id);
+      if (running && running.status === 'paying') {
+        send(response, 200, {
+          order_id: id,
+          ...running,
+          next_step: 'The card is paying the store. Read this again in a few seconds; nothing is paid until it says paid.',
+        });
+        return;
+      }
+      if (running && running.status === 'paid') {
+        send(response, 200, { order_id: id, ...running });
+        return;
+      }
       const vault = options.vault;
       if (!vault || !vault.enabled) {
         throw new CommerceError('rail_unavailable', 'the card vault is off; hand the page to the person instead');
@@ -2846,34 +2876,51 @@ export function createApiServer(options: ApiOptions) {
       // The quote may have been pruned since the order was placed; a missing one only
       // costs us the item id, which the cart re-add uses, so the payment still runs.
       const item = terms === null ? undefined : { id: terms.itemId, quantity: order.quantity };
-      const result = await adapter.payByCard(
-        { ...order, approval: approved },
-        { userId: order.userRefHash, city: order.city, device: order.device },
-        vault,
-        item,
-      );
-      if (result.kind === 'paid') {
-        const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
-          now: at,
-          receipt: `card:${result.transactionId}`,
-        });
-        notify(next);
-      }
-      if (result.kind === 'failed') {
-        const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
-        notify(next);
-      }
+      // The run is started and answered at once: a browser payment outlives any
+      // caller's patience, and a caller that gave up must not be told it failed.
+      const payByCard = adapter.payByCard.bind(adapter);
+      cardPayments.set(id, { status: 'paying', started_at: at });
+      void (async () => {
+        try {
+          const result = await payByCard(
+            { ...order, approval: approved },
+            { userId: order.userRefHash, city: order.city, device: order.device },
+            vault,
+            item,
+          );
+          if (result.kind === 'paid') {
+            const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
+              now: at,
+              receipt: `card:${result.transactionId}`,
+            });
+            notify(next);
+          }
+          if (result.kind === 'failed') {
+            const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
+            notify(next);
+          }
+          cardPayments.set(id, {
+            status: result.kind,
+            card_transaction: result.transactionId,
+            ...(result.kind === 'pending' && result.approvalUrl ? { approval_url: result.approvalUrl } : {}),
+            ...(result.kind !== 'failed' && 'injection' in result ? { filled: result.injection.filled } : {}),
+            // A store that hands out a delivery PIN states it after payment; it
+            // belongs to the person, so it travels with the answer.
+            ...(result.kind === 'paid' && result.orderPin ? { order_pin: result.orderPin } : {}),
+            settled_at: Date.now(),
+          });
+        } catch (error) {
+          cardPayments.set(id, {
+            status: 'failed',
+            reason: error instanceof Error ? error.message : 'the card payment could not be driven',
+            settled_at: Date.now(),
+          });
+        }
+      })();
       send(response, 200, {
         order_id: id,
-        status: result.kind,
-        card_transaction: result.transactionId,
-        ...(result.kind === 'pending' && result.approvalUrl ? { approval_url: result.approvalUrl } : {}),
-        ...(result.kind !== 'failed' && 'injection' in result
-          ? { filled: result.injection.filled }
-          : {}),
-        // A store that hands out a delivery PIN states it after payment; it belongs
-        // to the person, so it travels with the answer rather than being dropped.
-        ...(result.kind === 'paid' && result.orderPin ? { order_pin: result.orderPin } : {}),
+        status: 'paying',
+        next_step: 'The card is paying the store. Read this again in a few seconds; nothing is paid until it says paid.',
       });
       return;
     }
