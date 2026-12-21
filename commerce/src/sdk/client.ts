@@ -698,6 +698,14 @@ export class CommerceClient {
     });
   }
 
+  /** Empty the cart a store holds for this person, so a stale basket is not priced. */
+  clearCart(merchant: string, input: { vendorId: number; userRef?: string }) {
+    return this.#call<{ merchant: string; cleared: number }>(`/v1/carts/${encodeURIComponent(merchant)}/clear`, {
+      method: 'POST',
+      body: JSON.stringify({ vendor_id: input.vendorId, ...(input.userRef ? { user_ref: input.userRef } : {}) }),
+    });
+  }
+
   unlinkSession(merchant: string, options: { userRef?: string } = {}) {
     const query = options.userRef ? `?user_ref=${encodeURIComponent(options.userRef)}` : '';
     return this.#call<LinkedSessionView>(`/v1/sessions/${encodeURIComponent(merchant)}${query}`, {

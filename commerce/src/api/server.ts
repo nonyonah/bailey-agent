@@ -2394,6 +2394,29 @@ export function createApiServer(options: ApiOptions) {
       }
     }
 
+    // Emptying a store's cart. A cart that survives between quotes prices the last
+    // basket again, so clearing it is a first-class action rather than a side effect.
+    const clearCartMatch = /^\/v1\/carts\/([a-z0-9_-]{1,40})\/clear$/.exec(path);
+    if (clearCartMatch && method === 'POST') {
+      const merchant = clearCartMatch[1] as string;
+      const body = await readBody(request);
+      const vendorId = Number(body.vendor_id);
+      if (!Number.isSafeInteger(vendorId) || vendorId <= 0) {
+        throw new CommerceError('invalid_input', 'vendor_id is required: a store cart belongs to one shop');
+      }
+      const adapter = options.registry.get(merchant);
+      if (!adapter.clearCart) {
+        throw new CommerceError('merchant_unsupported', `${merchant} has no cart to clear`);
+      }
+      const ref = userRefOf(body, false);
+      const cleared = await viaQueue(merchant, () => adapter.clearCart!(
+        contextOf(developer.id, ref),
+        vendorId,
+      ));
+      send(response, 200, { merchant, vendor_id: vendorId, cleared: cleared.cleared });
+      return;
+    }
+
     // Sign-in relay and claim: the keyed side of the one-time password handoff.
     if (method === 'POST' && path === '/v1/signin') {
       const body = await readBody(request);

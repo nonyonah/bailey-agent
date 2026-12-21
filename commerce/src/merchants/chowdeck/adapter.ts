@@ -287,11 +287,18 @@ export class ChowdeckAdapter implements MerchantAdapter {
    * and needs the store's agent connection. Browser pays on the store's own
    * checkout, which is where a card exists at all and where a guest can shop.
    */
+  /**
+   * One way to pay: from the person's own Chowdeck account, in the app.
+   *
+   * The store's own checkout is where its wallet and its saved cards live, and the
+   * app is where it asks for the PIN that releases the money. Driving that checkout
+   * from a browser was tried and dropped: it is slower than a caller will wait, and
+   * it pays a card the person keeps somewhere else for no gain.
+   */
   get modes(): readonly OrderMode[] {
-    return this.#options.mcp === true ? ['handoff', 'browser'] : ['browser'];
+    return this.#options.mcp === true ? ['handoff'] : [];
   }
-  /** The vault card, for a cart paid on chowdeck.com's own checkout. */
-  readonly rails: readonly MerchantRailId[] = ['card_vault'];
+  readonly rails: readonly MerchantRailId[] = [];
   /** The store's cart is one shop's cart, and it holds as many lines as it is given. */
   readonly baskets = true;
   readonly allowlist: readonly string[] = [...CHOWDECK_WEB_ALLOWLIST];
@@ -690,12 +697,21 @@ export class ChowdeckAdapter implements MerchantAdapter {
     if (!Number.isInteger(request.quantity) || request.quantity < 1 || request.quantity > 20) {
       throw new CommerceError('invalid_input', 'quantity must be a whole number from 1 to 20');
     }
-    if (request.mode === 'browser') return this.#quoteOnWeb(request, context);
+    // One way to pay: the person's own Chowdeck account, in the app. A browser
+    // checkout was tried and dropped — it is slower than a caller will wait and pays
+    // a card the person keeps somewhere else for no gain.
+    if (request.mode !== 'handoff') {
+      throw new CommerceError(
+        'merchant_unsupported',
+        'Chowdeck is paid from the person own account in its app; there is no browser checkout to drive',
+        { modes: this.modes },
+      );
+    }
     if (this.#options.mcp !== true) {
       throw new CommerceError(
         'merchant_unsupported',
-        'Chowdeck is bought on its own website while its agent connection is off: quote with mode "browser", which prices the store’s own cart',
-        { modes: ['browser'] },
+        'Chowdeck is paid from the person own account in its app, and that needs the store connection: connect it with store_connect first',
+        { modes: this.modes },
       );
     }
     const { vendorId, productId } = parseChowdeckItemId(request.itemId);
@@ -707,12 +723,6 @@ export class ChowdeckAdapter implements MerchantAdapter {
       // card that pays is the vault's, on the store's own checkout. Pricing through
       // the wallet would refuse for funds the person never meant to spend — the one
       // case where a card matters most.
-      // Only an address can be driven on the website; coordinates keep the store's
-      // own answer, which names the instruments it does offer.
-      if (request.delivery.type === 'address' && await this.#cardOnlyThroughVault(client, request.paymentMethod)) {
-        await client.close();
-        return this.#quoteOnWeb({ ...request, mode: 'browser', paymentMethod: 'card' }, context);
-      }
       // Overwrite the vendor's cart rather than adding: a cart cannot be cleared
       // through the API, so one cart per vendor is what keeps leftovers bounded.
       // Every line already in it is set to zero first, because an update that adds
@@ -802,24 +812,6 @@ export class ChowdeckAdapter implements MerchantAdapter {
     } finally {
       await client.close();
     }
-  }
-
-  /**
-   * Whether a card the person asked for can only be the vault's.
-   *
-   * The store pays from its own wallet or a card it already keeps; when the account
-   * keeps no card there, "pay by card" means the vault card at the store's own
-   * checkout. Asking the store for a card it does not have would refuse for wallet
-   * funds the person never meant to spend.
-   */
-  async #cardOnlyThroughVault(client: ChowdeckMcpClient, wanted?: string): Promise<boolean> {
-    if (wanted === undefined) return false;
-    const asked = wanted.trim().toLowerCase();
-    if (asked !== 'card' && asked !== 'vaulted_card') return false;
-    const options = await client.callTool('get_payment_options', { currency: this.#currency, amount: 1 })
-      .then((result) => toolData<Array<{ type?: string; id?: number }>>(result, 'get_payment_options'))
-      .catch(() => []);
-    return !options.some((option) => /card/i.test(String(option.type ?? '')) && Number.isSafeInteger(option.id));
   }
 
   /**
@@ -1239,8 +1231,36 @@ export class ChowdeckAdapter implements MerchantAdapter {
   }
 
   async startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
-    if (request.terms.mode === 'browser') return this.#orderOnWeb(request, context);
+    if (request.terms.mode !== 'handoff') {
+      throw new CommerceError(
+        'merchant_unsupported',
+        'Chowdeck is paid from the person own account in its app; there is no browser checkout to drive',
+        { modes: this.modes },
+      );
+    }
     return this.#orderOnHandoff(request, context);
+  }
+
+  /**
+   * Empty the cart this shop is holding for the person.
+   *
+   * The store's own way to remove a line is a zero quantity, and it refuses an empty
+   * list, so the cart is read first and every line it holds is sent back at zero.
+   * Leftovers from an earlier quote would otherwise be priced into the next one.
+   */
+  async clearCart(context: MerchantContext, vendorId: number): Promise<{ cleared: number }> {
+    const client = await this.#client(context);
+    try {
+      const cart = toolData<CartRow>(await client.callTool('get_cart', { vendor_id: vendorId }), 'get_cart');
+      const lines = (cart.cart_items ?? []).flatMap((line) => (typeof line.item_id === 'number'
+        ? [{ item_id: line.item_id, quantity: 0, type: 'menu' }]
+        : []));
+      if (lines.length === 0) return { cleared: 0 };
+      await client.callTool('update_cart', { vendor_id: vendorId, items: lines });
+      return { cleared: lines.length };
+    } finally {
+      await client.close();
+    }
   }
 
   /**
@@ -1299,51 +1319,6 @@ export class ChowdeckAdapter implements MerchantAdapter {
     } finally {
       await client.close();
     }
-  }
-
-  /**
-   * Paying Chowdeck's own checkout with the card in the vault.
-   *
-   * Chowdeck takes cards through its checkout's own processor — Paystack — so the
-   * form is the processor's and the injection searches frames. Only Chowdeck's own
-   * pay control is clicked, and the order PIN the store shows afterwards is read
-   * back with the result: a delivery PIN the person never sees is an order they
-   * cannot receive.
-   */
-  async payByCard(
-    order: StoredOrder,
-    context: MerchantContext,
-    vault: CardVault,
-  ): Promise<CardCheckoutResult> {
-    return this.#provider().run(this.#scope(context, true), async (run) => {
-      const url = order.checkoutUrl ?? `${this.#origin}${CHOWDECK_STORE_PATH}/checkout`;
-      await run.open(url);
-      // The card fields render only once the card option is chosen.
-      const cardOption = run.page
-        .getByRole('button', { name: /pay with card|card payment|debit.{0,3}credit card|^card$/i })
-        .first();
-      if ((await cardOption.count().catch(() => 0)) > 0) {
-        await cardOption.click({ timeout: 5_000 }).catch(() => undefined);
-        await run.page.waitForTimeout(1_500);
-      }
-      const result = await payByCard({
-        run,
-        vault,
-        order,
-        domain: new URL(url).hostname,
-        submit: async () => {
-          const pay = run.page
-            .getByRole('button', { name: /pay now|place order|complete order|make payment|confirm order|pay ₦/i })
-            .first();
-          if ((await pay.count().catch(() => 0)) > 0) await pay.click({ timeout: 10_000 }).catch(() => undefined);
-          await run.page.waitForTimeout(4_000);
-        },
-      });
-      if (result.kind !== 'paid') return result;
-      const orderPin = await readOrderPin(run);
-      await run.audit('order_pin_read', { order: order.id, found: orderPin !== null });
-      return { ...result, orderPin };
-    });
   }
 
   /**
