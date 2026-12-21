@@ -68,7 +68,12 @@ export const schemas = {
       'Connect a store the person authorizes themselves, or ask whether that connection still holds. Chowdeck is the store this exists for, and its agent connection is off by default: searching, pricing and buying there run on the store’s own website, which needs no connection, and the connection only restores paying inside the Chowdeck app. Start returns a link the person opens in their own browser to sign in and consent; nothing here ever sees their password, PIN or one-time code.',
     inputSchema: z.object({
       store: z.enum(['chowdeck']),
-      action: z.enum(['start', 'status']).optional().describe('start (the default) returns a fresh link; status says whether the connection still holds.'),
+      action: z
+        .enum(['start', 'status', 'disconnect'])
+        .optional()
+        .describe(
+          'start (the default) returns a fresh link; status says whether the connection still holds and which reference it was filed under; disconnect retires it, which is how a connection filed under the wrong reference is cleared.',
+        ),
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
   },
@@ -425,12 +430,33 @@ export function createToolHandlers(options: {
       }
     },
 
-    async storeConnect(input: { store: 'chowdeck'; action?: 'start' | 'status'; user_ref?: string }): Promise<ToolResult> {
+    async storeConnect(input: {
+      store: 'chowdeck';
+      action?: 'start' | 'status' | 'disconnect';
+      user_ref?: string;
+    }): Promise<ToolResult> {
       try {
         // The connection is filed under the person, so this is one call that cannot
         // act for nobody: a different ref would reconnect a different account.
         const userRef = who(input.user_ref);
-        if (input.action === 'status') return ok(await options.client.storeConnection(input.store, userRef));
+        if (input.action === 'status') {
+          const status = await options.client.storeConnection(input.store, userRef);
+          return ok({
+            ...status,
+            next_step: status.connected
+              ? "The connection holds. Every Chowdeck call must name this same user_ref, because that is what it is filed under; a call without it looks up a different key and will say the person is not connected."
+              : 'No connection is filed under this user_ref. Call store_connect start with this exact user_ref and send the person the connect_url; nothing else changes it.',
+          });
+        }
+        if (input.action === 'disconnect') {
+          const gone = await options.client.disconnectStoreConnection(input.store, userRef);
+          return ok({
+            ...gone,
+            next_step: gone.disconnected
+              ? 'The stored connection is gone. Call store_connect start with the same user_ref to make a fresh one; nothing is spent by reconnecting.'
+              : 'Nothing was filed under this user_ref, so there was nothing to disconnect. Check store_connect status if a connection is expected.',
+          });
+        }
         const started = await options.client.startStoreConnection(input.store, userRef);
         return ok({
           ...started,

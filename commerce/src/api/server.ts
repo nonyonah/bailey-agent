@@ -449,6 +449,8 @@ export function createApiServer(options: ApiOptions) {
     userId: store.userRefHash(ref ?? developerId, options.userSalt),
     city: city ?? 'Lagos',
     device,
+    // Named in a refusal, never in a read: what a connection was filed under.
+    userRef: ref,
   });
 
   const transferView = (payment: StoredPayment) => ({
@@ -1454,10 +1456,15 @@ export function createApiServer(options: ApiOptions) {
       if (method === 'GET') {
         const ref = url.searchParams.get('user_ref') ?? '';
         if (ref === '') throw new CommerceError('invalid_input', 'user_ref is required on this endpoint');
-        const tokens = await chowdeck.tokens(store.userRefHash(ref, options.userSalt));
+        // The same hash a quote resolves, so "connected" here and "not connected"
+        // from a merchant call can never be two different lookups: the key is named.
+        const connectionHash = store.userRefHash(ref, options.userSalt);
+        const tokens = await chowdeck.tokens(connectionHash);
         send(response, 200, {
           provider: 'chowdeck',
           connected: tokens !== null,
+          user_ref: ref,
+          connection_key: connectionHash.slice(0, 8),
           ...(tokens ? { expires_at: new Date(tokens.expiresAt).toISOString(), scope: tokens.scope } : {}),
         });
         return;

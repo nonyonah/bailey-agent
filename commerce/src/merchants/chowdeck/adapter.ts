@@ -166,6 +166,15 @@ function priceOf(units: number | undefined, currency: string): Money | null {
   }
 }
 
+/**
+ * What the store sends where it has no number for us: the largest int32, in kobo.
+ *
+ * A shop row carries this instead of a price, so it is not a cheap thing and not
+ * an expensive one — it is an absence, and a person must never be shown it as a
+ * shelf price (it reads as ₦21,474,836.47).
+ */
+const UNPRICED_UNITS = 2_147_483_647;
+
 /** Words a shelf can be matched on: a request word like "for" matches nothing. */
 const SEARCH_STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'from', 'some', 'any', 'that', 'this', 'want', 'need', 'please']);
 
@@ -330,9 +339,29 @@ export class ChowdeckAdapter implements MerchantAdapter {
   async #client(context: MerchantContext): Promise<ChowdeckMcpClient> {
     const tokens = await this.#options.tokens(context.userId);
     if (!tokens) {
-      throw new CommerceError('approval_required', 'this person has not connected their Chowdeck account yet', {
-        connect: { provider: CHOWDECK_MERCHANT, path: '/v1/connections/chowdeck/start' },
-      });
+      // A connection is filed under one reference, so a refusal names the lookup it
+      // made: the person's own text when there was one, and the leading part of the
+      // hash either way. Without this, "connected" and "not connected" are two
+      // answers nobody can reconcile.
+      const key = context.userId.slice(0, 8);
+      const named = (context.userRef ?? '').trim();
+      throw new CommerceError(
+        'approval_required',
+        named === ''
+          ? `this call named no person, so it looked for a Chowdeck connection under the caller's own key (${key}) and found none; pass user_ref — the same one the connection was made with — and try again`
+          : `this person has not connected their Chowdeck account yet: no connection is filed under "${named}" (${key})`,
+        {
+          connect: { provider: CHOWDECK_MERCHANT, path: '/v1/connections/chowdeck/start' },
+          connection: {
+            provider: CHOWDECK_MERCHANT,
+            user_ref: named === '' ? null : named,
+            connection_key: key,
+            next_step: named === ''
+              ? 'Pass the same user_ref this person connected with, or reconnect with store_connect start and that ref.'
+              : 'Reconnect with store_connect start and this exact user_ref. If a stale connection is under another reference, call store_connect disconnect there first.',
+          },
+        },
+      );
     }
     return new ChowdeckMcpClient({
       endpoint: this.#options.endpoint,
@@ -467,6 +496,16 @@ export class ChowdeckAdapter implements MerchantAdapter {
         }
       }
       if (items.length === 0) {
+        // Shops came back but nothing in them could be priced: the store matched
+        // shops, not products, and its catalogue stated no buyable line either.
+        if (vendors.length > 0) {
+          const names = vendors.slice(0, 3).map((vendor) => vendor.name ?? `#${vendor.id}`).join(', ');
+          throw new CommerceError(
+            'not_found',
+            `Chowdeck answered "${input.query}" with shops (${names}) but no priced products under them, so there is nothing to buy: name what you want from one of them, such as "rice" or "milk"`,
+            { merchant: this.id, query: input.query.slice(0, 80), shops: vendors.slice(0, 3).map((vendor) => vendor.id) },
+          );
+        }
         throw new CommerceError(
           'not_found',
           `Chowdeck found nothing for "${input.query}": its search matches product names, so search a product word (rice, milk, tomatoes, bread) or name the shop you want`,
@@ -479,7 +518,19 @@ export class ChowdeckAdapter implements MerchantAdapter {
     }
   }
 
+  /**
+   * One product as a result, or null when the row is not a product at all.
+   *
+   * The store answers an aisle word with shop rows as well as product rows, and a
+   * shop row has no price of its own: it carries the int32 sentinel, and its id is
+   * the shop's. Both are refused here rather than priced, because a placeholder
+   * that reaches a person is indistinguishable from a real number.
+   */
   #itemOf(vendor: VendorRow, product: ProductRow): SearchItem | null {
+    if (!Number.isSafeInteger(product.id) || product.id <= 0) return null;
+    // A row about the shop itself, not about something on its shelf.
+    if (product.id === vendor.id && product.vendor_id === undefined) return null;
+    if (product.price !== undefined && (!Number.isSafeInteger(product.price) || product.price >= UNPRICED_UNITS)) return null;
     const price = priceOf(product.price, product.currency ?? vendor.currency ?? this.#currency);
     if (price === null || product.name === undefined) return null;
     return {
