@@ -27,7 +27,12 @@ import type {
 import { CommerceError } from '../../core/errors.ts';
 import { hashTerms } from '../../core/ids.ts';
 import { moneyFromUnits, type Money } from '../../core/money.ts';
-import { OpencommerceClient, type OpencommerceAnswer, type OpencommerceCart } from './client.ts';
+import {
+  OpencommerceClient,
+  type OpencommerceAnswer,
+  type OpencommerceBuyInput,
+  type OpencommerceCart,
+} from './client.ts';
 
 export const OPENCOMMERCE_MERCHANT = 'opencommerce';
 export const OPENCOMMERCE_ITEM_PREFIX = `${OPENCOMMERCE_MERCHANT}:`;
@@ -77,7 +82,7 @@ function cartFor(answer: OpencommerceAnswer, productId?: string): OpencommerceCa
 }
 
 function totalOf(cart: OpencommerceCart): Money | null {
-  const stated = moneyOf(cart.total?.amount_cents, cart.total?.currency ?? cart.currency);
+  const stated = moneyOf(cart.totalCents ?? cart.total?.amount_cents, cart.total?.currency ?? cart.currency);
   if (stated !== null) return stated;
   const subtotal = cart.subtotalCents ?? 0;
   const fees = cart.serviceFeesCents ?? 0;
@@ -99,6 +104,8 @@ export class OpencommerceAdapter implements MerchantAdapter {
   readonly allowlist: readonly string[] = [];
   readonly baskets = true;
   readonly #options: OpencommerceAdapterOptions;
+  /** The open conversation per shopper thread, so a pick finds the shelf it saw. */
+  readonly #conversations = new Map<string, string>();
 
   constructor(options: OpencommerceAdapterOptions) {
     this.#options = options;
@@ -113,13 +120,30 @@ export class OpencommerceAdapter implements MerchantAdapter {
     return `bailey-${context.userId.slice(0, 16)}`;
   }
 
-  async search(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
+  /**
+   * One shopper message, carrying the conversation the last answer opened.
+   *
+   * Without it the server reads a pick as the start of a new chat and asks what the
+   * shopper wants, so the id is kept per thread and sent on every call after the
+   * first. A restart only loses the thread, never an order.
+   */
+  async #ask(
+    context: MerchantContext,
+    input: Omit<OpencommerceBuyInput, 'shopperId' | 'threadId' | 'conversationId'>,
+  ): Promise<OpencommerceAnswer> {
+    const threadId = this.#thread(context);
     const answer = await this.#options.client.buy({
-      ask: input.query,
+      ...input,
       shopperId: context.userId,
-      threadId: this.#thread(context),
-      newOrder: false,
+      threadId,
+      ...(this.#conversations.has(threadId) ? { conversationId: this.#conversations.get(threadId) as string } : {}),
     });
+    if (answer.conversation_id !== null) this.#conversations.set(threadId, answer.conversation_id);
+    return answer;
+  }
+
+  async search(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
+    const answer = await this.#ask(context, { ask: input.query, newOrder: false });
     const limit = Math.min(Math.max(input.limit, 1), 20);
     const items = answer.products.slice(0, limit).flatMap((product) => {
       const price = moneyOf(product.price?.amount_cents, product.price?.currency);
@@ -147,10 +171,8 @@ export class OpencommerceAdapter implements MerchantAdapter {
 
   async item(id: string, context: MerchantContext): Promise<ItemDetail> {
     const { productId, storeId } = parseOpencommerceItemId(id);
-    const answer = await this.#options.client.buy({
+    const answer = await this.#ask(context, {
       ask: `the product ${productId}`,
-      shopperId: context.userId,
-      threadId: this.#thread(context),
       productId,
       ...(storeId === undefined ? {} : { storeId }),
     });
@@ -174,10 +196,8 @@ export class OpencommerceAdapter implements MerchantAdapter {
   async quote(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms> {
     const { productId, storeId } = parseOpencommerceItemId(request.itemId);
     // Picking the product is what puts it in the cart; nothing is confirmed here.
-    const answer = await this.#options.client.buy({
+    const answer = await this.#ask(context, {
       ask: `the product ${productId}`,
-      shopperId: context.userId,
-      threadId: this.#thread(context),
       productId,
       ...(storeId === undefined ? {} : { storeId }),
     });
@@ -215,7 +235,7 @@ export class OpencommerceAdapter implements MerchantAdapter {
       total,
       // The store states an estimate until it has the address; the person approves a
       // ceiling, and the cart they see is the number they approve.
-      totalIsFinal: cart.total_is_estimate !== true && cart.total_status !== 'estimate',
+      totalIsFinal: cart.total_is_estimate !== true && cart.totalIsEstimate !== true && cart.total_status !== 'estimate',
       paymentMethod: 'vaulted_card',
       mode: 'handoff',
       delivery: {
@@ -236,10 +256,8 @@ export class OpencommerceAdapter implements MerchantAdapter {
    */
   async startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
     const { productId, storeId } = parseOpencommerceItemId(request.terms.itemId);
-    const answer = await this.#options.client.buy({
+    const answer = await this.#ask(context, {
       ask: `the product ${productId}`,
-      shopperId: context.userId,
-      threadId: this.#thread(context),
       productId,
       ...(storeId === undefined ? {} : { storeId }),
       confirm: true,

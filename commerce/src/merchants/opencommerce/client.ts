@@ -70,8 +70,11 @@ export interface OpencommerceCart {
   readonly subtotalCents?: number;
   readonly serviceFeesCents?: number;
   readonly total?: { readonly amount_cents?: number; readonly currency?: string };
+  /** The live cart's own total, fees included. */
+  readonly totalCents?: number;
   readonly total_status?: string;
   readonly total_is_estimate?: boolean;
+  readonly totalIsEstimate?: boolean;
   /** The airline's deadline, on a cart that holds only a flight. */
   readonly expires_at?: string;
 }
@@ -110,6 +113,11 @@ export interface OpencommerceBuyInput {
   readonly storeId?: string;
   /** Where an add-a-card or approval page sends them when it is done. */
   readonly returnUrl?: string;
+  /**
+   * The conversation the last answer opened. The server keeps one open purchase per
+   * shopper and thread, and only finds the shelf it just showed when this comes back.
+   */
+  readonly conversationId?: string;
 }
 
 export interface OpencommerceOptions {
@@ -122,6 +130,14 @@ export interface OpencommerceOptions {
 }
 
 interface RawAnswer {
+  catalog?: { items?: Array<Record<string, unknown>> };
+  active_cart?: Record<string, unknown> | null;
+  approval_url?: string | null;
+  add_card_url?: string | null;
+  store_login_url?: string | null;
+  charge_up_to_cents?: number | null;
+  estimated_total_cents?: number | null;
+  messages?: string[];
   status?: string;
   reply?: string;
   next_action?: string | null;
@@ -182,44 +198,75 @@ function cart(value: Record<string, unknown>): OpencommerceCart {
     ...(Number.isSafeInteger(subtotal) ? { subtotalCents: subtotal } : {}),
     ...(Number.isSafeInteger(fees) ? { serviceFeesCents: fees } : {}),
     ...(money(value.total) === undefined ? {} : { total: money(value.total) }),
+    ...(Number.isSafeInteger(Number(value.totalCents ?? value.total_cents ?? NaN))
+      ? { totalCents: Number(value.totalCents ?? value.total_cents) }
+      : {}),
     ...(text(value.total_status) === undefined ? {} : { total_status: text(value.total_status) }),
     ...(typeof value.total_is_estimate === 'boolean' ? { total_is_estimate: value.total_is_estimate } : {}),
+    ...(typeof value.totalIsEstimate === 'boolean' ? { totalIsEstimate: value.totalIsEstimate } : {}),
     ...(text(value.expires_at) === undefined ? {} : { expires_at: text(value.expires_at) }),
   };
 }
 
-/** The answer, in the shape this code reads, whatever the server left out. */
+/**
+ * The answer, in the shape this code reads.
+ *
+ * The live server states products under `catalog.items` with a `ref` rather than a
+ * `product_id`, prices in `priceCents` beside a lowercase currency, and the cart's
+ * total as `totalCents`. All of that is read here, and the documented spellings are
+ * kept as fallbacks so a shape change does not silently empty a shelf.
+ */
 export function readAnswer(raw: RawAnswer): OpencommerceAnswer {
-  const carts = Array.isArray(raw.carts)
+  const carts = Array.isArray(raw.carts) && raw.carts.length > 0
     ? raw.carts
     : raw.cart && typeof raw.cart === 'object'
       ? [raw.cart]
-      : [];
+      : raw.active_cart && typeof raw.active_cart === 'object'
+        ? [raw.active_cart]
+        : [];
+  const listed = Array.isArray(raw.catalog?.items) && raw.catalog.items.length > 0
+    ? raw.catalog.items
+    : raw.products ?? [];
+  const links: OpencommerceLink[] = [];
+  if (text(raw.add_card_url) !== undefined) links.push({ kind: 'add_card', url: text(raw.add_card_url) as string });
+  if (text(raw.approval_url) !== undefined) links.push({ kind: 'approval', url: text(raw.approval_url) as string });
+  if (text(raw.store_login_url) !== undefined) links.push({ kind: 'store_login', url: text(raw.store_login_url) as string });
   return {
     status: (text(raw.status) ?? 'needs_input') as OpencommerceStatus,
-    reply: text(raw.reply) ?? '',
+    reply: text(raw.reply) ?? text(raw.messages?.[0]) ?? '',
     next_action: (text(raw.next_action) ?? null) as OpencommerceNextAction | null,
-    links: (raw.links ?? []).flatMap((entry) => {
-      const url = text(entry.url);
-      const kind = text(entry.kind);
-      if (url === undefined || kind === undefined) return [];
-      return [{
-        kind: kind as OpencommerceLink['kind'],
-        url,
-        ...(text(entry.expires_at) === undefined ? {} : { expires_at: text(entry.expires_at) }),
-        ...(text(entry.store) === undefined ? {} : { store: text(entry.store) }),
-      }];
-    }),
-    link_sent: raw.link_sent === true,
-    products: (raw.products ?? []).flatMap((entry) => {
-      const id = text(entry.product_id);
+    links: [
+      ...links,
+      ...(raw.links ?? []).flatMap((entry) => {
+        const url = text(entry.url);
+        const kind = text(entry.kind);
+        if (url === undefined || kind === undefined) return [];
+        return [{
+          kind: kind as OpencommerceLink['kind'],
+          url,
+          ...(text(entry.expires_at) === undefined ? {} : { expires_at: text(entry.expires_at) }),
+          ...(text(entry.store) === undefined ? {} : { store: text(entry.store) }),
+        }];
+      }),
+    ],
+    link_sent: raw.link_sent === true || links.length > 0,
+    products: listed.flatMap((entry) => {
+      const id = text(entry.ref) ?? text(entry.product_id);
       const name = text(entry.name);
       if (id === undefined || name === undefined) return [];
+      const store = entry.store && typeof entry.store === 'object'
+        ? text((entry.store as Record<string, unknown>).name) ?? text((entry.store as Record<string, unknown>).id)
+        : text(entry.store);
+      const cents = Number(entry.priceCents ?? entry.price_cents ?? NaN);
+      const currency = text(entry.currency);
+      const price = Number.isSafeInteger(cents)
+        ? { amount_cents: cents, ...(currency === undefined ? {} : { currency }) }
+        : money(entry.price);
       return [{
         product_id: id,
         name,
-        ...(text(entry.store) === undefined ? {} : { store: text(entry.store) }),
-        ...(money(entry.price) === undefined ? {} : { price: money(entry.price) }),
+        ...(store === undefined ? {} : { store }),
+        ...(price === undefined ? {} : { price }),
         ...(text(entry.price_text) === undefined ? {} : { price_text: text(entry.price_text) }),
         ...(text(entry.url) === undefined ? {} : { url: text(entry.url) }),
         ...(text(entry.image_url) === undefined ? {} : { image_url: text(entry.image_url) }),
@@ -313,6 +360,7 @@ export class OpencommerceClient {
         ...(input.newOrder === undefined ? {} : { new_order: input.newOrder }),
         ...(input.productId === undefined ? {} : { product_id: input.productId }),
         ...(input.storeId === undefined ? {} : { store_id: input.storeId }),
+        ...(input.conversationId === undefined ? {} : { conversation_id: input.conversationId }),
         ...(input.returnUrl === undefined ? {} : { return_url: input.returnUrl }),
       }),
     }).catch((error: unknown) => {
