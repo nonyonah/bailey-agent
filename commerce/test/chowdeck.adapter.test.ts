@@ -17,6 +17,8 @@ let insufficientFunds = false;
 let savedCard = false;
 /** What the last prepare_checkout was asked for, so the choice can be asserted. */
 let prepareArgs: Record<string, unknown> | null = null;
+/** What confirm_checkout was asked for, so the fingerprint can be asserted. */
+let confirmArgs: Record<string, unknown> | null = null;
 /** Every search_products the adapter asked for, so the shop kinds can be asserted. */
 let searchArgs: Array<Record<string, unknown>> = [];
 /** The addresses the fake account holds, as saves add to them. */
@@ -164,6 +166,10 @@ before(async () => {
             ? [{ type: 'wallet', pretty_name: 'Wallet' }, { type: 'card', pretty_name: 'Visa •••• 4242', id: 91 }]
             : [{ type: 'wallet', pretty_name: 'Wallet' }],
         });
+      }
+      if (name === 'confirm_checkout') {
+        confirmArgs = (message.params?.arguments ?? null) as Record<string, unknown> | null;
+        return reply({ status: 'success', data: { order_id: 987654, status: 'pending_payment' } });
       }
       if (name === 'prepare_checkout') {
         prepareArgs = (message.params?.arguments ?? null) as Record<string, unknown> | null;
@@ -425,9 +431,9 @@ describe('chowdeck adapter over a fake server', async () => {
     );
   });
 
-  it('refuses to place an order while the checkout shape is unobserved', async () => {
-    const konga = adapter();
-    const terms = await konga.quote(
+  it('places the order the person approved, confirming the store own fingerprint', async () => {
+    const chowdeck = adapter();
+    const terms = await chowdeck.quote(
       {
         itemId: 'chowdeck:160308:4603940',
         quantity: 1,
@@ -436,9 +442,18 @@ describe('chowdeck adapter over a fake server', async () => {
       },
       context,
     );
-    await assert.rejects(
-      konga.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context),
-      /ordering at Chowdeck is not enabled yet/,
+    confirmArgs = null;
+    const placed = await chowdeck.startOrder(
+      { terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' },
+      context,
     );
+    // The order the store created, and the fingerprint it stated, passed back as-is.
+    assert.equal(placed.merchantOrderId, '987654');
+    const sent = confirmArgs as Record<string, unknown> | null;
+    assert.equal(sent?.checkout_id, 'chk_1');
+    assert.equal(sent?.fingerprint, 'fp_1');
+    assert.equal(sent?.confirmed, true);
+    // The instrument the quote named is the one that pays.
+    assert.equal(prepareArgs?.payment_method, 'wallet');
   });
 });

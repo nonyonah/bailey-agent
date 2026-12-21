@@ -32,7 +32,16 @@ export interface CardCheckoutDeps {
 }
 
 export type CardCheckoutResult =
-  | { readonly kind: 'paid'; readonly transactionId: string; readonly injection: InjectionReport }
+  | {
+      readonly kind: 'paid';
+      readonly transactionId: string;
+      readonly injection: InjectionReport;
+      /**
+       * The store's own order PIN, when its page states one. A card payment on a
+       * store that hands out a delivery PIN is only useful to the person with it.
+       */
+      readonly orderPin?: string | null;
+    }
   | { readonly kind: 'pending'; readonly transactionId: string; readonly approvalUrl: string | null }
   | { readonly kind: 'failed'; readonly transactionId: string };
 

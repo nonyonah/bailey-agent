@@ -195,6 +195,11 @@ export const schemas = {
       delivery: deliverySchema,
     }),
   },
+  place_order: {
+    description:
+      'After the person approved an order that pays from their own store account (Chowdeck wallet): place it at the store and return the order number. The store\'s app then asks them for their PIN to release the money, so tell them to expect that prompt. Calling it again answers the same order rather than placing a second one.',
+    inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
+  },
   cancel_order: {
     description:
       'Cancel an order that has not been paid: a quoted order, or one waiting for the person. It is refused once money has moved, once the store has already placed it, or while a card approval is still open on it — that approval can still pay, so it has to be answered or allowed to expire first. Cancelling is the person’s call: ask them before calling it, and tell them plainly when it is done.',
@@ -592,6 +597,20 @@ export function createToolHandlers(options: {
       }
     },
 
+    async placeOrder(input: { order_id: string }): Promise<ToolResult> {
+      try {
+        const placed = await options.client.placeOrder(input.order_id);
+        return ok({
+          ...placed,
+          next_step: placed.already
+            ? 'This order is already placed at the store; the same number pays it. Do not place it again.'
+            : 'The order is placed and pays from the person’s own store account. Tell them to expect the store’s app to ask for their PIN to release the money, and give them the order number.',
+        });
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
     async cancelOrder(input: { order_id: string }): Promise<ToolResult> {
       try {
         const cancelled = await options.client.cancelOrder(input.order_id);
@@ -724,13 +743,19 @@ export function createToolHandlers(options: {
             if (byMerchant !== null && byMerchant.status !== 'failed') {
               approvalUrl = byMerchant.approval_url ?? undefined;
               if (approvalUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: approvalUrl });
+              const orderPin = byMerchant.order_pin ?? undefined;
               return ok({
                 ...order,
                 card_transaction: byMerchant.card_transaction,
                 ...(approvalUrl === undefined ? {} : { approval_url: approvalUrl }),
+                ...(orderPin === undefined ? {} : { order_pin: orderPin }),
                 next_step: approvalUrl !== undefined
                   ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in the vault, and the card pays the store then; nothing is paid before that.'
-                  : 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+                  : orderPin !== undefined
+                    // The PIN is what the rider asks for at the door: an order without
+                    // it is one the person cannot receive.
+                    ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, in the same message as the confirmation — the rider asks for it at the door.`
+                    : 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
               });
             }
             // Neither card route can drive this store. The basket is built and priced,

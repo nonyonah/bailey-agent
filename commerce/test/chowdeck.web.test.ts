@@ -17,6 +17,9 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { chromium, type Browser } from 'playwright';
 import { ChowdeckAdapter } from '../src/merchants/chowdeck/adapter.ts';
+import { parseOrderPin } from '../src/merchants/chowdeck/web.ts';
+import type { CardVault } from '../src/payments/vault.ts';
+import type { StoredOrder } from '../src/core/store.ts';
 import { parseCheckout, vendorPaths } from '../src/merchants/chowdeck/web.ts';
 import { PlaywrightProvider, SessionStore } from '../src/browser/session.ts';
 
@@ -193,6 +196,35 @@ const paidCheckout = () =>
      <div>Payment</div><div>Wallet</div><div>Pay with card</div><button>Place order</button>`,
   );
 
+/** The checkout with the processor's own card fields, and the PIN after paying. */
+const cardCheckout = () =>
+  page(
+    'Checkout',
+    `<a href="/store">Back to vendor</a>
+     <h1>Checkout</h1>
+     <div>12 Admiralty Way, Lekki Phase 1, Lagos</div><div>Delivery address</div>
+     <div>Order Summary</div><div>P</div><div>Panarottis Pizza - Orchid</div><div>1 item</div>
+     <div>Sub-total (1 item)</div><div>₦4,500</div><div>Total</div><div>₦4,500</div>
+     <div>Payment</div><div>Wallet</div>
+     <button>Pay with card</button>
+     <form onsubmit="event.preventDefault();location.href='/store/orders/ord_1';">
+       <input name="cardnumber" autocomplete="cc-number" />
+       <input name="expiry" autocomplete="cc-exp" />
+       <input name="cvc" autocomplete="cc-csc" />
+       <button>Pay now</button>
+     </form>`,
+  );
+
+/** What the store shows once it has taken the money: the delivery PIN. */
+const orderConfirmation = () =>
+  page(
+    'Order confirmed',
+    `<h1>Order confirmed</h1>
+     <div>Panarottis Pizza - Orchid</div>
+     <div>Delivery PIN</div><div data-order-pin>4821</div>
+     <div>Your rider will ask for this PIN at the door.</div>`,
+  );
+
 const loginWall = () =>
   page(
     'Store',
@@ -214,8 +246,10 @@ before(async () => {
     if (url.pathname === '/store/search') return send(searchResults());
     if (url.pathname === '/store/checkout') {
       if (url.searchParams.get('wall') === 'login') return send(loginWall());
+      if (url.searchParams.get('card') === '1') return send(cardCheckout());
       return send(signedIn ? paidCheckout() : guestCheckout());
     }
+    if (url.pathname === '/store/orders/ord_1') return send(orderConfirmation());
     if (/^\/store\/[^/]+\/restaurants\/[^/]+$/.test(url.pathname)) return send(vendorPage());
     response.writeHead(404, { 'content-type': 'text/plain' });
     response.end('not found');
@@ -522,6 +556,52 @@ describe('chowdeck on the store own checkout', async () => {
     assert.match(ref.merchantOrderId, /^browser_/);
     assert.equal(ref.url, `${origin}/store/checkout`);
     assert.equal(await chowdeck.unlinkSession(user), true);
+  });
+
+  it('pays the checkout with the vault card and hands back the order PIN', async () => {
+    const chowdeck = adapter();
+    const user = { ...context, userId: 'card-pay-user' };
+    await chowdeck.linkSession(linkedSession(), user);
+    const vault: CardVault = {
+      id: 'agentcard',
+      enabled: true,
+      merchantCheck: async () => 'supported',
+      prepare: async () => ({ transactionId: 'card_1', nextAction: 'payment_ready' }),
+      placeholder: async () => ({ number: '4242424242424242', expMonth: '12', expYear: '2028', cvc: '123', injectionRef: 'card_1' }),
+      status: async () => 'paid',
+    };
+    const stored = {
+      id: `ord_${'b'.repeat(24)}`,
+      merchant: 'chowdeck',
+      title: PRODUCT,
+      quantity: 1,
+      total: { currency: 'NGN', units: 450_000 },
+      maxSpend: { currency: 'NGN', units: 450_000 },
+      approval: { challengeId: 'challenge-1', verifiedAt: Date.now(), termsHash: 'hash' },
+      checkoutUrl: `${origin}/store/checkout?card=1`,
+      userRefHash: 'card-pay-user',
+      city: 'Lagos',
+      device: 'desktop' as const,
+    } as unknown as StoredOrder;
+
+    const result = await chowdeck.payByCard(stored, user, vault);
+
+    assert.equal(result.kind, 'paid');
+    if (result.kind === 'paid') {
+      assert.equal(result.transactionId, 'card_1');
+      assert.ok(result.injection.filled.length > 0);
+      // The PIN is what the rider asks for at the door, so it comes back with the payment.
+      assert.equal(result.orderPin, '4821');
+    }
+    await chowdeck.unlinkSession(user);
+  });
+
+  it('reads the order PIN off the page, and says nothing when the page states none', () => {
+    assert.equal(parseOrderPin('Delivery PIN\n4821\nYour rider will ask for this PIN'), '4821');
+    assert.equal(parseOrderPin('Order pin: 731044'), '731044');
+    assert.equal(parseOrderPin('Order confirmed. Total ₦4,500'), null);
+    // A phone number is not a PIN, however many digits it has.
+    assert.equal(parseOrderPin('Call 08031234567 for support'), null);
   });
 
   it('declares the vault card and both modes, and names where a person signs in', async () => {
