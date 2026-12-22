@@ -83,3 +83,28 @@ export function compareMoney(a: Money, b: Money): -1 | 0 | 1 {
 export function maxMoney(a: Money, b: Money): Money {
   return compareMoney(a, b) >= 0 ? a : b;
 }
+
+/** Minor units in one dollar, for the two dollar-denominated assets. */
+const DOLLAR_UNITS: Record<Currency, number> = { USD: 100, USDC: 1_000_000, NGN: 0 };
+
+/**
+ * The same amount in another currency, at a stated naira-per-dollar rate.
+ *
+ * Caps are set in naira and a shop abroad prices in dollars, so one of the two
+ * has to move for the ceiling to mean anything. USDC is a dollar stablecoin and
+ * converts as one; the result is rounded to the target's own precision, so a
+ * converted figure is always a real amount the target currency can state.
+ */
+export function convertMoney(value: Money, target: Currency, ngnPerUsd: number): Money {
+  if (value.currency === target) return value;
+  if (!Number.isFinite(ngnPerUsd) || ngnPerUsd <= 0) {
+    throw new RangeError('a positive naira-per-dollar rate is required');
+  }
+  if (value.currency === 'NGN') {
+    const dollars = value.units / 100 / ngnPerUsd;
+    return { currency: target, units: Math.round(dollars * DOLLAR_UNITS[target]) };
+  }
+  const dollars = value.units / DOLLAR_UNITS[value.currency];
+  if (target === 'NGN') return { currency: 'NGN', units: Math.round(dollars * ngnPerUsd * 100) };
+  return { currency: target, units: Math.round(dollars * DOLLAR_UNITS[target]) };
+}

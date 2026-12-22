@@ -110,6 +110,68 @@ describe('caps and reservations', async () => {
   });
 });
 
+describe('a dollar quote against naira caps', async () => {
+  const dollars = (value: string) => parseMoney(value, 'USD');
+  const usd = (overrides: Partial<Parameters<Store['createOrder']>[0]> = {}) => orderInput({
+    total: dollars('30.72'),
+    maxSpend: dollars('31.00'),
+    ...overrides,
+  });
+
+  it('holds a USD order against the naira ceiling at the stated rate', async () => {
+    const shopper = await store.registerDeveloper({ name: 'dollar shopper' });
+    const created = await store.createOrder(usd({ developerId: shopper.id }), caps);
+    assert.equal(created.total.currency, 'USD');
+    assert.deepEqual(created.maxSpend, { currency: 'USD', units: 3_100 });
+    // $31.00 at 1,600 naira per dollar is ₦49,600 — under the ₦50,000 per-order cap.
+    const nairaSpend = await store.spend(shopper.id, 'NGN');
+    assert.equal(nairaSpend.find((entry) => entry.window === 'daily')?.units, 4_960_000);
+    const dollarSpend = await store.spend(shopper.id, 'USD');
+    assert.equal(dollarSpend.find((entry) => entry.window === 'daily')?.units, 3_100);
+  });
+
+  it('refuses a USD max_spend above the naira per-order cap, naming both figures', async () => {
+    const shopper = await store.registerDeveloper({ name: 'dollar shopper over' });
+    await assert.rejects(
+      () => store.createOrder(usd({ developerId: shopper.id, maxSpend: dollars('35.00') }), caps),
+      (error: Error & { code?: string; details?: Record<string, unknown> }) => {
+        assert.equal(error.code, 'spend_cap');
+        // The cap, its currency, and the converted figure the person can act on.
+        assert.match(error.message, /35\.00 USD is above the per-order cap of 50000\.00 NGN \(56000\.00 NGN at 1600 naira per dollar\)/);
+        assert.deepEqual(error.details?.cap, { currency: 'NGN', units: 5_000_000 });
+        assert.deepEqual(error.details?.converted, { currency: 'NGN', units: 5_600_000 });
+        return true;
+      },
+    );
+    // The per-order cap can be met without touching the store: $30.72 fits in ₦50,000.
+    const under = await store.createOrder(usd({ developerId: shopper.id, total: dollars('30.72'), maxSpend: dollars('31.25') }), caps);
+    assert.equal(under.maxSpend.units, 3_125);
+  });
+
+  it('refuses a max_spend in another currency than the quote, naming the quote currency', async () => {
+    await assert.rejects(
+      () => store.createOrder(usd({ total: dollars('30.72'), maxSpend: naira('50000.00') }), caps),
+      /max_spend must be in USD, the currency the quote priced, not NGN/,
+    );
+  });
+
+  it('counts dollar orders against the naira rolling windows', async () => {
+    const shopper = await store.registerDeveloper({ name: 'dollar shopper window' });
+    await store.createOrder(usd({ developerId: shopper.id }), caps);
+    await store.createOrder(usd({ developerId: shopper.id }), caps);
+    // Two $31.00 holds are ₦99,200 of the ₦100,000 daily cap; a third breaks it.
+    await assert.rejects(
+      () => store.createOrder(usd({ developerId: shopper.id }), caps),
+      (error: Error & { code?: string }) => {
+        assert.equal(error.code, 'spend_cap');
+        assert.match(error.message, /daily spend cap of 100000\.00 NGN would be exceeded/);
+        assert.match(error.message, /99200\.00 NGN already held plus 49600\.00 NGN/);
+        return true;
+      },
+    );
+  });
+});
+
 describe('order lifecycle', async () => {
   it('keeps orders inside their developer and refuses an unknown id', async () => {
     const created = await store.registerDeveloper({ name: 'Someone else' });

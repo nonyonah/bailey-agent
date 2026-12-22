@@ -39,14 +39,43 @@ export const WINDOWS = [
 
 export type WindowName = (typeof WINDOWS)[number]['name'];
 
+/**
+ * The naira-per-dollar rate caps are checked at.
+ *
+ * The same rate the card limit uses, so a dollar order is bounded by the same
+ * ceiling whether it is checked here or at the vault.
+ */
+export function ngnPerUsd(env: NodeJS.ProcessEnv = process.env): number {
+  const rate = Number(env.COMMERCE_NGN_PER_USD ?? 1_600);
+  return Number.isFinite(rate) && rate > 0 ? rate : 1_600;
+}
+
+/** A ceiling a request would break, with the figures that broke it. */
+export interface Breach {
+  readonly window: WindowName;
+  readonly cap: Money;
+  /** Held by earlier orders in this window, in the cap currency. */
+  readonly already: number;
+  /** What this order would add, in the cap currency. */
+  readonly requested: Money;
+}
+
 /** Which ceiling a request would break, or null when it fits. */
-export function breached(used: readonly { window: WindowName; units: number }[], requested: Money, caps: Caps): WindowName | null {
-  for (const { name, seconds } of WINDOWS) {
+export function breachOf(
+  used: readonly { window: WindowName; units: number }[],
+  requested: Money,
+  caps: Caps,
+): Breach | null {
+  for (const { name } of WINDOWS) {
     const cap = caps[name];
     if (cap.currency !== requested.currency) throw new CommerceError('invalid_input', 'cap currency does not match the order');
     const already = used.find((entry) => entry.window === name)?.units ?? 0;
-    if (already + requested.units > cap.units) return name;
-    void seconds;
+    if (already + requested.units > cap.units) return { window: name, cap, already, requested };
   }
   return null;
+}
+
+/** Which ceiling a request would break, or null when it fits. */
+export function breached(used: readonly { window: WindowName; units: number }[], requested: Money, caps: Caps): WindowName | null {
+  return breachOf(used, requested, caps)?.window ?? null;
 }
