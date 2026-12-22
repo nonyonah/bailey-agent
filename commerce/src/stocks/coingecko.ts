@@ -132,6 +132,25 @@ export class CoinGeckoStocks {
   }
 
   /**
+   * The market's naira price for a dollar, as CoinGecko's USDC/NGN pair states it.
+   *
+   * USDC trades at a dollar, so its naira price is the rate a conversion happens
+   * at. This is the one rate the cap check, the card limit and the two-shelf
+   * search all read, so a stale constant never decides what a person can spend.
+   */
+  async usdNgn(): Promise<number> {
+    const body = await this.#get<Record<string, { ngn?: number }>>('/simple/price', {
+      ids: 'usd-coin',
+      vs_currencies: 'ngn',
+    });
+    const rate = finite(body['usd-coin']?.ngn);
+    if (rate === null || rate <= 0) {
+      throw new CommerceError('store_unavailable', 'CoinGecko returned no naira price for the dollar');
+    }
+    return rate;
+  }
+
+  /**
    * One stock, by ticker, CoinGecko id or mint. An ambiguous ticker resolves to
    * nothing rather than to a guess: two issuers can list the same company.
    */

@@ -30,6 +30,7 @@ import { AgentcardVaultSessions, vaultSessionsFromEnv } from './payments/vaultse
 import { AgentcardVaultPresets, vaultPresetsFromEnv } from './payments/vaultpreset.ts';
 import { AgentcardVaultCheckouts, vaultCheckoutsFromEnv } from './payments/vaultcheckout.ts';
 import { vaultFromEnv, type CardVault } from './payments/vault.ts';
+import { MarketRate, fxTtlMs, pinnedRate, type FxRate } from './core/fx.ts';
 import { purchasesFromEnv, type UcpPurchases } from './payments/sapiom.ts';
 import { payoutFromEnv, type PayoutRail } from './payments/rails.ts';
 import { StockCatalogue } from './stocks/api.ts';
@@ -62,6 +63,8 @@ export interface RuntimeConfig {
   readonly affiliate: AffiliateConfig | null;
   /** The card vault. Off unless the operator sets COMMERCE_CARD_VAULT=sapiom. */
   readonly vault: CardVault;
+  /** The naira-per-dollar rate the caps, the card limit and the search convert at. */
+  readonly fx: FxRate;
   /** Agentcard Vault sessions: the person's own card, stored once. Null without credentials. */
   readonly vaultSessions: AgentcardVaultSessions | null;
   /** The vault's presets, where a person's card limit lives. */
@@ -422,6 +425,15 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     );
   }
 
+  // The naira-per-dollar rate moves, so it is read from the market and cached for
+  // a few minutes; the pinned value is only the fallback before the first read.
+  const coingecko = new CoinGeckoStocks({ apiKey: env.COINGECKO_API_KEY ?? '', categories: categoriesFromEnv(env) });
+  const fx: FxRate = new MarketRate({
+    read: () => coingecko.usdNgn(),
+    fallback: pinnedRate(env),
+    ttlMs: fxTtlMs(env),
+  });
+
   return {
     store,
     provider,
@@ -439,7 +451,8 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     // A managed host assigns the port; COMMERCE_PORT still wins when set.
     port: Number(env.COMMERCE_PORT ?? env.PORT ?? 8787),
     affiliate,
-    vault: vaultFromEnv(env),
+    fx,
+    vault: vaultFromEnv(env, fetch, fx),
     vaultSessions: vaultSessionsFromEnv(env),
     vaultPresets: vaultPresetsFromEnv(env),
     vaultCheckouts: vaultCheckoutsFromEnv(env),
@@ -459,7 +472,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
       chain: new BaseChain(stockRules.network),
       signer: privySignerFromEnv(env),
       solana: {
-        stocks: new CoinGeckoStocks({ apiKey: env.COINGECKO_API_KEY ?? '', categories: categoriesFromEnv(env) }),
+        stocks: coingecko,
         jupiter: new Jupiter({ apiKey: env.JUPITER_API_KEY ?? '' }),
         cluster: new SolanaCluster({ url: env.SOLANA_RPC_URL }),
         signer: solanaSignerFromEnv(env),

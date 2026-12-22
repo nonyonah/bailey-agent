@@ -24,6 +24,7 @@ import { assertNoCardData } from '../core/carddata.ts';
 import type { CardVault } from '../payments/vault.ts';
 import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
+import { FixedRate, pinnedRate, type FxRate } from '../core/fx.ts';
 import { buyStock } from '../stocks/buy.ts';
 import { userWallet } from '../stocks/walletstore.ts';
 import {
@@ -103,6 +104,11 @@ export interface ApiOptions {
   readonly reviewBaseUrl: string;
   /** Caps per developer. Static in v1; the console edits limits later. */
   readonly caps: (developerId: string) => Caps;
+  /**
+   * The naira-per-dollar rate the caps, the card limit and the search convert at.
+   * Left out, the rate pinned in COMMERCE_NGN_PER_USD (or 1,600) is used.
+   */
+  readonly fx?: FxRate;
   readonly webhooks?: WebhookSender;
   /** Serialises slow merchant work so one store cannot starve the others. */
   readonly queue?: MerchantQueue;
@@ -539,6 +545,11 @@ export function createApiServer(options: ApiOptions) {
 
   const viaQueue = <T>(merchant: string, work: () => Promise<T>): Promise<T> =>
     options.queue ? options.queue.run(merchant, work) : work();
+
+  // One rate for every conversion: the market's when it is wired, the pinned one
+  // otherwise. Read per request rather than at boot, because the market moves.
+  const fx = options.fx ?? new FixedRate(pinnedRate());
+  const ngnPerUsd = (): Promise<number> => fx.ngnPerUsd();
 
   /**
    * A promise that gives up after `ms`, so one slow shop cannot hold a search.
@@ -1790,7 +1801,7 @@ export function createApiServer(options: ApiOptions) {
         idempotencyKey: String(body.idempotency_key ?? request.headers['idempotency-key'] ?? '').trim() || randomUUID(),
         city: address.city,
         device: body.device === 'mobile' ? 'mobile' : 'desktop',
-      }, caps, at);
+      }, caps, at, await ngnPerUsd());
       const stored = created.status === 'quoted'
         ? await store.recordEvent(developer.id, created.id, { type: 'approval_opened', actor: 'system' }, { now: at })
         : created;
@@ -2645,13 +2656,13 @@ export function createApiServer(options: ApiOptions) {
         // currency is what the global shelf is converted into. The store's own
         // number travels beside it, so nothing is hidden by the conversion.
         const localCurrency = local?.items[0]?.price.currency ?? 'NGN';
-        const ngnPerUsd = Number(process.env.COMMERCE_NGN_PER_USD ?? 1_600);
+        const rate = await ngnPerUsd();
         const priced = (item: SearchItem): { item: SearchItem; original?: Money } => {
-          if (item.price.currency !== 'USD' || localCurrency !== 'NGN' || !Number.isFinite(ngnPerUsd) || ngnPerUsd <= 0) {
+          if (item.price.currency !== 'USD' || localCurrency !== 'NGN' || !Number.isFinite(rate) || rate <= 0) {
             return { item };
           }
           return {
-            item: { ...item, price: { currency: 'NGN', units: Math.round(item.price.units * ngnPerUsd) } },
+            item: { ...item, price: { currency: 'NGN', units: Math.round(item.price.units * rate) } },
             original: item.price,
           };
         };
@@ -2851,6 +2862,7 @@ export function createApiServer(options: ApiOptions) {
         },
         caps,
         at,
+        await ngnPerUsd(),
       );
       const stored = created.status === 'quoted'
         ? await store.recordEvent(developer.id, created.id, { type: 'approval_opened', actor: 'system' }, { now: at })

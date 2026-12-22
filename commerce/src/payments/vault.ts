@@ -12,6 +12,7 @@
  * replaces it with the real credential at the processor.
  */
 import { CommerceError } from '../core/errors.ts';
+import type { FxRate } from '../core/fx.ts';
 import { compareMoney, type Money } from '../core/money.ts';
 
 export type MerchantCheck = 'supported' | 'unsupported';
@@ -198,15 +199,21 @@ export class AgentcardVault implements CardVault {
   readonly #clientSecret: string;
   readonly #userId: string;
   readonly #fetch: typeof fetch;
-  /** Card limits are in US cents; the merchant charges naira, so the limit is converted. */
-  readonly #ngnPerUsd: number;
+  /**
+   * Card limits are in US cents; the merchant charges naira, so the limit is
+   * converted. A function reads the market rate at the moment of the purchase;
+   * a number pins it, as tests do.
+   */
+  readonly #ngnPerUsd: number | (() => Promise<number>);
   #token: { value: string; expiresAt: number } | null = null;
 
   constructor(clientId: string, clientSecret: string, userId: string, fetchImpl: typeof fetch = fetch,
-              ngnPerUsd = Number(process.env.COMMERCE_NGN_PER_USD ?? 1_600)) {
+              ngnPerUsd: number | (() => Promise<number>) = Number(process.env.COMMERCE_NGN_PER_USD ?? 1_600)) {
     if (!clientId || !clientSecret) throw new Error('Agentcard client credentials are required');
     if (!/^usr_[A-Za-z0-9]{8,}$/.test(userId)) throw new Error('an Agentcard connected user id is required');
-    if (!Number.isFinite(ngnPerUsd) || ngnPerUsd <= 0) throw new Error('a positive naira-per-dollar rate is required');
+    if (typeof ngnPerUsd === 'number' && (!Number.isFinite(ngnPerUsd) || ngnPerUsd <= 0)) {
+      throw new Error('a positive naira-per-dollar rate is required');
+    }
     this.#clientId = clientId;
     this.#clientSecret = clientSecret;
     this.#userId = userId;
@@ -219,10 +226,10 @@ export class AgentcardVault implements CardVault {
    * issuer's FX spread; the card still cannot exceed the approved ceiling, because
    * prepare refuses a total above max_spend before this is called.
    */
-  #limitCents(total: Money): number {
+  #limitCents(total: Money, ngnPerUsd: number): number {
     if (total.currency === 'USD') return total.units;
     const naira = total.units / 100;
-    return Math.ceil((naira / this.#ngnPerUsd) * 100 * 1.1);
+    return Math.ceil((naira / ngnPerUsd) * 100 * 1.1);
   }
 
   async #accessToken(): Promise<string> {
@@ -279,12 +286,13 @@ export class AgentcardVault implements CardVault {
     if (compareMoney(purchase.total, maxSpend) > 0) {
       throw new CommerceError('spend_cap', 'the purchase total is above the approved ceiling');
     }
+    const rate = typeof this.#ngnPerUsd === 'function' ? await this.#ngnPerUsd() : this.#ngnPerUsd;
     const data = await this.#call<{ id?: string; status?: string; retry_after_seconds?: number }>('/cards', {
       method: 'POST',
       headers: { 'idempotency-key': idempotencyKey },
       body: JSON.stringify({
         user_id: this.#userId,
-        amount_cents: this.#limitCents(purchase.total),
+        amount_cents: this.#limitCents(purchase.total, rate),
         type: 'single_use',
       }),
     });
@@ -334,13 +342,17 @@ export class AgentcardVault implements CardVault {
   }
 }
 
-export function vaultFromEnv(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = fetch): CardVault {
+export function vaultFromEnv(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = fetch, fx?: FxRate): CardVault {
   if (env.COMMERCE_CARD_VAULT === 'agentcard') {
     const clientId = env.AGENTCARD_CLIENT_ID;
     const clientSecret = env.AGENTCARD_CLIENT_SECRET;
     const userId = env.AGENTCARD_USER_ID;
     if (!clientId || !clientSecret || !userId || !/^usr_[A-Za-z0-9]{8,}$/.test(userId)) return new DisabledVault();
-    return new AgentcardVault(clientId, clientSecret, userId);
+    // The card limit is sized at the market rate when one is wired, so a naira
+    // charge is not converted at a rate that was true months ago.
+    return fx
+      ? new AgentcardVault(clientId, clientSecret, userId, fetchImpl, () => fx.ngnPerUsd())
+      : new AgentcardVault(clientId, clientSecret, userId, fetchImpl);
   }
   if (env.COMMERCE_CARD_VAULT !== 'sapiom') return new DisabledVault();
   const key = env.SAPIOM_USER_KEY;
