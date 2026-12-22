@@ -73,6 +73,7 @@ const server = createApiServer({
   approvalSecret: config.approvalSecret,
   reviewBaseUrl: config.reviewBaseUrl,
   caps: () => config.caps,
+  fx: config.fx,
   webhooks: config.webhooks,
   queue: config.queue,
   vault: config.vault,
