@@ -26,7 +26,7 @@ function signAgentcard(body: string, secret = WEBHOOK_SECRET, at = Math.floor(Da
 }
 
 /** Stands in for Agentcard: a token call, a session per request, and users by session id. */
-function fakeAgentcard(state: { users: Record<string, string | null>; created: string[] }) {
+function fakeAgentcard(state: { users: Record<string, string | null>; created: string[]; bodies?: Array<Record<string, unknown>> }) {
   let counter = 0;
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -37,6 +37,7 @@ function fakeAgentcard(state: { users: Record<string, string | null>; created: s
       counter += 1;
       const id = `vs_test${String(counter).padStart(10, '0')}`;
       state.created.push(id);
+      state.bodies?.push(JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>);
       return new Response(JSON.stringify({
         id, url: `https://vault.agentcard.sh/v?vs=${id}`,
         poll_interval: 3, expires_at: '2026-12-15T00:00:00Z', test_mode: true,
@@ -60,7 +61,7 @@ describe('vault sessions', () => {
   let key: string;
   let store: Store;
   let directory: string;
-  const state: { users: Record<string, string | null>; created: string[] } = { users: {}, created: [] };
+  const state: { users: Record<string, string | null>; created: string[]; bodies?: Array<Record<string, unknown>> } = { users: {}, created: [] };
 
   const post = (body: unknown) =>
     fetch(`${baseUrl}/v1/vault/session`, {
@@ -113,6 +114,15 @@ describe('vault sessions', () => {
     assert.match(body.id, /^vs_test[0-9]{10}$/);
     assert.equal(body.test_mode, true);
     assert.equal(JSON.stringify(body).includes('card_number'), false);
+  });
+
+  it('files the vault user under the same id opencommerce knows the shopper by', async () => {
+    state.bodies = [];
+    const response = await post({ user_ref: 'person-d' });
+    assert.equal(response.status, 200);
+    // The card stored through this link is the one opencommerce charges when it
+    // asks the vault for the shopper with this id; without it no approval link exists.
+    assert.deepEqual(state.bodies, [{ external_user_id: store.userRefHash('person-d', 'v'.repeat(32)) }]);
   });
 
   it('refuses a vault session that names no person', async () => {

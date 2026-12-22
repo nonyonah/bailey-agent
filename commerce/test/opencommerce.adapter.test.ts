@@ -611,6 +611,102 @@ describe('opencommerce as a merchant', async () => {
     );
   });
 
+  it('hands back the approval link the sandbox states on a declined answer', async () => {
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    const terms = await one.quote(quoteRequest(), context);
+    // The sandbox stops at payment and names the approval it would have asked for:
+    // the link is the person's next step, not a decline to report.
+    answer = {
+      status: 'declined',
+      reply: 'Approve the payment on your device: https://vault.agentcard.sh/approve/coa_1 Your purchase is in sandbox mode, so nothing is charged and no order is placed.',
+      decline_code: 'vault_approval_required',
+      approval_url: 'https://vault.agentcard.sh/approve/coa_1',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      order_id: null,
+    };
+    await assert.rejects(
+      one.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context),
+      (error: Error & { code?: string; details?: { approval_url?: string; decline_code?: string } }) => {
+        assert.equal(error.code, 'approval_required');
+        assert.equal(error.details?.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
+        assert.equal(error.details?.decline_code, 'vault_approval_required');
+        return true;
+      },
+    );
+  });
+
+  it('says plainly when the sandbox stops before payment, with no link to send', async () => {
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    const terms = await one.quote(quoteRequest(), context);
+    answer = {
+      status: 'declined',
+      reply: "I couldn't place the order. This connection is in test mode, so it can't pay a real store. Nothing was charged.",
+      decline_code: 'sandbox_mode',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      order_id: null,
+    };
+    await assert.rejects(
+      one.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context),
+      (error: Error & { code?: string; details?: { decline_code?: string } }) => {
+        assert.equal(error.code, 'payment_failed');
+        assert.equal(error.details?.decline_code, 'sandbox_mode');
+        assert.match(error.message, /test mode/i);
+        assert.match(error.message, /nothing was charged and no order was placed/i);
+        return true;
+      },
+    );
+  });
+
+  it('reports the sandbox end after the person approved, naming the approval', async () => {
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    const terms = await one.quote(quoteRequest(), context);
+    answer = {
+      status: 'approved_not_charged',
+      reply: 'Approved. Not charged: this is a sandbox purchase, so the card was never sent to the store.',
+      decline_code: 'sandbox_mode',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      order_id: null,
+    };
+    await assert.rejects(
+      one.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context),
+      (error: Error & { code?: string; details?: { approved_not_charged?: boolean } }) => {
+        assert.equal(error.code, 'payment_failed');
+        assert.equal(error.details?.approved_not_charged, true);
+        assert.match(error.message, /the person approved/i);
+        assert.match(error.message, /nothing was charged and no order was placed/i);
+        return true;
+      },
+    );
+  });
+
+  it('reads a store that is still placing the order as an outcome to read again', async () => {
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    const terms = await one.quote(quoteRequest(), context);
+    answer = { status: 'placing', reply: 'Placing your order.', conversation_id: 'conv_1', cart: CART, carts: [CART], order_id: null };
+    await assert.rejects(
+      one.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context),
+      (error: Error & { code?: string }) => {
+        assert.equal(error.code, 'outcome_unknown');
+        assert.match(error.message, /placing the order/i);
+        return true;
+      },
+    );
+  });
+
   it('hands back the add-card link when the vault has no card yet', async () => {
     const one = adapter();
     await shelf(one);

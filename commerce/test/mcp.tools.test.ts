@@ -437,6 +437,28 @@ describe('the store path tools', () => {
     assert.match(String(bought.next_step), /approve with their passkey/i);
   });
 
+  it('carries the traveler into the quote a flight buy makes', async () => {
+    const { client, seen } = storeRecorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'photon:+2348000000000' });
+    const bought = text(await handlers.buy({
+      item_id: 'opencommerce:p_flight_1@Airline',
+      delivery: { address: ADDRESS },
+      traveler: { name: 'Nonso Onah', date_of_birth: '1990-05-12', gender: 'm', email: 'nonso@example.com', phone: '+2348012345678' },
+      max_spend: { amount: '145.76', currency: 'USD' },
+      idempotency_key: 'k-flight',
+    }));
+
+    assert.equal(bought.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
+    const quote = seen.find((entry) => entry.tool === 'quote')?.args as { options?: Record<string, unknown> };
+    assert.deepEqual(quote.options?.traveler, {
+      name: 'Nonso Onah',
+      dateOfBirth: '1990-05-12',
+      gender: 'm',
+      email: 'nonso@example.com',
+      phone: '+2348012345678',
+    });
+  });
+
   it('says plainly when a store is not one the card path can drive', async () => {
     const { client } = storeRecorder();
     const refusing = {

@@ -224,6 +224,16 @@ export interface OpencommerceAdapterOptions {
   readonly now?: () => number;
 }
 
+/** What a declined confirmation says, in words a person can act on. */
+function declineMessage(answer: OpencommerceAnswer): string {
+  if (answer.decline_code === 'sandbox_mode') {
+    return 'this store connection is in test mode (sandbox), so nothing was charged and no order was placed';
+  }
+  const said = answer.reply.trim();
+  if (said !== '') return `opencommerce declined the order: ${said.slice(0, 300)}`;
+  return `opencommerce declined the order: ${answer.decline_code ?? 'no reason given'}`;
+}
+
 export class OpencommerceAdapter implements MerchantAdapter {
   readonly id = OPENCOMMERCE_MERCHANT;
   /** The person pays from their own card in the vault, approved by passkey. */
@@ -592,11 +602,6 @@ export class OpencommerceAdapter implements MerchantAdapter {
       productId: wanted,
       confirm: true,
     });
-    if (answer.status === 'declined') {
-      throw new CommerceError('payment_failed', `opencommerce declined the order: ${answer.decline_code ?? 'no reason given'}`, {
-        decline_code: answer.decline_code,
-      });
-    }
     // The confirmation is only this order's when the cart it answered with is this
     // item at the quantity quoted. A different basket means the conversation had
     // moved on, and reporting it as this purchase would be a lie.
@@ -619,20 +624,46 @@ export class OpencommerceAdapter implements MerchantAdapter {
         { total: confirmedTotal, max_spend: request.maxSpend },
       );
     }
-    if (answer.order_id !== null) return { merchantOrderId: answer.order_id };
     // An approval link is the person's next step, not an order: hand back the
     // conversation so the caller can read it rather than claiming a purchase.
+    // The live server states it as approval_sent; the sandbox states the same link
+    // on a declined answer (decline_code vault_approval_required), so the link is
+    // read before the status: either way the person still has to approve.
     const approval = answer.links.find((link) => link.kind === 'approval');
     if (approval !== undefined) {
       throw new CommerceError('approval_required', 'the person approves this purchase on the link before anything is charged', {
         approval_url: approval.url,
         conversation_id: answer.conversation_id,
+        ...(answer.decline_code === null ? {} : { decline_code: answer.decline_code }),
       });
     }
     const addCard = answer.links.find((link) => link.kind === 'add_card');
     if (addCard !== undefined) {
       throw new CommerceError('approval_required', 'the person needs to add a card in the vault before this order can be paid', {
         add_card_url: addCard.url,
+        conversation_id: answer.conversation_id,
+      });
+    }
+    if (answer.status === 'declined') {
+      throw new CommerceError('payment_failed', declineMessage(answer), {
+        decline_code: answer.decline_code,
+        ...(answer.reply.trim() === '' ? {} : { reply: answer.reply.trim().slice(0, 300) }),
+      });
+    }
+    if (answer.status === 'approved_not_charged') {
+      // The sandbox's end after the person approved: the approval went through and
+      // the card was never sent to the store, so no order exists and nothing was charged.
+      throw new CommerceError('payment_failed', 'the person approved, and this store connection is in test mode: nothing was charged and no order was placed', {
+        decline_code: answer.decline_code ?? 'sandbox_mode',
+        approved_not_charged: true,
+      });
+    }
+    if (answer.order_id !== null) return { merchantOrderId: answer.order_id };
+    if (answer.status === 'placing') {
+      // The vault's own rule paid and the store is placing the order: there is no
+      // link to send and no order number yet, so the caller reads it again.
+      throw new CommerceError('outcome_unknown', 'the store is placing the order; read it again in a few seconds and do not ask the person to approve again', {
+        status: answer.status,
         conversation_id: answer.conversation_id,
       });
     }
