@@ -390,9 +390,11 @@ export class CommerceClient {
       paymentMethod?: string;
       /** A basket from one shop; the first line is the item the quote is filed under. */
       items?: Array<{ itemId: string; quantity: number }>;
+      /** Who is flying, on a seat that is not delivered. */
+      traveler?: { name: string; dateOfBirth: string; gender: 'm' | 'f'; email: string; phone: string };
     } = {},
   ) {
-    const { paymentMethod, userRef, items, ...rest } = options;
+    const { paymentMethod, userRef, items, traveler, ...rest } = options;
     return this.#call<QuoteView>('/v1/quote', {
       method: 'POST',
       body: JSON.stringify({
@@ -400,6 +402,17 @@ export class CommerceClient {
         delivery,
         ...rest,
         ...(items && items.length > 0 ? { items: items.map((line) => ({ item_id: line.itemId, quantity: line.quantity })) } : {}),
+        ...(traveler
+          ? {
+              traveler: {
+                name: traveler.name,
+                date_of_birth: traveler.dateOfBirth,
+                gender: traveler.gender,
+                email: traveler.email,
+                phone: traveler.phone,
+              },
+            }
+          : {}),
         ...(paymentMethod ? { payment_method: paymentMethod } : {}),
         user_ref: userRef,
       }),

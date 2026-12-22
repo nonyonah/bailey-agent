@@ -34,6 +34,7 @@ import {
   type OpencommerceCart,
   type OpencommerceProduct,
 } from './client.ts';
+import type { Traveler } from '../../core/merchant.ts';
 
 export const OPENCOMMERCE_MERCHANT = 'opencommerce';
 export const OPENCOMMERCE_ITEM_PREFIX = `${OPENCOMMERCE_MERCHANT}:`;
@@ -81,6 +82,34 @@ const ORDINALS = [
 /** How the server hears a position: a word it parses, or a number past twenty. */
 function ordinal(position: number): string {
   return ORDINALS[position - 1] ?? `number ${position}`;
+}
+
+/** The departure time an airline names a flight by, from "… nonstop, 6:30am to 7:50am". */
+export function departureTime(name: string | undefined): string | undefined {
+  const match = /(\d{1,2}:\d{2}\s*(?:am|pm))/i.exec(name ?? '');
+  return match?.[1]?.replace(/\s+/g, '').toLowerCase();
+}
+
+/**
+ * The next thing to say to an airline, read from what it just asked.
+ *
+ * It asks in its own order and sometimes merges two questions into one, so the
+ * answer follows the question rather than a fixed script. Null means it asked
+ * something this code cannot answer, and the caller stops rather than guessing.
+ */
+export function nextFlightAnswer(reply: string, traveler: Traveler, time: string | undefined): string | null {
+  const said = reply.toLowerCase();
+  if (said.includes('date of birth') || said.includes('full name')) {
+    return `the traveler is ${traveler.name}, born ${traveler.dateOfBirth}`;
+  }
+  if (said.includes('gender')) return traveler.gender;
+  if (said.includes('email')) return traveler.email;
+  if (said.includes('phone')) return traveler.phone;
+  if (said.includes('which flight') || said.includes('reply with the time')) {
+    return time === undefined ? null : `the ${time}`;
+  }
+  if (said.includes('do you want')) return 'yes';
+  return null;
 }
 
 /** The cart a quote is about: the one holding the product, else the newest. */
@@ -175,6 +204,11 @@ export class OpencommerceAdapter implements MerchantAdapter {
    * find where the product sits, and the quantity is stated in the same breath —
    * otherwise the store repeats the quantity from the original request.
    */
+  /** The name the shelf gave a product, which is where a flight's time lives. */
+  #productName(context: MerchantContext, productId: string): string | undefined {
+    return this.#threads.get(this.#thread(context))?.products.find((product) => product.product_id === productId)?.name;
+  }
+
   #pick(context: MerchantContext, productId: string, quantity: number): string {
     const products = this.#threads.get(this.#thread(context))?.products ?? [];
     const at = products.findIndex((product) => product.product_id === productId);
@@ -240,10 +274,30 @@ export class OpencommerceAdapter implements MerchantAdapter {
   async quote(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms> {
     const { productId } = parseOpencommerceItemId(request.itemId);
     // Picking the product is what puts it in the cart; nothing is confirmed here.
-    const answer = await this.#ask(context, {
+    let answer = await this.#ask(context, {
       ask: this.#pick(context, productId, request.quantity),
       productId,
     });
+    // A seat is not a parcel. The airline asks who is flying one question at a time,
+    // then asks which flight again by its departure time, and builds no cart until
+    // it has all of it. Each answer is chosen from the question it was asked, so a
+    // store that merges two questions into one still gets answered.
+    if (answer.carts.length === 0 && request.traveler !== undefined) {
+      const traveler = request.traveler;
+      const time = departureTime(this.#productName(context, productId));
+      for (let turn = 0; turn < 8 && answer.carts.length === 0; turn += 1) {
+        const said = nextFlightAnswer(answer.reply, traveler, time);
+        if (said === null) break;
+        answer = await this.#ask(context, { ask: said });
+      }
+    }
+    if (answer.carts.length === 0 && request.traveler === undefined && /traveler|passenger|date of birth/i.test(answer.reply)) {
+      throw new CommerceError(
+        'invalid_input',
+        'this is a seat, not a parcel: quote it with the traveler — name, date of birth, gender, email and phone',
+        { reply: answer.reply.trim().slice(0, 300) },
+      );
+    }
     const cart = cartFor(answer, productId);
     const total = cart === null ? null : totalOf(cart);
     if (cart === null || total === null) {
@@ -286,10 +340,13 @@ export class OpencommerceAdapter implements MerchantAdapter {
       paymentMethod: 'vaulted_card',
       mode: 'handoff',
       delivery: {
-        summary: request.delivery.type === 'address'
-          ? `${request.delivery.address.city}, ${request.delivery.address.state}`
-          : `${request.delivery.coordinates.latitude.toFixed(4)}, ${request.delivery.coordinates.longitude.toFixed(4)}`,
-        targetHash: hashTerms(request.delivery),
+        // A seat is not delivered, so what the person approves is who is flying.
+        summary: request.traveler !== undefined
+          ? `${request.traveler.name}, born ${request.traveler.dateOfBirth}`
+          : request.delivery.type === 'address'
+            ? `${request.delivery.address.city}, ${request.delivery.address.state}`
+            : `${request.delivery.coordinates.latitude.toFixed(4)}, ${request.delivery.coordinates.longitude.toFixed(4)}`,
+        targetHash: hashTerms(request.traveler ?? request.delivery),
       },
       createdAt: now,
       expiresAt: now + (this.#options.quoteTtlSeconds ?? 90) * 1000,

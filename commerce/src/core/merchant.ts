@@ -95,6 +95,22 @@ export interface QuoteLine {
   readonly unitPrice: Money;
 }
 
+/**
+ * Who a seat is for.
+ *
+ * A shop that ships needs an address; an airline needs the person on the ticket,
+ * and will not build a cart until it has all five of these. It is the same
+ * information a person types into an airline's own site.
+ */
+export interface Traveler {
+  readonly name: string;
+  /** ISO date, as it appears on their ID: 1990-05-12. */
+  readonly dateOfBirth: string;
+  readonly gender: 'm' | 'f';
+  readonly email: string;
+  readonly phone: string;
+}
+
 export interface QuoteRequest {
   readonly itemId: string;
   readonly quantity: number;
@@ -103,7 +119,13 @@ export interface QuoteRequest {
    * because the store's cart is one shop's cart.
    */
   readonly items?: readonly { readonly itemId: string; readonly quantity: number }[];
+  /**
+   * Where it goes. A seat on a flight is not delivered, so a flight passes the
+   * person's own address for the record and carries a traveler for the booking.
+   */
   readonly delivery: DeliveryTarget;
+  /** Who is flying, on the stores that sell seats. */
+  readonly traveler?: Traveler;
   readonly mode: OrderMode;
   /**
    * Optional: which of the store's own payment options the person wants. A store
