@@ -52,7 +52,8 @@ import {
   rulesForPerson,
   sendCaps,
 } from '../stocks/personlimits.ts';
-import { approveLink, limitsLink, passkeyLink, readApproveLink, readLimitsLink, readVaultPageLink, vaultPageLink } from './limitslink.ts';
+import { approveLink, grantLink, limitsLink, passkeyLink, readApproveLink, readGrantLink, readLimitsLink, readVaultPageLink, vaultPageLink } from './limitslink.ts';
+import { grantSubject, grantTerms, grantTermsHash, grantView, readGrantRequest } from '../core/grants.ts';
 import { CARD_LIMIT, cardPresetName, readCardLimit, type VaultCardView, type VaultPresets } from '../payments/vaultpreset.ts';
 import type { VaultCheckouts } from '../payments/vaultcheckout.ts';
 import type { SignupPolicy } from '../config.ts';
@@ -74,7 +75,7 @@ import { buildSolTransfer } from '../swaps/transfer.ts';
 import { SOLANA_USDC, associatedTokenAddress } from '../swaps/spl.ts';
 import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
-import type { Store, StoredOrder, StoredPayment } from '../core/store.ts';
+import type { RepeatGrant, Store, StoredOrder, StoredPayment } from '../core/store.ts';
 import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
 import { SigninRelay, signinPage } from './signin.ts';
 import { swapPage } from './swap-page.ts';
@@ -189,6 +190,24 @@ export function chainOf(value: unknown): 'base' | 'solana' {
 
 function asAmount(money: Money): { amount: string; currency: Currency } {
   return { amount: formatMoney(money), currency: money.currency };
+}
+
+/**
+ * A card order has no approval page of ours: the vault's own charge is the
+ * consent, so it is recorded as the approval before the payment can be.
+ */
+async function recordVaultApproval(
+  store: Store,
+  developerId: string,
+  order: StoredOrder,
+  authorizationId: string,
+  at: number,
+): Promise<void> {
+  if (order.approval !== null) return;
+  await store.recordEvent(developerId, order.id, { type: 'approval_verified', actor: 'human' }, {
+    now: at,
+    approval: { challengeId: `vault_${authorizationId}`, verifiedAt: at, termsHash: order.termsHash },
+  });
 }
 
 function orderView(order: StoredOrder) {
@@ -466,6 +485,16 @@ export function createApiServer(options: ApiOptions) {
     userRef: ref,
   });
 
+  /**
+   * The context an order was made in, read from the order itself: its own
+   * user-ref hash is the identity every later step was filed under.
+   */
+  const orderContext = (order: StoredOrder): MerchantContext => ({
+    userId: order.userRefHash,
+    city: order.city,
+    device: order.device,
+  });
+
   const transferView = (payment: StoredPayment) => ({
     rail: payment.rail,
     bank: payment.bank,
@@ -499,6 +528,15 @@ export function createApiServer(options: ApiOptions) {
       }
       const phone = String(address.phone).replaceAll(' ', '');
       if (!/^\+234\d{10}$/.test(phone)) throw new CommerceError('invalid_input', 'phone must be +234 and ten digits');
+      const email = typeof address.email === 'string' && address.email.trim() !== '' ? address.email.trim() : undefined;
+      if (email !== undefined && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        throw new CommerceError('invalid_input', `${email} is not an email address`);
+      }
+      const postalCode = typeof address.postal_code === 'string' && address.postal_code.trim() !== '' ? address.postal_code.trim() : undefined;
+      const countryRaw = typeof address.country === 'string' && address.country.trim() !== '' ? address.country.trim().toUpperCase() : undefined;
+      if (countryRaw !== undefined && !/^[A-Z]{2}$/.test(countryRaw)) {
+        throw new CommerceError('invalid_input', 'a country is a two-letter code, such as NG or US');
+      }
       return {
         type: 'address' as const,
         address: {
@@ -507,6 +545,9 @@ export function createApiServer(options: ApiOptions) {
           street: String(address.street).trim(),
           city: String(address.city).trim(),
           state: String(address.state).trim(),
+          ...(email === undefined ? {} : { email }),
+          ...(postalCode === undefined ? {} : { postalCode }),
+          ...(countryRaw === undefined ? {} : { country: countryRaw }),
         },
       };
     }
@@ -550,6 +591,11 @@ export function createApiServer(options: ApiOptions) {
   // otherwise. Read per request rather than at boot, because the market moves.
   const fx = options.fx ?? new FixedRate(pinnedRate());
   const ngnPerUsd = (): Promise<number> => fx.ngnPerUsd();
+  /** A dollar amount in the naira the person spends, at the market rate. */
+  const nairaAt = (value: Money, rate: number): Money | null =>
+    value.currency === 'USD' && Number.isFinite(rate) && rate > 0
+      ? { currency: 'NGN', units: Math.round(value.units * rate) }
+      : null;
 
   /**
    * A promise that gives up after `ms`, so one slow shop cannot hold a search.
@@ -612,6 +658,7 @@ export function createApiServer(options: ApiOptions) {
     charged_amount: number | null;
     charged_kind: string | null;
     reason: string | null;
+    add_card_url?: string | null;
   };
   const vaultPayments = new Map<string, VaultPaymentView>();
 
@@ -755,10 +802,15 @@ export function createApiServer(options: ApiOptions) {
     }
 
     if (method === 'GET' && path === '/healthz') {
+      // A health check answers at once, so the market is only asked in the
+      // background: the next check reports what it said, and why it failed.
+      void fx.ngnPerUsd().catch(() => undefined);
+      const fxStatus = fx.status?.() ?? { rate: fx.last(), source: 'fixed' as const, at: null, age_seconds: null, error: null };
       send(response, 200, {
         ok: true,
         at: new Date(at).toISOString(),
         ...(options.signIn ? { sign_in: options.signIn } : {}),
+        fx: fxStatus,
         // Where an approval link points, so a placeholder left in the environment
         // is visible from outside rather than only to a person mid-payment.
         review_base: (() => {
@@ -871,6 +923,97 @@ export function createApiServer(options: ApiOptions) {
       // query. Serving the shell for an order is what answered a card payment
       // with "a transfer needs a chain of base or solana".
       if (path !== '/approve' || url.searchParams.get('order') === null) return sendShell(response);
+    }
+
+    // A repeat-buy grant: the person's explicit permission for their agent to buy
+    // the same thing again without asking each time. Only the person can give it,
+    // with their passkey on this signed link; nothing on the API-key side can
+    // approve one, and nothing widens a grant after it is given.
+    if (path === '/approve/grant/data' || path === '/approve/grant/passkey/options' || path === '/approve/grant/passkey/verify') {
+      const body = method === 'POST' ? await readBody(request) : {};
+      const pick = (name: 'u' | 'until' | 'sig' | 'grant'): string => {
+        const fromQuery = url.searchParams.get(name);
+        if (fromQuery !== null) return fromQuery;
+        const fromBody = body[name];
+        return typeof fromBody === 'string' ? fromBody : '';
+      };
+      const link = readGrantLink({
+        secret: options.approvalSecret,
+        userRefHash: pick('u'),
+        until: pick('until'),
+        sig: pick('sig'),
+        grantId: pick('grant'),
+        now: at,
+      });
+      if (!link.ok) {
+        send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
+        return;
+      }
+      const grant = await store.repeatGrant(link.grantId).catch(() => null);
+      if (!grant || grant.userRefHash !== link.userRefHash) {
+        send(response, 404, { error: 'not_found', message: 'no such repeat grant', status: 404 });
+        return;
+      }
+      let keys: Passkeys;
+      try {
+        keys = new Passkeys({ store, origin: passkeyOrigin(originOf(request)) });
+      } catch (error) {
+        throw new CommerceError('rail_unavailable', (error as Error).message);
+      }
+      if (method === 'GET' && path === '/approve/grant/data') {
+        const passkey = await store.stockPasskey(link.userRefHash);
+        send(response, 200, {
+          grant: grantView(grant, at),
+          terms_hash: grant.termsHash,
+          enrolled: passkey !== null,
+          enrolled_at: passkey?.createdAt ?? null,
+        });
+        return;
+      }
+      if (method === 'POST' && path === '/approve/grant/passkey/options') {
+        const kind = body.kind === 'register' ? 'register' : 'approve';
+        if (kind === 'approve' && grant.status !== 'pending_approval') {
+          throw new CommerceError('conflict', grant.status === 'active' ? 'this repeat grant was already approved' : 'this repeat grant was revoked');
+        }
+        const options = kind === 'register'
+          ? await keys.registrationOptions(link.userRefHash)
+          : await keys.approvalOptionsFor(link.userRefHash, grantSubject(grant));
+        send(response, 200, { kind, ...options });
+        return;
+      }
+      if (method === 'POST' && path === '/approve/grant/passkey/verify') {
+        const challengeId = String(body.challenge_id ?? '');
+        const answer = body.response as Record<string, unknown> | undefined;
+        if (!challengeId || !answer) throw new CommerceError('invalid_input', 'a challenge and its answer are required');
+        const kind = body.kind === 'register' ? 'register' : 'approve';
+        if (kind === 'register') {
+          await keys.verifyRegistration(link.userRefHash, challengeId, answer as never);
+          send(response, 201, { enrolled: true });
+          return;
+        }
+        if (grant.status !== 'pending_approval') {
+          send(response, 200, { approved: grant.status === 'active', already: grant.status === 'active', grant: grantView(grant, at) });
+          return;
+        }
+        await keys.verifyApprovalFor(
+          link.userRefHash,
+          challengeId,
+          answer as never,
+          grantSubject(grant),
+          'the grant terms changed since the page was opened; nothing was approved',
+        );
+        const approved = await store.approveRepeatGrant({
+          id: grant.id,
+          userRefHash: link.userRefHash,
+          challengeId,
+          termsHash: grant.termsHash,
+          at,
+        });
+        send(response, 200, { approved: true, grant: grantView(approved, at) });
+        return;
+      }
+      send(response, 404, { error: 'not_found', message: 'no such route', status: 404 });
+      return;
     }
 
     // A transfer's approval page: the person's own passkey, on a link signed
@@ -2693,15 +2836,22 @@ export function createApiServer(options: ApiOptions) {
       }
       const result = await viaQueue(merchant, () => options.registry.get(merchant).search(searchInput, context));
       if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
+      // The person spends naira: a shelf priced in dollars is shown in naira at the
+      // market rate, with the store's own price beside it.
+      const rate = await ngnPerUsd();
       send(response, 200, {
-        items: result.items.map((item) => ({
-          id: item.id,
-          merchant: item.merchant,
-          title: item.title,
-          price: asAmount(item.price),
-          image: item.image,
-          url: item.url,
-        })),
+        items: result.items.map((item) => {
+          const local = nairaAt(item.price, rate);
+          return {
+            id: item.id,
+            merchant: item.merchant,
+            title: item.title,
+            price: asAmount(local ?? item.price),
+            ...(local === null ? {} : { price_original: asAmount(item.price) }),
+            image: item.image,
+            url: item.url,
+          };
+        }),
         cached: result.cached,
         merchant,
         ...(result.items.length === 0 ? { note: 'the store matched nothing for that query; its search reads product names, so try a product word (rice, milk, tomatoes) or another store' } : {}),
@@ -2795,6 +2945,10 @@ export function createApiServer(options: ApiOptions) {
       // What the person can choose between, named for who pays rather than for the
       // code path, plus a line an agent can send verbatim.
       const modes = options.registry.list().find((entry) => entry.id === terms.merchant)?.modes ?? [terms.mode];
+      // A store abroad prices in dollars; the person spends naira, so the same
+      // total is stated in naira beside it at the market rate.
+      const rate = terms.total.currency === 'USD' ? await ngnPerUsd() : null;
+      const totalLocal = rate === null ? null : nairaAt(terms.total, rate);
       send(response, 200, {
         quote_id: quoteId,
         merchant: terms.merchant,
@@ -2809,6 +2963,9 @@ export function createApiServer(options: ApiOptions) {
         },
         delivery: terms.delivery.summary,
         total: asAmount(terms.total),
+        ...(totalLocal === null || rate === null
+          ? {}
+          : { total_local: asAmount(totalLocal), fx_rate: rate }),
         total_is_final: terms.totalIsFinal,
         payment_method: terms.paymentMethod,
         mode: terms.mode,
@@ -2838,7 +2995,49 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('approval_changed', 'the mode no longer matches the quote; prepare a fresh quote');
       }
       const ref = userRefOf(body, true) as string;
+      const userRefHash = store.userRefHash(ref, options.userSalt);
       const termsHash = hashTerms(terms);
+      // A repeat grant is the person's own passkey permission for this exact item
+      // and ceiling. It covers the approval and nothing else: the caps still hold,
+      // and a grant that does not match this quote is refused rather than stretched.
+      const grantId = typeof body.repeat_grant_id === 'string' && body.repeat_grant_id.trim() !== '' ? body.repeat_grant_id.trim() : null;
+      let grant: RepeatGrant | null = null;
+      if (grantId !== null) {
+        const found = await store.repeatGrant(grantId).catch(() => null);
+        if (found === null || found.userRefHash !== userRefHash) {
+          throw new CommerceError('not_found', 'no such repeat grant for this person');
+        }
+        if (found.status !== 'active') {
+          throw new CommerceError('approval_required', 'this repeat grant is not active; the person has not approved it with their passkey', {
+            grant_id: found.id,
+            status: found.status,
+          });
+        }
+        if (found.expiresAt <= at) {
+          throw new CommerceError('approval_required', 'this repeat grant has expired; ask the person to approve a fresh one', { grant_id: found.id });
+        }
+        if (found.runsUsed >= found.maxRuns) {
+          throw new CommerceError('approval_required', 'this repeat grant has no orders left; ask the person to approve a fresh one', { grant_id: found.id });
+        }
+        const granted = `${formatMoney({ currency: found.currency as Currency, units: found.maxPerOrderUnits })} ${found.currency}`;
+        const mismatch = found.merchant !== terms.merchant
+          ? `the grant is for ${found.merchant}, not ${terms.merchant}`
+          : found.itemId !== terms.itemId
+            ? 'the grant is for a different item'
+            : terms.quantity > found.quantity
+              ? `the grant covers up to ${found.quantity} of that item, not ${terms.quantity}`
+              : terms.total.currency !== found.currency
+                ? `the grant is in ${found.currency}, the quote in ${terms.total.currency}`
+                : terms.total.units > found.maxPerOrderUnits
+                  ? `the quote total is above the ${granted} per order the person granted`
+                  : null;
+        if (mismatch !== null) {
+          throw new CommerceError('approval_changed', `this order is outside the repeat grant: ${mismatch}; ask the person to approve this order instead`, {
+            grant_id: found.id,
+          });
+        }
+        grant = found;
+      }
       const placeContext = contextOf(
         developer.id,
         ref,
@@ -2855,7 +3054,7 @@ export function createApiServer(options: ApiOptions) {
           quantity: terms.quantity,
           total: terms.total,
           maxSpend,
-          userRefHash: store.userRefHash(ref, options.userSalt),
+          userRefHash,
           idempotencyKey,
           city: placeContext.city,
           device: placeContext.device,
@@ -2864,26 +3063,128 @@ export function createApiServer(options: ApiOptions) {
         at,
         await ngnPerUsd(),
       );
-      const stored = created.status === 'quoted'
+      let stored = created.status === 'quoted'
         ? await store.recordEvent(developer.id, created.id, { type: 'approval_opened', actor: 'system' }, { now: at })
         : created;
+      if (grant !== null && created.status === 'quoted') {
+        // The grant's passkey approval is the consent for this order, bound to the
+        // order's own terms so nothing else can be paid under it. Using the grant
+        // counts the run; if it has just run out, the order fails rather than stands.
+        try {
+          await store.useRepeatGrant(grant.id, at);
+        } catch (error) {
+          await store.recordEvent(developer.id, created.id, { type: 'failed', actor: 'system' }, { now: at }).catch(() => undefined);
+          throw error;
+        }
+        stored = await store.recordEvent(developer.id, created.id, { type: 'approval_verified', actor: 'human' }, {
+          now: at,
+          approval: { challengeId: `grant_${grant.id}`, verifiedAt: grant.approvedAt ?? at, termsHash },
+        });
+      }
+      const usedGrant = grant === null ? null : await store.repeatGrant(grant.id);
       report(developer.id, client, ref, 'order_created', stored.merchant, stored.total, stored.id);
       report(developer.id, client, ref, 'approval_opened', stored.merchant, stored.total, stored.id);
       notify(stored);
       send(response, 201, {
         ...orderView(stored),
         paying: paymentModeStatement(stored.merchant, mode),
+        ...(usedGrant === null
+          ? {}
+          : { repeat_grant: grantView(usedGrant, at) }),
         // A card order is approved where the card is: the vault's own page asks for
         // the person's passkey over this exact total, so there is no second approval
-        // link here and nothing to open before the card step.
-        ...(terms.paymentMethod === 'vaulted_card'
+        // link here and nothing to open before the card step. A repeat grant is the
+        // person's passkey approval already given for this order, so it needs no link.
+        ...(usedGrant !== null
           ? {
-              next_step: 'The vault card pays this order and the vault approves it: call POST /v1/orders/:id/pay-vault, which drives the store and returns the vault\'s own approval link. Send that link to the person; nothing is charged before they approve it there.',
+              next_step: terms.paymentMethod === 'vaulted_card'
+                ? 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/pay-vault to pay it with the vault card.'
+                : 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/place to place it.',
             }
-          : {
-              approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${stored.id}&terms=${encodeURIComponent(termsHash)}&sig=${approvalSignature(options.approvalSecret, stored.id, termsHash)}`,
-            }),
+          : terms.paymentMethod === 'vaulted_card'
+            ? {
+                next_step: 'The vault card pays this order and the vault approves it: call POST /v1/orders/:id/pay-vault, which drives the store and returns the vault\'s own approval link. Send that link to the person; nothing is charged before they approve it there.',
+              }
+            : {
+                approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${stored.id}&terms=${encodeURIComponent(termsHash)}&sig=${approvalSignature(options.approvalSecret, stored.id, termsHash)}`,
+              }),
       });
+      return;
+    }
+
+    // Repeat-buy grants: the agent asks, the person grants with their passkey on
+    // the link this answers with, and no API key can approve one.
+    if (method === 'POST' && path === '/v1/repeat-grants') {
+      const body = await readBody(request);
+      const ref = userRefOf(body, true) as string;
+      const userRefHash = store.userRefHash(ref, options.userSalt);
+      const asked = readGrantRequest(body);
+      if (!options.registry.has(asked.merchant)) {
+        throw new CommerceError('invalid_input', `this deployment has no merchant named ${asked.merchant}`, {
+          merchants: options.registry.list().map((adapter) => adapter.id),
+        });
+      }
+      if (merchantOf(asked.itemId) !== asked.merchant) {
+        throw new CommerceError('invalid_input', `item_id does not belong to ${asked.merchant}`);
+      }
+      const expiresAt = at + asked.expiresInDays * 86_400_000;
+      const terms = grantTerms({
+        merchant: asked.merchant,
+        itemId: asked.itemId,
+        title: asked.title,
+        quantity: asked.quantity,
+        maxPerOrderUnits: asked.maxPerOrder.units,
+        currency: asked.maxPerOrder.currency,
+        maxRuns: asked.maxRuns,
+        expiresAt,
+      });
+      const termsHash = grantTermsHash(terms);
+      const grant = await store.createRepeatGrant({
+        userRefHash,
+        merchant: asked.merchant,
+        itemId: asked.itemId,
+        title: asked.title,
+        quantity: asked.quantity,
+        maxPerOrderUnits: asked.maxPerOrder.units,
+        currency: asked.maxPerOrder.currency,
+        maxRuns: asked.maxRuns,
+        termsHash,
+        expiresAt,
+        now: at,
+      });
+      const link = grantLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, grantId: grant.id, now: at });
+      send(response, 201, {
+        ...grantView(grant, at),
+        terms,
+        terms_hash: termsHash,
+        approval_url: link.url,
+        link_expires_at: link.expires_at,
+        next_step: 'Send this link to the person as a message of its own. Nothing repeats until they approve these exact terms with their passkey on it; the agent cannot approve it and no one else can grant it. Once it is active, buy with repeat_grant_id to place a repeat order without asking again.',
+      });
+      return;
+    }
+
+    if (method === 'GET' && path === '/v1/repeat-grants') {
+      const ref = String(url.searchParams.get('user_ref') ?? '').trim();
+      if (ref.length === 0) throw new CommerceError('invalid_input', 'pass user_ref= to list a person\'s repeat grants');
+      const grants = await store.repeatGrants(store.userRefHash(ref, options.userSalt));
+      send(response, 200, {
+        grants: grants.map((grant) => grantView(grant, at)),
+        note: 'A grant is active only after the person approved it with their passkey; the agent can ask for one and use it, never approve it.',
+      });
+      return;
+    }
+
+    const revokeGrantMatch = /^\/v1\/repeat-grants\/(rgr_[0-9a-f]{24})\/revoke$/.exec(path);
+    if (revokeGrantMatch && method === 'POST') {
+      const body = await readBody(request);
+      const ref = userRefOf(body, true) as string;
+      const grant = await store.repeatGrant(revokeGrantMatch[1] as string).catch(() => null);
+      if (grant === null || grant.userRefHash !== store.userRefHash(ref, options.userSalt)) {
+        throw new CommerceError('not_found', 'no such repeat grant for this person');
+      }
+      const revoked = await store.revokeRepeatGrant(grant.id, at);
+      send(response, 200, { ...grantView(revoked, at), revoked: true, next_step: 'The grant no longer covers any order; the agent must ask the person again.' });
       return;
     }
 
@@ -3026,6 +3327,7 @@ export function createApiServer(options: ApiOptions) {
             item,
           );
           if (result.kind === 'paid') {
+            await recordVaultApproval(store, developer.id, order, result.transactionId, at);
             const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
               now: at,
               receipt: `card:${result.transactionId}`,
@@ -3073,7 +3375,16 @@ export function createApiServer(options: ApiOptions) {
       const order = await store.order(developer.id, id);
       const recorded = order.receipt?.startsWith('vault:') ? order.receipt.slice('vault:'.length) : null;
       const paidNextStep = 'The vault card paid the store; the store’s own page is the witness to the order. Watch it with POST /v1/orders/:id/observe.';
+      const placedNextStep = 'The vault card paid the store and the order is placed. Give the person the order number and tell them the store will send tracking; do not promise a delivery date the store did not give.';
       const approvalNextStep = 'Send this link to the person: they approve the store and the amount with their passkey in the vault, and the card pays the checkout then. Nothing more is sent by the caller.';
+      const merchantApprovalNextStep = 'Send this link to the person: they approve the store and the amount with their passkey in the vault, and the order is placed then. Nothing more is sent by the caller.';
+      const addCardNextStep = 'Send this link to the person: they add a card in the vault, then call POST /v1/orders/:id/pay-vault again to place the order. Nothing is ordered before that.';
+      // A store that takes the vault card through its own API (opencommerce) has no
+      // page to drive: confirming the order is the payment, and the answer is the
+      // placed order or the vault's own approval link.
+      const cardThroughStore = options.registry.has(order.merchant)
+        && options.registry.get(order.merchant).rails.includes('card_vault');
+      const approvalStep = cardThroughStore ? merchantApprovalNextStep : approvalNextStep;
 
       if (method === 'GET') {
         const running = vaultPayments.get(id);
@@ -3082,8 +3393,10 @@ export function createApiServer(options: ApiOptions) {
             order_id: id,
             ...running,
             next_step: running.status === 'awaiting_approval'
-              ? approvalNextStep
-              : 'The vault card is paying the store; read this again for the outcome.',
+              ? approvalStep
+              : running.status === 'needs_card'
+                ? addCardNextStep
+                : 'The vault card is paying the store; read this again for the outcome.',
           });
           return;
         }
@@ -3092,8 +3405,9 @@ export function createApiServer(options: ApiOptions) {
             order_id: id,
             status: 'paid',
             authorization_id: recorded,
+            ...(cardThroughStore ? { merchant_order_ref: recorded } : {}),
             ...(running ? { charged_amount: running.charged_amount, charged_kind: running.charged_kind } : {}),
-            next_step: paidNextStep,
+            next_step: cardThroughStore ? placedNextStep : paidNextStep,
           });
           return;
         }
@@ -3109,18 +3423,117 @@ export function createApiServer(options: ApiOptions) {
       // their passkey over this exact amount, and that approval is the consent. The
       // ceiling still holds, because the order's total was priced against max_spend
       // when it was created and the vault is asked for that same total.
-      const terms = await store.quote(developer.id, order.quoteId);
-      if (order.approval === null && terms.paymentMethod !== 'vaulted_card') {
-        throw new CommerceError('approval_required', 'the person has not approved this order yet');
+      //
+      // A quote is short-lived; an order the vault already paid, or one waiting on
+      // its approval link, can be read back long after it expired, so only a new
+      // payment needs the terms.
+      let terms: QuoteTerms | null;
+      if (cardThroughStore) {
+        terms = await store.quote(developer.id, order.quoteId).catch((error: unknown) => {
+          if (error instanceof CommerceError && error.code === 'quote_expired') return null;
+          throw error;
+        });
+      } else {
+        terms = await store.quote(developer.id, order.quoteId);
+        if (order.approval === null && terms.paymentMethod !== 'vaulted_card') {
+          throw new CommerceError('approval_required', 'the person has not approved this order yet');
+        }
       }
       if (recorded) {
-        send(response, 200, { order_id: id, status: 'paid', authorization_id: recorded, already: true, next_step: paidNextStep });
+        send(response, 200, {
+          order_id: id,
+          status: 'paid',
+          authorization_id: recorded,
+          already: true,
+          next_step: cardThroughStore ? placedNextStep : paidNextStep,
+        });
         return;
       }
       const known = vaultPayments.get(id);
       if (known && known.status === 'awaiting_approval') {
-        send(response, 200, { order_id: id, ...known, already: true, next_step: approvalNextStep });
+        send(response, 200, { order_id: id, ...known, already: true, next_step: approvalStep });
         return;
+      }
+      if (known && known.status === 'needs_card' && known.add_card_url) {
+        send(response, 200, { order_id: id, ...known, already: true, next_step: addCardNextStep });
+        return;
+      }
+      if (terms === null) {
+        throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
+      }
+      if (cardThroughStore) {
+        const adapter = options.registry.get(order.merchant);
+        if (order.merchantOrderRef) {
+          send(response, 200, {
+            order_id: id,
+            status: 'paid',
+            authorization_id: order.merchantOrderRef,
+            merchant_order_ref: order.merchantOrderRef,
+            already: true,
+            next_step: placedNextStep,
+          });
+          return;
+        }
+        const entry: VaultPaymentView = {
+          status: 'starting',
+          authorization_id: null,
+          approval_url: null,
+          amount_display: null,
+          expires_at: null,
+          charged_amount: null,
+          charged_kind: null,
+          reason: null,
+        };
+        vaultPayments.set(id, entry);
+        try {
+          const placed = await viaQueue(order.merchant, () => adapter.startOrder(
+            {
+              terms,
+              approvalUrl: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${id}`,
+              maxSpend: order.maxSpend,
+              userRefHash: order.userRefHash,
+            },
+            orderContext(order),
+          ));
+          await store.setMerchantPlaced(id, { ref: placed.merchantOrderId, statusUrl: placed.url ?? null }, at);
+          await recordVaultApproval(store, developer.id, order, placed.merchantOrderId, at);
+          const paid = await store.recordEvent(
+            developer.id,
+            id,
+            { type: 'payment_confirmed', actor: 'merchant' },
+            { now: at, receipt: `vault:${placed.merchantOrderId}` },
+          );
+          notify(paid);
+          const confirmed = await store.recordEvent(developer.id, id, { type: 'merchant_confirmed', actor: 'merchant' }, { now: at });
+          notify(confirmed);
+          Object.assign(entry, { status: 'paid', authorization_id: placed.merchantOrderId });
+          send(response, 200, {
+            order_id: id,
+            ...entry,
+            merchant_order_ref: placed.merchantOrderId,
+            next_step: placedNextStep,
+          });
+          return;
+        } catch (error) {
+          const approvalUrl = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.approval_url === 'string'
+            ? error.details.approval_url
+            : null;
+          const addCardUrl = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.add_card_url === 'string'
+            ? error.details.add_card_url
+            : null;
+          if (approvalUrl !== null) {
+            Object.assign(entry, { status: 'awaiting_approval', approval_url: approvalUrl });
+            send(response, 200, { order_id: id, ...entry, next_step: approvalStep });
+            return;
+          }
+          if (addCardUrl !== null) {
+            Object.assign(entry, { status: 'needs_card', add_card_url: addCardUrl, reason: error instanceof Error ? error.message : null });
+            send(response, 200, { order_id: id, ...entry, next_step: addCardNextStep });
+            return;
+          }
+          Object.assign(entry, { status: 'failed', reason: error instanceof Error ? error.message : 'the store did not place the order' });
+          throw error;
+        }
       }
       const checkouts = options.vaultCheckouts ?? null;
       if (!checkouts) throw new CommerceError('rail_unavailable', 'this deployment has no vault card rail configured');
@@ -3167,6 +3580,7 @@ export function createApiServer(options: ApiOptions) {
           });
           try {
             if (paid) {
+              await recordVaultApproval(store, developer.id, order, decided.authorizationId, now());
               const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
                 now: now(),
                 receipt: `vault:${decided.authorizationId}`,
@@ -3306,7 +3720,7 @@ export function createApiServer(options: ApiOptions) {
           maxSpend: order.maxSpend,
           userRefHash: order.userRefHash,
         },
-        contextOf(developer.id, null, order.city, order.device),
+        orderContext(order),
       ));
       await store.setMerchantPlaced(id, { ref: placed.merchantOrderId, statusUrl: placed.url ?? null }, at);
       // The store took the money and created the order in one step, so both events
@@ -3480,7 +3894,7 @@ export function createApiServer(options: ApiOptions) {
         },
         developer.id,
         id,
-        contextOf(developer.id, order.userRefHash, order.city, order.device),
+        orderContext(order),
         client,
       );
       if (result.kind === 'nothing') {

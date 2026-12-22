@@ -14,6 +14,11 @@ export interface Address {
   readonly city: string;
   readonly state: string;
   readonly landmark?: string;
+  /** Where a store that emails the receipt or asks before it ships reaches them. */
+  readonly email?: string;
+  readonly postalCode?: string;
+  /** ISO 3166-1 alpha-2, in capitals. */
+  readonly country?: string;
 }
 
 export interface Coordinates {

@@ -729,3 +729,106 @@ describe('a search asked where the person is', async () => {
     assert.equal(body.city, null);
   });
 });
+
+describe('repeat buys granted by the person', async () => {
+  const ADDRESS = { name: 'Nonso Onah', phone: '+2348012345678', street: '12 Admiralty Way', city: 'Lekki', state: 'Lagos' };
+  const grant = {
+    grant_id: 'rgr_000000000000000000000001',
+    status: 'pending_approval' as const,
+    merchant: 'opencommerce',
+    item_id: 'opencommerce:p_1@Amazon',
+    title: 'Rice 5kg',
+    quantity: 1,
+    max_per_order: { amount: '25000.00', currency: 'NGN' },
+    max_runs: 3,
+    runs_used: 0,
+    runs_left: 3,
+    expires_at: '2027-01-21T00:00:00.000Z',
+    approved_at: null,
+    summary: 'Repeat buys of Rice 5kg at opencommerce: up to 25000.00 NGN per order, 3 orders, until 2027-01-21.',
+    approval_url: 'https://bailey.test/approve?grant=rgr_000000000000000000000001&u=u_x&until=1&sig=' + 'a'.repeat(40),
+    terms: {},
+    terms_hash: 'h',
+    link_expires_at: '2026-12-23T00:00:00.000Z',
+    next_step: '',
+  };
+
+  it('asks for a grant and hands the person the passkey link, never approving it itself', async () => {
+    const seen: string[] = [];
+    const client = {
+      async requestRepeatGrant(input: Record<string, unknown>) {
+        seen.push(`request:${String(input.userRef)}:${String(input.itemId)}`);
+        return grant;
+      },
+      async repeatGrants(userRef: string) {
+        seen.push(`list:${userRef}`);
+        return { grants: [grant], note: '' };
+      },
+      async revokeRepeatGrant(grantId: string, userRef: string) {
+        seen.push(`revoke:${grantId}:${userRef}`);
+        return { ...grant, status: 'revoked' as const, revoked: true, next_step: '' };
+      },
+    } as unknown as Parameters<typeof createToolHandlers>[0]['client'];
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-9' });
+
+    const asked = text(await handlers.repeatGrant({
+      action: 'request',
+      merchant: 'opencommerce',
+      item_id: 'opencommerce:p_1@Amazon',
+      title: 'Rice 5kg',
+      max_per_order: { amount: '25000.00', currency: 'NGN' },
+    }));
+    assert.equal(asked.status, 'pending_approval');
+    assert.match(String(asked.approval_url), /\/approve\?grant=rgr_/);
+    assert.match(String(asked.next_step), /passkey/);
+    assert.match(String(asked.next_step), /cannot approve it/);
+    assert.match(String(asked.next_step), /no one else can grant it/);
+
+    const listed = text(await handlers.repeatGrant({ action: 'list' })) as { grants: unknown[]; next_step?: string };
+    assert.equal(listed.grants.length, 1);
+    assert.match(String(listed.next_step), /approved it with their passkey/);
+
+    const revoked = text(await handlers.repeatGrant({ action: 'revoke', grant_id: grant.grant_id }));
+    assert.equal(revoked.status, 'revoked');
+    assert.deepEqual(seen, ['request:person-9:opencommerce:p_1@Amazon', 'list:person-9', `revoke:${grant.grant_id}:person-9`]);
+  });
+
+  it('passes the grant into a repeat buy, and places it without an approval link', async () => {
+    const seen: Array<{ tool: string; args: unknown }> = [];
+    const client = {
+      async quote() {
+        return {
+          quote_id: 'qte_000000000000000000000001', merchant: 'opencommerce', title: 'Rice 5kg',
+          quantity: 1, unit_price: { amount: '12000.00', currency: 'NGN' },
+          subtotal: { amount: '12000.00', currency: 'NGN' },
+          fees: { delivery: { amount: '0.00', currency: 'NGN' }, service: { amount: '0.00', currency: 'NGN' }, other: [] },
+          delivery: 'Lekki, Lagos', total: { amount: '12000.00', currency: 'NGN' }, total_is_final: true,
+          payment_method: 'merchant_checkout', mode: 'handoff',
+        };
+      },
+      async createOrder(input: Record<string, unknown>) {
+        seen.push({ tool: 'createOrder', args: input });
+        return {
+          order_id: 'ord_000000000000000000000002', status: 'awaiting_user', merchant: 'opencommerce',
+          title: 'Rice 5kg', quantity: 1, total: { amount: '12000.00', currency: 'NGN' },
+          approval_required: false, approved: true, receipt: null, updated_at: '2026-12-22T00:00:00.000Z',
+          repeat_grant: { ...grant, status: 'active' as const, runs_used: 1, runs_left: 2 },
+        };
+      },
+    } as unknown as Parameters<typeof createToolHandlers>[0]['client'];
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-9' });
+    const bought = text(await handlers.buy({
+      item_id: 'opencommerce:p_1@Amazon',
+      delivery: { address: ADDRESS },
+      max_spend: { amount: '12000.00', currency: 'NGN' },
+      idempotency_key: 'k-grant-1',
+      repeat_grant_id: grant.grant_id,
+    })) as { approval_url?: string; repeat_grant?: { runs_left: number }; next_step?: string };
+    assert.equal(bought.approval_url, undefined);
+    assert.equal(bought.repeat_grant?.runs_left, 2);
+    assert.match(String(bought.next_step), /repeat grant covers this order/i);
+    assert.match(String(bought.next_step), /place_order/);
+    const created = seen.find((entry) => entry.tool === 'createOrder')?.args as Record<string, unknown>;
+    assert.equal(created.repeatGrantId, grant.grant_id);
+  });
+});

@@ -20,6 +20,9 @@ export const deliverySchema = z
         street: z.string().min(1).max(200),
         city: z.string().min(1).max(80),
         state: z.string().min(1).max(80),
+        email: z.string().email().optional().describe('Where the store sends the receipt; a store abroad asks for it before it prices the order.'),
+        postal_code: z.string().min(1).max(32).optional().describe('The postal code the store geocodes the address with, such as 106104.'),
+        country: z.string().regex(/^[A-Za-z]{2}$/).optional().describe('Two-letter country code, such as NG or US.'),
       })
       .optional(),
   })
@@ -44,6 +47,10 @@ export const travelerSchema = z
     phone: z.string().min(5).max(30).describe('The number the airline reaches them on.'),
   })
   .describe('Who is flying. A flight will not price without it, and it is the same information the airline asks for on its own site.');
+
+/** What a mode means, for the person choosing: the same words in quote and buy. */
+const MODE_DESCRIPTION =
+  'How the person pays. Omit it unless the person picked one: quote answers with say_this, which names every way this store takes payment. handoff means Bailey places the order and the person pays either from their own account in the store’s app (Chowdeck, Konga) or, at the stores opencommerce reaches, with the card in their vault: Bailey builds the cart at the real store, then sends one link where they approve the payment with their passkey. browser means Bailey drives the store’s own website and pays with the card in the vault; only Konga and Jumia are paid that way, and it needs the person signed in at the store once. Never pass a mode the quote did not offer.';
 
 export const schemas = {
   search: {
@@ -115,9 +122,7 @@ export const schemas = {
       mode: z
         .enum(['handoff', 'browser'])
         .optional()
-        .describe(
-          'How the person pays. browser fills the store’s own website and pays with the vault card; Chowdeck runs this way while its agent connection is off, and its checkout wants the person signed in at chowdeck.com once before it takes a card. handoff leaves payment to them in the store’s own app and needs that agent connection, so it is refused while the connection is off.',
-        ),
+        .describe(MODE_DESCRIPTION),
       user_ref: z
         .string()
         .min(1)
@@ -147,15 +152,35 @@ export const schemas = {
       mode: z
         .enum(['handoff', 'browser'])
         .optional()
-        .describe(
-          'How the person pays. browser fills the store’s own website and pays with the vault card; Chowdeck runs this way while its agent connection is off, and its checkout wants the person signed in at chowdeck.com once before it takes a card. handoff leaves payment to them in the store’s own app and needs that agent connection, so it is refused while the connection is off.',
-        ),
+        .describe(MODE_DESCRIPTION),
       payment_method: z
         .string()
         .min(1)
         .max(40)
         .optional()
         .describe('Which of the store’s own options to use in handoff mode, such as wallet or card. Omit to let the store choose; a name the store does not offer is refused with the list it does.'),
+      repeat_grant_id: z
+        .string()
+        .min(1)
+        .max(60)
+        .optional()
+        .describe('A repeat grant the person already approved with their passkey (from repeat_grant). Only when this order matches the grant exactly: same merchant and item, within its quantity and per-order ceiling, with orders left. It covers the approval, so no approval link is needed; anything outside the grant is refused and needs the person’s approval again.'),
+    }),
+  },
+  repeat_grant: {
+    description:
+      'Repeat buys need the person’s explicit permission, granted by them to their agent and to no one else. action "request" asks for one: it answers with an approval link the person opens to approve these exact terms with their passkey — the agent can ask for a grant and use it, but can never approve it, and no one else can grant it. Once they have approved, buy with repeat_grant_id to place a repeat order of that item within the grant’s ceiling and count without asking again. action "list" shows the grants and how many orders are left; action "revoke" ends one.',
+    inputSchema: z.object({
+      action: z.enum(['request', 'list', 'revoke']).describe('request asks the person for a grant; list shows their grants; revoke ends one.'),
+      user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
+      merchant: z.string().min(1).max(40).optional().describe('request: the shop the repeat buy is at, such as opencommerce or chowdeck.'),
+      item_id: z.string().min(1).max(200).optional().describe('request: the item the person is letting the agent buy again, exactly as a search or quote returned it.'),
+      title: z.string().min(1).max(160).optional().describe('request: the item’s name as the person saw it, shown on the approval page.'),
+      quantity: z.number().int().min(1).max(10).optional().describe('request: the most of the item one repeat order may carry. Defaults to 1.'),
+      max_per_order: z.object({ amount: z.string().regex(/^\d+(?:\.\d{1,2})?$/), currency: z.enum(['NGN', 'USDC', 'USD']) }).optional().describe('request: the ceiling for one repeat order, in the currency the quote priced.'),
+      max_runs: z.number().int().min(1).max(12).optional().describe('request: how many repeat orders the grant covers. Defaults to 3.'),
+      expires_in_days: z.number().int().min(1).max(90).optional().describe('request: how long the grant lasts. Defaults to 30 days.'),
+      grant_id: z.string().min(1).max(60).optional().describe('revoke: the grant to end.'),
     }),
   },
   store_resolve: {
@@ -456,6 +481,8 @@ export function createToolHandlers(options: {
           ...found,
           ...(found.items.length > 0
             ? {
+                next_step:
+                  'Show these to the person as a numbered list with their prices and ask which ones and how many of each. These are the live shelf: do not replace them with a web search or your own memory, and do not wait for the person to mention Bailey again. When they answer, call quote with item_id (or items: [{ item_id, quantity }, …]). Every line has to come from the same shop, so when the list spans several, ask which shop first.',
                 selection: {
                   ask: 'Which of these, and how many of each?',
                   items: found.items.map((item) => ({ item_id: item.id, title: item.title, price: item.price })),
@@ -463,7 +490,10 @@ export function createToolHandlers(options: {
                     'Show these as a numbered list with their prices and ask which ones and how many of each. When they answer, call quote with items: [{ item_id, quantity }, …]. Every line has to come from the same shop, so when the list spans several, ask which shop first.',
                 },
               }
-            : {}),
+            : {
+                next_step:
+                  'Nothing on this shelf matched. Say so plainly, then try one more search with a product word the shop would use (for example "rice" or "phone case") or name another shop — do not fall back to a web search for prices.',
+              }),
         });
       } catch (error) {
         return fail(error);
@@ -700,6 +730,56 @@ export function createToolHandlers(options: {
       }
     },
 
+    async repeatGrant(input: {
+      action: 'request' | 'list' | 'revoke';
+      user_ref?: string;
+      merchant?: string;
+      item_id?: string;
+      title?: string;
+      quantity?: number;
+      max_per_order?: { amount: string; currency: 'NGN' | 'USDC' | 'USD' };
+      max_runs?: number;
+      expires_in_days?: number;
+      grant_id?: string;
+    }): Promise<ToolResult> {
+      try {
+        const userRef = who(input.user_ref);
+        if (input.action === 'list') {
+          const listed = await options.client.repeatGrants(userRef);
+          return ok({
+            ...listed,
+            next_step: listed.grants.length === 0
+              ? 'This person has no repeat grants. Ask for one with action request when they want the agent to be able to buy the same thing again without asking each time.'
+              : 'A grant is active only after the person approved it with their passkey. Use repeat_grant_id on buy for an active grant; anything outside its ceiling, count or expiry needs the person’s approval again.',
+          });
+        }
+        if (input.action === 'revoke') {
+          if (!input.grant_id) throw new CommerceError('invalid_input', 'revoke needs grant_id');
+          const revoked = await options.client.revokeRepeatGrant(input.grant_id, userRef);
+          return ok({ ...revoked, next_step: 'The grant is revoked: it covers no further orders, and the agent must ask the person again.' });
+        }
+        if (!input.merchant || !input.item_id || !input.max_per_order) {
+          throw new CommerceError('invalid_input', 'request needs merchant, item_id and max_per_order { amount, currency }');
+        }
+        const grant = await options.client.requestRepeatGrant({
+          userRef,
+          merchant: input.merchant,
+          itemId: input.item_id,
+          ...(input.title ? { title: input.title } : {}),
+          ...(input.quantity === undefined ? {} : { quantity: input.quantity }),
+          maxPerOrder: input.max_per_order,
+          ...(input.max_runs === undefined ? {} : { maxRuns: input.max_runs }),
+          ...(input.expires_in_days === undefined ? {} : { expiresInDays: input.expires_in_days }),
+        });
+        return ok({
+          ...grant,
+          next_step: 'Send this link to the person as a message of its own. Nothing repeats until they approve these exact terms with their passkey on it — the agent cannot approve it, and no one else can grant it. Once they have, call repeat_grant list to see it active, then buy with repeat_grant_id.',
+        });
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
     async payWithVault(input: { order_id: string; delivery: DeliveryInput }): Promise<ToolResult> {
       try {
         const paid = await options.client.payVault(input.order_id, addressOf(input.delivery));
@@ -707,7 +787,11 @@ export function createToolHandlers(options: {
           ...paid,
           next_step: paid.approval_url
             ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in their vault, and the card pays the store then; nothing is paid before that. Read the order afterwards to see it paid.'
-            : 'The vault is paying the store now. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+            : paid.add_card_url
+              ? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_with_vault with this order id again.'
+              : paid.merchant_order_ref
+                ? `The vault card paid the store and the order is placed. Give the person the order number ${paid.merchant_order_ref} and tell them the store will send tracking.`
+                : 'The vault is paying the store now. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
         });
       } catch (error) {
         return fail(error);
@@ -771,6 +855,9 @@ export function createToolHandlers(options: {
           ...view,
           next_step: [
             view.paying ? `Say which way this is being paid before anything else, in these words: “${view.paying}”` : '',
+            view.total_local
+              ? `State the total as ${view.total.amount} ${view.total.currency}, about ${view.total_local.amount} ${view.total_local.currency} at the market rate.`
+              : '',
             view.say_this
               ? 'If the person has not chosen yet, send say_this as it stands: it names each option by who pays and asks.'
               : '',
@@ -794,6 +881,7 @@ export function createToolHandlers(options: {
       quantity?: number;
       mode?: 'handoff' | 'browser';
       payment_method?: string;
+      repeat_grant_id?: string;
     }): Promise<ToolResult> {
       try {
         const basket = (input.items ?? []).map((line) => ({ itemId: line.item_id, quantity: line.quantity }));
@@ -812,6 +900,7 @@ export function createToolHandlers(options: {
           idempotencyKey: input.idempotency_key,
           maxSpend: input.max_spend,
           userRef: who(input.user_ref),
+          ...(input.repeat_grant_id ? { repeatGrantId: input.repeat_grant_id } : {}),
         });
         // A card order is approved where the card is, so the order carries no link of
         // its own: paying it starts the vault's authorization, and that is the link
@@ -859,8 +948,24 @@ export function createToolHandlers(options: {
             });
           }
         }
+        if (approvalUrl === undefined && vault?.add_card_url) {
+          await options.deliverLink?.({ orderId: order.order_id, url: vault.add_card_url });
+          return ok({
+            ...order,
+            vault,
+            add_card_url: vault.add_card_url,
+            next_step: 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_with_vault with this order id to place the order.',
+          });
+        }
+        if (approvalUrl === undefined && vault === null && order.repeat_grant) {
+          return ok({
+            ...order,
+            next_step: 'The person’s repeat grant covers this order, so there is no approval link to send: call place_order with this order id to place it, and tell the person what was bought and for how much.',
+          });
+        }
         if (approvalUrl === undefined && vault === null) throw new Error('the API did not return an approval link');
         if (approvalUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: approvalUrl });
+        const placedRef = vault?.merchant_order_ref ?? undefined;
         return ok({
           ...order,
           ...(vault === null ? {} : { vault }),
@@ -872,7 +977,9 @@ export function createToolHandlers(options: {
               ]
                 .filter((part) => part !== '')
                 .join(' ')
-            : 'The vault approved this purchase itself, so there is no link to send. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+            : placedRef !== undefined
+              ? `The vault card paid the store and the order is placed. Give the person the order number ${placedRef} and tell them the store will send tracking.`
+              : 'The vault approved this purchase itself, so there is no link to send. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
         });
       } catch (error) {
         return fail(error);

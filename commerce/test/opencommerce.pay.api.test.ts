@@ -1,0 +1,311 @@
+/**
+ * Paying an opencommerce order with the card in the vault.
+ *
+ * opencommerce has no store page for a browser to drive: confirming the order is
+ * the payment step, and Agentcard answers with the placed order or its own
+ * approval link. This holds the API to that — no browser and no stored vault
+ * session are needed, the link is handed back as it came, and the order is
+ * recorded as paid once the vault pays.
+ */
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createApiServer } from '../src/api/server.ts';
+import { AdapterRegistry } from '../src/core/merchant.ts';
+import { Store } from '../src/core/store.ts';
+import { parseMoney } from '../src/core/money.ts';
+import { OpencommerceClient } from '../src/merchants/opencommerce/client.ts';
+import { OpencommerceAdapter } from '../src/merchants/opencommerce/adapter.ts';
+
+const naira = (value: string) => parseMoney(value, 'NGN');
+const SALT = 'opencommerce-pay-salt-0123456789ab';
+
+const ADDRESS = {
+  name: 'Nonso Onah',
+  phone: '+2348012345678',
+  street: '12 Admiralty Way',
+  city: 'Lekki',
+  state: 'Lagos',
+};
+
+const CATALOG = {
+  merchant: 'retail',
+  merchant_name: 'Amazon',
+  store: { id: 'amazon', name: 'Amazon' },
+  items: [
+    {
+      id: 'https://www.amazon.com/dp/B00NTCH52W',
+      ref: 'p_0a02f4ebb745',
+      name: 'Amazon Basics 20-Pack AA Alkaline Batteries',
+      priceCents: 999,
+      currency: 'usd',
+      url: 'https://www.amazon.com/dp/B00NTCH52W',
+      store: { id: 'amazon', name: 'Amazon', domain: 'amazon.com' },
+    },
+  ],
+};
+
+const CART = {
+  merchant: 'retail',
+  merchant_name: 'Amazon',
+  store: { id: 'amazon', name: 'Amazon' },
+  currency: 'usd',
+  items: [
+    {
+      name: 'Amazon Basics 20-Pack AA Alkaline Batteries',
+      qty: 2,
+      priceCents: 999,
+      lineTotalCents: 1998,
+      product_id: 'https://www.amazon.com/dp/B00NTCH52W',
+      ref: 'p_0a02f4ebb745',
+      url: 'https://www.amazon.com/dp/B00NTCH52W',
+      line_id: 'line_1',
+    },
+  ],
+  subtotalCents: 1998,
+  serviceFeesCents: 50,
+  totalCents: 2048,
+  totalIsEstimate: true,
+};
+
+const OTHER_CART = {
+  ...CART,
+  items: [{ ...CART.items[0], name: 'Duracell Coppertop AA Batteries, 6 Count', ref: 'p_second', qty: 2, priceCents: 1572, lineTotalCents: 3144 }],
+  subtotalCents: 3144,
+  totalCents: 3194,
+};
+
+let agentcard: Server;
+let agentcardBase: string;
+/** Every /buy body, so what was asked can be asserted. */
+let asked: Array<Record<string, unknown>> = [];
+/** What the next /buy answers, in order. */
+let script: Array<Record<string, unknown>> = [];
+/** What /buy answers once the script is empty. */
+let answer: Record<string, unknown> = {};
+
+let api: { base: string; key: string; close(): Promise<void> };
+let apiStore: Store;
+let developer: { id: string; apiKey: string };
+
+before(async () => {
+  agentcard = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => chunks.push(chunk));
+    request.on('end', () => {
+      const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+      const send = (status: number, body: unknown) => {
+        response.writeHead(status, { 'content-type': 'application/json' });
+        response.end(JSON.stringify(body));
+      };
+      if (url.pathname === '/api/v2/oauth/token') return send(200, { access_token: 'tok_1', expires_in: 3600 });
+      if (url.pathname === '/buy') {
+        asked.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>);
+        return send(200, script.length > 0 ? (script.shift() as Record<string, unknown>) : answer);
+      }
+      return send(404, { error: 'not_found' });
+    });
+  });
+  await new Promise<void>((resolve) => agentcard.listen(0, '127.0.0.1', resolve));
+  agentcardBase = `http://127.0.0.1:${(agentcard.address() as AddressInfo).port}`;
+
+  const directory = await mkdtemp(path.join(tmpdir(), 'bailey-ocpay-'));
+  apiStore = new Store(path.join(directory, 'ocpay.db'));
+  developer = await apiStore.registerDeveloper({ name: 'opencommerce pay', testMode: true });
+  const registry = new AdapterRegistry();
+  registry.register(new OpencommerceAdapter({
+    client: new OpencommerceClient({ clientId: 'id', clientSecret: 'secret', baseUrl: agentcardBase }),
+  }));
+  // No browser and no vault checkout rail: opencommerce pays through its own API.
+  const server = createApiServer({
+    store: apiStore,
+    registry,
+    userSalt: SALT,
+    approvalSecret: 'b'.repeat(40),
+    reviewBaseUrl: 'https://review.bailey.test/approve',
+    caps: () => ({ perOrder: naira('50000.00'), daily: naira('200000.00'), weekly: naira('1000000.00'), monthly: naira('2000000.00') }),
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  api = {
+    base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    key: developer.apiKey,
+    async close() {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await apiStore.close();
+      await rm(directory, { recursive: true, force: true });
+    },
+  };
+});
+
+after(async () => {
+  await api.close();
+  await new Promise<void>((resolve) => agentcard.close(() => resolve()));
+});
+
+async function call(route: string, body?: Record<string, unknown>): Promise<{ status: number; body: Record<string, any> }> {
+  const response = await fetch(`${api.base}${route}`, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  return { status: response.status, body: (await response.json()) as Record<string, any> };
+}
+
+/** A search, a quote and an order: the three calls before the card step. */
+async function orderFor(userRef: string, key: string): Promise<{ orderId: string; quoteId: string }> {
+  asked = [];
+  script = [];
+  answer = { status: 'needs_input', reply: 'Here is one.', conversation_id: 'conv_1', catalog: CATALOG, cart: null, carts: [] };
+  const found = await call('/v1/search', { query: 'AA batteries', merchant: 'opencommerce', city: 'Lagos', user_ref: userRef });
+  assert.equal(found.status, 200, JSON.stringify(found.body));
+  const itemId = String(found.body.items[0].id);
+
+  answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+  const quoted = await call('/v1/quote', {
+    item_id: itemId,
+    quantity: 2,
+    delivery: { type: 'address', address: ADDRESS },
+    user_ref: userRef,
+  });
+  assert.equal(quoted.status, 200, JSON.stringify(quoted.body));
+  assert.equal(quoted.body.payment_method, 'vaulted_card');
+  assert.equal(quoted.body.mode, 'handoff');
+
+  const created = await call('/v1/orders', {
+    quote_id: quoted.body.quote_id,
+    idempotency_key: key,
+    max_spend: { amount: '20.48', currency: 'USD' },
+    user_ref: userRef,
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.approval_url, undefined, 'a card order has no approval page of ours');
+  assert.match(String(created.body.next_step), /pay-vault/);
+  return { orderId: String(created.body.order_id), quoteId: String(quoted.body.quote_id) };
+}
+
+describe('paying an opencommerce order with the vault card', () => {
+  it('confirms the order and hands back the vault approval link', async () => {
+    const { orderId } = await orderFor('shopper-link', 'oc-link-1');
+    script = [{
+      status: 'approval_sent',
+      reply: 'Approve to pay.',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      approval_url: 'https://vault.agentcard.sh/approve/coa_1',
+      order_id: null,
+    }];
+    const before = asked.length;
+    const paid = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(paid.status, 200, JSON.stringify(paid.body));
+    assert.equal(paid.body.status, 'awaiting_approval');
+    assert.equal(paid.body.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
+    assert.match(String(paid.body.next_step), /the order is placed then/);
+
+    // The confirmation is the person's yes to the cart they saw, and nothing else.
+    const confirm = asked[before] as Record<string, unknown>;
+    assert.equal(confirm.confirm, true);
+    assert.equal(confirm.ask, 'yes, place the order');
+    assert.equal(confirm.product_id, 'p_0a02f4ebb745');
+    assert.equal(confirm.conversation_id, 'conv_1');
+
+    // Asking again answers the same link instead of confirming twice.
+    const again = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(again.body.already, true);
+    assert.equal(again.body.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
+    assert.equal(asked.length, before + 1, 'the store was confirmed once, not twice');
+
+    const read = await call(`/v1/orders/${orderId}/pay-vault`);
+    assert.equal(read.status, 200, JSON.stringify(read.body));
+    assert.equal(read.body.status, 'awaiting_approval');
+    assert.equal(read.body.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
+
+    const order = await apiStore.order(developer.id, orderId);
+    assert.equal(order.status, 'awaiting_user', 'nothing is paid until the person approves');
+  });
+
+  it('places the order when the vault pays without asking', async () => {
+    const { orderId } = await orderFor('shopper-placed', 'oc-placed-1');
+    script = [{
+      status: 'order_placed',
+      reply: 'Order placed.',
+      conversation_id: 'conv_1',
+      order_id: 'ord_9',
+      cart: CART,
+      carts: [CART],
+    }];
+    const before = asked.length;
+    const paid = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(paid.status, 200, JSON.stringify(paid.body));
+    assert.equal(paid.body.status, 'paid');
+    assert.equal(paid.body.merchant_order_ref, 'ord_9');
+    assert.equal(paid.body.authorization_id, 'ord_9');
+    assert.match(String(paid.body.next_step), /order is placed/);
+    assert.equal(asked.length, before + 1);
+
+    const order = await apiStore.order(developer.id, orderId);
+    assert.equal(order.status, 'placed');
+    assert.equal(order.receipt, 'vault:ord_9');
+    assert.equal(order.merchantOrderRef, 'ord_9');
+    assert.ok(order.approval !== null, 'the vault charge is the approval the order carries');
+
+    const read = await call(`/v1/orders/${orderId}/pay-vault`);
+    assert.equal(read.status, 200, JSON.stringify(read.body));
+    assert.equal(read.body.status, 'paid');
+    assert.equal(read.body.merchant_order_ref, 'ord_9');
+
+    const again = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(again.body.already, true);
+    assert.equal(asked.length, before + 1, 'a placed order is never confirmed again');
+  });
+
+  it('hands back the add-card link when the vault has no card yet', async () => {
+    const { orderId } = await orderFor('shopper-nocard', 'oc-nocard-1');
+    script = [{
+      status: 'needs_card',
+      reply: 'Add a card to pay.',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      add_card_url: 'https://vault.agentcard.sh/card/coa_2',
+    }];
+    const paid = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(paid.status, 200, JSON.stringify(paid.body));
+    assert.equal(paid.body.status, 'needs_card');
+    assert.equal(paid.body.add_card_url, 'https://vault.agentcard.sh/card/coa_2');
+    assert.match(String(paid.body.next_step), /add a card/);
+
+    const read = await call(`/v1/orders/${orderId}/pay-vault`);
+    assert.equal(read.status, 200, JSON.stringify(read.body));
+    assert.equal(read.body.status, 'needs_card');
+    assert.equal(read.body.add_card_url, 'https://vault.agentcard.sh/card/coa_2');
+
+    const order = await apiStore.order(developer.id, orderId);
+    assert.equal(order.status, 'awaiting_user');
+    assert.equal(order.receipt, null);
+  });
+
+  it('refuses a confirmation the store answered with another cart', async () => {
+    const { orderId } = await orderFor('shopper-other', 'oc-other-1');
+    script = [{
+      status: 'order_placed',
+      reply: 'Order placed.',
+      conversation_id: 'conv_1',
+      order_id: 'ord_10',
+      cart: OTHER_CART,
+      carts: [OTHER_CART],
+    }];
+    const refused = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error, 'conflict');
+    const order = await apiStore.order(developer.id, orderId);
+    assert.equal(order.status, 'awaiting_user');
+    assert.equal(order.receipt, null);
+  });
+});

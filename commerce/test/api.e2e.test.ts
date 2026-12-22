@@ -257,12 +257,12 @@ describe('the quickstart, end to end', async () => {
     const item = found.items[0];
     assert.ok(item);
     const quote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 });
-    assert.deepEqual(quote.payment_modes?.map((mode) => mode.name), ['Pay in the app', 'Bailey pays']);
+    assert.deepEqual(quote.payment_modes?.map((mode) => mode.name), ['Pay from your wallet in the app', 'Pay by card at checkout']);
     assert.deepEqual(quote.payment_modes?.map((mode) => mode.who_pays), ['you', 'Bailey']);
     assert.match(quote.say_this ?? '', /Jumia takes payment two ways/);
     assert.match(quote.say_this ?? '', /Which one\?$/);
     // The mode in force, not the mode code: this quote is a handoff.
-    assert.match(quote.paying ?? '', /^You are paying in Jumia's own app/);
+    assert.match(quote.paying ?? '', /^You are paying Jumia from your own account in its app/);
   });
 
   it('reports the funnel, consumers and per-merchant success', async () => {

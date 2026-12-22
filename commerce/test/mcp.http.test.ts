@@ -157,6 +157,10 @@ describe('the remote MCP endpoint', async () => {
       assert.equal(response.status, 200);
       const text = await response.text();
       assert.match(text, /bailey-commerce/);
+      // The instructions are what keep a model inside these tools; they say so even
+      // when the person never names Bailey.
+      assert.match(text, /even when they do not say/);
+      assert.match(text, /repeat_grant_id/);
       const list = await fetch(`${endpoint.url}/mcp`, {
         method: 'POST',
         headers: {
@@ -168,7 +172,7 @@ describe('the remote MCP endpoint', async () => {
       });
       assert.equal(list.status, 200);
       const listing = await list.text();
-      for (const tool of ['list_stocks', 'buy_stock', 'create_dca_plan', 'stock_portfolio', 'stock_wallets']) {
+      for (const tool of ['list_stocks', 'buy_stock', 'create_dca_plan', 'stock_portfolio', 'stock_wallets', 'repeat_grant']) {
         assert.ok(listing.includes(tool), `${tool} is served over HTTP`);
       }
     } finally {

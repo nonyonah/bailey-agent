@@ -10,6 +10,8 @@
  * airline's own `expires_at`, and no seat is booked until the person approves.
  */
 import type {
+  Address,
+  DeliveryTarget,
   ItemDetail,
   MerchantAdapter,
   MerchantContext,
@@ -26,7 +28,7 @@ import type {
 } from '../../core/merchant.ts';
 import { CommerceError } from '../../core/errors.ts';
 import { hashTerms } from '../../core/ids.ts';
-import { moneyFromUnits, type Money } from '../../core/money.ts';
+import { compareMoney, formatMoney, moneyFromUnits, type Money } from '../../core/money.ts';
 import {
   OpencommerceClient,
   type OpencommerceAnswer,
@@ -84,6 +86,11 @@ function ordinal(position: number): string {
   return ORDINALS[position - 1] ?? `number ${position}`;
 }
 
+/** How the server hears a choice: the product's place on the shelf and how many. */
+function pickWords(position: number, quantity: number): string {
+  return `the ${ordinal(position + 1)} one, quantity ${Math.max(1, Math.trunc(quantity))}`;
+}
+
 /** The departure time an airline names a flight by, from "… nonstop, 6:30am to 7:50am". */
 export function departureTime(name: string | undefined): string | undefined {
   const match = /(\d{1,2}:\d{2}\s*(?:am|pm))/i.exec(name ?? '');
@@ -112,14 +119,94 @@ export function nextFlightAnswer(reply: string, traveler: Traveler, time: string
   return null;
 }
 
-/** The cart a quote is about: the one holding the product, else the newest. */
-function cartFor(answer: OpencommerceAnswer, productId?: string): OpencommerceCart | null {
-  if (answer.carts.length === 0) return null;
-  if (productId !== undefined) {
-    const holding = answer.carts.find((cart) => (cart.items ?? []).some((line) => line.ref === productId));
-    if (holding) return holding;
+/**
+ * The cart a quote is about: one holding only the product asked for, at the
+ * quantity asked for. A cart holding something else, or more of it, is an earlier
+ * basket the conversation still has open, and pricing it would quote the wrong
+ * thing.
+ */
+function cartFor(answer: OpencommerceAnswer, productId: string, quantity: number): OpencommerceCart | null {
+  return answer.carts.find((cart) => {
+    const items = cart.items ?? [];
+    if (items.length === 0) return false;
+    if (!items.every((line) => line.ref === productId)) return false;
+    return items.reduce((count, line) => count + (line.qty ?? 1), 0) === quantity;
+  }) ?? null;
+}
+
+const DETAILS_ASK = /(full name|your name|email|phone|delivery address|shipping address|postal code|street address|house number)/i;
+const DETAILS_FAILED = /(couldn't|could not|can't|cannot|unable to) (match|find|verify|ship)/i;
+
+/**
+ * Whether the store is asking who the parcel is for and where it goes before it
+ * builds the cart. It asks in its own words and one field at a time, so the step
+ * it names is what counts; a refusal to match the address is not a question, and
+ * a seat's traveler is not a parcel's recipient.
+ */
+function asksForDetails(answer: OpencommerceAnswer): boolean {
+  if (answer.next_action === 'shipping_details' || answer.next_action === 'guest_details') return true;
+  if (answer.next_action !== null) return false;
+  if (/traveler|passenger|date of birth/i.test(answer.reply)) return false;
+  return DETAILS_ASK.test(answer.reply) && !DETAILS_FAILED.test(answer.reply);
+}
+
+/** Whether the server is asking before it drops the open cart. */
+function asksToClear(answer: OpencommerceAnswer): boolean {
+  return answer.carts.length > 0 && /clear your .*cart|can't undo|are you sure|confirm/i.test(answer.reply);
+}
+
+/** The fields the store asked for, in the words it reads; null when one is missing. */
+function detailsAnswer(reply: string, address: Address): string | null {
+  const said = reply.toLowerCase();
+  const place = [address.street, address.city, address.state, address.postalCode, address.country]
+    .filter((part): part is string => part !== undefined && part !== '')
+    .join(', ');
+  const parts: string[] = [];
+  if (/full name|\bname\b/.test(said)) parts.push(`Full name: ${address.name}.`);
+  if (/address|postal|zip|street|city|house number/.test(said)) parts.push(`Delivery address: ${place}.`);
+  if (/email|e-mail/.test(said)) {
+    if (address.email === undefined) return null;
+    parts.push(`Email: ${address.email}.`);
   }
-  return answer.carts[answer.carts.length - 1] ?? null;
+  if (/phone/.test(said)) parts.push(`Phone: ${address.phone}.`);
+  if (parts.length === 0) {
+    parts.push(`Full name: ${address.name}.`, `Delivery address: ${place}.`, `Phone: ${address.phone}.`);
+    if (address.email !== undefined) parts.push(`Email: ${address.email}.`);
+  }
+  return parts.join(' ');
+}
+
+function normaliseName(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+/**
+ * Where the product sits on a shelf built in another conversation: by its own id
+ * first, then by the name it was listed under there.
+ */
+function findOnShelf(products: readonly OpencommerceProduct[], productId: string, name: string): number {
+  const byId = products.findIndex((product) => product.product_id === productId);
+  if (byId !== -1) return byId;
+  const exact = products.findIndex((product) => product.name === name);
+  if (exact !== -1) return exact;
+  const wanted = normaliseName(name);
+  if (wanted.length < 12) return -1;
+  return products.findIndex((product) => {
+    const listed = normaliseName(product.name);
+    if (listed.length < 12) return false;
+    return listed === wanted || listed.includes(wanted) || wanted.includes(listed);
+  });
+}
+
+/** The count the carts hold a product at, when they hold it at all. */
+function heldQuantity(answer: OpencommerceAnswer, productId: string): number | null {
+  let held: number | null = null;
+  for (const cart of answer.carts) {
+    for (const line of cart.items ?? []) {
+      if (line.ref === productId) held = (held ?? 0) + (line.qty ?? 1);
+    }
+  }
+  return held;
 }
 
 function totalOf(cart: OpencommerceCart): Money | null {
@@ -153,7 +240,13 @@ export class OpencommerceAdapter implements MerchantAdapter {
    * person saw, and the shelf is what turns a product id back into the position the
    * server understands — it picks by ordinal ("the second one"), not by id.
    */
-  readonly #threads = new Map<string, { conversationId: string; products: readonly OpencommerceProduct[] }>();
+  readonly #threads = new Map<string, { conversationId: string; products: readonly OpencommerceProduct[]; query?: string }>();
+  /**
+   * The conversation each quote's cart lives in, and the id the cart holds the
+   * product under. A search between the quote and the yes opens another
+   * conversation, and a clean conversation lists the product under a new id.
+   */
+  readonly #quoted = new Map<string, { productId: string; conversationId: string }>();
 
   constructor(options: OpencommerceAdapterOptions) {
     this.#options = options;
@@ -177,24 +270,34 @@ export class OpencommerceAdapter implements MerchantAdapter {
    */
   async #ask(
     context: MerchantContext,
-    input: Omit<OpencommerceBuyInput, 'shopperId' | 'threadId' | 'conversationId'>,
+    input: Omit<OpencommerceBuyInput, 'shopperId' | 'threadId' | 'conversationId'> & { fresh?: boolean },
   ): Promise<OpencommerceAnswer> {
+    const { fresh, ...buy } = input;
     const threadId = this.#thread(context);
     const open = this.#threads.get(threadId);
     const answer = await this.#options.client.buy({
-      ...input,
+      ...buy,
       shopperId: context.userId,
       threadId,
-      ...(open === undefined ? {} : { conversationId: open.conversationId }),
+      ...(fresh || open === undefined ? {} : { conversationId: open.conversationId }),
     });
     if (answer.conversation_id !== null) {
       this.#threads.set(threadId, {
         conversationId: answer.conversation_id,
-        // A pick answers with the cart and no shelf, so the last shelf stands.
-        products: answer.products.length > 0 ? answer.products : (open?.products ?? []),
+        // A pick answers with the cart and no shelf, so the last shelf stands; a
+        // fresh start replaces the shelf even when it came back empty.
+        products: answer.products.length > 0 ? answer.products : (fresh ? [] : (open?.products ?? [])),
+        // The words that built the shelf stay with it, so a clean basket can be
+        // asked for the same thing again.
+        ...(open?.query === undefined ? {} : { query: open.query }),
       });
     }
     return answer;
+  }
+
+  /** The name the shelf gave a product, which is where a flight's time lives. */
+  #productName(context: MerchantContext, productId: string): string | undefined {
+    return this.#threads.get(this.#thread(context))?.products.find((product) => product.product_id === productId)?.name;
   }
 
   /**
@@ -204,11 +307,6 @@ export class OpencommerceAdapter implements MerchantAdapter {
    * find where the product sits, and the quantity is stated in the same breath —
    * otherwise the store repeats the quantity from the original request.
    */
-  /** The name the shelf gave a product, which is where a flight's time lives. */
-  #productName(context: MerchantContext, productId: string): string | undefined {
-    return this.#threads.get(this.#thread(context))?.products.find((product) => product.product_id === productId)?.name;
-  }
-
   #pick(context: MerchantContext, productId: string, quantity: number): string {
     const products = this.#threads.get(this.#thread(context))?.products ?? [];
     const at = products.findIndex((product) => product.product_id === productId);
@@ -219,12 +317,104 @@ export class OpencommerceAdapter implements MerchantAdapter {
         { product_id: productId },
       );
     }
-    const count = Math.max(1, Math.trunc(quantity));
-    return `the ${ordinal(at + 1)} one, quantity ${count}`;
+    return pickWords(at, quantity);
+  }
+
+  /**
+   * Drop the open order and price this product on a new one.
+   *
+   * The server starts a clean conversation only when it is asked for the product
+   * by name with no conversation id; the shelf it answers with is the one the
+   * pick then counts positions on. A fresh conversation lists the same product
+   * under its own id, so the name is what finds it again, and the id it answers
+   * with is the one the cart will hold.
+   */
+  async #freshPick(
+    context: MerchantContext,
+    productId: string,
+    quantity: number,
+  ): Promise<{ answer: OpencommerceAnswer; productId: string }> {
+    const threadId = this.#thread(context);
+    const open = this.#threads.get(threadId);
+    const name = this.#productName(context, productId);
+    if (name === undefined) {
+      throw new CommerceError(
+        'not_found',
+        'opencommerce no longer has that shelf in this chat; search again and pick from the new list',
+        { product_id: productId },
+      );
+    }
+    // A clean conversation starts from the person's own search words, asked again
+    // with no conversation id; the product is then found on the new shelf by name,
+    // because a fresh conversation lists the same product under its own id. When
+    // the fresh shelf does not hold it, the shelf the person saw is put back.
+    const shelf = await this.#ask(context, { ask: open?.query ?? name, newOrder: true, fresh: true });
+    const position = findOnShelf(shelf.products, productId, name);
+    if (position === -1) {
+      if (open === undefined) this.#threads.delete(threadId);
+      else this.#threads.set(threadId, open);
+      throw new CommerceError(
+        'not_found',
+        'opencommerce no longer lists that product; search again and pick from the new list',
+        { product_id: productId, reply: shelf.reply.trim().slice(0, 200) },
+      );
+    }
+    const freshId = shelf.products[position]?.product_id ?? productId;
+    if (cartFor(shelf, freshId, quantity) !== null) return { answer: shelf, productId: freshId };
+    const picked = await this.#ask(context, { ask: pickWords(position, quantity), productId: freshId });
+    return { answer: picked, productId: freshId };
+  }
+
+  /**
+   * Pick the product and read the cart the store built for it.
+   *
+   * Three things the live server does shape this. A repeated pick adds to the
+   * basket it already holds, so the count is set rather than added. A pick made
+   * while an earlier basket is open is answered with that basket, or with a
+   * request for the address, so the old basket is dropped and the pick made
+   * again. A store that has not shipped to this person asks who and where first
+   * and builds nothing until it is told. Only when none of that leaves this
+   * item's cart does the pick move to a clean conversation.
+   */
+  async #pickFor(
+    context: MerchantContext,
+    productId: string,
+    count: number,
+    delivery: DeliveryTarget,
+  ): Promise<{ answer: OpencommerceAnswer; productId: string }> {
+    const pick = () => this.#ask(context, { ask: this.#pick(context, productId, count), productId });
+    let wanted = productId;
+    let answer = await pick();
+    const held = heldQuantity(answer, wanted);
+    if (cartFor(answer, wanted, count) === null && held !== null && held !== count) {
+      answer = await this.#ask(context, { ask: `set the quantity to ${count}` });
+    }
+    if (cartFor(answer, wanted, count) === null && answer.carts.length > 0) {
+      let cleared = await this.#ask(context, { ask: 'clear the cart' });
+      if (asksToClear(cleared)) cleared = await this.#ask(context, { ask: 'yes' });
+      answer = cleared.carts.length === 0 ? await pick() : cleared;
+    }
+    if (cartFor(answer, wanted, count) === null && answer.carts.length > 0) {
+      const fresh = await this.#freshPick(context, productId, count);
+      answer = fresh.answer;
+      wanted = fresh.productId;
+    }
+    if (cartFor(answer, wanted, count) === null && answer.carts.length === 0 && delivery.type === 'address') {
+      for (let turn = 0; turn < 6 && answer.carts.length === 0 && asksForDetails(answer); turn += 1) {
+        const said = detailsAnswer(answer.reply, delivery.address);
+        if (said === null) break;
+        answer = await this.#ask(context, { ask: said });
+      }
+    }
+    return { answer, productId: wanted };
   }
 
   async search(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
     const answer = await this.#ask(context, { ask: input.query, newOrder: false });
+    // The words that built this shelf are what a clean basket is asked for again.
+    const threadId = this.#thread(context);
+    const open = this.#threads.get(threadId);
+    if (open !== undefined) this.#threads.set(threadId, { ...open, query: input.query });
     const limit = Math.min(Math.max(input.limit, 1), 20);
     const items = answer.products.slice(0, limit).flatMap((product) => {
       const price = moneyOf(product.price?.amount_cents, product.price?.currency);
@@ -273,18 +463,18 @@ export class OpencommerceAdapter implements MerchantAdapter {
 
   async quote(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms> {
     const { productId } = parseOpencommerceItemId(request.itemId);
+    const count = Math.max(1, Math.trunc(request.quantity));
     // Picking the product is what puts it in the cart; nothing is confirmed here.
-    let answer = await this.#ask(context, {
-      ask: this.#pick(context, productId, request.quantity),
-      productId,
-    });
+    const picked = await this.#pickFor(context, productId, count, request.delivery);
+    let answer = picked.answer;
+    const wanted = picked.productId;
     // A seat is not a parcel. The airline asks who is flying one question at a time,
     // then asks which flight again by its departure time, and builds no cart until
     // it has all of it. Each answer is chosen from the question it was asked, so a
     // store that merges two questions into one still gets answered.
     if (answer.carts.length === 0 && request.traveler !== undefined) {
       const traveler = request.traveler;
-      const time = departureTime(this.#productName(context, productId));
+      const time = departureTime(this.#productName(context, wanted));
       for (let turn = 0; turn < 8 && answer.carts.length === 0; turn += 1) {
         const said = nextFlightAnswer(answer.reply, traveler, time);
         if (said === null) break;
@@ -298,12 +488,32 @@ export class OpencommerceAdapter implements MerchantAdapter {
         { reply: answer.reply.trim().slice(0, 300) },
       );
     }
-    const cart = cartFor(answer, productId);
+    if (
+      answer.carts.length === 0
+      && request.traveler === undefined
+      && request.delivery.type !== 'address'
+      && asksForDetails(answer)
+    ) {
+      throw new CommerceError(
+        'invalid_input',
+        'this store ships to a street address: quote it with the address — name, phone, street, city, state and email',
+        { reply: answer.reply.trim().slice(0, 300) },
+      );
+    }
+    const cart = cartFor(answer, wanted, count);
     const total = cart === null ? null : totalOf(cart);
     if (cart === null || total === null) {
+      const said = answer.reply.trim();
+      const held = heldQuantity(answer, wanted);
+      if (held !== null) {
+        throw new CommerceError(
+          'store_unavailable',
+          `opencommerce priced that at quantity ${held} instead of ${count}${said === '' ? '' : `: ${said.slice(0, 200)}`}`,
+          { status: answer.status, next_action: answer.next_action, product_id: productId, quantity: held },
+        );
+      }
       // The store said why in its own words — a delivery minimum, a pickup-only
       // item, a size it no longer has — and that is more use than a bare refusal.
-      const said = answer.reply.trim();
       throw new CommerceError(
         'store_unavailable',
         said === '' ? 'opencommerce built no cart to price' : `opencommerce built no cart to price: ${said.slice(0, 300)}`,
@@ -325,7 +535,7 @@ export class OpencommerceAdapter implements MerchantAdapter {
     const fees = moneyOf(cart.serviceFeesCents, cart.currency);
     const zero: Money = { currency: total.currency, units: 0 };
     const now = this.#now;
-    return {
+    const terms: QuoteTerms = {
       merchant: this.id,
       itemId: request.itemId,
       title: first?.title ?? cart.merchant_name ?? 'opencommerce order',
@@ -352,6 +562,14 @@ export class OpencommerceAdapter implements MerchantAdapter {
       expiresAt: now + (this.#options.quoteTtlSeconds ?? 90) * 1000,
       ...(lines.length > 1 ? { lines } : {}),
     };
+    if (answer.conversation_id !== null) {
+      this.#quoted.set(hashTerms(terms), { productId: wanted, conversationId: answer.conversation_id });
+      if (this.#quoted.size > 200) {
+        const oldest = this.#quoted.keys().next().value;
+        if (oldest !== undefined) this.#quoted.delete(oldest);
+      }
+    }
+    return terms;
   }
 
   /**
@@ -359,16 +577,47 @@ export class OpencommerceAdapter implements MerchantAdapter {
    * it is the only thing that books a seat or places an order.
    */
   async startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
+    const quoted = this.#quoted.get(hashTerms(request.terms));
     const { productId } = parseOpencommerceItemId(request.terms.itemId);
+    const wanted = quoted?.productId ?? productId;
+    const threadId = this.#thread(context);
+    const open = this.#threads.get(threadId);
+    if (quoted !== undefined && open !== undefined && open.conversationId !== quoted.conversationId) {
+      // A search since the quote opened another conversation; the cart quoted is
+      // still in the one that built it.
+      this.#threads.set(threadId, { ...open, conversationId: quoted.conversationId });
+    }
     const answer = await this.#ask(context, {
       ask: 'yes, place the order',
-      productId,
+      productId: wanted,
       confirm: true,
     });
     if (answer.status === 'declined') {
       throw new CommerceError('payment_failed', `opencommerce declined the order: ${answer.decline_code ?? 'no reason given'}`, {
         decline_code: answer.decline_code,
       });
+    }
+    // The confirmation is only this order's when the cart it answered with is this
+    // item at the quantity quoted. A different basket means the conversation had
+    // moved on, and reporting it as this purchase would be a lie.
+    const confirmed = cartFor(answer, wanted, request.terms.quantity);
+    if (answer.carts.length > 0 && confirmed === null) {
+      throw new CommerceError('conflict', 'opencommerce confirmed a different cart than the one quoted; quote again', {
+        status: answer.status,
+        ...(answer.order_id === null ? {} : { order_id: answer.order_id }),
+      });
+    }
+    const confirmedTotal = confirmed === null ? null : totalOf(confirmed);
+    if (
+      confirmedTotal !== null
+      && confirmedTotal.currency === request.maxSpend.currency
+      && compareMoney(confirmedTotal, request.maxSpend) > 0
+    ) {
+      throw new CommerceError(
+        'approval_changed',
+        `the store's total is now ${formatMoney(confirmedTotal)} ${confirmedTotal.currency}, above the ${formatMoney(request.maxSpend)} ${request.maxSpend.currency} approved; quote again`,
+        { total: confirmedTotal, max_spend: request.maxSpend },
+      );
     }
     if (answer.order_id !== null) return { merchantOrderId: answer.order_id };
     // An approval link is the person's next step, not an order: hand back the
@@ -377,6 +626,13 @@ export class OpencommerceAdapter implements MerchantAdapter {
     if (approval !== undefined) {
       throw new CommerceError('approval_required', 'the person approves this purchase on the link before anything is charged', {
         approval_url: approval.url,
+        conversation_id: answer.conversation_id,
+      });
+    }
+    const addCard = answer.links.find((link) => link.kind === 'add_card');
+    if (addCard !== undefined) {
+      throw new CommerceError('approval_required', 'the person needs to add a card in the vault before this order can be paid', {
+        add_card_url: addCard.url,
         conversation_id: answer.conversation_id,
       });
     }
