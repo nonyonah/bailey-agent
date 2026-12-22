@@ -34,12 +34,16 @@ export interface VaultPaymentView {
   status: string;
   authorization_id: string | null;
   approval_url?: string | null;
+  /** When the vault has no card for the person yet: where they add one. */
+  add_card_url?: string | null;
   amount_display?: string | null;
   expires_at?: string | null;
   charged_amount?: number | null;
   charged_kind?: string | null;
   reason?: string | null;
   already?: boolean;
+  /** The store's own order number, when the vault paid the store through its API. */
+  merchant_order_ref?: string | null;
   next_step: string;
 }
 
@@ -56,6 +60,8 @@ export interface SearchItem {
   readonly merchant: string;
   readonly title: string;
   readonly price: Money;
+  /** The store's own price when it was converted into the person's money. */
+  readonly price_original?: Money;
   readonly image: string;
   readonly url: string;
 }
@@ -70,6 +76,10 @@ export interface QuoteView {
   readonly fees: { readonly delivery: Money; readonly service: Money; readonly other: readonly Money[] };
   readonly delivery: string;
   readonly total: Money;
+  /** The same total in naira at the market rate, when the store prices in dollars. */
+  readonly total_local?: Money;
+  /** Naira per dollar the local total was converted at. */
+  readonly fx_rate?: number;
   readonly total_is_final: boolean;
   readonly payment_method: string;
   readonly mode: 'handoff' | 'browser';
@@ -103,6 +113,29 @@ export interface OrderView {
   readonly receipt: string | null;
   readonly updated_at: string;
   readonly approval_url?: string;
+  /** Present when a person's repeat grant covered this order's approval. */
+  readonly repeat_grant?: RepeatGrantView;
+  readonly next_step?: string;
+}
+
+/** A person's explicit permission for their agent to repeat one purchase. */
+export interface RepeatGrantView {
+  readonly grant_id: string;
+  readonly status: 'pending_approval' | 'active' | 'ended' | 'revoked';
+  readonly merchant: string;
+  readonly item_id: string;
+  readonly title: string;
+  readonly quantity: number;
+  readonly max_per_order: Money;
+  readonly max_runs: number;
+  readonly runs_used: number;
+  readonly runs_left: number;
+  readonly expires_at: string;
+  readonly approved_at: string | null;
+  readonly summary: string;
+  readonly approval_url?: string;
+  readonly terms?: unknown;
+  readonly next_step?: string;
 }
 
 /** The tokenized-stock catalogue plus the rules this deployment enforces. */
@@ -321,6 +354,9 @@ export interface StreetAddress {
   readonly street: string;
   readonly city: string;
   readonly state: string;
+  readonly email?: string;
+  readonly postal_code?: string;
+  readonly country?: string;
 }
 
 export type Delivery =
@@ -670,6 +706,8 @@ export class CommerceClient {
     idempotencyKey: string;
     maxSpend: Money;
     userRef: string;
+    /** A repeat grant the person already approved, when this is a repeat buy. */
+    repeatGrantId?: string;
   }) {
     return this.#call<OrderView>('/v1/orders', {
       method: 'POST',
@@ -679,7 +717,52 @@ export class CommerceClient {
         idempotency_key: input.idempotencyKey,
         max_spend: input.maxSpend,
         user_ref: input.userRef,
+        ...(input.repeatGrantId ? { repeat_grant_id: input.repeatGrantId } : {}),
       }),
+    });
+  }
+
+  /**
+   * Ask the person to grant permission for repeat buys of one item.
+   *
+   * The answer carries an approval link; the grant is pending until the person
+   * approves its terms with their passkey. Nothing here can approve it.
+   */
+  requestRepeatGrant(input: {
+    userRef: string;
+    merchant: string;
+    itemId: string;
+    title?: string;
+    quantity?: number;
+    maxPerOrder: Money;
+    maxRuns?: number;
+    expiresInDays?: number;
+  }) {
+    return this.#call<RepeatGrantView & { terms: unknown; terms_hash: string; link_expires_at: string; approval_url: string; next_step: string }>('/v1/repeat-grants', {
+      method: 'POST',
+      body: JSON.stringify({
+        user_ref: input.userRef,
+        merchant: input.merchant,
+        item_id: input.itemId,
+        ...(input.title ? { title: input.title } : {}),
+        ...(input.quantity === undefined ? {} : { quantity: input.quantity }),
+        max_per_order: input.maxPerOrder,
+        ...(input.maxRuns === undefined ? {} : { max_runs: input.maxRuns }),
+        ...(input.expiresInDays === undefined ? {} : { expires_in_days: input.expiresInDays }),
+      }),
+    });
+  }
+
+  /** Every repeat grant this person has asked for or been given, newest first. */
+  repeatGrants(userRef: string) {
+    return this.#call<{ grants: RepeatGrantView[]; note: string }>(`/v1/repeat-grants?user_ref=${encodeURIComponent(userRef)}`);
+  }
+
+  /** End a grant now; the agent has to ask the person again. */
+  revokeRepeatGrant(grantId: string, userRef: string) {
+    return this.#call<RepeatGrantView & { revoked: boolean; next_step: string }>(`/v1/repeat-grants/${encodeURIComponent(grantId)}/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({ user_ref: userRef }),
     });
   }
 

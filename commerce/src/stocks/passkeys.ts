@@ -119,8 +119,8 @@ export class Passkeys {
     });
   }
 
-  /** The options the page hands to `navigator.credentials.get`. */
-  async approvalOptions(userRefHash: string, terms: SendTerms): Promise<{ challengeId: string; options: unknown }> {
+  /** The options the page hands to `navigator.credentials.get`, bound to one subject. */
+  async approvalOptionsFor(userRefHash: string, subject: string): Promise<{ challengeId: string; options: unknown }> {
     const passkey = await this.#store.stockPasskey(userRefHash);
     if (!passkey) {
       throw new CommerceError('approval_required', 'this person has no passkey yet; open the page to enroll one');
@@ -136,28 +136,35 @@ export class Passkeys {
       userRefHash,
       kind: 'approve',
       challenge: options.challenge,
-      subject: termsHash(terms),
+      subject,
       expiresAt: this.#now() + CHALLENGE_MS,
     });
     return { challengeId: id, options };
   }
 
+  /** The options the page hands to `navigator.credentials.get`. */
+  async approvalOptions(userRefHash: string, terms: SendTerms): Promise<{ challengeId: string; options: unknown }> {
+    return this.approvalOptionsFor(userRefHash, termsHash(terms));
+  }
+
   /**
-   * Verify one assertion and, only then, record the approval. The subject check
-   * is what keeps a page that was showing different terms from approving these.
+   * Verify one assertion against the subject its challenge was minted for. The
+   * subject check is what keeps a page that was showing different terms from
+   * approving these.
    */
-  async verifyApproval(
+  async verifyApprovalFor(
     userRefHash: string,
     challengeId: string,
     response: AuthenticationResponseJSON,
-    terms: SendTerms,
+    subject: string,
+    changed = 'the terms changed since the page was opened; nothing was approved',
   ): Promise<void> {
     const stored = await this.#store.takeStockChallenge(challengeId, userRefHash, this.#now());
     if (!stored || stored.kind !== 'approve') {
       throw new CommerceError('approval_required', 'that approval expired; open the page again');
     }
-    if (stored.subject !== termsHash(terms)) {
-      throw new CommerceError('approval_changed', 'the transfer changed since the page was opened; nothing was approved');
+    if (stored.subject !== subject) {
+      throw new CommerceError('approval_changed', changed);
     }
     const passkey = await this.#store.stockPasskey(userRefHash);
     if (!passkey) throw new CommerceError('approval_required', 'this person has no passkey');
@@ -178,7 +185,18 @@ export class Passkeys {
       throw new CommerceError('approval_required', 'the passkey did not verify; nothing was approved');
     }
     await this.#store.bumpStockPasskey(userRefHash, verified.authenticationInfo.newCounter);
-    await this.#store.saveSendApproval(userRefHash, termsHash(terms), this.#now());
+  }
+
+  /** Verify one assertion and, only then, record the send approval it carries. */
+  async verifyApproval(
+    userRefHash: string,
+    challengeId: string,
+    response: AuthenticationResponseJSON,
+    terms: SendTerms,
+  ): Promise<void> {
+    const subject = termsHash(terms);
+    await this.verifyApprovalFor(userRefHash, challengeId, response, subject, 'the transfer changed since the page was opened; nothing was approved');
+    await this.#store.saveSendApproval(userRefHash, subject, this.#now());
   }
 
   /** Whether this person has enrolled a passkey. */

@@ -271,14 +271,16 @@ export class CoinGeckoStocks {
 
   /**
    * A pro key and a demo key each only answer on their own host, so the pair is
-   * worked out once from a ping rather than guessed from the key's shape.
+   * worked out once from a ping rather than guessed from the key's shape. A ping
+   * that could not be answered — a timeout, a 5xx, a rate limit — decides
+   * nothing: the mode stays open so the next call asks again instead of locking
+   * the deployment onto the wrong host forever.
    */
   async #base(): Promise<string> {
     if (this.#mode === null) {
       if (this.#key === '') {
         this.#mode = 'keyless';
       } else {
-        let demo = false;
         try {
           const response = await this.#fetch(`${PRO_BASE}/ping`, {
             headers: { accept: 'application/json', 'x-cg-pro-api-key': this.#key },
@@ -289,11 +291,12 @@ export class CoinGeckoStocks {
             return PRO_BASE;
           }
           const body = (await response.json().catch(() => ({}))) as { error_code?: number };
-          demo = body.error_code === 10011;
+          if (body.error_code === 10011) this.#mode = 'demo';
+          else if (body.error_code === 10010) this.#mode = 'pro';
+          else return DEMO_BASE;
         } catch {
-          demo = true;
+          return DEMO_BASE;
         }
-        this.#mode = demo ? 'demo' : 'keyless';
       }
     }
     return this.#mode === 'pro' ? PRO_BASE : DEMO_BASE;
@@ -306,29 +309,46 @@ export class CoinGeckoStocks {
         'CoinGecko onchain data needs an API key, so liquidity could not be checked',
       );
     }
-    const url = new URL(`${await this.#base()}${path}`);
-    for (const [name, value] of Object.entries(params)) url.searchParams.set(name, value);
-    const headers: Record<string, string> = { accept: 'application/json', 'user-agent': 'Bailey-commerce/0.1' };
-    if (this.#key !== '') {
-      headers[this.#mode === 'pro' ? 'x-cg-pro-api-key' : 'x-cg-demo-api-key'] = this.#key;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const base = await this.#base();
+      const url = new URL(`${base}${path}`);
+      for (const [name, value] of Object.entries(params)) url.searchParams.set(name, value);
+      const headers: Record<string, string> = { accept: 'application/json', 'user-agent': 'Bailey-commerce/0.1' };
+      if (this.#key !== '') {
+        headers[this.#mode === 'pro' ? 'x-cg-pro-api-key' : 'x-cg-demo-api-key'] = this.#key;
+      }
+      let response: Response;
+      try {
+        response = await this.#fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
+      } catch {
+        throw new CommerceError('store_unavailable', 'CoinGecko is unreachable');
+      }
+      if (response.status === 429) {
+        throw new CommerceError('rate_limited', 'CoinGecko rate-limited this deployment; nothing was bought', { status: 429 });
+      }
+      if (!response.ok) {
+        // A key on the wrong host answers with CoinGecko's own code: 10010 is a pro
+        // key on the public host, 10011 a demo key on the pro host. Switch once
+        // and ask again rather than failing every read from then on.
+        const body = (await response.json().catch(() => ({}))) as { error_code?: number };
+        if (this.#key !== '' && body.error_code === 10010 && this.#mode !== 'pro') {
+          this.#mode = 'pro';
+          continue;
+        }
+        if (this.#key !== '' && body.error_code === 10011 && this.#mode !== 'demo') {
+          this.#mode = 'demo';
+          continue;
+        }
+        throw new CommerceError('store_unavailable', `CoinGecko answered HTTP ${response.status} for ${path}`);
+      }
+      if (this.#mode === null) this.#mode = base === PRO_BASE ? 'pro' : 'demo';
+      try {
+        return (await response.json()) as T;
+      } catch {
+        throw new CommerceError('store_unavailable', 'CoinGecko returned invalid JSON');
+      }
     }
-    let response: Response;
-    try {
-      response = await this.#fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
-    } catch {
-      throw new CommerceError('store_unavailable', 'CoinGecko is unreachable');
-    }
-    if (response.status === 429) {
-      throw new CommerceError('rate_limited', 'CoinGecko rate-limited this deployment; nothing was bought', { status: 429 });
-    }
-    if (!response.ok) {
-      throw new CommerceError('store_unavailable', `CoinGecko answered HTTP ${response.status} for ${path}`);
-    }
-    try {
-      return (await response.json()) as T;
-    } catch {
-      throw new CommerceError('store_unavailable', 'CoinGecko returned invalid JSON');
-    }
+    throw new CommerceError('store_unavailable', `CoinGecko refused the API key for ${path}`);
   }
 }
 

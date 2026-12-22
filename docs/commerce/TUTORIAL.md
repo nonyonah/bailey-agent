@@ -57,10 +57,27 @@ You approve the exact fare, and the booking is made. Cancelling is a separate,
 explicit step: Bailey quotes the refund first, and only cancels after you agree to
 that amount in a later message.
 
+## Repeat buys
+
+> **You:** buy the same rice again every month, without asking me each time
+
+Repeat buys are **your permission to give, and no one else's**. Bailey asks for a
+grant and sends you one link; the grant exists only after you approve its exact
+terms with your passkey: the item, the shop, the most one order may cost, how many
+orders it covers, and the date it ends. Your agent can ask for a grant and use it,
+but it cannot approve one, and neither can a store or anyone holding an API key.
+
+While a grant is active, your agent can place a repeat order inside those terms
+without sending you another approval link. Anything outside them — another item,
+a higher price, one order too many, or after the end date — is refused and needs
+your approval again. You can revoke a grant at any time, and the card vault's own
+rules still apply to every charge.
+
 ## What Bailey will never do
 
 - Ask for your card number, CVV, PIN or a one-time code in chat.
 - Approve a purchase for you, or approve a total you have not seen.
+- Grant itself permission to repeat a purchase, or widen a grant you gave.
 - Say an order is placed before the store says it is.
 - Spend more than the ceiling you approved, or more than your limits allow.
 

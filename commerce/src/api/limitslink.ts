@@ -180,6 +180,72 @@ export function passkeyLink(input: {
   };
 }
 
+/**
+ * The page where a person grants their agent permission to repeat one purchase.
+ *
+ * The link names the person and the grant request, nothing more; the grant's own
+ * terms are read from the API and the passkey approval is bound to their hash.
+ */
+const GRANT_TTL_SECONDS = 24 * 60 * 60;
+
+function grantSignature(secret: string, userRefHash: string, expiresAt: number, grantId: string): string {
+  return createHmac('sha256', secret)
+    .update(`grant.${userRefHash}.${expiresAt}.${grantId}`)
+    .digest('hex')
+    .slice(0, 40);
+}
+
+export function grantLink(input: {
+  secret: string;
+  origin: string;
+  userRefHash: string;
+  grantId: string;
+  now?: number;
+  ttlSeconds?: number;
+}): { url: string; expires_at: string } {
+  const at = input.now ?? Date.now();
+  const expiresAt = Math.floor(at / 1000) + (input.ttlSeconds ?? GRANT_TTL_SECONDS);
+  const sig = grantSignature(input.secret, input.userRefHash, expiresAt, input.grantId);
+  const query = new URLSearchParams({
+    grant: input.grantId,
+    u: input.userRefHash,
+    until: String(expiresAt),
+    sig,
+  });
+  return {
+    url: `${input.origin.replace(/\/$/, '')}/approve?${query.toString()}`,
+    expires_at: new Date(expiresAt * 1000).toISOString(),
+  };
+}
+
+export function readGrantLink(input: {
+  secret: string;
+  userRefHash: string | null;
+  until: string | null;
+  sig: string | null;
+  grantId: string | null;
+  now?: number;
+}): { ok: true; userRefHash: string; grantId: string } | { ok: false; reason: string } {
+  const userRefHash = String(input.userRefHash ?? '');
+  if (!HASH.test(userRefHash)) return { ok: false, reason: 'This link is missing who it is for.' };
+  const grantId = String(input.grantId ?? '');
+  if (!/^rgr_[0-9a-f]{24}$/.test(grantId)) return { ok: false, reason: 'This link is missing which grant it approves.' };
+  const expiresAt = Number(input.until ?? '');
+  if (!Number.isSafeInteger(expiresAt)) return { ok: false, reason: 'This link is malformed.' };
+  if (expiresAt * 1000 <= (input.now ?? Date.now())) {
+    return { ok: false, reason: 'This link has expired. Ask Bailey for a fresh one.' };
+  }
+  const presented = String(input.sig ?? '');
+  if (!/^[0-9a-f]{40}$/.test(presented)) return { ok: false, reason: 'This link is malformed.' };
+  const expected = grantSignature(input.secret, userRefHash, expiresAt, grantId);
+  const a = Buffer.from(presented, 'hex');
+  const b = Buffer.from(expected, 'hex');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { ok: false, reason: 'This link was not made here. Ask Bailey for a fresh one.' };
+  }
+  return { ok: true, userRefHash, grantId };
+}
+
 /** The digest the link is signed over, so a page cannot be shown other terms. */
 export function termsDigest(terms: { chain: string; asset: string; to: string; amount: string }): string {
   const to = terms.chain === 'base' ? terms.to.toLowerCase() : terms.to;

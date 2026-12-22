@@ -1,5 +1,6 @@
 import { LandingPage } from "@/landing";
 import { ApprovePage } from "@/pages/approve";
+import { GrantApprovePage } from "@/pages/grant";
 import { LimitsPage } from "@/pages/limits";
 import { PasskeyPage } from "@/pages/passkey";
 import { VaultPage } from "@/pages/vault";
@@ -9,7 +10,10 @@ const path = window.location.pathname.replace(/\/+$/, "") || "/";
 export function App() {
   if (path === "/") return <LandingPage />;
   if (path === "/limits") return <LimitsPage />;
-  if (path === "/approve") return <ApprovePage />;
+  if (path === "/approve") {
+    // A repeat-buy grant link carries `grant=`; a transfer link carries its terms.
+    return new URLSearchParams(window.location.search).has("grant") ? <GrantApprovePage /> : <ApprovePage />;
+  }
   if (path === "/passkey") return <PasskeyPage />;
   if (path === "/vault") return <VaultPage />;
   return (

@@ -24,8 +24,16 @@ const LABELS: Record<string, string> = {
   chowdeck: 'Chowdeck',
   jumia: 'Jumia',
   konga: 'Konga',
+  opencommerce: 'OpenCommerce',
   supermart: 'Supermart',
 };
+
+/**
+ * Stores whose one way to pay is the card in the vault, approved with a passkey:
+ * Bailey places the order through the store's own checkout API — not in the
+ * person's app, and not on a store page a browser drives.
+ */
+const CARD_VAULT_STORES = new Set(['opencommerce']);
 
 /** The store's name as a person says it, never its id. */
 export function merchantLabel(merchant: string): string {
@@ -47,6 +55,17 @@ function handoff(store: string): PaymentModeChoice {
   };
 }
 
+function cardVault(): PaymentModeChoice {
+  return {
+    mode: 'handoff',
+    name: 'Pay by card in your vault',
+    who_pays: 'Bailey',
+    one_liner: 'Bailey places the order at the store and pays with the card in your vault; you approve the payment once with your passkey.',
+    you_need: 'a card in your vault',
+    how_it_ends: 'You approve the payment with your passkey on the link Bailey sends, and the order is placed then.',
+  };
+}
+
 function browser(store: string): PaymentModeChoice {
   return {
     mode: 'browser',
@@ -64,7 +83,7 @@ export function paymentModeChoices(merchant: string, modes: readonly OrderMode[]
   const wanted = new Set(modes);
   const choices: PaymentModeChoice[] = [];
   // Paying yourself first: it is the one that always exists, and the cheaper ask.
-  if (wanted.has('handoff')) choices.push(handoff(store));
+  if (wanted.has('handoff')) choices.push(CARD_VAULT_STORES.has(merchant) ? cardVault() : handoff(store));
   if (wanted.has('browser')) choices.push(browser(store));
   return choices;
 }
@@ -80,6 +99,9 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
   if (choices.length === 0) return `There is no way to pay ${store} right now.`;
   if (choices.length === 1) {
     const only = choices[0] as PaymentModeChoice;
+    if (CARD_VAULT_STORES.has(merchant)) {
+      return 'Bailey pays by card from your vault: it places the order at the store and pays with the card in your vault — you approve the payment once with your passkey.';
+    }
     return only.mode === 'browser'
       ? `At ${store}, Bailey pays by card: it fills ${store}'s own checkout and pays with the card in your vault — you sign in there once, and approve once with your passkey.`
       : `At ${store} you pay from your own account in the app — your wallet or the card you keep there; Bailey places the order and the app asks for your PIN.`;
@@ -98,6 +120,9 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
  * so nobody has to remember the earlier message to know who is paying.
  */
 export function paymentModeStatement(merchant: string, mode: OrderMode): string {
+  if (CARD_VAULT_STORES.has(merchant)) {
+    return 'Bailey is paying the store with the card in your vault: you approve the payment once with your passkey on the link Bailey sends, and the order is placed then.';
+  }
   const store = merchantLabel(merchant);
   return mode === 'browser'
     ? `Bailey is paying ${store} by card at its own checkout, with the card in your vault; you sign in to ${store} once, then approve once with your passkey, and the order PIN comes back here.`

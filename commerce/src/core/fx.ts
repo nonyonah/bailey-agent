@@ -9,11 +9,25 @@
  */
 import { ngnPerUsd as pinnedFromEnv } from './limits.ts';
 
+export interface FxStatus {
+  /** The rate conversions are using right now. */
+  readonly rate: number;
+  /** Where it came from: the market just now, the last market read, or the pinned fallback. */
+  readonly source: 'market' | 'last' | 'fallback' | 'fixed';
+  /** When the market last answered, or null if it never has. */
+  readonly at: string | null;
+  readonly age_seconds: number | null;
+  /** Why the last market read failed, when it did. */
+  readonly error: string | null;
+}
+
 export interface FxRate {
   /** Naira per dollar right now, from the market when it can be read. */
   ngnPerUsd(): Promise<number>;
   /** The last rate read, or the fallback before the first read. */
   last(): number;
+  /** What the rate is and where it came from, for an operator reading health. */
+  status?(): FxStatus;
 }
 
 export interface MarketRateOptions {
@@ -34,6 +48,7 @@ export class MarketRate implements FxRate {
   readonly #options: MarketRateOptions;
   #value: { rate: number; at: number } | null = null;
   #reading: Promise<number> | null = null;
+  #failure: { at: number; message: string } | null = null;
 
   constructor(options: MarketRateOptions) {
     if (!Number.isFinite(options.fallback) || options.fallback <= 0) {
@@ -64,16 +79,32 @@ export class MarketRate implements FxRate {
       const rate = await this.#options.read();
       if (Number.isFinite(rate) && rate >= LOWEST && rate <= HIGHEST) {
         this.#value = { rate, at: this.#now };
+        this.#failure = null;
         return rate;
       }
-    } catch {
+      this.#failure = { at: this.#now, message: `the market stated an implausible rate (${rate})` };
+    } catch (error) {
       // The market could not be read; the last rate stands.
+      this.#failure = { at: this.#now, message: error instanceof Error ? error.message : 'the market could not be read' };
     }
     return this.#value?.rate ?? this.#options.fallback;
   }
 
   last(): number {
     return this.#value?.rate ?? this.#options.fallback;
+  }
+
+  status(): FxStatus {
+    const now = this.#now;
+    const ttl = this.#options.ttlMs ?? DEFAULT_TTL_MS;
+    const fresh = this.#value !== null && now - this.#value.at < ttl;
+    return {
+      rate: this.last(),
+      source: this.#value === null ? 'fallback' : fresh ? 'market' : 'last',
+      at: this.#value === null ? null : new Date(this.#value.at).toISOString(),
+      age_seconds: this.#value === null ? null : Math.max(0, Math.round((now - this.#value.at) / 1000)),
+      error: this.#failure?.message ?? null,
+    };
   }
 }
 
@@ -92,6 +123,10 @@ export class FixedRate implements FxRate {
 
   last(): number {
     return this.#rate;
+  }
+
+  status(): FxStatus {
+    return { rate: this.#rate, source: 'fixed', at: null, age_seconds: null, error: null };
   }
 }
 

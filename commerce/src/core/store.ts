@@ -149,6 +149,13 @@ CREATE TABLE IF NOT EXISTS vault_card_limits (
   summary TEXT NOT NULL DEFAULT '', updated_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS webhook_events (
   id TEXT PRIMARY KEY, source TEXT NOT NULL, received_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS repeat_grants (
+  id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, merchant TEXT NOT NULL, item_id TEXT NOT NULL,
+  title TEXT NOT NULL, quantity INTEGER NOT NULL, max_per_order_units BIGINT NOT NULL, currency TEXT NOT NULL,
+  max_runs INTEGER NOT NULL, runs_used INTEGER NOT NULL DEFAULT 0, terms_hash TEXT NOT NULL,
+  status TEXT NOT NULL, approved_at BIGINT, approval_challenge TEXT,
+  created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, revoked_at BIGINT);
+CREATE INDEX IF NOT EXISTS repeat_grants_user ON repeat_grants(user_ref_hash, created_at);
 `;
 
 const ROW_ORDER =
@@ -222,6 +229,55 @@ export interface StockPlan {
   readonly active: boolean;
   readonly createdAt: number;
   readonly updatedAt: number;
+}
+
+/**
+ * A person's explicit permission for their agent to repeat one purchase.
+ *
+ * It exists only after the person approved its exact terms with their passkey;
+ * the agent can ask for one and spend it, never approve it. Every repeat order
+ * counts against maxRuns, and it stops at its expiry or when it is revoked.
+ */
+export interface RepeatGrant {
+  readonly id: string;
+  readonly userRefHash: string;
+  readonly merchant: string;
+  readonly itemId: string;
+  readonly title: string;
+  /** The most of the item one repeat order may carry. */
+  readonly quantity: number;
+  /** The ceiling for one repeat order, in the quote's currency. */
+  readonly maxPerOrderUnits: number;
+  readonly currency: string;
+  readonly maxRuns: number;
+  readonly runsUsed: number;
+  readonly termsHash: string;
+  readonly status: 'pending_approval' | 'active' | 'revoked';
+  readonly approvedAt: number | null;
+  readonly approvalChallenge: string | null;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly revokedAt: number | null;
+}
+
+interface RepeatGrantRow {
+  id: string;
+  user_ref_hash: string;
+  merchant: string;
+  item_id: string;
+  title: string;
+  quantity: number | string;
+  max_per_order_units: number | string;
+  currency: string;
+  max_runs: number | string;
+  runs_used: number | string;
+  terms_hash: string;
+  status: string;
+  approved_at: number | string | null;
+  approval_challenge: string | null;
+  created_at: number | string;
+  expires_at: number | string;
+  revoked_at: number | string | null;
 }
 
 /** One buy, kept whether it worked or was refused, so a person can always ask why. */
@@ -369,6 +425,29 @@ function toStockPlan(row: StockPlanRow): StockPlan {
     active: num(row.active) === 1,
     createdAt: num(row.created_at),
     updatedAt: num(row.updated_at),
+  };
+}
+
+function toRepeatGrant(row: RepeatGrantRow): RepeatGrant {
+  const status = row.status === 'active' || row.status === 'revoked' ? row.status : 'pending_approval';
+  return {
+    id: row.id,
+    userRefHash: row.user_ref_hash,
+    merchant: row.merchant,
+    itemId: row.item_id,
+    title: row.title,
+    quantity: num(row.quantity),
+    maxPerOrderUnits: num(row.max_per_order_units),
+    currency: row.currency,
+    maxRuns: num(row.max_runs),
+    runsUsed: num(row.runs_used),
+    termsHash: row.terms_hash,
+    status,
+    approvedAt: row.approved_at === null ? null : num(row.approved_at),
+    approvalChallenge: row.approval_challenge,
+    createdAt: num(row.created_at),
+    expiresAt: num(row.expires_at),
+    revokedAt: row.revoked_at === null ? null : num(row.revoked_at),
   };
 }
 
@@ -1702,6 +1781,88 @@ export class Store {
       [userRefHash, now],
     );
     return row?.id ?? null;
+  }
+
+  /** A repeat grant, asked for by the agent and waiting on the person's passkey. */
+  async createRepeatGrant(input: {
+    userRefHash: string;
+    merchant: string;
+    itemId: string;
+    title: string;
+    quantity: number;
+    maxPerOrderUnits: number;
+    currency: string;
+    maxRuns: number;
+    termsHash: string;
+    expiresAt: number;
+    now?: number;
+  }): Promise<RepeatGrant> {
+    const at = input.now ?? Date.now();
+    const id = newId('rgr');
+    await this.#all(
+      `INSERT INTO repeat_grants(id,user_ref_hash,merchant,item_id,title,quantity,max_per_order_units,currency,
+         max_runs,runs_used,terms_hash,status,approved_at,approval_challenge,created_at,expires_at,revoked_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,0,$10,'pending_approval',NULL,NULL,$11,$12,NULL)`,
+      [id, input.userRefHash, input.merchant, input.itemId, input.title, input.quantity,
+       input.maxPerOrderUnits, input.currency, input.maxRuns, input.termsHash, at, input.expiresAt],
+    );
+    return this.repeatGrant(id);
+  }
+
+  async repeatGrant(id: string): Promise<RepeatGrant> {
+    const row = await this.#one<RepeatGrantRow>('SELECT * FROM repeat_grants WHERE id=$1', [id]);
+    if (!row) throw new CommerceError('not_found', 'no such repeat grant');
+    return toRepeatGrant(row);
+  }
+
+  async repeatGrants(userRefHash: string): Promise<RepeatGrant[]> {
+    const rows = await this.#all<RepeatGrantRow>('SELECT * FROM repeat_grants WHERE user_ref_hash=$1 ORDER BY created_at DESC', [userRefHash]);
+    return rows.map(toRepeatGrant);
+  }
+
+  /** The person's passkey approval, recorded once, over the exact terms they saw. */
+  async approveRepeatGrant(input: { id: string; userRefHash: string; challengeId: string; termsHash: string; at?: number }): Promise<RepeatGrant> {
+    const at = input.at ?? Date.now();
+    const grant = await this.repeatGrant(input.id);
+    if (grant.userRefHash !== input.userRefHash) throw new CommerceError('not_found', 'no such repeat grant');
+    if (grant.termsHash !== input.termsHash) {
+      throw new CommerceError('approval_changed', 'the grant terms changed since the link was sent; nothing was approved');
+    }
+    if (grant.status === 'revoked') throw new CommerceError('conflict', 'this repeat grant was revoked');
+    if (grant.status === 'active') return grant;
+    if (grant.expiresAt <= at) throw new CommerceError('quote_expired', 'this repeat grant request has expired; ask for a fresh one');
+    await this.#all(
+      "UPDATE repeat_grants SET status='active', approved_at=$1, approval_challenge=$2 WHERE id=$3 AND status='pending_approval'",
+      [at, input.challengeId, input.id],
+    );
+    return this.repeatGrant(input.id);
+  }
+
+  /** Count one repeat order against the grant, refusing past its runs or expiry. */
+  async useRepeatGrant(id: string, now = Date.now()): Promise<RepeatGrant> {
+    const grant = await this.repeatGrant(id);
+    if (grant.status !== 'active') {
+      throw new CommerceError('approval_required', 'this repeat grant is not active; the person has not approved it');
+    }
+    if (grant.expiresAt <= now) {
+      throw new CommerceError('approval_required', 'this repeat grant has expired; ask the person to approve a fresh one');
+    }
+    if (grant.runsUsed >= grant.maxRuns) {
+      throw new CommerceError('approval_required', 'this repeat grant has no orders left; ask the person to approve a fresh one');
+    }
+    const changed = await this.#all<{ id: string }>(
+      "UPDATE repeat_grants SET runs_used=runs_used+1 WHERE id=$1 AND status='active' AND runs_used<max_runs AND expires_at>$2 RETURNING id",
+      [id, now],
+    );
+    if (changed.length === 0) {
+      throw new CommerceError('approval_required', 'this repeat grant has no orders left; ask the person to approve a fresh one');
+    }
+    return this.repeatGrant(id);
+  }
+
+  async revokeRepeatGrant(id: string, now = Date.now()): Promise<RepeatGrant> {
+    await this.#all("UPDATE repeat_grants SET status='revoked', revoked_at=$1 WHERE id=$2 AND status<>'revoked'", [now, id]);
+    return this.repeatGrant(id);
   }
 
   /** Deliveries are at least once, so a repeat is recognised before it is acted on. */
