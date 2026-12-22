@@ -127,7 +127,7 @@ CREATE TABLE IF NOT EXISTS stock_send_approvals (
 CREATE TABLE IF NOT EXISTS stock_limits (
   user_ref_hash TEXT PRIMARY KEY, buy_per_usd TEXT NOT NULL, buy_weekly_usd TEXT NOT NULL,
   send_usdc TEXT NOT NULL, shop_per_order TEXT NOT NULL DEFAULT '50000.00',
-  send_eth TEXT NOT NULL, send_sol TEXT NOT NULL, updated_at BIGINT NOT NULL);
+  send_eth TEXT NOT NULL, send_sol TEXT NOT NULL, currency TEXT NOT NULL DEFAULT 'NGN', updated_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS browser_sessions (
   user_id TEXT PRIMARY KEY, city TEXT NOT NULL, device TEXT NOT NULL,
   iv TEXT NOT NULL, tag TEXT NOT NULL, data TEXT NOT NULL,
@@ -297,6 +297,8 @@ export interface StoredStockLimits {
   shop_per_order: string;
   send_eth: string;
   send_sol: string;
+  /** The currency the person reads every limit in; the numbers stay in their own units. */
+  currency: 'NGN' | 'USD';
   updated_at: number;
 }
 
@@ -535,6 +537,7 @@ export class Store {
       ALTER TABLE stock_attempts ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
       ALTER TABLE developers ADD COLUMN IF NOT EXISTS revoked_at BIGINT;
       ALTER TABLE stock_limits ADD COLUMN IF NOT EXISTS shop_per_order TEXT NOT NULL DEFAULT '50000.00';
+      ALTER TABLE stock_limits ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'NGN';
     `);
   }
 
@@ -1640,8 +1643,9 @@ export class Store {
       shop_per_order: string;
       send_eth: string;
       send_sol: string;
+      currency: string;
       updated_at: string | number;
-    }>('SELECT buy_per_usd,buy_weekly_usd,send_usdc,shop_per_order,send_eth,send_sol,updated_at FROM stock_limits WHERE user_ref_hash=$1', [userRefHash]);
+    }>('SELECT buy_per_usd,buy_weekly_usd,send_usdc,shop_per_order,send_eth,send_sol,currency,updated_at FROM stock_limits WHERE user_ref_hash=$1', [userRefHash]);
     if (!row) return null;
     return {
       buy_per_usd: row.buy_per_usd,
@@ -1650,6 +1654,7 @@ export class Store {
       shop_per_order: row.shop_per_order,
       send_eth: row.send_eth,
       send_sol: row.send_sol,
+      currency: row.currency === 'USD' ? 'USD' : 'NGN',
       updated_at: num(row.updated_at),
     };
   }
@@ -1657,10 +1662,10 @@ export class Store {
   /** Replace a person's limits in one statement, so no half-set row is ever read. */
   async saveStockLimits(input: StoredStockLimits & { userRefHash: string }): Promise<void> {
     await this.#all(
-      `INSERT INTO stock_limits(user_ref_hash,buy_per_usd,buy_weekly_usd,send_usdc,shop_per_order,send_eth,send_sol,updated_at)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8)
-       ON CONFLICT (user_ref_hash) DO UPDATE SET buy_per_usd=$2,buy_weekly_usd=$3,send_usdc=$4,shop_per_order=$5,send_eth=$6,send_sol=$7,updated_at=$8`,
-      [input.userRefHash, input.buy_per_usd, input.buy_weekly_usd, input.send_usdc, input.shop_per_order, input.send_eth, input.send_sol, input.updated_at],
+      `INSERT INTO stock_limits(user_ref_hash,buy_per_usd,buy_weekly_usd,send_usdc,shop_per_order,send_eth,send_sol,currency,updated_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT (user_ref_hash) DO UPDATE SET buy_per_usd=$2,buy_weekly_usd=$3,send_usdc=$4,shop_per_order=$5,send_eth=$6,send_sol=$7,currency=$8,updated_at=$9`,
+      [input.userRefHash, input.buy_per_usd, input.buy_weekly_usd, input.send_usdc, input.shop_per_order, input.send_eth, input.send_sol, input.currency, input.updated_at],
     );
   }
 

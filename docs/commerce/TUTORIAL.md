@@ -92,6 +92,8 @@ rules still apply to every charge.
 ## Your limits
 
 Ask Bailey for your limits and it sends a page of sliders: what a single shopping
-order may cost in naira, what a stock buy and a week of them may spend, and what a
-transfer may move. Those numbers are yours; the operator's ceiling sits above them
-and cannot be raised from the page.
+order may cost, what a stock buy and a week of them may spend, and what a transfer
+may move. Every number on the page is shown in one currency — naira or dollars,
+your pick — at the day's rate, and the same currency is what Bailey reads back to
+you. The limits themselves stay in the unit each is enforced in. Those numbers are
+yours; the operator's ceiling sits above them and cannot be raised from the page.

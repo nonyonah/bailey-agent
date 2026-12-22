@@ -49,6 +49,7 @@ import {
   capsForPerson,
   defaultPersonLimits,
   limitFields,
+  limitsView,
   readPersonLimits,
   rulesForPerson,
   sendCaps,
@@ -1129,12 +1130,11 @@ export function createApiServer(options: ApiOptions) {
         return;
       }
       const deploymentCaps = options.caps();
+      const rate = await ngnPerUsd();
       if (path === '/limits/data') {
         const stored = await store.stockLimits(link.userRefHash);
-        send(response, 200, {
-          limits: stored ?? defaultPersonLimits(stockOptions.rules, deploymentCaps),
-          fields: limitFields(stockOptions.rules, deploymentCaps),
-        });
+        const limits = stored ?? defaultPersonLimits(stockOptions.rules, deploymentCaps);
+        send(response, 200, limitsView(limits, stockOptions.rules, deploymentCaps, rate));
         return;
       }
       const values = read?.values;
@@ -1144,10 +1144,18 @@ export function createApiServer(options: ApiOptions) {
       // A page now sets three numbers; whatever it no longer sets is carried over
       // from what this person already had, not reset to the shipped default.
       const before = (await store.stockLimits(link.userRefHash)) ?? defaultPersonLimits(stockOptions.rules, deploymentCaps);
-      const wanted = readPersonLimits(values as Record<string, unknown>, stockOptions.rules, deploymentCaps, before);
+      // The currency is chosen beside the numbers, not inside them: the page sends
+      // `{ values, currency }`, and the numbers are read in that currency.
+      const wanted = readPersonLimits(
+        { ...(values as Record<string, unknown>), currency: read?.currency ?? (values as Record<string, unknown>).currency },
+        stockOptions.rules,
+        deploymentCaps,
+        before,
+        rate,
+      );
       const saved = { userRefHash: link.userRefHash, ...wanted, updated_at: at };
       await store.saveStockLimits(saved);
-      send(response, 200, { limits: { ...wanted, updated_at: at }, saved: true });
+      send(response, 200, { ...limitsView(saved, stockOptions.rules, deploymentCaps, rate), saved: true });
       return;
     }
 
@@ -1237,8 +1245,7 @@ export function createApiServer(options: ApiOptions) {
             updated_at: storedCardLimit?.updatedAt ?? null,
             field: cardLimitField(),
           },
-          limits: storedLimits ?? defaultPersonLimits(stockOptions.rules, deploymentCaps),
-          fields: limitFields(stockOptions.rules, deploymentCaps),
+          ...limitsView(storedLimits ?? defaultPersonLimits(stockOptions.rules, deploymentCaps), stockOptions.rules, deploymentCaps, await ngnPerUsd()),
           note: 'The card limit is what Agentcard will authorise on your card. The Bailey limits are what your own wallet may move, what a shopping order may cost and what stock buys may spend: neither replaces the other.',
         });
         return;
@@ -1255,7 +1262,13 @@ export function createApiServer(options: ApiOptions) {
           throw new CommerceError('invalid_input', 'send the numbers as values');
         }
         const before = (await store.stockLimits(userRefHash)) ?? defaultPersonLimits(stockOptions.rules, deploymentCaps);
-        wantedLimits = readPersonLimits(values as Record<string, unknown>, stockOptions.rules, deploymentCaps, before);
+        wantedLimits = readPersonLimits(
+          { ...(values as Record<string, unknown>), currency: body.currency ?? (values as Record<string, unknown>).currency },
+          stockOptions.rules,
+          deploymentCaps,
+          before,
+          await ngnPerUsd(),
+        );
       }
       let wantedCard: { perDay: string; cards: string[] } | null = null;
       if (body.card_limit !== undefined && body.card_limit !== null) {
@@ -1273,7 +1286,7 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('invalid_input', 'send limits or a card_limit to save');
       }
 
-      let savedLimits: Record<string, unknown> | null = null;
+      let savedLimits: ReturnType<typeof readPersonLimits> | null = null;
       if (wantedLimits) {
         await store.saveStockLimits({ userRefHash, ...wantedLimits, updated_at: at });
         savedLimits = { ...wantedLimits, updated_at: at };
@@ -1289,7 +1302,7 @@ export function createApiServer(options: ApiOptions) {
       }
       send(response, 200, {
         saved: true,
-        ...(savedLimits ? { limits: savedLimits } : {}),
+        ...(savedLimits ? limitsView(savedLimits, stockOptions.rules, deploymentCaps, await ngnPerUsd()) : {}),
         ...(savedCard ? { card_limit: savedCard } : {}),
       });
       return;
@@ -2198,11 +2211,10 @@ export function createApiServer(options: ApiOptions) {
         const limits = stored ?? defaultPersonLimits(rules, caps);
         const link = limitsLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
         send(response, 200, {
-          limits,
-          fields: limitFields(rules, caps),
+          ...limitsView(limits, rules, caps, await ngnPerUsd()),
           url: link.url,
           expires_at: link.expires_at,
-          note: "These are this person's own numbers. Show them the link to change them; never set a limit on their behalf.",
+          note: "These are this person's own numbers, shown in the currency they chose. Show them the link to change them; never set a limit on their behalf.",
         });
         return;
       }

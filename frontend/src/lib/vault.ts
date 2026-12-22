@@ -1,5 +1,5 @@
 /** What the vault page reads: the stored card, the vault's cap on it, and Bailey's limits. */
-import type { LimitFieldView, PersonLimitsView } from "@/lib/limits";
+import type { DisplayCurrency, LimitFieldView, PersonLimitsView } from "@/lib/limits";
 
 export interface StoredCardView {
   brand: string;
@@ -37,6 +37,9 @@ export interface VaultPageData {
   };
   limits: PersonLimitsView;
   fields: LimitFieldView[];
+  currency: DisplayCurrency;
+  /** Naira per dollar the limits were converted at. */
+  fx_rate: number;
   note: string;
 }
 

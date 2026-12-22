@@ -219,6 +219,57 @@
   color: var(--flow-muted);
 }
 
+/* The currency switch: one quiet row, the chosen money pressed in. */
+.flow-currency {
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.flow-segment {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--flow-inset);
+  box-shadow: inset 0 0 0 1px var(--flow-line);
+}
+
+.flow-segment button {
+  min-height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--flow-muted);
+  cursor: pointer;
+  transition:
+    background-color 160ms ease,
+    color 160ms ease,
+    transform 160ms var(--flow-ease-out);
+}
+
+.flow-segment button[aria-pressed="true"] {
+  background: var(--flow-raised);
+  color: var(--flow-ink);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--flow-ink) 14%, transparent);
+}
+
+.flow-segment button:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.flow-segment button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
 .flow-value {
   font-size: 14px;
   line-height: 18px;

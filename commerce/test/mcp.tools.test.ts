@@ -32,8 +32,10 @@ function recorder() {
     async stockLimits(userRef: string) {
       seen.push({ tool: 'stockLimits', userRef });
       return {
-        limits: { buy_per_usd: '2.00', buy_weekly_usd: '10.00', send_usdc: '25', shop_per_order: '50000.00', send_eth: '0.05', send_sol: '0.05', updated_at: null },
+        limits: { buy_per_usd: '2.00', buy_weekly_usd: '10.00', send_usdc: '25', shop_per_order: '50000.00', send_eth: '0.05', send_sol: '0.05', currency: 'NGN', updated_at: null },
         fields: [],
+        currency: 'NGN',
+        fx_rate: 1397.54,
         url: 'https://bailey.test/limits?u=' + 'a'.repeat(40),
         expires_at: '2026-12-19T00:00:00.000Z',
         note: '',

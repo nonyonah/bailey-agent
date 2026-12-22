@@ -174,6 +174,7 @@ describe('a USD quote bought against naira caps', async () => {
       shop_per_order: '150000.00',
       send_eth: '0.05',
       send_sol: '0.05',
+      currency: 'NGN',
       updated_at: 1,
     });
     const quoteId = await quote();
@@ -195,6 +196,7 @@ describe('a USD quote bought against naira caps', async () => {
       shop_per_order: '40000.00',
       send_eth: '0.05',
       send_sol: '0.05',
+      currency: 'NGN',
       updated_at: 1,
     });
     const secondQuote = await quote();
