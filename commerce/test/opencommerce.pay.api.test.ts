@@ -127,7 +127,7 @@ before(async () => {
     userSalt: SALT,
     approvalSecret: 'b'.repeat(40),
     reviewBaseUrl: 'https://review.bailey.test/approve',
-    caps: () => ({ perOrder: naira('50000.00'), daily: naira('200000.00'), weekly: naira('1000000.00'), monthly: naira('2000000.00') }),
+    caps: () => ({ perOrder: naira('50000.00'), daily: naira('1000000.00'), weekly: naira('5000000.00'), monthly: naira('10000000.00') }),
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   api = {
@@ -213,12 +213,22 @@ describe('paying an opencommerce order with the vault card', () => {
     assert.equal(confirm.product_id, 'p_0a02f4ebb745');
     assert.equal(confirm.conversation_id, 'conv_1');
 
-    // Asking again answers the same link instead of confirming twice.
+    // Asking again while the person has not answered asks the store again — that
+    // is how an approval is read — and the same link comes back.
+    script = [{
+      status: 'approval_sent',
+      reply: 'Approve to pay.',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      approval_url: 'https://vault.agentcard.sh/approve/coa_1',
+      order_id: null,
+    }];
     const again = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
     assert.equal(again.status, 200, JSON.stringify(again.body));
     assert.equal(again.body.already, true);
     assert.equal(again.body.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
-    assert.equal(asked.length, before + 1, 'the store was confirmed once, not twice');
+    assert.equal(asked.length, before + 2, 'the store was asked again, and the same link came back');
 
     const read = await call(`/v1/orders/${orderId}/pay-vault`);
     assert.equal(read.status, 200, JSON.stringify(read.body));
@@ -227,6 +237,137 @@ describe('paying an opencommerce order with the vault card', () => {
 
     const order = await apiStore.order(developer.id, orderId);
     assert.equal(order.status, 'awaiting_user', 'nothing is paid until the person approves');
+  });
+
+  it('reads the placed order once the person approved the link', async () => {
+    const { orderId } = await orderFor('shopper-approved', 'oc-approved-1');
+    script = [{
+      status: 'approval_sent',
+      reply: 'Approve to pay.',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      approval_url: 'https://vault.agentcard.sh/approve/coa_1',
+      order_id: null,
+    }];
+    const waiting = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(waiting.status, 200, JSON.stringify(waiting.body));
+    assert.equal(waiting.body.status, 'awaiting_approval');
+    assert.equal((await apiStore.order(developer.id, orderId)).status, 'awaiting_user');
+
+    // The person approved on their own device: the same confirm now reads the order.
+    script = [{
+      status: 'order_placed',
+      reply: 'Order placed.',
+      conversation_id: 'conv_1',
+      order_id: 'ord_11',
+      cart: CART,
+      carts: [CART],
+    }];
+    const placed = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(placed.status, 200, JSON.stringify(placed.body));
+    assert.equal(placed.body.status, 'paid');
+    assert.equal(placed.body.merchant_order_ref, 'ord_11');
+    assert.equal(placed.body.approval_url, null);
+
+    const order = await apiStore.order(developer.id, orderId);
+    assert.equal(order.status, 'placed');
+    assert.equal(order.receipt, 'vault:ord_11');
+    assert.ok(order.approval !== null, 'the vault charge is the approval the order carries');
+  });
+
+  it('hands back the approval link the sandbox states on a declined answer', async () => {
+    const { orderId } = await orderFor('shopper-sandbox-link', 'oc-sandbox-link-1');
+    script = [{
+      status: 'declined',
+      reply: 'Approve the payment on your device: https://vault.agentcard.sh/approve/coa_3 Your purchase is in sandbox mode, so nothing is charged and no order is placed.',
+      decline_code: 'vault_approval_required',
+      approval_url: 'https://vault.agentcard.sh/approve/coa_3',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      order_id: null,
+    }];
+    const paid = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(paid.status, 200, JSON.stringify(paid.body));
+    assert.equal(paid.body.status, 'awaiting_approval');
+    assert.equal(paid.body.approval_url, 'https://vault.agentcard.sh/approve/coa_3');
+    assert.match(String(paid.body.next_step), /the order is placed then/);
+
+    const order = await apiStore.order(developer.id, orderId);
+    assert.equal(order.status, 'awaiting_user', 'nothing is paid until the person approves');
+  });
+
+  it('surfaces the sandbox end after the person approved, and releases what the order held', async () => {
+    const { orderId } = await orderFor('shopper-sandbox-end', 'oc-sandbox-end-1');
+    script = [{
+      status: 'declined',
+      reply: 'Approve the payment on your device.',
+      decline_code: 'vault_approval_required',
+      approval_url: 'https://vault.agentcard.sh/approve/coa_4',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      order_id: null,
+    }];
+    const waiting = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(waiting.status, 200, JSON.stringify(waiting.body));
+    assert.equal(waiting.body.status, 'awaiting_approval');
+    const held = (await apiStore.spend(developer.id, 'USD'))[0]?.units ?? 0;
+    assert.ok(held >= 2048, 'the order holds its ceiling while it waits');
+
+    // The person approved; the sandbox says the approval went through and the card
+    // was never sent to the store. That decline belongs after the approval.
+    script = [{
+      status: 'approved_not_charged',
+      reply: 'Approved. Not charged: this is a sandbox purchase, so the card was never sent to the store.',
+      decline_code: 'sandbox_mode',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      order_id: null,
+    }];
+    const ended = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(ended.status, 402, JSON.stringify(ended.body));
+    assert.equal(ended.body.error, 'payment_failed');
+    assert.match(String(ended.body.message), /the person approved/i);
+    assert.match(String(ended.body.message), /nothing was charged and no order was placed/i);
+
+    const order = await apiStore.order(developer.id, orderId);
+    assert.equal(order.status, 'failed');
+    assert.equal(order.receipt, null);
+    const after = (await apiStore.spend(developer.id, 'USD'))[0]?.units ?? 0;
+    assert.equal(after, held - 2048, 'the hold is released once the payment is declined');
+  });
+
+  it('re-confirms after the person adds a card instead of repeating the add-card link', async () => {
+    const { orderId } = await orderFor('shopper-added-card', 'oc-added-card-1');
+    script = [{
+      status: 'needs_card',
+      reply: 'Add a card to pay.',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      add_card_url: 'https://vault.agentcard.sh/card/coa_5',
+    }];
+    const first = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.body.status, 'needs_card');
+
+    script = [{
+      status: 'approval_sent',
+      reply: 'Approve to pay.',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      approval_url: 'https://vault.agentcard.sh/approve/coa_5',
+      order_id: null,
+    }];
+    const second = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(second.status, 200, JSON.stringify(second.body));
+    assert.equal(second.body.status, 'awaiting_approval');
+    assert.equal(second.body.approval_url, 'https://vault.agentcard.sh/approve/coa_5');
+    assert.equal(second.body.add_card_url, null);
   });
 
   it('places the order when the vault pays without asking', async () => {

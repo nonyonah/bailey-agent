@@ -135,9 +135,10 @@ export const schemas = {
   },
   buy: {
     description:
-      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat.',
+      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat. A flight needs the same traveler the airline asks for on the quote; pass it here as well so the seat prices and books for that person.',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to buy, unless items names a basket.'),
+      traveler: travelerSchema.optional(),
       items: z
         .array(z.object({ item_id: z.string().min(1), quantity: z.number().int().min(1).max(20) }))
         .min(1)
@@ -259,7 +260,7 @@ export const schemas = {
   },
   pay_with_vault: {
     description:
-      'After the person approved a store order and stores a card in the vault: pay the store’s own checkout with that card and return the vault’s approval link. Nothing is paid until the person approves the store and the amount with their passkey; the card pays the store then, and the order reads paid when it does. Calling it again answers the same approval rather than paying twice.',
+      'After the person approved a store order and stores a card in the vault: pay the store’s own checkout with that card and return the vault’s approval link. Nothing is paid until the person approves the store and the amount with their passkey; the card pays the store then, and the order reads paid when it does. Calling it again while the approval is still open answers the same link; calling it once the person says they approved reads the outcome — the placed order, or plainly that nothing was charged and no order was placed.',
     inputSchema: z.object({
       order_id: z.string().min(1).max(64),
       delivery: deliverySchema,
@@ -786,12 +787,14 @@ export function createToolHandlers(options: {
         return ok({
           ...paid,
           next_step: paid.approval_url
-            ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in their vault, and the card pays the store then; nothing is paid before that. Read the order afterwards to see it paid.'
+            ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in their vault, and the card pays the store then; nothing is paid before that. Once they say they approved, call pay_with_vault with this order id again to read the outcome.'
             : paid.add_card_url
               ? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_with_vault with this order id again.'
               : paid.merchant_order_ref
                 ? `The vault card paid the store and the order is placed. Give the person the order number ${paid.merchant_order_ref} and tell them the store will send tracking.`
-                : 'The vault is paying the store now. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+                : paid.status === 'placing'
+                  ? 'The store is placing the order. Call pay_with_vault with this order id again in a few seconds to read the outcome; do not ask the person to approve again.'
+                  : 'The vault is paying the store now. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
         });
       } catch (error) {
         return fail(error);
@@ -875,6 +878,7 @@ export function createToolHandlers(options: {
       item_id?: string;
       items?: Array<{ item_id: string; quantity: number }>;
       delivery: DeliveryInput;
+      traveler?: { name: string; date_of_birth: string; gender: 'm' | 'f'; email: string; phone: string };
       user_ref?: string;
       max_spend: { amount: string; currency: 'NGN' | 'USDC' | 'USD' };
       idempotency_key: string;
@@ -892,6 +896,19 @@ export function createToolHandlers(options: {
           mode: input.mode,
           ...(basket.length > 0 ? { items: basket } : {}),
           ...(input.payment_method ? { paymentMethod: input.payment_method } : {}),
+          // A seat will not price without the traveler, the same as on quote: the
+          // airline asks who is flying before it builds the cart.
+          ...(input.traveler
+            ? {
+                traveler: {
+                  name: input.traveler.name,
+                  dateOfBirth: input.traveler.date_of_birth,
+                  gender: input.traveler.gender,
+                  email: input.traveler.email,
+                  phone: input.traveler.phone,
+                },
+              }
+            : {}),
           userRef: who(input.user_ref),
         });
         const order = await options.client.createOrder({
@@ -973,7 +990,7 @@ export function createToolHandlers(options: {
           next_step: approvalUrl !== undefined
             ? [
                 order.paying ? `Say which way this is being paid before the link: “${order.paying}”` : '',
-                'Send this approval link to the person it is for and wait. The purchase is not paid until they approve with their passkey and complete the merchant checkout. Do not approve or pay from the agent.',
+                'Send this approval link to the person it is for and wait. The purchase is not paid until they approve with their passkey and complete the merchant checkout. Do not approve or pay from the agent. Once they say they approved, call pay_with_vault with this order id to read the outcome.',
               ]
                 .filter((part) => part !== '')
                 .join(' ')

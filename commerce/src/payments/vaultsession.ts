@@ -75,9 +75,18 @@ export class AgentcardVaultSessions {
     return parsed;
   }
 
-  /** A fresh link the person opens to store their card. Nothing about the card reaches us. */
-  async create(): Promise<VaultSessionView> {
-    const data = (await this.#call('/vault_sessions', { method: 'POST', body: '{}' })) as AgentcardSession;
+  /**
+   * A fresh link the person opens to store their card. Nothing about the card
+   * reaches us.
+   *
+   * `externalUserId` is the id this service files the person under — the same id
+   * opencommerce is given as the shopper — so the card stored here is the one
+   * opencommerce finds when it asks the vault to charge that shopper. Without it
+   * the vault user is a stranger to opencommerce and no approval link can be made.
+   */
+  async create(externalUserId?: string): Promise<VaultSessionView> {
+    const body = externalUserId === undefined || externalUserId === '' ? {} : { external_user_id: externalUserId };
+    const data = (await this.#call('/vault_sessions', { method: 'POST', body: JSON.stringify(body) })) as AgentcardSession;
     if (!data.url) throw new Error('Agentcard did not return a vault link');
     return {
       id: String(data.id ?? ''),

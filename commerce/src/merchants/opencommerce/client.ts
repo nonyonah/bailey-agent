@@ -33,6 +33,7 @@ export type OpencommerceStatus =
   | 'approval_sent'
   | 'placing'
   | 'order_placed'
+  | 'approved_not_charged'
   | 'declined';
 
 export interface OpencommerceLink {
@@ -160,6 +161,9 @@ interface RawAnswer {
   turn_continues?: boolean;
   error_code?: string | null;
   decline_code?: string | null;
+  /** A refusal's own code, such as test_card_missing, and its message. */
+  code?: string | null;
+  error?: string | null;
 }
 
 function text(value: unknown): string | undefined {
@@ -382,10 +386,10 @@ export class OpencommerceClient {
       throw new CommerceError('unauthorized', 'Agentcard refused the opencommerce token; check the client credentials');
     }
     if (!response.ok) {
-      const said = text(body.reply) ?? text(body.error_code) ?? `HTTP ${response.status}`;
+      const said = text(body.reply) ?? text(body.error) ?? text(body.error_code) ?? `HTTP ${response.status}`;
       throw new CommerceError('merchant_unsupported', `opencommerce refused the purchase: ${said}`, {
         status: response.status,
-        error_code: text(body.error_code) ?? null,
+        error_code: text(body.error_code) ?? text(body.code) ?? null,
         decline_code: text(body.decline_code) ?? null,
       });
     }

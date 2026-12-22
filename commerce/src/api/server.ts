@@ -117,7 +117,7 @@ export interface ApiOptions {
   readonly queue?: MerchantQueue;
   /** The card rail, when the operator turned one on. */
   readonly vault?: CardVault;
-  readonly vaultSessions?: { create(): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }>;
+  readonly vaultSessions?: { create(externalUserId?: string): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }>;
                         read(id: string): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }> } | null;
   /** The vault's presets: where a cap a person sets on their card is kept, and by whom it is enforced. */
   readonly vaultPresets?: VaultPresets | null;
@@ -1188,7 +1188,9 @@ export function createApiServer(options: ApiOptions) {
 
       if (path === '/vault/session') {
         if (!options.vaultSessions) throw new CommerceError('merchant_unsupported', 'card storage is not configured');
-        const session = await options.vaultSessions.create();
+        // The vault user is filed under the same id opencommerce knows the shopper
+        // by, so the card stored here is the one opencommerce can ask to charge.
+        const session = await options.vaultSessions.create(userRefHash);
         const expiresAt = Date.parse(session.expires_at);
         await store.rememberVaultSession({
           id: session.id, userRefHash, status: session.status, testMode: session.test_mode,
@@ -2675,7 +2677,7 @@ export function createApiServer(options: ApiOptions) {
       const body = await readBody(request);
       if (!options.vaultSessions) throw new CommerceError('merchant_unsupported', 'card storage is not configured');
       const userRefHash = store.userRefHash(userRefOf(body, true) as string, options.userSalt);
-      const session = await options.vaultSessions.create();
+      const session = await options.vaultSessions.create(userRefHash);
       const expiresAt = Date.parse(session.expires_at);
       await store.rememberVaultSession({
         id: session.id, userRefHash, status: session.status, testMode: session.test_mode,
@@ -2729,7 +2731,7 @@ export function createApiServer(options: ApiOptions) {
       // added, where its rules are set and where auto approval is turned on. That is
       // the link a person gets; this service's page is the fallback for a deployment
       // whose vault has no page of its own, and it stays reachable as the limits page.
-      const session = options.vaultSessions ? await options.vaultSessions.create().catch(() => null) : null;
+      const session = options.vaultSessions ? await options.vaultSessions.create(userRefHash).catch(() => null) : null;
       if (session !== null) {
         const expiresAt = Date.parse(session.expires_at);
         await store.rememberVaultSession({
@@ -3472,13 +3474,20 @@ export function createApiServer(options: ApiOptions) {
         return;
       }
       const known = vaultPayments.get(id);
-      if (known && known.status === 'awaiting_approval') {
-        send(response, 200, { order_id: id, ...known, already: true, next_step: approvalStep });
-        return;
-      }
-      if (known && known.status === 'needs_card' && known.add_card_url) {
-        send(response, 200, { order_id: id, ...known, already: true, next_step: addCardNextStep });
-        return;
+      // A store that takes the vault card through its own API answers the same
+      // approval link while the person has not answered it yet. Asking it again is
+      // how the outcome is read once they have: the placed order, or the sandbox's
+      // nothing-charged answer. A browser checkout is read from its own run instead.
+      const waitingOnPerson = known !== undefined && (known.status === 'awaiting_approval' || known.status === 'needs_card');
+      if (!cardThroughStore) {
+        if (known && known.status === 'awaiting_approval') {
+          send(response, 200, { order_id: id, ...known, already: true, next_step: approvalStep });
+          return;
+        }
+        if (known && known.status === 'needs_card' && known.add_card_url) {
+          send(response, 200, { order_id: id, ...known, already: true, next_step: addCardNextStep });
+          return;
+        }
       }
       if (terms === null) {
         throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
@@ -3496,17 +3505,20 @@ export function createApiServer(options: ApiOptions) {
           });
           return;
         }
-        const entry: VaultPaymentView = {
-          status: 'starting',
-          authorization_id: null,
-          approval_url: null,
-          amount_display: null,
-          expires_at: null,
-          charged_amount: null,
-          charged_kind: null,
-          reason: null,
-        };
-        vaultPayments.set(id, entry);
+        const retrying = waitingOnPerson && known !== undefined;
+        const entry: VaultPaymentView = retrying
+          ? known
+          : {
+              status: 'starting',
+              authorization_id: null,
+              approval_url: null,
+              amount_display: null,
+              expires_at: null,
+              charged_amount: null,
+              charged_kind: null,
+              reason: null,
+            };
+        if (!retrying) vaultPayments.set(id, entry);
         try {
           const placed = await viaQueue(order.merchant, () => adapter.startOrder(
             {
@@ -3528,7 +3540,7 @@ export function createApiServer(options: ApiOptions) {
           notify(paid);
           const confirmed = await store.recordEvent(developer.id, id, { type: 'merchant_confirmed', actor: 'merchant' }, { now: at });
           notify(confirmed);
-          Object.assign(entry, { status: 'paid', authorization_id: placed.merchantOrderId });
+          Object.assign(entry, { status: 'paid', authorization_id: placed.merchantOrderId, approval_url: null, add_card_url: null, reason: null });
           send(response, 200, {
             order_id: id,
             ...entry,
@@ -3543,17 +3555,38 @@ export function createApiServer(options: ApiOptions) {
           const addCardUrl = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.add_card_url === 'string'
             ? error.details.add_card_url
             : null;
-          if (approvalUrl !== null) {
-            Object.assign(entry, { status: 'awaiting_approval', approval_url: approvalUrl });
-            send(response, 200, { order_id: id, ...entry, next_step: approvalStep });
+          if (approvalUrl !== null || addCardUrl !== null) {
+            // The link is the person's next step, and it outlives the quote: keep the
+            // terms readable while it is open so asking again after they answer can
+            // confirm the same cart instead of expiring on them.
+            await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + 15 * 60_000) }, at).catch(() => undefined);
+            if (approvalUrl !== null) {
+              Object.assign(entry, { status: 'awaiting_approval', approval_url: approvalUrl, add_card_url: null, reason: null });
+              send(response, 200, { order_id: id, ...entry, ...(retrying ? { already: true } : {}), next_step: approvalStep });
+              return;
+            }
+            Object.assign(entry, { status: 'needs_card', add_card_url: addCardUrl, approval_url: null, reason: error instanceof Error ? error.message : null });
+            send(response, 200, { order_id: id, ...entry, ...(retrying ? { already: true } : {}), next_step: addCardNextStep });
             return;
           }
-          if (addCardUrl !== null) {
-            Object.assign(entry, { status: 'needs_card', add_card_url: addCardUrl, reason: error instanceof Error ? error.message : null });
-            send(response, 200, { order_id: id, ...entry, next_step: addCardNextStep });
+          if (error instanceof CommerceError && error.code === 'outcome_unknown') {
+            // The vault's own rule paid and the store is placing the order: no link
+            // to send, no order number yet, and nothing to ask the person again.
+            Object.assign(entry, { status: 'placing', reason: null });
+            send(response, 200, {
+              order_id: id,
+              ...entry,
+              next_step: 'The store is placing the order. Call pay_with_vault with this order id again in a few seconds to read the outcome; do not ask the person to approve again.',
+            });
             return;
           }
           Object.assign(entry, { status: 'failed', reason: error instanceof Error ? error.message : 'the store did not place the order' });
+          // A declined payment ends this order: nothing more will be paid for it, so
+          // what it held against the person's caps is released.
+          if (error instanceof CommerceError && error.code === 'payment_failed' && order.status === 'awaiting_user') {
+            const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at }).catch(() => null);
+            if (failed) notify(failed);
+          }
           throw error;
         }
       }

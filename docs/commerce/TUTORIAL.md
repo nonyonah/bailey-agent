@@ -49,10 +49,15 @@ right to dispute the charge, exactly as if you had bought it yourself.
 
 > **You:** a one-way flight from Lagos to London on 12 January, morning if possible
 
-Flights come through the same door. A flight in the cart is **not reserved**: no
-seat is booked until you approve the payment, and the airline holds the fare's
-price for a limited time from the pick. Bailey tells you when that hold ends.
+Flights come through the same door. Before Bailey quotes a seat it asks who is
+flying — the name, date of birth, gender, email and phone the airline asks for —
+and those details are what the booking carries. A flight in the cart is **not
+reserved**: no seat is booked until you approve the payment, and the airline holds
+the fare's price for a limited time from the pick. Bailey tells you when that hold
+ends.
 
+The fare is for the flight, not a seat map: opencommerce does not offer a choice
+of seat, so Bailey cannot ask which row you prefer — the airline assigns one.
 You approve the exact fare, and the booking is made. Cancelling is a separate,
 explicit step: Bailey quotes the refund first, and only cancels after you agree to
 that amount in a later message.
