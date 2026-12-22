@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   addMoney,
   compareMoney,
+  convertMoney,
   formatMoney,
   moneyFromUnits,
   parseMoney,
@@ -60,5 +61,18 @@ describe('money', async () => {
   it('refuses non-integer units', async () => {
     assert.throws(() => moneyFromUnits(1.5, 'NGN'), /positive integer/);
     assert.throws(() => moneyFromUnits(0, 'NGN'), /positive integer/);
+  });
+
+  it('converts dollars to naira at the stated rate, and back', async () => {
+    // $35.00 is 3,500 cents; at 1,600 naira per dollar that is ₦56,000 = 5,600,000 kobo.
+    assert.deepEqual(convertMoney(parseMoney('35.00', 'USD'), 'NGN', 1_600), { currency: 'NGN', units: 5_600_000 });
+    assert.deepEqual(convertMoney(parseMoney('30.72', 'USD'), 'NGN', 1_600), { currency: 'NGN', units: 4_915_200 });
+    assert.deepEqual(convertMoney(parseMoney('160000.00', 'NGN'), 'USD', 1_600), { currency: 'USD', units: 10_000 });
+    // USDC is a dollar and converts as one, at its own six-decimal precision.
+    assert.deepEqual(convertMoney(moneyFromUnits(5_000_000, 'USDC'), 'NGN', 1_600), { currency: 'NGN', units: 800_000 });
+    assert.deepEqual(convertMoney(parseMoney('5.00', 'USDC'), 'USD', 1_600), { currency: 'USD', units: 500 });
+    // Same currency is itself, whatever the rate.
+    assert.deepEqual(convertMoney(parseMoney('12.00', 'NGN'), 'NGN', 1_600), { currency: 'NGN', units: 1_200 });
+    assert.throws(() => convertMoney(parseMoney('1.00', 'USD'), 'NGN', 0), /naira-per-dollar rate/);
   });
 });

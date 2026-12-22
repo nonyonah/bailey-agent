@@ -12,8 +12,8 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { openDb, type Db } from './db.ts';
 import { CommerceError } from './errors.ts';
 import { hashUserRef, newId } from './ids.ts';
-import { compareMoney, parseMoney, type Currency, type Money } from './money.ts';
-import { assertCaps, breached, WINDOWS, type Caps, type WindowName } from './limits.ts';
+import { compareMoney, convertMoney, formatMoney, isCurrency, parseMoney, type Currency, type Money } from './money.ts';
+import { assertCaps, breachOf, ngnPerUsd, WINDOWS, type Caps, type WindowName } from './limits.ts';
 import { recordApproval, transition, type Approval, type Order, type OrderEvent, type OrderStatus } from './order.ts';
 import type { QuoteTerms } from './merchant.ts';
 import { SOURCES, usageEvent, type EventType, type Source, type UsageEvent } from './events.ts';
@@ -561,21 +561,32 @@ export class Store {
     return { apiKey, keyPrefix: apiKey.slice(0, 14) };
   }
 
-  /** Units held and settled per rolling window, for one currency. */
-  async spend(developerId: string, currency: Currency, now = Date.now()): Promise<Array<{ window: WindowName; units: number }>> {
+  /**
+   * Units held and settled per rolling window, stated in one currency.
+   *
+   * A reservation is kept in the currency of the order that made it, and the
+   * windows span every order a developer placed, so a dollar order counts against
+   * a naira ceiling through the stated rate rather than slipping past it.
+   */
+  async spend(developerId: string, currency: Currency, now = Date.now(), rate = ngnPerUsd()): Promise<Array<{ window: WindowName; units: number }>> {
     const out: Array<{ window: WindowName; units: number }> = [];
     for (const { name, seconds } of WINDOWS) {
-      out.push({ window: name, units: await this.#used(developerId, currency, seconds, now) });
+      out.push({ window: name, units: await this.#used(developerId, currency, seconds, now, rate) });
     }
     return out;
   }
 
-  async #used(developerId: string, currency: Currency, seconds: number, now: number): Promise<number> {
-    const row = await this.#one<{ units: string | number }>(
-      "SELECT COALESCE(SUM(units),0) AS units FROM reservations WHERE developer_id=$1 AND currency=$2 AND status IN ('held','settled') AND created_at>$3",
-      [developerId, currency, now - seconds * 1000],
+  async #used(developerId: string, currency: Currency, seconds: number, now: number, rate: number): Promise<number> {
+    const rows = await this.#all<{ currency: string; units: string | number }>(
+      "SELECT currency, COALESCE(SUM(units),0) AS units FROM reservations WHERE developer_id=$1 AND status IN ('held','settled') AND created_at>$2 GROUP BY currency",
+      [developerId, now - seconds * 1000],
     );
-    return num(row?.units);
+    let total = 0;
+    for (const row of rows) {
+      if (!isCurrency(row.currency)) continue;
+      total += convertMoney({ currency: row.currency, units: num(row.units) }, currency, rate).units;
+    }
+    return total;
   }
 
   /** Remember where a browser order stopped, so a later card step can reopen it. */
@@ -587,25 +598,43 @@ export class Store {
    * Create an order and hold its ceiling in one transaction. The per-order cap,
    * the rolling windows and the idempotency key are all decided here.
    */
-  async createOrder(input: CreateOrderInput, caps: Caps, now = Date.now()): Promise<StoredOrder> {
+  async createOrder(input: CreateOrderInput, caps: Caps, now = Date.now(), rate = ngnPerUsd()): Promise<StoredOrder> {
     assertCaps(caps);
     if (!Number.isInteger(input.quantity) || input.quantity < 1 || input.quantity > 10) {
       throw new CommerceError('invalid_input', 'quantity must be a whole number from 1 to 10');
     }
     if (input.total.currency !== input.maxSpend.currency) {
-      throw new CommerceError('invalid_input', 'max_spend currency must match the quote');
+      throw new CommerceError(
+        'invalid_input',
+        `max_spend must be in ${input.total.currency}, the currency the quote priced, not ${input.maxSpend.currency}`,
+        { quote_currency: input.total.currency, max_spend: input.maxSpend },
+      );
     }
     if (typeof input.idempotencyKey !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(input.idempotencyKey)) {
       throw new CommerceError('invalid_input', 'idempotency key must be 1 to 100 url-safe characters');
     }
     if (compareMoney(input.total, input.maxSpend) > 0) {
-      throw new CommerceError('spend_cap', 'the quote total is above the max_spend ceiling', {
-        total: input.total,
-        max_spend: input.maxSpend,
-      });
+      throw new CommerceError(
+        'spend_cap',
+        `the quote total ${formatMoney(input.total)} ${input.total.currency} is above the max_spend ceiling ${formatMoney(input.maxSpend)} ${input.maxSpend.currency}`,
+        { total: input.total, max_spend: input.maxSpend },
+      );
     }
-    if (compareMoney(input.maxSpend, caps.perOrder) > 0) {
-      throw new CommerceError('spend_cap', 'max_spend is above the per-order cap', { cap: caps.perOrder });
+    // Caps are set in one currency, naira on this deployment, and a shop abroad
+    // prices in dollars. The ceiling is converted at the stated rate so the same
+    // cap bounds both, and a refusal names the cap, its currency and the converted
+    // figure rather than leaving the person to work out why $35 was too much.
+    const capCurrency = caps.perOrder.currency;
+    const ceiling = convertMoney(input.maxSpend, capCurrency, rate);
+    const converted = ceiling.currency === input.maxSpend.currency
+      ? ''
+      : ` (${formatMoney(ceiling)} ${capCurrency} at ${rate} naira per dollar)`;
+    if (compareMoney(ceiling, caps.perOrder) > 0) {
+      throw new CommerceError(
+        'spend_cap',
+        `max_spend ${formatMoney(input.maxSpend)} ${input.maxSpend.currency} is above the per-order cap of ${formatMoney(caps.perOrder)} ${capCurrency}${converted}`,
+        { cap: caps.perOrder, max_spend: input.maxSpend, converted: ceiling, rate },
+      );
     }
 
     return this.#tx(async () => {
@@ -621,10 +650,14 @@ export class Store {
         }
         return toOrder(existing);
       }
-      const used = await this.spend(input.developerId, input.maxSpend.currency, now);
-      const window = breached(used, input.maxSpend, caps);
-      if (window) {
-        throw new CommerceError('spend_cap', `the ${window} spend cap would be exceeded`, { window, used });
+      const used = await this.spend(input.developerId, capCurrency, now, rate);
+      const breach = breachOf(used, ceiling, caps);
+      if (breach) {
+        throw new CommerceError(
+          'spend_cap',
+          `the ${breach.window} spend cap of ${formatMoney(breach.cap)} ${breach.cap.currency} would be exceeded: ${formatMoney({ currency: capCurrency, units: breach.already })} ${capCurrency} already held plus ${formatMoney(breach.requested)} ${capCurrency}${converted}`,
+          { window: breach.window, used, cap: breach.cap, requested: breach.requested },
+        );
       }
       const id = newId('ord');
       await this.#all(
