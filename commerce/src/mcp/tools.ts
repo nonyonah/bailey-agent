@@ -34,10 +34,21 @@ export function toDelivery(input: DeliveryInput) {
   return { type: 'coordinates' as const, latitude: input.latitude as number, longitude: input.longitude as number };
 }
 
+/** Who is flying, in the shape the API takes. */
+export const travelerSchema = z
+  .object({
+    name: z.string().min(1).max(120).describe('Their full name exactly as it appears on their ID.'),
+    date_of_birth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('The date of birth on their ID, as 1990-05-12.'),
+    gender: z.enum(['m', 'f']).describe('The gender shown on their ID.'),
+    email: z.string().email().describe('Where the airline sends the ticket.'),
+    phone: z.string().min(5).max(30).describe('The number the airline reaches them on.'),
+  })
+  .describe('Who is flying. A flight will not price without it, and it is the same information the airline asks for on its own site.');
+
 export const schemas = {
   search: {
     description:
-      'Search for what the person wants to buy, with prices read from the stores themselves. An unqualified search asks both shelves at once: the local shops that deliver to the person (Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu) and the global stores opencommerce reaches (Amazon, Walmart, Target, Best Buy, and flights). Both come back in one list, each item tagged with its merchant, and the global prices are converted into the money the person spends with the store’s own price beside them. The local shelf answers first; the global one gets a short budget, so a search is never held up by a slow store. Search matches what a shop sells, so give it a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category: a word like "groceries" names no product and matches no shelf. When a whole basket is wanted, search the staples one at a time. Pass city whenever you know where they are: the local store picks the saved address, the branches that deliver and the delivery fee from it. Name a store only when the person names one: merchant: "chowdeck" for groceries around Enugu, merchant: "opencommerce" when they want only the global shelf (that one takes 25–40 seconds, because it is a shopping call rather than a catalogue query). Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty.',
+      'Search for what the person wants to buy, with prices read from the stores themselves. An unqualified search asks both shelves at once: the local shops that deliver to the person (Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu) and the global stores opencommerce reaches (Amazon, Walmart, Target, Best Buy, and flights — including Nigerian domestic seats, so "a flight from Lagos to Abuja on 12 January" is a search this answers). Both come back in one list, each item tagged with its merchant, and the global prices are converted into the money the person spends with the store’s own price beside them. The local shelf answers first; the global one gets a short budget, so a search is never held up by a slow store. Search matches what a shop sells, so give it a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category: a word like "groceries" names no product and matches no shelf. When a whole basket is wanted, search the staples one at a time. Pass city whenever you know where they are: the local store picks the saved address, the branches that deliver and the delivery fee from it. Name a store only when the person names one: merchant: "chowdeck" for groceries around Enugu, merchant: "opencommerce" when they want only the global shelf (that one takes 25–40 seconds, because it is a shopping call rather than a catalogue query). Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty.',
     inputSchema: z.object({
       query: z.string().min(1).max(200).describe('What the person wants, as a word the shop can match — a product ("rice", "milk", "tomatoes") or the shop’s own name — not a whole request.'),
       merchant: z
@@ -89,7 +100,7 @@ export const schemas = {
   },
   quote: {
     description:
-      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds.',
+      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking.',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to quote, unless items names a basket.'),
       items: z
@@ -99,6 +110,7 @@ export const schemas = {
         .optional()
         .describe('A basket instead of one item, all from the same shop — a store\'s cart is one shop\'s cart. Each line carries its own quantity; item_id above is then ignored.'),
       delivery: deliverySchema,
+      traveler: travelerSchema.optional(),
       quantity: z.number().int().min(1).max(10).optional(),
       mode: z
         .enum(['handoff', 'browser'])
@@ -721,6 +733,7 @@ export function createToolHandlers(options: {
       item_id?: string;
       items?: Array<{ item_id: string; quantity: number }>;
       delivery: DeliveryInput;
+      traveler?: { name: string; date_of_birth: string; gender: 'm' | 'f'; email: string; phone: string };
       quantity?: number;
       mode?: 'handoff' | 'browser';
       payment_method?: string;
@@ -739,6 +752,17 @@ export function createToolHandlers(options: {
           mode: input.mode,
           ...(basket.length > 0 ? { items: basket } : {}),
           ...(input.payment_method ? { paymentMethod: input.payment_method } : {}),
+          ...(input.traveler
+            ? {
+                traveler: {
+                  name: input.traveler.name,
+                  dateOfBirth: input.traveler.date_of_birth,
+                  gender: input.traveler.gender,
+                  email: input.traveler.email,
+                  phone: input.traveler.phone,
+                },
+              }
+            : {}),
           ...(ref === '' ? {} : { userRef: ref }),
         });
         // The quote knows how this store can be paid and which way this one is being

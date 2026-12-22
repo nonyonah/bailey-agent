@@ -52,12 +52,18 @@ try {
   const first = found.items[0];
   if (first === undefined) throw new Error('the search returned nothing to price');
 
+  // A seat is not a parcel: the airline asks who is flying, one question at a time,
+  // and prices nothing until it knows. The traveler below is a fixture, not a person.
+  const isSeat = /→|flight|airline/i.test(first.title);
   const terms = await adapter.quote(
     {
       itemId: first.id,
       quantity: 1,
       mode: 'handoff',
-      delivery: { type: 'address', address: { name: 'Smoke Test', phone: '+1 555 0100', street: '1 Main St', city: 'Austin', state: 'TX' } },
+      delivery: { type: 'address', address: { name: 'Smoke Test', phone: '+2348012345678', street: '1 Main St', city: 'Lagos', state: 'Lagos' } },
+      ...(isSeat
+        ? { traveler: { name: 'Smoke Test', dateOfBirth: '1990-05-12', gender: 'm' as const, email: 'smoke@example.com', phone: '+2348012345678' } }
+        : {}),
     },
     context,
   );

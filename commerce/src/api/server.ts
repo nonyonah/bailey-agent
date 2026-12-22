@@ -15,7 +15,7 @@ import { isSupermartItemId, supermartQuote, type SupermartQuoteInput } from '../
 import { readDelivery } from '../merchants/browser/shipping.ts';
 import { CHOWDECK_CALLBACK_PATH, clientMetadataDocument } from '../merchants/chowdeck/oauth.ts';
 import type { ChowdeckConnections } from '../merchants/chowdeck/connection.ts';
-import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms, SearchItem } from '../core/merchant.ts';
+import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms, SearchItem, Traveler } from '../core/merchant.ts';
 import { processorRail, type PayoutRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
 import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
@@ -513,6 +513,28 @@ export function createApiServer(options: ApiOptions) {
       return { type: 'coordinates' as const, coordinates: { latitude, longitude } };
     }
     throw new CommerceError('invalid_input', 'delivery must be coordinates or an address');
+  };
+
+  /** Who is flying, on the stores that sell seats. */
+  const travelerOf = (body: Record<string, unknown>): Traveler | undefined => {
+    const raw = body.traveler;
+    if (raw === undefined || raw === null) return undefined;
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new CommerceError('invalid_input', 'traveler must be an object');
+    }
+    const row = raw as Record<string, unknown>;
+    const name = typeof row.name === 'string' ? row.name.trim() : '';
+    const dateOfBirth = typeof row.date_of_birth === 'string' ? row.date_of_birth.trim() : '';
+    const gender = row.gender === 'm' || row.gender === 'f' ? row.gender : null;
+    const email = typeof row.email === 'string' ? row.email.trim() : '';
+    const phone = typeof row.phone === 'string' ? row.phone.trim() : '';
+    if (name === '' || dateOfBirth === '' || gender === null || email === '' || phone === '') {
+      throw new CommerceError('invalid_input', 'traveler needs name, date_of_birth, gender (m or f), email and phone');
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
+      throw new CommerceError('invalid_input', 'date_of_birth is the date on their ID, as 1990-05-12');
+    }
+    return { name, dateOfBirth, gender, email, phone };
   };
 
   const viaQueue = <T>(merchant: string, work: () => Promise<T>): Promise<T> =>
@@ -2714,6 +2736,7 @@ export function createApiServer(options: ApiOptions) {
       if (!first) throw new CommerceError('invalid_input', 'item_id is required, or items for a basket');
       const asked: OrderMode = body.mode === 'browser' ? 'browser' : 'handoff';
       const delivery = deliveryOf(body);
+      const traveler = travelerOf(body);
       const ref = userRefOf(body, false);
       // A searched item from a store we reach through the browser answers with its
       // own page's price: the id a search returns is the id a quote takes, so a
@@ -2746,6 +2769,7 @@ export function createApiServer(options: ApiOptions) {
                 quantity: typeof body.quantity === 'number' ? body.quantity : 1,
                 ...(items.length > 1 ? { items } : {}),
                 delivery,
+                ...(traveler === undefined ? {} : { traveler }),
                 mode,
                 ...(typeof body.payment_method === 'string' && body.payment_method.trim() !== ''
                   ? { paymentMethod: body.payment_method.trim() }

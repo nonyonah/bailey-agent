@@ -20,6 +20,8 @@ let base: string;
 let asked: Array<Record<string, unknown>> = [];
 /** What the next /buy answers. */
 let answer: Record<string, unknown> = {};
+/** A queue of answers, for a conversation that takes several turns. */
+let script: Array<Record<string, unknown>> = [];
 
 const context = { userId: 'shopper-1', city: 'Austin', device: 'desktop' as const };
 
@@ -50,7 +52,7 @@ const CATALOG = {
     {
       id: 'flight_1',
       ref: 'p_flight_1',
-      name: 'Lagos to London, 12 Jan, one way',
+      name: 'Air Peace Limited: LOS→ABV nonstop, 6:30am to 7:50am',
       priceCents: 78000,
       currency: 'usd',
       store: { id: 'airline', name: 'Airline' },
@@ -97,7 +99,7 @@ before(async () => {
       }
       if (url.pathname === '/buy') {
         asked.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>);
-        return send(200, answer);
+        return send(200, script.length > 0 ? (script.shift() as Record<string, unknown>) : answer);
       }
       return send(404, { error: 'not_found' });
     });
@@ -132,6 +134,7 @@ function quoteRequest(itemId = 'opencommerce:p_0a02f4ebb745@Amazon', quantity = 
 
 /** A search, so the adapter knows the shelf a pick refers to. */
 async function shelf(one: OpencommerceAdapter) {
+  script = [];
   answer = { status: 'needs_input', reply: 'Here are three.', conversation_id: 'conv_1', catalog: CATALOG, cart: null, carts: [] };
   await one.search({ query: 'AA batteries', limit: 10 }, context);
 }
@@ -247,6 +250,75 @@ describe('opencommerce as a merchant', async () => {
         assert.equal(error.details?.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
         return true;
       },
+    );
+  });
+
+  it('answers the airline one question at a time until the seat is priced', async () => {
+    asked = [];
+    script = [];
+    const one = adapter();
+    await shelf(one);
+    // A seat is not a parcel: the store asks who is flying, one question at a time,
+    // and builds no cart until it has all five answers.
+    script = [
+      { status: 'needs_input', reply: "Flights needs the traveler's full name as on their ID and the traveler's date of birth.", conversation_id: 'conv_f', cart: null, carts: [] },
+      { status: 'needs_input', reply: 'Thanks. What gender is shown on your ID, m or f?', conversation_id: 'conv_f', cart: null, carts: [] },
+      { status: 'needs_input', reply: 'What email address should the booking use?', conversation_id: 'conv_f', cart: null, carts: [] },
+      { status: 'needs_input', reply: 'What phone number should the booking use?', conversation_id: 'conv_f', cart: null, carts: [] },
+      // The airline forgets the pick once the traveler is saved and asks for the
+      // flight by its departure time, which is why the time is read off the name.
+      { status: 'needs_input', reply: 'Your traveler details are saved. Which flight do you want? Reply with the time, for example "the 6:30am".', conversation_id: 'conv_f', cart: null, carts: [] },
+      { status: 'needs_input', reply: 'Do you want the 6:30am flight for $86.60?', conversation_id: 'conv_f', cart: null, carts: [] },
+      {
+        status: 'needs_input',
+        reply: 'At Flights: Air Peace LOS to ABV, $86.60.',
+        conversation_id: 'conv_f',
+        next_action: 'confirm',
+        cart: {
+          merchant: 'flights',
+          merchant_name: 'Flights',
+          currency: 'usd',
+          items: [{ name: 'Air Peace Limited: LOS→ABV nonstop, 6:30am to 7:50am', qty: 1, priceCents: 8660, lineTotalCents: 8660, ref: 'p_flight_1' }],
+          subtotalCents: 8660,
+          serviceFeesCents: 217,
+          totalCents: 8877,
+          totalIsEstimate: false,
+        },
+        carts: [],
+      },
+    ];
+    const terms = await one.quote(
+      {
+        itemId: 'opencommerce:p_flight_1@Airline',
+        quantity: 1,
+        mode: 'handoff',
+        delivery: { type: 'address', address: { name: 'A', phone: '+2348012345678', street: '1 Main', city: 'Lagos', state: 'Lagos' } },
+        traveler: { name: 'Nonso Onah', dateOfBirth: '1990-05-12', gender: 'm', email: 'nonso@example.com', phone: '+2348012345678' },
+      },
+      context,
+    );
+    // The pick, then the five answers the airline asked for, in its own order. The
+    // flight is the third product on the shelf the search returned.
+    assert.equal(asked[1]?.ask, 'the third one, quantity 1');
+    assert.equal(asked[2]?.ask, 'the traveler is Nonso Onah, born 1990-05-12');
+    assert.equal(asked[3]?.ask, 'm');
+    assert.equal(asked[4]?.ask, 'nonso@example.com');
+    assert.equal(asked[5]?.ask, '+2348012345678');
+    assert.equal(asked[6]?.ask, 'the 6:30am');
+    assert.equal(asked[7]?.ask, 'yes');
+    assert.deepEqual(terms.total, { currency: 'USD', units: 8877 });
+    assert.deepEqual(terms.fees.service, { currency: 'USD', units: 217 });
+    // What the person approves is who is flying, not where a parcel goes.
+    assert.equal(terms.delivery.summary, 'Nonso Onah, born 1990-05-12');
+  });
+
+  it('asks for the traveler rather than guessing when a seat needs one', async () => {
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: "Flights needs the traveler's full name as on their ID.", conversation_id: 'conv_g', cart: null, carts: [] };
+    await assert.rejects(
+      one.quote(quoteRequest('opencommerce:p_flight_1@Airline', 1), context),
+      /quote it with the traveler/,
     );
   });
 
