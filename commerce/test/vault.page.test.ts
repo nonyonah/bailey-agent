@@ -17,7 +17,7 @@ import { AdapterRegistry } from '../src/core/merchant.ts';
 import { createApiServer } from '../src/api/server.ts';
 import { parseMoney } from '../src/core/money.ts';
 import { stockRulesFromEnv } from '../src/stocks/limits.ts';
-import { readVaultPageLink, vaultPageLink } from '../src/api/limitslink.ts';
+import { limitsLink, readVaultPageLink, vaultPageLink } from '../src/api/limitslink.ts';
 import { cardPresetName, type VaultPresets } from '../src/payments/vaultpreset.ts';
 import type { StockRuntime } from '../src/config.ts';
 
@@ -209,6 +209,37 @@ describe('the vault page, before a card is stored', () => {
     assert.equal(body.card_limit, undefined, 'no card limit was sent, so none was saved');
     const stored = await api.store.stockLimits(api.userRefHash);
     assert.equal(stored?.send_usdc, '10.00');
+  });
+
+  it('shows the shopping cap on the limits page, right after the transfer', async () => {
+    const link = limitsLink({ secret: SECRET, origin: api.base, userRefHash: api.userRefHash, now: Date.now() });
+    const query = new URL(link.url).searchParams.toString();
+    const response = await fetch(`${api.base}/limits/data?${query}`);
+    const body = (await response.json()) as Record<string, any>;
+    assert.equal(response.status, 200, JSON.stringify(body));
+    const keys = body.fields.map((field: { key: string }) => field.key);
+    assert.equal(keys.indexOf('shop_per_order'), keys.indexOf('send_usdc') + 1, 'the shopping cap follows the transfer');
+    const shop = body.fields.find((field: { key: string }) => field.key === 'shop_per_order');
+    assert.equal(shop.unit, 'NGN');
+    assert.equal(shop.ceiling, '200000.00');
+    assert.equal(body.limits.shop_per_order, '50000.00');
+
+    const saved = await fetch(`${api.base}/limits`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...Object.fromEntries(new URLSearchParams(query)),
+        values: { send_usdc: '10', buy_per_usd: '3', buy_weekly_usd: '20', shop_per_order: '120000' },
+      }),
+    });
+    const savedBody = (await saved.json()) as Record<string, any>;
+    assert.equal(saved.status, 200, JSON.stringify(savedBody));
+    assert.equal(savedBody.limits.shop_per_order, '120000.00');
+    assert.equal((await api.store.stockLimits(api.userRefHash))?.shop_per_order, '120000.00');
+
+    const again = await fetch(`${api.base}/limits/data?${query}`);
+    const againBody = (await again.json()) as Record<string, any>;
+    assert.equal(againBody.limits.shop_per_order, '120000.00');
   });
 
   it('refuses a card limit before any card is stored there', async () => {

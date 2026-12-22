@@ -91,6 +91,7 @@ rules still apply to every charge.
 
 ## Your limits
 
-Ask Bailey for your limits and it sends a page of sliders: what a single purchase
-may cost, what a week may cost, and what a transfer may move. Those numbers are
-yours; the operator's ceiling sits above them and cannot be raised from the page.
+Ask Bailey for your limits and it sends a page of sliders: what a single shopping
+order may cost in naira, what a stock buy and a week of them may spend, and what a
+transfer may move. Those numbers are yours; the operator's ceiling sits above them
+and cannot be raised from the page.

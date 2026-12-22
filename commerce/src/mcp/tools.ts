@@ -325,7 +325,7 @@ export const schemas = {
   },
   stock_limits: {
     description:
-      'The limits this person set for themselves: the most one stock buy may spend, the weekly total, and the most one transfer may move. Also returns the page where they change them. Read the limits when someone asks what their limits are, and send them the url so they can move the sliders themselves. Never set a limit on their behalf.',
+      'The limits this person set for themselves: the most one stock buy may spend, the weekly total, the most one transfer may move, and the most one shopping order may cost in naira (shop_per_order — a dollar order counts at the day’s rate). Also returns the page where they change them. Read the limits when someone asks what their limits are, or when an order is refused for hitting a cap, and send them the url so they can move the sliders themselves. Never set a limit on their behalf.',
     inputSchema: z.object({
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
@@ -365,7 +365,7 @@ export const schemas = {
   },
   vault_status: {
     description:
-      'Whether this person already has a card stored in the vault, and which vault user it belongs to. It carries two links, and they are not interchangeable. page_url is the card vault\'s own page, where the person adds the card, sets its rules and turns auto approval on or off: that is the one to send whenever a card is needed, or when they ask about their card. limits_url is this service\'s page for the Bailey limits, which bound a USDC transfer and a stock buy, and it cannot add a card — never send it for a card purchase. If page_url is null the vault did not open a page, and page_error says so: ask again rather than substituting the limits link. Read this before telling anyone they need to add a card, and say plainly that the card number itself is not visible here.',
+      'Whether this person already has a card stored in the vault, and which vault user it belongs to. It carries two links, and they are not interchangeable. page_url is the card vault\'s own page, where the person adds the card, sets its rules and turns auto approval on or off: that is the one to send whenever a card is needed, or when they ask about their card. limits_url is this service\'s page for the Bailey limits, which bound a USDC transfer, a shopping order and a stock buy, and it cannot add a card — never send it for a card purchase. If page_url is null the vault did not open a page, and page_error says so: ask again rather than substituting the limits link. Read this before telling anyone they need to add a card, and say plainly that the card number itself is not visible here.',
     inputSchema: z.object({
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),

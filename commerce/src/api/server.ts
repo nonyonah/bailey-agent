@@ -46,6 +46,7 @@ import { portfolioView } from '../stocks/portfolio.ts';
 import { parseRule, serializeRule } from '../stocks/signals.ts';
 import { remainingThisWeek } from '../stocks/limits.ts';
 import {
+  capsForPerson,
   defaultPersonLimits,
   limitFields,
   readPersonLimits,
@@ -103,8 +104,8 @@ export interface ApiOptions {
   readonly approvalSecret: string;
   /** Where an approval link points: the passkey review site. */
   readonly reviewBaseUrl: string;
-  /** Caps per developer. Static in v1; the console edits limits later. */
-  readonly caps: (developerId: string) => Caps;
+  /** Caps per developer. Static in v1; the console edits limits later. Called with no developer, the deployment's own caps. */
+  readonly caps: (developerId?: string) => Caps;
   /**
    * The naira-per-dollar rate the caps, the card limit and the search convert at.
    * Left out, the rate pinned in COMMERCE_NGN_PER_USD (or 1,600) is used.
@@ -1127,11 +1128,12 @@ export function createApiServer(options: ApiOptions) {
         send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
         return;
       }
+      const deploymentCaps = options.caps();
       if (path === '/limits/data') {
         const stored = await store.stockLimits(link.userRefHash);
         send(response, 200, {
-          limits: stored ?? defaultPersonLimits(stockOptions.rules),
-          fields: limitFields(stockOptions.rules),
+          limits: stored ?? defaultPersonLimits(stockOptions.rules, deploymentCaps),
+          fields: limitFields(stockOptions.rules, deploymentCaps),
         });
         return;
       }
@@ -1141,8 +1143,8 @@ export function createApiServer(options: ApiOptions) {
       }
       // A page now sets three numbers; whatever it no longer sets is carried over
       // from what this person already had, not reset to the shipped default.
-      const before = (await store.stockLimits(link.userRefHash)) ?? defaultPersonLimits(stockOptions.rules);
-      const wanted = readPersonLimits(values as Record<string, unknown>, stockOptions.rules, before);
+      const before = (await store.stockLimits(link.userRefHash)) ?? defaultPersonLimits(stockOptions.rules, deploymentCaps);
+      const wanted = readPersonLimits(values as Record<string, unknown>, stockOptions.rules, deploymentCaps, before);
       const saved = { userRefHash: link.userRefHash, ...wanted, updated_at: at };
       await store.saveStockLimits(saved);
       send(response, 200, { limits: { ...wanted, updated_at: at }, saved: true });
@@ -1155,6 +1157,7 @@ export function createApiServer(options: ApiOptions) {
     // reaches this service.
     if (options.stocks && (path === '/vault/data' || (path === '/vault' && method === 'POST') || (path === '/vault/session' && method === 'POST'))) {
       const stockOptions = options.stocks;
+      const deploymentCaps = options.caps();
       const read = path === '/vault/data' ? null : await readBody(request);
       const pick = (name: 'u' | 'until' | 'sig'): string | null => {
         const fromQuery = url.searchParams.get(name);
@@ -1234,9 +1237,9 @@ export function createApiServer(options: ApiOptions) {
             updated_at: storedCardLimit?.updatedAt ?? null,
             field: cardLimitField(),
           },
-          limits: storedLimits ?? defaultPersonLimits(stockOptions.rules),
-          fields: limitFields(stockOptions.rules),
-          note: 'The card limit is what Agentcard will authorise on your card. The Bailey limits are what your own wallet may move and what stock buys may spend: neither replaces the other.',
+          limits: storedLimits ?? defaultPersonLimits(stockOptions.rules, deploymentCaps),
+          fields: limitFields(stockOptions.rules, deploymentCaps),
+          note: 'The card limit is what Agentcard will authorise on your card. The Bailey limits are what your own wallet may move, what a shopping order may cost and what stock buys may spend: neither replaces the other.',
         });
         return;
       }
@@ -1251,8 +1254,8 @@ export function createApiServer(options: ApiOptions) {
         if (!values || typeof values !== 'object' || Array.isArray(values)) {
           throw new CommerceError('invalid_input', 'send the numbers as values');
         }
-        const before = (await store.stockLimits(userRefHash)) ?? defaultPersonLimits(stockOptions.rules);
-        wantedLimits = readPersonLimits(values as Record<string, unknown>, stockOptions.rules, before);
+        const before = (await store.stockLimits(userRefHash)) ?? defaultPersonLimits(stockOptions.rules, deploymentCaps);
+        wantedLimits = readPersonLimits(values as Record<string, unknown>, stockOptions.rules, deploymentCaps, before);
       }
       let wantedCard: { perDay: string; cards: string[] } | null = null;
       if (body.card_limit !== undefined && body.card_limit !== null) {
@@ -1650,6 +1653,12 @@ export function createApiServer(options: ApiOptions) {
     const client = clientOf(request);
     const caps = options.caps(developer.id);
     assertCaps(caps);
+    // A person who set their own per-order shopping ceiling is held to it instead
+    // of the shipped one; everyone else is held to the deployment's.
+    const capsFor = async (userRefHash: string): Promise<Caps> => {
+      const stored = await store.stockLimits(userRefHash);
+      return stored === null ? caps : capsForPerson(caps, stored);
+    };
 
     // Retirement and replacement of the key that made this call. Revoking takes
     // effect on the next request: the key is dead the moment it is written down.
@@ -1944,7 +1953,7 @@ export function createApiServer(options: ApiOptions) {
         idempotencyKey: String(body.idempotency_key ?? request.headers['idempotency-key'] ?? '').trim() || randomUUID(),
         city: address.city,
         device: body.device === 'mobile' ? 'mobile' : 'desktop',
-      }, caps, at, await ngnPerUsd());
+      }, await capsFor(store.userRefHash(ref, options.userSalt)), at, await ngnPerUsd());
       const stored = created.status === 'quoted'
         ? await store.recordEvent(developer.id, created.id, { type: 'approval_opened', actor: 'system' }, { now: at })
         : created;
@@ -2021,7 +2030,7 @@ export function createApiServer(options: ApiOptions) {
       // The numbers that govern one person: theirs when they set any, the
       // deployment's defaults until then.
       const personOf = async (userRefHash: string) => {
-        const limits = (await store.stockLimits(userRefHash)) ?? defaultPersonLimits(rules);
+        const limits = (await store.stockLimits(userRefHash)) ?? defaultPersonLimits(rules, caps);
         return { limits, rules: rulesForPerson(rules, limits), caps: sendCaps(limits) };
       };
 
@@ -2186,11 +2195,11 @@ export function createApiServer(options: ApiOptions) {
         if (!person) throw new CommerceError('invalid_input', 'pass user_ref so the limits belong to someone');
         const userRefHash = store.userRefHash(person, options.userSalt);
         const stored = await store.stockLimits(userRefHash);
-        const limits = stored ?? defaultPersonLimits(rules);
+        const limits = stored ?? defaultPersonLimits(rules, caps);
         const link = limitsLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
         send(response, 200, {
           limits,
-          fields: limitFields(rules),
+          fields: limitFields(rules, caps),
           url: link.url,
           expires_at: link.expires_at,
           note: "These are this person's own numbers. Show them the link to change them; never set a limit on their behalf.",
@@ -3044,6 +3053,7 @@ export function createApiServer(options: ApiOptions) {
         terms.delivery.summary,
         body.device === 'mobile' ? 'mobile' : 'desktop',
       );
+      const orderCaps = await capsFor(userRefHash);
       const created = await store.createOrder(
         {
           developerId: developer.id,
@@ -3059,7 +3069,7 @@ export function createApiServer(options: ApiOptions) {
           city: placeContext.city,
           device: placeContext.device,
         },
-        caps,
+        orderCaps,
         at,
         await ngnPerUsd(),
       );
