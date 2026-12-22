@@ -21,6 +21,7 @@ import {
   capsForPerson,
   defaultPersonLimits,
   limitFields,
+  limitsView,
   readPersonLimits,
   rulesForPerson,
   sendCaps,
@@ -42,9 +43,9 @@ const naira = (value: string) => parseMoney(value, 'NGN');
 /** The deployment's own caps, the defaults the limits page starts from. */
 const CAPS: Caps = {
   perOrder: naira('50000.00'),
-  daily: naira('200000.00'),
-  weekly: naira('1000000.00'),
-  monthly: naira('2000000.00'),
+  daily: naira('1000000.00'),
+  weekly: naira('5000000.00'),
+  monthly: naira('10000000.00'),
 };
 
 const wantedValues = {
@@ -54,6 +55,7 @@ const wantedValues = {
   shop_per_order: '80000',
   send_eth: '0.02',
   send_sol: '0.1',
+  currency: 'USD',
 };
 
 describe('where a person starts', () => {
@@ -66,6 +68,7 @@ describe('where a person starts', () => {
       shop_per_order: '50000.00',
       send_eth: '0.05',
       send_sol: '0.05',
+      currency: 'NGN',
       updated_at: null,
     });
   });
@@ -103,24 +106,25 @@ describe('reading what a person set', () => {
     assert.equal(wanted.shop_per_order, '80000.00');
     assert.equal(wanted.send_eth, '0.02');
     assert.equal(wanted.send_sol, '0.1');
+    assert.equal(wanted.currency, 'USD');
     assert.equal(wanted.updated_at, null);
   });
 
   it('refuses a number above the slider, naming the most this deployment will move', () => {
     assert.throws(
       () => readPersonLimits({ ...wantedValues, send_usdc: '1000' }, rules(), CAPS),
-      /cannot be higher than 250 USDC/,
+      /cannot be higher than 250\.00 USD/,
     );
     // ETH and SOL are no longer settable, so their old caps cannot be exceeded here;
     // what a person had is carried instead of reset (covered below).
     assert.throws(() => readPersonLimits({ ...wantedValues, buy_per_usd: '999' }, rules(), CAPS), /cannot be higher than/);
     assert.throws(
-      () => readPersonLimits({ ...wantedValues, shop_per_order: '500000' }, rules(), CAPS),
-      /cannot be higher than 200000\.00 NGN/,
+      () => readPersonLimits({ ...wantedValues, shop_per_order: '1000001' }, rules(), CAPS),
+      /cannot be higher than 1000000\.00 USD/,
     );
     assert.throws(
       () => readPersonLimits({ ...wantedValues, shop_per_order: '500' }, rules(), CAPS),
-      /cannot be lower than 1000 NGN/,
+      /cannot be lower than 1000\.00 USD/,
     );
   });
 
@@ -130,7 +134,7 @@ describe('reading what a person set', () => {
       assert.throws(() => readPersonLimits({ ...wantedValues, send_usdc: bad }, rules(), CAPS), CommerceError, bad);
     }
     assert.throws(() => readPersonLimits({ ...wantedValues, buy_per_usd: '1.239' }, rules(), CAPS), /two decimal places/);
-    assert.throws(() => readPersonLimits({ ...wantedValues, send_usdc: '0.5' }, rules(), CAPS), /cannot be lower than 1 USDC/);
+    assert.throws(() => readPersonLimits({ ...wantedValues, send_usdc: '0.5' }, rules(), CAPS), /cannot be lower than 1\.00 USD/);
   });
 
   it('refuses a week that could never fit one buy', () => {
@@ -187,6 +191,88 @@ describe('their limits become the rules', () => {
   });
 });
 
+describe('one currency across every limit', () => {
+  const RATE = 1400;
+  const mine = { ...defaultPersonLimits(rules({ STOCKS_PER_BUY_USD: '2', STOCKS_WEEKLY_USD: '10' }), CAPS), updated_at: 1 };
+
+  it('shows every limit in naira at the day’s rate, bounds included', () => {
+    const view = limitsView(mine, rules(), CAPS, RATE);
+    assert.equal(view.currency, 'NGN');
+    assert.equal(view.fx_rate, RATE);
+    assert.equal(view.limits.buy_per_usd, '2800.00');
+    assert.equal(view.limits.buy_weekly_usd, '14000.00');
+    assert.equal(view.limits.send_usdc, '35000.00');
+    assert.equal(view.limits.shop_per_order, '50000.00');
+    const buy = view.fields.find((field) => field.key === 'buy_per_usd');
+    assert.equal(buy?.unit, 'NGN');
+    assert.equal(buy?.usd, false);
+    assert.equal(buy?.floor, '700.00');
+    assert.equal(buy?.ceiling, '7000.00');
+    const shop = view.fields.find((field) => field.key === 'shop_per_order');
+    assert.equal(shop?.ceiling, '1000000.00');
+  });
+
+  it('shows every limit in dollars when that is the currency chosen', () => {
+    const view = limitsView({ ...mine, currency: 'USD' }, rules(), CAPS, RATE);
+    assert.equal(view.currency, 'USD');
+    assert.equal(view.limits.buy_per_usd, '2.00');
+    assert.equal(view.limits.send_usdc, '25.00');
+    assert.equal(view.limits.shop_per_order, '35.71');
+    const shop = view.fields.find((field) => field.key === 'shop_per_order');
+    assert.equal(shop?.unit, 'USD');
+    assert.equal(shop?.usd, true);
+    assert.equal(shop?.ceiling, '714.29');
+    assert.equal(shop?.floor, '0.71');
+  });
+
+  it('reads what was typed in the chosen currency back into the unit it is enforced in', () => {
+    const inNaira = readPersonLimits(
+      { buy_per_usd: '2800', buy_weekly_usd: '14000', send_usdc: '35000', shop_per_order: '50000', currency: 'NGN' },
+      rules(),
+      CAPS,
+      undefined,
+      RATE,
+    );
+    assert.equal(inNaira.buy_per_usd, '2.00');
+    assert.equal(inNaira.send_usdc, '25.00');
+    assert.equal(inNaira.shop_per_order, '50000.00');
+    assert.equal(inNaira.currency, 'NGN');
+
+    const inDollars = readPersonLimits(
+      { buy_per_usd: '2', buy_weekly_usd: '10', send_usdc: '25', shop_per_order: '35.71', currency: 'USD' },
+      rules(),
+      CAPS,
+      undefined,
+      RATE,
+    );
+    assert.equal(inDollars.shop_per_order, '49994.00');
+    assert.equal(inDollars.buy_per_usd, '2.00');
+    assert.equal(inDollars.currency, 'USD');
+  });
+
+  it('names the bound in the currency the person was looking at', () => {
+    assert.throws(
+      () => readPersonLimits({ buy_per_usd: '7000.01', currency: 'NGN' }, rules(), CAPS, undefined, RATE),
+      /One stock buy cannot be higher than 7000\.00 NGN/,
+    );
+    assert.throws(
+      () => readPersonLimits({ shop_per_order: '714.30', currency: 'USD' }, rules(), CAPS, undefined, RATE),
+      /One shopping order cannot be higher than 714\.29 USD/,
+    );
+    assert.throws(
+      () => readPersonLimits({ ...wantedValues, currency: 'EUR' }, rules(), CAPS),
+      /currency must be NGN or USD/,
+    );
+  });
+
+  it('keeps the currency when a page sends only numbers', () => {
+    const before = { ...mine, currency: 'USD' as const };
+    const saved = readPersonLimits({ buy_per_usd: '3' }, rules(), CAPS, before, RATE);
+    assert.equal(saved.currency, 'USD');
+    assert.equal(saved.buy_per_usd, '3.00');
+  });
+});
+
 describe('the per-order shopping ceiling', () => {
   it('is the person’s own number in place of the shipped per-order cap', () => {
     const theirs = readPersonLimits(wantedValues, rules(), CAPS);
@@ -219,6 +305,7 @@ describe('limits belong to one person, in the database', () => {
         shop_per_order: '80000.00',
         send_eth: '0.02',
         send_sol: '0.1',
+        currency: 'NGN',
         updated_at: 1_700_000_000_000,
       });
       assert.deepEqual(await store.stockLimits(hash), {
@@ -228,6 +315,7 @@ describe('limits belong to one person, in the database', () => {
         shop_per_order: '80000.00',
         send_eth: '0.02',
         send_sol: '0.1',
+        currency: 'NGN',
         updated_at: 1_700_000_000_000,
       });
       await store.saveStockLimits({
@@ -238,11 +326,13 @@ describe('limits belong to one person, in the database', () => {
         shop_per_order: '120000.00',
         send_eth: '0.01',
         send_sol: '0.05',
+        currency: 'USD',
         updated_at: 1_700_000_100_000,
       });
       const again = await store.stockLimits(hash);
       assert.equal(again?.buy_per_usd, '1.50');
       assert.equal(again?.shop_per_order, '120000.00');
+      assert.equal(again?.currency, 'USD');
       assert.equal(again?.send_sol, '0.05');
       assert.equal(again?.updated_at, 1_700_000_100_000);
       const other = store.userRefHash('person-limits-2', SALT);

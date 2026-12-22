@@ -1,4 +1,7 @@
-/** What the limits API answers with, and how a slider's number becomes text. */
+/** What the limits API answers with, and how a number becomes the text a person reads. */
+
+/** The money a person reads their limits in; the API converts every number to it. */
+export type DisplayCurrency = "NGN" | "USD";
 
 export interface PersonLimitsView {
   buy_per_usd: string;
@@ -7,10 +10,11 @@ export interface PersonLimitsView {
   shop_per_order: string;
   send_eth: string;
   send_sol: string;
+  currency: DisplayCurrency;
   updated_at: number | null;
 }
 
-export type LimitKey = keyof Omit<PersonLimitsView, "updated_at">;
+export type LimitKey = keyof Omit<PersonLimitsView, "updated_at" | "currency">;
 
 export interface LimitFieldView {
   key: LimitKey;
@@ -26,18 +30,71 @@ export interface LimitFieldView {
 export interface LimitsData {
   limits: PersonLimitsView;
   fields: LimitFieldView[];
+  currency: DisplayCurrency;
+  /** Naira per dollar the numbers were converted at. */
+  fx_rate: number;
 }
 
-/** How many decimal places a slider step carries, so a value never shows noise. */
-function places(step: string): number {
-  const dot = step.indexOf(".");
-  return dot === -1 ? 0 : step.length - dot - 1;
+/** The mark a currency is written with. */
+export function currencySymbol(currency: DisplayCurrency): string {
+  return currency === "USD" ? "$" : "₦";
 }
 
-/** The slider's number as the text the API expects. */
-export function amountText(field: LimitFieldView, value: number): string {
-  const width = field.usd ? 2 : Math.min(places(field.step), 3);
-  return value.toFixed(width);
+/** A money string with its thousands grouped, as a person reads it: 50,000.00. */
+export function grouped(text: string): string {
+  const dot = text.indexOf(".");
+  const whole = dot === -1 ? text : text.slice(0, dot);
+  const rest = dot === -1 ? "" : text.slice(dot);
+  const sign = whole.startsWith("-") ? "-" : "";
+  const digits = sign === "" ? whole : whole.slice(1);
+  const commas = digits.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${sign}${commas}${rest === "." ? "" : rest}`;
+}
+
+/** What is typed in a money field: digits, one dot, and at most two decimals. */
+export function cleanMoney(raw: string): string {
+  const digits = raw.replace(/[^0-9.]/g, "");
+  const dot = digits.indexOf(".");
+  if (dot === -1) return digits;
+  const whole = digits.slice(0, dot);
+  const decimals = digits.slice(dot + 1).replace(/\./g, "").slice(0, 2);
+  return `${whole === "" ? "0" : whole}.${decimals}`;
+}
+
+/** The editable form of a money string: a whole amount loses its trailing .00. */
+export function editableMoney(text: string): string {
+  return text.endsWith(".00") ? text.slice(0, -3) : text;
+}
+
+/** The same numbers in the other currency, at the day's rate. */
+export function convertValues(
+  values: Record<LimitKey, string>,
+  from: DisplayCurrency,
+  to: DisplayCurrency,
+  rate: number,
+): Record<LimitKey, string> {
+  if (from === to || !(rate > 0)) return values;
+  const out = {} as Record<LimitKey, string>;
+  for (const key of Object.keys(values) as LimitKey[]) {
+    const text = values[key];
+    const amount = Number(text);
+    if (text === "" || !Number.isFinite(amount)) {
+      out[key] = text;
+      continue;
+    }
+    out[key] = (to === "NGN" ? amount * rate : amount / rate).toFixed(2);
+  }
+  return out;
+}
+
+/** The rate as a person reads it: 1,397.54. */
+export function rateText(rate: number): string {
+  return grouped(rate.toFixed(2));
+}
+
+/** A limit's number as the text the API expects: two decimals, always. */
+export function amountText(value: number): string {
+  return value.toFixed(2);
 }
 
 export function toNumbers(limits: PersonLimitsView, fields: LimitFieldView[]): Record<LimitKey, number> {

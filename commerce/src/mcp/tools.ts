@@ -325,7 +325,7 @@ export const schemas = {
   },
   stock_limits: {
     description:
-      'The limits this person set for themselves: the most one stock buy may spend, the weekly total, the most one transfer may move, and the most one shopping order may cost in naira (shop_per_order — a dollar order counts at the day’s rate). Also returns the page where they change them. Read the limits when someone asks what their limits are, or when an order is refused for hitting a cap, and send them the url so they can move the sliders themselves. Never set a limit on their behalf.',
+      'The limits this person set for themselves, every number in the one currency they chose (currency: NGN or USD, converted at fx_rate, so the whole card reads in one money): the most one stock buy may spend, the weekly total, the most one transfer may move, and the most one shopping order may cost. Also returns the page where they change them, including the currency. Read the limits when someone asks what their limits are, or when an order is refused for hitting a cap, and send them the url so they can move the sliders themselves. Never set a limit on their behalf.',
     inputSchema: z.object({
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),

@@ -319,11 +319,13 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   // base that already names `/approve` would answer `/approve/approve`.
   const reviewBaseUrl = httpsUrl(reviewBase(env), 'COMMERCE_REVIEW_BASE_URL').replace(/\/approve$/, '');
 
+  // A person may raise their own per-order shopping cap to a million naira, so
+  // the day's window has to hold one: the defaults leave room for it.
   const caps: Caps = {
     perOrder: cap(env, 'COMMERCE_CAP_PER_ORDER', '50000.00'),
-    daily: cap(env, 'COMMERCE_CAP_DAILY', '200000.00'),
-    weekly: cap(env, 'COMMERCE_CAP_WEEKLY', '1000000.00'),
-    monthly: cap(env, 'COMMERCE_CAP_MONTHLY', '2000000.00'),
+    daily: cap(env, 'COMMERCE_CAP_DAILY', '1000000.00'),
+    weekly: cap(env, 'COMMERCE_CAP_WEEKLY', '5000000.00'),
+    monthly: cap(env, 'COMMERCE_CAP_MONTHLY', '10000000.00'),
   };
   // Refused at boot rather than at the first order, so a bad pair fails in front of the operator.
   try {
