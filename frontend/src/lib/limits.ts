@@ -4,6 +4,7 @@ export interface PersonLimitsView {
   buy_per_usd: string;
   buy_weekly_usd: string;
   send_usdc: string;
+  shop_per_order: string;
   send_eth: string;
   send_sol: string;
   updated_at: number | null;

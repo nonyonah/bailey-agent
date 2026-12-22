@@ -364,6 +364,12 @@
   outline: none;
 }
 
+/* The shell around the field already draws the focus ring; a second one inside
+   it reads as a glitch. */
+.flow-input:focus-visible {
+  outline: none;
+}
+
 .flow-unit {
   font-size: 12px;
   line-height: 16px;
@@ -531,6 +537,12 @@
   .flow .flow-card[data-tall="true"] {
     padding-left: 24px;
     padding-right: 24px;
+  }
+
+  /* A field under 16px makes iOS zoom the page in when it takes focus. */
+  .flow-input {
+    font-size: 16px;
+    line-height: 20px;
   }
 
   .flow[data-leaving="true"] .flow-dialog {

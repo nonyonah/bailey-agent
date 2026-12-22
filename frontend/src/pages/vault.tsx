@@ -33,14 +33,19 @@ type State =
 
 const GROUPS: Array<{ id: string; title: string; keys: LimitKey[] }> = [
   { id: "move", title: "Move stablecoins", keys: ["send_usdc"] },
+  { id: "shop", title: "Shop in stores", keys: ["shop_per_order"] },
   { id: "buy", title: "Buy tokenized stocks", keys: ["buy_per_usd", "buy_weekly_usd"] },
 ];
 
 const CAPTION: Partial<Record<LimitKey, string>> = {
   send_usdc: "Max per transfer",
+  shop_per_order: "Max per order",
   buy_per_usd: "Max per order",
   buy_weekly_usd: "Max per week",
 };
+
+/** The numbers the saved card repeats, in the order the page shows them. */
+const LEAD: LimitKey[] = ["send_usdc", "shop_per_order", "buy_per_usd"];
 
 function LimitInput({
   field,
@@ -86,6 +91,7 @@ export function VaultPage() {
   const [saving, setSaving] = useState(false);
   const [adding, setAdding] = useState(false);
   const [cancelled, setCancelled] = useState(false);
+  const dismiss = useCallback(() => setCancelled(true), []);
   const query = window.location.search;
 
   useEffect(() => {
@@ -154,9 +160,10 @@ export function VaultPage() {
         data.fields.map((field) => [field.key, amountText(field, next[field.key])]),
       ) as Record<LimitKey, string>;
       if (answer.limits) setValues(nextValues);
-      const lead = data.fields
-        .filter((field) => field.key === "send_usdc" || field.key === "buy_per_usd")
-        .map((field) => `${field.label}: $${nextValues[field.key]} ${field.unit}`)
+      const lead = LEAD
+        .map((key) => data.fields.find((field) => field.key === key))
+        .filter((field): field is LimitFieldView => field !== undefined)
+        .map((field) => `${field.label}: ${field.usd ? "$" : ""}${nextValues[field.key]} ${field.unit}`)
         .join(" · ");
       setSaved({ lead });
     } catch {
@@ -245,7 +252,7 @@ export function VaultPage() {
   }
 
   return (
-    <FlowShell dismissible={!saving && !adding} onDismiss={() => setCancelled(true)}>
+    <FlowShell dismissible={!saving && !adding} onDismiss={dismiss}>
       <FlowCard
         title="Your card vault"
         lede="The card you stored, and the limits Bailey answers to."
@@ -296,8 +303,8 @@ export function VaultPage() {
             Bailey limits
           </h2>
           <p className="flow-help">
-            What your own wallet may move and what stock buys may spend. You set these; Bailey enforces
-            them.
+            What your own wallet may move, what a shopping order may cost and what stock buys may
+            spend. You set these; Bailey enforces them.
           </p>
         </div>
 
@@ -332,8 +339,8 @@ export function VaultPage() {
           <div className="flow-section">
             <span className="flow-label">Bailey's own limits</span>
             <p className="flow-help" style={{ color: "var(--flow-ink)" }}>
-              They bound your own Bailey wallet: a USDC transfer, and tokenized stock buys. They never
-              cap your card.
+              They bound your own Bailey wallet: a USDC transfer, a shopping order, and tokenized stock
+              buys. They never cap your card.
             </p>
           </div>
         </div>

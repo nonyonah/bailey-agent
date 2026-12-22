@@ -29,15 +29,20 @@ type State =
 /** Which section a key belongs to, in the order the sections are shown. */
 const GROUPS: Array<{ id: string; title: string; keys: LimitKey[] }> = [
   { id: "move", title: "Move stablecoins", keys: ["send_usdc"] },
+  { id: "shop", title: "Shop in stores", keys: ["shop_per_order"] },
   { id: "buy", title: "Buy tokenized stocks", keys: ["buy_per_usd", "buy_weekly_usd"] },
 ];
 
 /** Four words for what a field caps, in the words the card shows under it. */
 const CAPTION: Partial<Record<LimitKey, string>> = {
   send_usdc: "Max per transfer",
+  shop_per_order: "Max per order",
   buy_per_usd: "Max per order",
   buy_weekly_usd: "Max per week",
 };
+
+/** The numbers the saved card repeats, in the order the page shows them. */
+const LEAD: LimitKey[] = ["send_usdc", "shop_per_order", "buy_per_usd"];
 
 function LimitInput({
   field,
@@ -85,6 +90,7 @@ export function LimitsPage() {
   const [problem, setProblem] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [cancelled, setCancelled] = useState(false);
+  const dismiss = useCallback(() => setCancelled(true), []);
   const query = window.location.search;
 
   useEffect(() => {
@@ -184,7 +190,9 @@ export function LimitsPage() {
   }
 
   if (saved) {
-    const lead = state.fields.filter((field) => field.key === "send_usdc" || field.key === "buy_per_usd");
+    const lead = LEAD
+      .map((key) => state.fields.find((field) => field.key === key))
+      .filter((field): field is LimitFieldView => field !== undefined);
     return (
       <FlowShell dismissible={false} onDismiss={() => undefined}>
         <FlowCard title="Limits saved" lede="Your agent answers to these from now on." tall>
@@ -216,7 +224,7 @@ export function LimitsPage() {
   }
 
   return (
-    <FlowShell dismissible={!saving} onDismiss={() => setCancelled(true)}>
+    <FlowShell dismissible={!saving} onDismiss={dismiss}>
       <FlowCard
         title="Set agent limits"
         lede="Choose the maximum amount your agent can move or spend per transaction."

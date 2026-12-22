@@ -165,6 +165,52 @@ describe('a USD quote bought against naira caps', async () => {
     assert.equal(spend.find((entry) => entry.window === 'daily')?.units, 4_960_000);
   });
 
+  it('holds a person to their own per-order shopping cap, not the shipped one', async () => {
+    await store.saveStockLimits({
+      userRefHash: store.userRefHash('person-usd-raised', SALT),
+      buy_per_usd: '2.00',
+      buy_weekly_usd: '10.00',
+      send_usdc: '25',
+      shop_per_order: '150000.00',
+      send_eth: '0.05',
+      send_sol: '0.05',
+      updated_at: 1,
+    });
+    const quoteId = await quote();
+    const response = await call('/v1/orders', {
+      quote_id: quoteId,
+      mode: 'handoff',
+      idempotency_key: 'usd-raised-1',
+      max_spend: { amount: '70.00', currency: 'USD' },
+      user_ref: 'person-usd-raised',
+    });
+    const body = (await response.json()) as Record<string, any>;
+    assert.equal(response.status, 201, JSON.stringify(body));
+
+    await store.saveStockLimits({
+      userRefHash: store.userRefHash('person-usd-lowered', SALT),
+      buy_per_usd: '2.00',
+      buy_weekly_usd: '10.00',
+      send_usdc: '25',
+      shop_per_order: '40000.00',
+      send_eth: '0.05',
+      send_sol: '0.05',
+      updated_at: 1,
+    });
+    const secondQuote = await quote();
+    const refused = await call('/v1/orders', {
+      quote_id: secondQuote,
+      mode: 'handoff',
+      idempotency_key: 'usd-lowered-1',
+      max_spend: { amount: '31.00', currency: 'USD' },
+      user_ref: 'person-usd-lowered',
+    });
+    const refusedBody = (await refused.json()) as Record<string, any>;
+    assert.equal(refused.status, 402, JSON.stringify(refusedBody));
+    assert.equal(refusedBody.error, 'spend_cap');
+    assert.match(refusedBody.message, /above the per-order cap of 40000\.00 NGN/);
+  });
+
   it('refuses a naira ceiling on a dollar quote, naming the currency the quote priced', async () => {
     const quoteId = await quote();
     const response = await call('/v1/orders', {
