@@ -73,6 +73,8 @@ export interface OpencommerceCart {
   readonly total?: { readonly amount_cents?: number; readonly currency?: string };
   /** The live cart's own total, fees included. */
   readonly totalCents?: number;
+  /** The short code naming this exact cart at this price; it changes when the store re-prices. */
+  readonly hash?: string;
   readonly total_status?: string;
   readonly total_is_estimate?: boolean;
   readonly totalIsEstimate?: boolean;
@@ -212,6 +214,7 @@ function cart(value: Record<string, unknown>): OpencommerceCart {
     ...(Number.isSafeInteger(Number(value.totalCents ?? value.total_cents ?? NaN))
       ? { totalCents: Number(value.totalCents ?? value.total_cents) }
       : {}),
+    ...(text(value.hash) === undefined ? {} : { hash: text(value.hash) }),
     ...(text(value.total_status) === undefined ? {} : { total_status: text(value.total_status) }),
     ...(typeof value.total_is_estimate === 'boolean' ? { total_is_estimate: value.total_is_estimate } : {}),
     ...(typeof value.totalIsEstimate === 'boolean' ? { totalIsEstimate: value.totalIsEstimate } : {}),

@@ -665,6 +665,88 @@ describe('opencommerce as a merchant', async () => {
     );
   });
 
+  it('confirms once more when the store re-prices the cart at the confirm', async () => {
+    asked = [];
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    const terms = await one.quote(quoteRequest(), context);
+    const repriced = { ...CART, serviceFeesCents: 150, totalCents: 2148, hash: 'cart_hash_2' };
+    script = [
+      { status: 'needs_input', reply: 'The total is now $21.48.', next_action: 'confirm', conversation_id: 'conv_1', cart: repriced, carts: [repriced] },
+      { status: 'order_placed', reply: 'Order placed.', conversation_id: 'conv_1', order_id: 'ord_12', cart: repriced, carts: [repriced] },
+    ];
+    const placed = await one.startOrder(
+      { terms, approvalUrl: 'https://review.invalid/#x', maxSpend: { currency: 'USD', units: 2500 }, userRefHash: 'u' },
+      context,
+    );
+    assert.equal(placed.merchantOrderId, 'ord_12');
+    assert.equal(asked.filter((entry) => entry.confirm === true).length, 2, 'the same yes confirms the re-priced cart');
+  });
+
+  it('does not confirm again when the re-priced cart is above what was approved', async () => {
+    asked = [];
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    const terms = await one.quote(quoteRequest(), context);
+    const dearer = { ...CART, subtotalCents: 2998, totalCents: 3048, hash: 'cart_hash_3' };
+    answer = { status: 'needs_input', reply: 'The total is now $30.48.', next_action: 'confirm', conversation_id: 'conv_1', cart: dearer, carts: [dearer] };
+    await assert.rejects(
+      one.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context),
+      /above the 20\.48 USD approved/,
+    );
+    assert.equal(asked.filter((entry) => entry.confirm === true).length, 1, 'nothing is confirmed above the ceiling');
+  });
+
+  it('asks for a fresh approval link when the one sent ran out', async () => {
+    asked = [];
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    const terms = await one.quote(quoteRequest(), context);
+    script = [
+      { status: 'declined', reply: 'The approval link ran out.', decline_code: 'vault_approval_expired', conversation_id: 'conv_1', cart: CART, carts: [CART] },
+      { status: 'approval_sent', reply: 'Approve to pay.', conversation_id: 'conv_1', cart: CART, carts: [CART], approval_url: 'https://vault.agentcard.sh/approve/coa_2' },
+    ];
+    await assert.rejects(
+      one.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context),
+      (error: Error & { code?: string; details?: { approval_url?: string } }) => {
+        assert.equal(error.code, 'approval_required');
+        assert.equal(error.details?.approval_url, 'https://vault.agentcard.sh/approve/coa_2');
+        return true;
+      },
+    );
+    assert.equal(asked.filter((entry) => entry.confirm === true).length, 2, 'the same yes asks for a fresh link');
+  });
+
+  it('reports a confirmation the store left waiting as a refusal, not a store outage', async () => {
+    asked = [];
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    const terms = await one.quote(quoteRequest(), context);
+    answer = {
+      status: 'needs_input',
+      reply: 'This is a test purchase, so nothing was ordered and nothing was charged. The checkout can\'t place real flight orders here, so this flight hasn\'t been booked.',
+      next_action: 'confirm',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      order_id: null,
+    };
+    await assert.rejects(
+      one.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context),
+      (error: Error & { code?: string; details?: { reply?: string } }) => {
+        assert.equal(error.code, 'payment_failed');
+        assert.match(error.message, /a test purchase, so nothing was ordered and nothing was charged/);
+        assert.ok(error.details?.reply?.includes('test purchase'));
+        return true;
+      },
+    );
+    assert.equal(asked.filter((entry) => entry.confirm === true).length, 1, 'the same cart is not confirmed twice');
+  });
+
   it('reports the sandbox end after the person approved, naming the approval', async () => {
     const one = adapter();
     await shelf(one);

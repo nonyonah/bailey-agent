@@ -252,11 +252,13 @@ export class OpencommerceAdapter implements MerchantAdapter {
    */
   readonly #threads = new Map<string, { conversationId: string; products: readonly OpencommerceProduct[]; query?: string }>();
   /**
-   * The conversation each quote's cart lives in, and the id the cart holds the
-   * product under. A search between the quote and the yes opens another
-   * conversation, and a clean conversation lists the product under a new id.
+   * The conversation each quote's cart lives in, the id the cart holds the
+   * product under, and the cart's own hash so a confirmation can tell a cart the
+   * store re-priced from the one the person approved. A search between the quote
+   * and the yes opens another conversation, and a clean conversation lists the
+   * product under a new id.
    */
-  readonly #quoted = new Map<string, { productId: string; conversationId: string }>();
+  readonly #quoted = new Map<string, { productId: string; conversationId: string; cartHash?: string }>();
 
   constructor(options: OpencommerceAdapterOptions) {
     this.#options = options;
@@ -573,7 +575,11 @@ export class OpencommerceAdapter implements MerchantAdapter {
       ...(lines.length > 1 ? { lines } : {}),
     };
     if (answer.conversation_id !== null) {
-      this.#quoted.set(hashTerms(terms), { productId: wanted, conversationId: answer.conversation_id });
+      this.#quoted.set(hashTerms(terms), {
+        productId: wanted,
+        conversationId: answer.conversation_id,
+        ...(cart.hash === undefined ? {} : { cartHash: cart.hash }),
+      });
       if (this.#quoted.size > 200) {
         const oldest = this.#quoted.keys().next().value;
         if (oldest !== undefined) this.#quoted.delete(oldest);
@@ -597,11 +603,34 @@ export class OpencommerceAdapter implements MerchantAdapter {
       // still in the one that built it.
       this.#threads.set(threadId, { ...open, conversationId: quoted.conversationId });
     }
-    const answer = await this.#ask(context, {
+    let answer = await this.#ask(context, {
       ask: 'yes, place the order',
       productId: wanted,
       confirm: true,
     });
+    // A store can price the tax only at the confirm: the first confirm answers with
+    // the new cart instead of paying, and the same yes confirms it. Ask once more
+    // only when the cart really changed and still fits what the person approved.
+    // An approval link that ran out is asked for again the same way: the store
+    // states it as a decline with vault_approval_expired and charges nothing.
+    const firstCart = cartFor(answer, wanted, request.terms.quantity);
+    const firstTotal = firstCart === null ? null : totalOf(firstCart);
+    const repriced = answer.status === 'needs_input'
+      && answer.next_action === 'confirm'
+      && firstCart !== null
+      && firstTotal !== null
+      && (quoted?.cartHash !== undefined && firstCart.hash !== undefined
+        ? firstCart.hash !== quoted.cartHash
+        : firstTotal.currency !== request.terms.total.currency || compareMoney(firstTotal, request.terms.total) !== 0)
+      && (firstTotal.currency !== request.maxSpend.currency || compareMoney(firstTotal, request.maxSpend) <= 0);
+    const expired = answer.status === 'declined' && answer.decline_code === 'vault_approval_expired';
+    if (repriced || expired) {
+      answer = await this.#ask(context, {
+        ask: 'yes, place the order',
+        productId: wanted,
+        confirm: true,
+      });
+    }
     // The confirmation is only this order's when the cart it answered with is this
     // item at the quantity quoted. A different basket means the conversation had
     // moved on, and reporting it as this purchase would be a lie.
@@ -666,6 +695,20 @@ export class OpencommerceAdapter implements MerchantAdapter {
         status: answer.status,
         conversation_id: answer.conversation_id,
       });
+    }
+    if (answer.status === 'needs_input' && answer.next_action === 'confirm') {
+      // The cart is still waiting for the shopper's yes: the store took the confirm
+      // and did not place the order, and said why in its own words (a test purchase
+      // in the sandbox, a checkout that cannot take this order). Nothing was charged.
+      const said = answer.reply.trim();
+      throw new CommerceError(
+        'payment_failed',
+        said === '' ? 'opencommerce kept the cart and did not place the order' : `opencommerce did not place the order: ${said.slice(0, 300)}`,
+        {
+          decline_code: answer.decline_code,
+          ...(said === '' ? {} : { reply: said.slice(0, 300) }),
+        },
+      );
     }
     throw new CommerceError('store_unavailable', 'opencommerce did not place the order', {
       status: answer.status,
