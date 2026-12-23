@@ -168,6 +168,11 @@ export interface QuoteTerms {
   readonly paymentMethod: string;
   readonly mode: OrderMode;
   readonly delivery: { readonly summary: string; readonly targetHash: string };
+  /**
+   * Who is flying, when this quote is a seat. The booking asks for them again
+   * even after the quote priced, and the confirm has to answer with the same person.
+   */
+  readonly traveler?: Traveler;
   readonly createdAt: number;
   readonly expiresAt: number;
   /**

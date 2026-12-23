@@ -99,6 +99,23 @@ export function departureTime(name: string | undefined): string | undefined {
 }
 
 /**
+ * Whether this reply is still asking who is flying. A priced seat can ask again
+ * at the booking, in words the quote never saw ("full legal name", "passenger's
+ * details"), and those are the same five fields the quote already holds.
+ */
+export function needsPassenger(reply: string): boolean {
+  const said = reply.toLowerCase();
+  if (/details are saved|passenger saved|which flight|reply with the time|do you want/.test(said)) return false;
+  if (/don'?t have the passenger|do not have the passenger|passenger'?s details|full legal name|as it appears/.test(said)) return true;
+  return /\b(full name|legal name|date of birth|gender|e-?mail|phone)\b/.test(said) && /\?|needs|need |ask/.test(said);
+}
+
+/** Every field an airline asks for, in one answer, when it says it has none of them. */
+function travelerLine(traveler: Traveler): string {
+  return `the traveler is ${traveler.name}, born ${traveler.dateOfBirth}, gender ${traveler.gender}, email ${traveler.email}, phone ${traveler.phone}`;
+}
+
+/**
  * The next thing to say to an airline, read from what it just asked.
  *
  * It asks in its own order and sometimes merges two questions into one, so the
@@ -107,12 +124,26 @@ export function departureTime(name: string | undefined): string | undefined {
  */
 export function nextFlightAnswer(reply: string, traveler: Traveler, time: string | undefined): string | null {
   const said = reply.toLowerCase();
-  if (said.includes('date of birth') || said.includes('full name')) {
-    return `the traveler is ${traveler.name}, born ${traveler.dateOfBirth}`;
+  const asksName = /full name|legal name|as it appears|passenger/.test(said);
+  const asksDob = /date of birth|\bdob\b|\bborn\b/.test(said);
+  const asksGender = /\bgender\b/.test(said);
+  const asksEmail = /e-?mail/.test(said);
+  const asksPhone = /\bphone\b/.test(said);
+  // "I don't have the passenger's details" is every field, not only the name it
+  // names next. Sending one field is how the booking asks for the same person again.
+  if (/don'?t have the passenger|do not have the passenger|passenger'?s details/.test(said)) {
+    return travelerLine(traveler);
   }
-  if (said.includes('gender')) return traveler.gender;
-  if (said.includes('email')) return traveler.email;
-  if (said.includes('phone')) return traveler.phone;
+  if (asksName || asksDob) {
+    const parts = [`the traveler is ${traveler.name}, born ${traveler.dateOfBirth}`];
+    if (asksGender) parts.push(`gender ${traveler.gender}`);
+    if (asksEmail) parts.push(`email ${traveler.email}`);
+    if (asksPhone) parts.push(`phone ${traveler.phone}`);
+    return parts.join(', ');
+  }
+  if (asksGender) return traveler.gender;
+  if (asksEmail) return traveler.email;
+  if (asksPhone) return traveler.phone;
   if (said.includes('which flight') || said.includes('reply with the time')) {
     return time === undefined ? null : `the ${time}`;
   }
@@ -284,6 +315,8 @@ export class OpencommerceAdapter implements MerchantAdapter {
    * product under a new id.
    */
   readonly #quoted = new Map<string, { productId: string; conversationId: string; cartHash?: string }>();
+  /** Who a seat was quoted for, so a later booking in this process can still answer. */
+  readonly #travelers = new Map<string, Traveler>();
 
   constructor(options: OpencommerceAdapterOptions) {
     this.#options = options;
@@ -512,8 +545,9 @@ export class OpencommerceAdapter implements MerchantAdapter {
     // then asks which flight again by its departure time, and builds no cart until
     // it has all of it. Each answer is chosen from the question it was asked, so a
     // store that merges two questions into one still gets answered.
-    if (answer.carts.length === 0 && request.traveler !== undefined) {
-      const traveler = request.traveler;
+    const traveler = request.traveler ?? this.#travelers.get(this.#thread(context));
+    if (traveler !== undefined) this.#travelers.set(this.#thread(context), traveler);
+    if (answer.carts.length === 0 && traveler !== undefined) {
       const time = departureTime(this.#productName(context, wanted));
       for (let turn = 0; turn < 8 && answer.carts.length === 0; turn += 1) {
         const said = nextFlightAnswer(answer.reply, traveler, time);
@@ -521,7 +555,12 @@ export class OpencommerceAdapter implements MerchantAdapter {
         answer = await this.#ask(context, { ask: said });
       }
     }
-    if (answer.carts.length === 0 && request.traveler === undefined && /traveler|passenger|date of birth/i.test(answer.reply)) {
+    // A cart can price before the airline has the person. The same five fields
+    // still have to be said, or the booking asks for them again.
+    if (traveler !== undefined && needsPassenger(answer.reply)) {
+      answer = await this.#fillPassenger(context, traveler, wanted, answer);
+    }
+    if (answer.carts.length === 0 && traveler === undefined && /traveler|passenger|date of birth/i.test(answer.reply)) {
       throw new CommerceError(
         'invalid_input',
         'this is a seat, not a parcel: quote it with the traveler — name, date of birth, gender, email and phone',
@@ -530,7 +569,7 @@ export class OpencommerceAdapter implements MerchantAdapter {
     }
     if (
       answer.carts.length === 0
-      && request.traveler === undefined
+      && traveler === undefined
       && request.delivery.type !== 'address'
       && asksForDetails(answer)
     ) {
@@ -623,13 +662,14 @@ export class OpencommerceAdapter implements MerchantAdapter {
       mode: 'handoff',
       delivery: {
         // A seat is not delivered, so what the person approves is who is flying.
-        summary: request.traveler !== undefined
-          ? `${request.traveler.name}, born ${request.traveler.dateOfBirth}`
+        summary: traveler !== undefined
+          ? `${traveler.name}, born ${traveler.dateOfBirth}`
           : request.delivery.type === 'address'
             ? `${request.delivery.address.city}, ${request.delivery.address.state}`
             : `${request.delivery.coordinates.latitude.toFixed(4)}, ${request.delivery.coordinates.longitude.toFixed(4)}`,
-        targetHash: hashTerms(request.traveler ?? request.delivery),
+        targetHash: hashTerms(traveler ?? request.delivery),
       },
+      ...(traveler === undefined ? {} : { traveler }),
       createdAt: now,
       expiresAt: now + (this.#options.quoteTtlSeconds ?? 90) * 1000,
       ...(lines.length > 1 ? { lines } : {}),
@@ -691,10 +731,20 @@ export class OpencommerceAdapter implements MerchantAdapter {
         confirm: true,
       });
     }
-    // The store needs the shopper's identity verified before it will issue the card
-    // this purchase is paid with. The page that finishes the check is read for them
-    // and handed back; when the check has already passed, the same yes confirms the
-    // same cart again.
+    // The quote already named who is flying. The airline asks again at the booking,
+    // often in different words, and "yes" does not answer that. Say the same person,
+    // then confirm the cart that now has them.
+    const traveler = request.terms.traveler ?? this.#travelers.get(threadId);
+    if (traveler !== undefined && needsPassenger(answer.reply)) {
+      answer = await this.#fillPassenger(context, traveler, wanted, answer);
+      if (answer.order_id === null && answer.status !== 'declined' && !needsPassenger(answer.reply)) {
+        answer = await this.#ask(context, {
+          ask: 'yes, place the order',
+          productId: wanted,
+          confirm: true,
+        });
+      }
+    }
     if (answer.status === 'declined' && answer.decline_code === 'kyc_required') {
       answer = await this.#afterKycRefusal(context, wanted, request.vaultUserId, answer);
     }
@@ -784,6 +834,25 @@ export class OpencommerceAdapter implements MerchantAdapter {
     });
   }
 
+  /**
+   * Say who is flying, one question at a time, until the airline stops asking.
+   * These answers are not a confirmation: only the later yes places the order.
+   */
+  async #fillPassenger(
+    context: MerchantContext,
+    traveler: Traveler,
+    wanted: string,
+    answer: OpencommerceAnswer,
+  ): Promise<OpencommerceAnswer> {
+    const time = departureTime(this.#productName(context, wanted));
+    for (let turn = 0; turn < 8 && needsPassenger(answer.reply); turn += 1) {
+      const said = nextFlightAnswer(answer.reply, traveler, time);
+      if (said === null) break;
+      answer = await this.#ask(context, { ask: said });
+    }
+    return answer;
+  }
+
   /** Where this shopper's identity check stands, and the page that finishes it. */
   identity(userId: string): Promise<OpencommerceKyc> {
     return this.#options.client.kyc(userId);
@@ -802,7 +871,21 @@ export class OpencommerceAdapter implements MerchantAdapter {
     vaultUserId: string | undefined,
     answer: OpencommerceAnswer,
   ): Promise<OpencommerceAnswer> {
-    const read = async () => (vaultUserId === undefined ? null : await this.#options.client.kyc(vaultUserId).catch(() => null));
+    const read = async (): Promise<OpencommerceKyc | null> => {
+      if (vaultUserId === undefined) return null;
+      try {
+        return await this.#options.client.kyc(vaultUserId);
+      } catch (error) {
+        // A refused read is not a status. Calling it unknown is how a missing page
+        // was reported as the person's own result.
+        return {
+          status: 'unread',
+          iframeUrl: null,
+          requiredFields: [],
+          reason: error instanceof Error ? error.message : 'the identity check could not be read',
+        };
+      }
+    };
     let kyc = await read();
     if (kyc !== null && kyc.status === 'approved') {
       const again = await this.#ask(context, { ask: 'yes, place the order', productId: wanted, confirm: true });
@@ -824,12 +907,15 @@ export class OpencommerceAdapter implements MerchantAdapter {
         conversation_id: answer.conversation_id,
       });
     }
+    const unread = kyc !== null && kyc.status === 'unread';
     throw new CommerceError(
       'approval_required',
       kyc === null
         ? 'the store says the person must finish identity verification before this order can be paid'
-        : 'the person’s identity verification is under review; nothing more can be done until it is approved',
-      { kyc_status: kyc === null ? 'unknown' : kyc.status, conversation_id: answer.conversation_id },
+        : unread
+          ? `the store says the person must finish identity verification, and the provider did not return a page: ${kyc.reason ?? 'the check could not be read'}`
+          : 'the person’s identity verification is under review; nothing more can be done until it is approved',
+      { kyc_status: kyc === null ? 'not_started' : kyc.status, conversation_id: answer.conversation_id },
     );
   }
 
