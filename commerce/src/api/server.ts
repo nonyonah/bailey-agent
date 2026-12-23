@@ -10,6 +10,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { CommerceError, asCommerceError } from '../core/errors.ts';
 import { paymentModeChoices, paymentModeStatement, paymentModesLine } from '../core/paymentmodes.ts';
+import { IDENTITY_WHY, identityNextStep } from '../core/identityprompt.ts';
 import { searchSupermart } from '../merchants/supermart/search.ts';
 import { isSupermartItemId, supermartQuote, type SupermartQuoteInput } from '../merchants/supermart/quote.ts';
 import { readDelivery } from '../merchants/browser/shipping.ts';
@@ -2761,6 +2762,36 @@ export function createApiServer(options: ApiOptions) {
         id: session.id, status: session.status, user_id: session.user_id,
         expires_at: session.expires_at, test_mode: session.test_mode,
         linked: Boolean(session.user_id),
+      });
+      return;
+    }
+
+    if (path === '/v1/identity' && method === 'GET') {
+      const ref = String(url.searchParams.get('user_ref') ?? '').trim();
+      if (ref.length === 0) throw new CommerceError('invalid_input', "pass user_ref= to read a person's identity check");
+      const userRefHash = store.userRefHash(ref, options.userSalt);
+      const stored = await store.vaultUser(userRefHash).catch(() => null);
+      const reader = options.registry.has('opencommerce')
+        ? (options.registry.get('opencommerce') as { identity?(userId: string): Promise<{ status: string; iframeUrl: string | null; reason: string | null }> }).identity
+        : undefined;
+      if (!stored || typeof reader !== 'function') {
+        send(response, 200, {
+          status: 'not_started',
+          verification_url: null,
+          why: IDENTITY_WHY,
+          next_step: identityNextStep('not_started', false),
+        });
+        return;
+      }
+      const kyc = await reader.call(options.registry.get('opencommerce'), stored.userId).catch(() => null);
+      const status = kyc?.status ?? 'unknown';
+      const verificationUrl = kyc?.iframeUrl ?? null;
+      send(response, 200, {
+        status,
+        verification_url: verificationUrl,
+        ...(kyc?.reason ? { reason: kyc.reason } : {}),
+        why: IDENTITY_WHY,
+        next_step: identityNextStep(status, verificationUrl !== null),
       });
       return;
     }

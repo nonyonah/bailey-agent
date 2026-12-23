@@ -869,6 +869,21 @@ export class CommerceClient {
     });
   }
 
+  /**
+   * Where this person's identity check stands. A flight, and any checkout that
+   * pays with a card issued in their name, cannot go through until it is approved.
+   * The page, when there is one, is the provider's; documents never come back here.
+   */
+  identity(userRef: string) {
+    return this.#call<{
+      status: string;
+      verification_url: string | null;
+      why: string;
+      next_step: string;
+      reason?: string;
+    }>(`/v1/identity?user_ref=${encodeURIComponent(userRef)}`);
+  }
+
   /** Whether a card is already stored for this person, which vault user it is, and their vault page. */
   vaultCard(userRef: string) {
     return this.#call<{

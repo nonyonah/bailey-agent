@@ -17,6 +17,7 @@ const APP_SECRET = 'test-app-secret';
 const VERIFY_TOKEN = 'verify-token-1234567890';
 const WA_ID = '2348012345678';
 const WA_ID_BUY = '2348012345679';
+const WA_ID_FIRST = '2348012345680';
 
 interface Captured {
   readonly path: string;
@@ -282,6 +283,52 @@ describe('the WhatsApp service, end to end', () => {
       const toolResult = model.prompts[1]?.find((message) => message.role === 'tool')?.content ?? '';
       assert.equal(toolResult.includes(approval), false);
       assert.match(toolResult, /"link_sent":true/);
+    } finally {
+      await service.close();
+      await graph.close();
+      await clerk.close();
+      await commerce.close();
+    }
+  });
+
+  it('explains why on a first open and sends the verification link before the reply', async () => {
+    const graph = await fakeHttp(() => ({ status: 200, body: { messages: [{ id: 'wamid.OUT' }] } }));
+    const clerk = await fakeHttp((req) => (req.method === 'GET' ? { status: 200, body: [] } : { status: 200, body: { id: 'user_minted_first' } }));
+    const page = 'https://in.sumsub.com/websdk/p/kyc_first';
+    const why = 'A flight, and any checkout that pays with a card issued in your name, needs the card provider to verify your identity first.';
+    const commerce = await fakeHttp((req) => {
+      if (req.url.startsWith('/v1/identity')) {
+        return { status: 200, body: { status: 'requires_verification', verification_url: page, why, next_step: 'send the link' } };
+      }
+      return { status: 404, body: { error: 'not_found', message: 'no such route' } };
+    });
+    const model = new ScriptedModel([{ content: 'Before we shop for a flight, the card provider needs to verify you. I sent that page.', toolCalls: [] }]);
+    const service = createAgentService({
+      whatsapp: new WhatsAppClient({ phoneNumberId: '1234567890', accessToken: 'token-abc', apiVersion: 'v22.0', graphUrl: graph.url }),
+      store,
+      people: new People({ store, clerk: new ClerkPeople({ secretKey: 'sk_test_abc', apiBase: clerk.url }) }),
+      model,
+      commerce: new CommerceClient({ baseUrl: commerce.url, apiKey: 'x'.repeat(24), client: 'bailey' }),
+      verifyToken: VERIFY_TOKEN,
+      appSecret: APP_SECRET,
+      log: () => undefined,
+    });
+    const { url } = await service.listen();
+    try {
+      const { body, signature } = JSON.parse(signed(WA_ID_FIRST, [textMessage(WA_ID_FIRST, 'wamid.first', 'hi')])) as { body: string; signature: string };
+      const delivered = await fetch(`${url}/whatsapp/webhook`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-hub-signature-256': signature },
+        body,
+      });
+      assert.equal(delivered.status, 200);
+      await service.queue.idle();
+      const texts = graph.requests.filter((request) => request.body.type === 'text').map((request) => (request.body.text as { body: string }).body);
+      assert.deepEqual(texts, [page, 'Before we shop for a flight, the card provider needs to verify you. I sent that page.']);
+      const system = model.prompts[0]?.find((message) => message.role === 'system')?.content ?? '';
+      assert.match(system, /card provider/);
+      assert.match(system, /first message/);
+      assert.match(commerce.requests[0]?.path ?? '', /^\/v1\/identity\?user_ref=/);
     } finally {
       await service.close();
       await graph.close();

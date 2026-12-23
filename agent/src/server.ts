@@ -14,6 +14,7 @@ import type { AddressInfo } from 'node:net';
 import type { CommerceClient } from '../../commerce/src/sdk/client.ts';
 import type { ChatCompleter, ChatMessage } from './agent/llm.ts';
 import { FALLBACK_REPLY, runAgent } from './agent/loop.ts';
+import { IDENTITY_WHY } from '../../commerce/src/core/identityprompt.ts';
 import { buildSystemPrompt } from './agent/prompt.ts';
 import { createToolbox } from './agent/tools.ts';
 import type { People } from './identity.ts';
@@ -119,10 +120,33 @@ export function createAgentService(options: AgentServerOptions): AgentService {
     }
     const userRef = await options.people.ensure(message.from, at);
     const session = await options.store.session(message.from);
+    // A first open is the moment to say why a flight needs an identity check,
+    // before the person asks for one and before a store refuses the seat.
+    // A missing route, or a person with no card account yet, must not fail the message.
+    let identityNote: string | undefined;
+    if (session.messages.length === 0) {
+      const read = await options.commerce.identity(userRef).catch(() => null);
+      if (read && read.status !== 'approved') {
+        const why = read.why || IDENTITY_WHY;
+        if (read.verification_url) {
+          await options.whatsapp.sendText(message.from, read.verification_url).catch((error: unknown) => {
+            log(`identity link for ${message.from} failed: ${error instanceof Error ? error.message : String(error)}`);
+          });
+          identityNote = `This is the person’s first message, and their identity check is not approved. The verification link was already sent as its own message. Before you answer anything else, explain why in these words: “${why}” Do not write a URL, and do not ask for an ID, a selfie or a document in chat.`;
+        } else {
+          identityNote = `This is the person’s first message, and their identity check is not approved. Before you answer anything else, explain why in these words: “${why}” There is no page to send yet; it arrives at the first checkout that needs it. Do not ask for an ID, a selfie or a document in chat.`;
+        }
+      }
+    }
     const toolbox = createToolbox({ client: options.commerce, userRef });
     const result = await runAgent({
       model: options.model,
-      system: buildSystemPrompt({ now: new Date(at), name: message.name, ...(options.solanaEnabled === undefined ? {} : { solanaEnabled: options.solanaEnabled }) }),
+      system: buildSystemPrompt({
+        now: new Date(at),
+        name: message.name,
+        ...(options.solanaEnabled === undefined ? {} : { solanaEnabled: options.solanaEnabled }),
+        ...(identityNote === undefined ? {} : { identityNote }),
+      }),
       history: trimHistory(session.messages, historyLimit),
       userText: text,
       tools: toolbox.definitions,

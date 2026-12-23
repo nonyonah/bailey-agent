@@ -65,6 +65,7 @@ export const MCP_TOOLS: readonly McpToolRoute[] = [
   { name: 'stock_activity', schema: schemas.stock_activity, handler: 'activity' },
   { name: 'passkey_link', schema: schemas.passkey_link, handler: 'passkeyLink' },
   { name: 'vault_link', schema: schemas.vault_link, handler: 'vaultLink' },
+  { name: 'identity', schema: schemas.identity, handler: 'identity' },
   { name: 'vault_status', schema: schemas.vault_status, handler: 'vaultStatus' },
   { name: 'stock_wallets', schema: schemas.stock_wallets, handler: 'stockWallets' },
   { name: 'stock_balance', schema: schemas.stock_balance, handler: 'stockBalance' },

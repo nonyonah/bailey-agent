@@ -34,6 +34,7 @@ import {
   type OpencommerceAnswer,
   type OpencommerceBuyInput,
   type OpencommerceCart,
+  type OpencommerceKyc,
   type OpencommerceProduct,
 } from './client.ts';
 import type { Traveler } from '../../core/merchant.ts';
@@ -781,6 +782,11 @@ export class OpencommerceAdapter implements MerchantAdapter {
       next_action: answer.next_action,
       conversation_id: answer.conversation_id,
     });
+  }
+
+  /** Where this shopper's identity check stands, and the page that finishes it. */
+  identity(userId: string): Promise<OpencommerceKyc> {
+    return this.#options.client.kyc(userId);
   }
 
   /**

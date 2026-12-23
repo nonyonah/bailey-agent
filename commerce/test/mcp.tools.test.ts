@@ -558,6 +558,82 @@ describe('the store path tools', () => {
     const paid = text(await handlers.payWithVault({ order_id: 'ord_000000000000000000000001', delivery: { address: ADDRESS } }));
     assert.equal(paid.verification_url, 'https://in.sumsub.com/websdk/p/kyc_1');
     assert.match(String(paid.next_step), /verify their identity/i);
+    assert.match(String(paid.next_step), /card provider/i);
+  });
+
+  it('stops an opencommerce buy and explains why before anything is ordered', async () => {
+    const { client, seen } = storeRecorder();
+    const checking = {
+      ...client,
+      async quote(itemId: string, delivery: unknown, options: unknown) {
+        seen.push({ tool: 'quote', args: { itemId, delivery, options } });
+        return {
+          quote_id: 'qte_000000000000000000000001', merchant: 'opencommerce', title: 'Lagos to Abuja',
+          quantity: 1, unit_price: { amount: '145.76', currency: 'USD' },
+          subtotal: { amount: '145.76', currency: 'USD' },
+          fees: { delivery: { amount: '0.00', currency: 'USD' }, service: { amount: '0.00', currency: 'USD' }, other: [] },
+          delivery: 'Lagos', total: { amount: '145.76', currency: 'USD' }, total_is_final: true,
+          payment_method: 'vaulted_card', mode: 'handoff',
+        };
+      },
+      async identity(userRef: string) {
+        seen.push({ tool: 'identity', args: userRef });
+        return {
+          status: 'requires_verification',
+          verification_url: 'https://in.sumsub.com/websdk/p/kyc_open',
+          why: 'A flight needs the card provider to verify your identity first.',
+          next_step: 'Send the verification link as a message of its own and explain why.',
+        };
+      },
+    } as unknown as typeof client;
+    const delivered: string[] = [];
+    const handlers = createToolHandlers({
+      client: checking,
+      defaultUserRef: 'photon:+2348000000000',
+      deliverLink: async (link) => void delivered.push(link.url),
+    });
+    const bought = text(await handlers.buy({
+      item_id: 'opencommerce:p_flight_1@Airline',
+      delivery: { address: ADDRESS },
+      max_spend: { amount: '145.76', currency: 'USD' },
+      idempotency_key: 'k-kyc-first',
+    }));
+    assert.equal(bought.status, 'awaiting_verification');
+    assert.equal(bought.verification_url, 'https://in.sumsub.com/websdk/p/kyc_open');
+    assert.match(String(bought.why), /card provider/);
+    assert.deepEqual(delivered, ['https://in.sumsub.com/websdk/p/kyc_open']);
+    assert.equal(seen.some((entry) => entry.tool === 'createOrder' || entry.tool === 'payVault'), false);
+  });
+
+  it('does not block an opencommerce buy when the identity check has not started', async () => {
+    const { client, seen } = storeRecorder();
+    const checking = {
+      ...client,
+      async quote(itemId: string, delivery: unknown, options: unknown) {
+        seen.push({ tool: 'quote', args: { itemId, delivery, options } });
+        return {
+          quote_id: 'qte_000000000000000000000001', merchant: 'opencommerce', title: 'Ofada + Asun',
+          quantity: 1, unit_price: { amount: '15236.95', currency: 'NGN' },
+          subtotal: { amount: '15236.95', currency: 'NGN' },
+          fees: { delivery: { amount: '0.00', currency: 'NGN' }, service: { amount: '0.00', currency: 'NGN' }, other: [] },
+          delivery: 'Lagos, Lagos', total: { amount: '15236.95', currency: 'NGN' }, total_is_final: true,
+          payment_method: 'vaulted_card', mode: 'browser',
+        };
+      },
+      async identity(userRef: string) {
+        seen.push({ tool: 'identity', args: userRef });
+        return { status: 'not_started', verification_url: null, why: 'why', next_step: 'explain why' };
+      },
+    } as unknown as typeof client;
+    const handlers = createToolHandlers({ client: checking, defaultUserRef: 'photon:+2348000000000' });
+    const bought = text(await handlers.buy({
+      item_id: 'opencommerce:p_1',
+      delivery: { address: ADDRESS },
+      max_spend: { amount: '15236.95', currency: 'NGN' },
+      idempotency_key: 'k-kyc-later',
+    }));
+    assert.equal(bought.order_id, 'ord_000000000000000000000002');
+    assert.ok(seen.some((entry) => entry.tool === 'payVault'));
   });
 
   it('drives the store own card step from pay_with_vault when the generic checkout cannot', async () => {

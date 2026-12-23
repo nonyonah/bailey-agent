@@ -7,6 +7,7 @@
  */
 import * as z from 'zod/v4';
 import { CommerceError } from '../core/errors.ts';
+import { IDENTITY_WHY, identityBlocksCheckout } from '../core/identityprompt.ts';
 import type { CommerceClient } from '../sdk/client.ts';
 
 export const deliverySchema = z
@@ -360,6 +361,13 @@ export const schemas = {
   vault_link: {
     description:
       'Give the person a link where they store their own card once, with their passkey, so this agent can buy from stores that need one. Send it as a message of its own and let them fill it in themselves: never ask for a card number, expiry or CVC here, and never store one. Nothing is charged by this call.',
+    inputSchema: z.object({
+      user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
+    }),
+  },
+  identity: {
+    description:
+      'Where this person’s identity check stands, and the provider page that finishes it. Call this before the first checkout of a flight or any opencommerce item. On a first message, call it only if the conversation has not already explained the check or sent the page. If it is not approved, explain why in the words it returns before you answer anything else, and send the verification link as its own message when one is present and has not already gone out. Never ask for an ID, a selfie or a document in chat. Chowdeck and Konga do not need this check. Do not start a flight checkout until this says approved.',
     inputSchema: z.object({
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
@@ -816,11 +824,11 @@ export function createToolHandlers(options: {
             : paid.add_card_url
               ? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_with_vault with this order id again.'
               : paid.verification_url
-                ? 'Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.'
+                ? `${IDENTITY_WHY} Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.`
                 : paid.status === 'awaiting_verification'
                   ? paid.kyc_status === 'pending'
-                    ? 'The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.'
-                    : 'The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.'
+                    ? `${IDENTITY_WHY} The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.`
+                    : `${IDENTITY_WHY} The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.`
                   : paid.merchant_order_ref
                     ? `The vault card paid the store and the order is placed. Give the person the order number ${paid.merchant_order_ref} and tell them the store will send tracking.`
                     : paid.status === 'placing'
@@ -954,6 +962,25 @@ export function createToolHandlers(options: {
             : {}),
           userRef: who(input.user_ref),
         });
+        // A flight, and any opencommerce checkout, pays with a card in the person's
+        // name. If the provider already has a page or a decision, stop here and say
+        // why — do not open an order nothing can pay. A check that has not started
+        // is left alone, because that is how the card account, and then the page, appears.
+        if (quote.merchant === 'opencommerce' && typeof options.client.identity === 'function') {
+          const read = await options.client.identity(who(input.user_ref)).catch(() => null);
+          if (read && identityBlocksCheckout(read.status, read.verification_url !== null)) {
+            if (read.verification_url) await options.deliverLink?.({ orderId: 'identity', url: read.verification_url });
+            return ok({
+              status: 'awaiting_verification',
+              merchant: quote.merchant,
+              identity_status: read.status,
+              why: read.why,
+              ...(read.verification_url ? { verification_url: read.verification_url } : {}),
+              ...(read.reason ? { reason: read.reason } : {}),
+              next_step: read.next_step,
+            });
+          }
+        }
         const order = await options.client.createOrder({
           quoteId: quote.quote_id,
           mode: input.mode ?? 'handoff',
@@ -1018,16 +1045,18 @@ export function createToolHandlers(options: {
             ...order,
             vault,
             verification_url: vault.verification_url,
-            next_step: 'Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.',
+            why: IDENTITY_WHY,
+            next_step: `${IDENTITY_WHY} Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.`,
           });
         }
         if (approvalUrl === undefined && vault?.status === 'awaiting_verification') {
           return ok({
             ...order,
             vault,
+            why: IDENTITY_WHY,
             next_step: vault.kyc_status === 'pending'
-              ? 'The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.'
-              : 'The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.',
+              ? `${IDENTITY_WHY} The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.`
+              : `${IDENTITY_WHY} The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.`,
           });
         }
         if (approvalUrl === undefined && vault?.add_card_url) {
@@ -1156,6 +1185,20 @@ export function createToolHandlers(options: {
     async vaultLink(input: { user_ref?: string }): Promise<ToolResult> {
       try {
         return ok(await options.client.vaultLink(input.user_ref ?? options.defaultUserRef));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async identity(input: { user_ref?: string }): Promise<ToolResult> {
+      try {
+        const read = await options.client.identity(who(input.user_ref));
+        if (read.verification_url) await options.deliverLink?.({ orderId: 'identity', url: read.verification_url });
+        return ok({
+          ...read,
+          ...(read.verification_url ? { verification_url: read.verification_url } : {}),
+          next_step: read.next_step,
+        });
       } catch (error) {
         return fail(error);
       }
