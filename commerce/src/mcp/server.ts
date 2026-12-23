@@ -7,7 +7,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { CommerceClient } from '../sdk/client.ts';
 import { flag } from '../stocks/limits.ts';
-import { createToolHandlers, schemas } from './tools.ts';
+import { createToolHandlers, schemas, type ToolResult } from './tools.ts';
 
 export interface McpOptions {
   readonly baseUrl: string;
@@ -20,6 +20,57 @@ export interface McpOptions {
   /** False when Solana is switched off: the instructions say only Base is in use. */
   readonly solanaEnabled?: boolean;
 }
+
+type ToolHandlers = ReturnType<typeof createToolHandlers>;
+
+/**
+ * One tool of the door: the name a client calls, the title it lists, the schema
+ * the model reads and the handler that runs it.
+ *
+ * This list is the door's whole surface. Another door — the WhatsApp service —
+ * publishes the same tools by reading it, so a tool cannot exist on one and not
+ * the other.
+ */
+export interface McpToolRoute {
+  readonly name: string;
+  readonly title?: string;
+  readonly schema: (typeof schemas)[keyof typeof schemas];
+  readonly handler: keyof ToolHandlers;
+}
+
+// Short, unmistakable titles: a client that lists or searches tools shows whose
+// they are, so a shopping request finds them without naming Bailey.
+export const MCP_TOOLS: readonly McpToolRoute[] = [
+  { name: 'search', title: 'Bailey — search shops for products', schema: schemas.search, handler: 'search' },
+  { name: 'store_connect', title: 'Bailey — connect a store account', schema: schemas.store_connect, handler: 'storeConnect' },
+  { name: 'quote', title: 'Bailey — price an item or basket (free)', schema: schemas.quote, handler: 'quote' },
+  { name: 'buy', title: 'Bailey — start a purchase and get the approval link', schema: schemas.buy, handler: 'buy' },
+  { name: 'status', title: 'Bailey — read an order', schema: schemas.status, handler: 'status' },
+  { name: 'store_resolve', schema: schemas.store_resolve, handler: 'storeResolve' },
+  { name: 'store_quote', schema: schemas.store_quote, handler: 'storeQuote' },
+  { name: 'store_buy', schema: schemas.store_buy, handler: 'storeBuy' },
+  { name: 'store_checkout', schema: schemas.store_checkout, handler: 'storeCheckout' },
+  { name: 'store_shipping', schema: schemas.store_shipping, handler: 'storeShipping' },
+  { name: 'place_transfer', schema: schemas.place_transfer, handler: 'placeTransfer' },
+  { name: 'cancel_order', schema: schemas.cancel_order, handler: 'cancelOrder' },
+  { name: 'repeat_grant', title: 'Bailey — let the agent repeat a buy (the person approves with their passkey)', schema: schemas.repeat_grant, handler: 'repeatGrant' },
+  { name: 'pay_with_vault', schema: schemas.pay_with_vault, handler: 'payWithVault' },
+  { name: 'observe_order', schema: schemas.observe_order, handler: 'observeOrder' },
+  { name: 'list_stocks', schema: schemas.list_stocks, handler: 'listStocks' },
+  { name: 'buy_stock', schema: schemas.buy_stock, handler: 'buyStock' },
+  { name: 'create_dca_plan', schema: schemas.create_dca_plan, handler: 'createPlan' },
+  { name: 'list_dca_plans', schema: schemas.list_dca_plans, handler: 'plans' },
+  { name: 'cancel_dca_plan', schema: schemas.cancel_dca_plan, handler: 'cancelPlan' },
+  { name: 'stock_portfolio', schema: schemas.stock_portfolio, handler: 'stockPortfolio' },
+  { name: 'stock_activity', schema: schemas.stock_activity, handler: 'activity' },
+  { name: 'passkey_link', schema: schemas.passkey_link, handler: 'passkeyLink' },
+  { name: 'vault_link', schema: schemas.vault_link, handler: 'vaultLink' },
+  { name: 'vault_status', schema: schemas.vault_status, handler: 'vaultStatus' },
+  { name: 'stock_wallets', schema: schemas.stock_wallets, handler: 'stockWallets' },
+  { name: 'stock_balance', schema: schemas.stock_balance, handler: 'stockBalance' },
+  { name: 'stock_send', schema: schemas.stock_send, handler: 'stockSend' },
+  { name: 'stock_limits', schema: schemas.stock_limits, handler: 'stockLimits' },
+];
 
 export function createMcpServer(options: McpOptions): McpServer {
   const solanaEnabled = options.solanaEnabled ?? true;
@@ -47,37 +98,19 @@ export function createMcpServer(options: McpOptions): McpServer {
     ].join('\n\n'),
   });
 
-  // Short, unmistakable titles: a client that lists or searches tools shows
-  // whose they are, so a shopping request finds them without naming Bailey.
-  server.registerTool('search', { ...schemas.search, title: 'Bailey — search shops for products' }, async (input) => handlers.search(input));
-  server.registerTool('store_connect', { ...schemas.store_connect, title: 'Bailey — connect a store account' }, async (input) => handlers.storeConnect(input));
-  server.registerTool('quote', { ...schemas.quote, title: 'Bailey — price an item or basket (free)' }, async (input) => handlers.quote(input));
-  server.registerTool('buy', { ...schemas.buy, title: 'Bailey — start a purchase and get the approval link' }, async (input) => handlers.buy(input));
-  server.registerTool('status', { ...schemas.status, title: 'Bailey — read an order' }, async (input) => handlers.status(input));
-  server.registerTool('store_resolve', schemas.store_resolve, async (input) => handlers.storeResolve(input));
-  server.registerTool('store_quote', schemas.store_quote, async (input) => handlers.storeQuote(input));
-  server.registerTool('store_buy', schemas.store_buy, async (input) => handlers.storeBuy(input));
-  server.registerTool('store_checkout', schemas.store_checkout, async (input) => handlers.storeCheckout(input));
-  server.registerTool('store_shipping', schemas.store_shipping, async (input) => handlers.storeShipping(input));
-  server.registerTool('place_transfer', schemas.place_transfer, async (input) => handlers.placeTransfer(input));
-  server.registerTool('cancel_order', schemas.cancel_order, async (input) => handlers.cancelOrder(input));
-  server.registerTool('repeat_grant', { ...schemas.repeat_grant, title: 'Bailey — let the agent repeat a buy (the person approves with their passkey)' }, async (input) => handlers.repeatGrant(input));
-  server.registerTool('pay_with_vault', schemas.pay_with_vault, async (input) => handlers.payWithVault(input));
-  server.registerTool('observe_order', schemas.observe_order, async (input) => handlers.observeOrder(input));
-  server.registerTool('list_stocks', schemas.list_stocks, async (input) => handlers.listStocks(input));
-  server.registerTool('buy_stock', schemas.buy_stock, async (input) => handlers.buyStock(input));
-  server.registerTool('create_dca_plan', schemas.create_dca_plan, async (input) => handlers.createPlan(input));
-  server.registerTool('list_dca_plans', schemas.list_dca_plans, async (input) => handlers.plans(input));
-  server.registerTool('cancel_dca_plan', schemas.cancel_dca_plan, async (input) => handlers.cancelPlan(input));
-  server.registerTool('stock_portfolio', schemas.stock_portfolio, async (input) => handlers.stockPortfolio(input));
-  server.registerTool('stock_activity', schemas.stock_activity, async (input) => handlers.activity(input));
-  server.registerTool('passkey_link', schemas.passkey_link, async (input) => handlers.passkeyLink(input));
-  server.registerTool('vault_link', schemas.vault_link, async (input) => handlers.vaultLink(input));
-  server.registerTool('vault_status', schemas.vault_status, async (input) => handlers.vaultStatus(input));
-  server.registerTool('stock_wallets', schemas.stock_wallets, async (input) => handlers.stockWallets(input));
-  server.registerTool('stock_balance', schemas.stock_balance, async (input) => handlers.stockBalance(input));
-  server.registerTool('stock_send', schemas.stock_send, async (input) => handlers.stockSend(input));
-  server.registerTool('stock_limits', schemas.stock_limits, async (input) => handlers.stockLimits(input));
+  // The registry is typed for reading, not for the SDK's per-schema generics:
+  // each route's schema is a different zod object, and the SDK infers its
+  // callback's argument from that one object. The cast is the price of listing
+  // them in a loop instead of repeating twenty-nine near-identical calls.
+  type Register = (name: string, config: unknown, cb: (input: never) => Promise<ToolResult>) => unknown;
+  for (const tool of MCP_TOOLS) {
+    const run = handlers[tool.handler] as (input: never) => Promise<ToolResult>;
+    (server.registerTool as unknown as Register)(
+      tool.name,
+      { ...tool.schema, ...(tool.title === undefined ? {} : { title: tool.title }) },
+      (input) => run(input),
+    );
+  }
 
   return server;
 }
