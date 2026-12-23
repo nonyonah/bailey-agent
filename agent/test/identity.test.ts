@@ -1,0 +1,141 @@
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { ClerkPeople, People } from '../src/identity.ts';
+import { AgentStore } from '../src/store.ts';
+
+interface ClerkCall {
+  readonly method: string;
+  readonly url: string;
+  readonly authorization: string | undefined;
+  readonly body: Record<string, unknown> | null;
+}
+
+interface FakeClerk {
+  readonly apiBase: string;
+  readonly calls: ClerkCall[];
+  readonly close: () => Promise<void>;
+}
+
+async function fakeClerk(initial: { byExternal?: Record<string, string>; byPhone?: Record<string, string>; refuse?: boolean } = {}): Promise<FakeClerk> {
+  const byExternal = new Map(Object.entries(initial.byExternal ?? {}));
+  const byPhone = new Map(Object.entries(initial.byPhone ?? {}));
+  const calls: ClerkCall[] = [];
+  let minted = 0;
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const url = new URL(req.url ?? '/', 'http://localhost');
+      const body = chunks.length === 0 ? null : (JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>);
+      calls.push({ method: req.method ?? 'GET', url: `${url.pathname}${url.search}`, authorization: req.headers.authorization, body });
+      const send = (status: number, payload: unknown) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      };
+      if (initial.refuse) return send(422, { errors: [{ message: 'form_identifier_exists', long_message: 'This phone number already exists' }] });
+      if (req.method === 'GET' && url.pathname === '/users') {
+        const external = url.searchParams.get('external_id');
+        const phone = url.searchParams.get('phone_number');
+        if (external !== null) {
+          const id = byExternal.get(external);
+          return send(200, id === undefined ? [] : [{ id }]);
+        }
+        if (phone !== null) {
+          const id = byPhone.get(phone);
+          return send(200, id === undefined ? [] : [{ id }]);
+        }
+        return send(200, []);
+      }
+      if (req.method === 'POST' && url.pathname === '/users') {
+        minted += 1;
+        const id = `user_minted_${minted}`;
+        const external = typeof body?.external_id === 'string' ? body.external_id : '';
+        const phone = Array.isArray(body?.phone_number) ? String((body?.phone_number as unknown[])[0] ?? '') : '';
+        if (external !== '') byExternal.set(external, id);
+        if (phone !== '') byPhone.set(phone, id);
+        return send(200, { id, external_id: external || null });
+      }
+      send(404, { errors: [{ message: 'not found' }] });
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    apiBase: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    calls,
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
+}
+
+// One database for the file: PGlite is Postgres compiled to WebAssembly, and
+// starting it per test is the slowest thing here.
+let directory = '';
+let store: AgentStore;
+
+before(async () => {
+  directory = await mkdtemp(path.join(tmpdir(), 'bailey-agent-identity-'));
+  store = await AgentStore.open(path.join(directory, 'agent.db'));
+});
+
+after(async () => {
+  await store.close();
+  await rm(directory, { recursive: true, force: true });
+});
+
+describe('who a WhatsApp number is', () => {
+  it('mints a Clerk user for a number that never wrote, links it, and never asks Clerk again', async () => {
+    const clerk = await fakeClerk();
+    try {
+      const people = new People({ store, clerk: new ClerkPeople({ secretKey: 'sk_test_abc', apiBase: clerk.apiBase }) });
+      const userRef = await people.ensure('2348012345678', 1000);
+      assert.equal(userRef, 'user_minted_1');
+      assert.equal(await store.identity('2348012345678'), 'user_minted_1');
+      const minted = clerk.calls.find((call) => call.method === 'POST');
+      assert.deepEqual(minted?.body, { external_id: 'wa:2348012345678', phone_number: ['+2348012345678'] });
+      assert.equal(minted?.authorization, 'Bearer sk_test_abc');
+      // The second message finds the alias in our own table: no Clerk call at all.
+      const callsBefore = clerk.calls.length;
+      assert.equal(await people.ensure('2348012345678', 2000), 'user_minted_1');
+      assert.equal(clerk.calls.length, callsBefore);
+    } finally {
+      await clerk.close();
+    }
+  });
+
+  it('links the number to the Clerk user that already carries it as a phone number', async () => {
+    const clerk = await fakeClerk({ byPhone: { '+2348012345679': 'user_existing' } });
+    try {
+      const people = new People({ store, clerk: new ClerkPeople({ secretKey: 'sk_test_abc', apiBase: clerk.apiBase }) });
+      assert.equal(await people.ensure('2348012345679', 1000), 'user_existing');
+      assert.equal(clerk.calls.some((call) => call.method === 'POST'), false);
+      assert.equal(await store.identity('2348012345679'), 'user_existing');
+    } finally {
+      await clerk.close();
+    }
+  });
+
+  it('finds the user by external_id first when Clerk already knows the alias', async () => {
+    const clerk = await fakeClerk({ byExternal: { 'wa:2348012345670': 'user_alias' } });
+    try {
+      const people = new People({ store, clerk: new ClerkPeople({ secretKey: 'sk_test_abc', apiBase: clerk.apiBase }) });
+      assert.equal(await people.ensure('2348012345670', 1000), 'user_alias');
+      assert.equal(clerk.calls[0]?.url.startsWith('/users?external_id=wa%3A2348012345670'), true);
+    } finally {
+      await clerk.close();
+    }
+  });
+
+  it('says Clerk’s own words when the mint is refused and the person cannot be found again', async () => {
+    const clerk = await fakeClerk({ refuse: true });
+    try {
+      const clerkPeople = new ClerkPeople({ secretKey: 'sk_test_abc', apiBase: clerk.apiBase });
+      await assert.rejects(() => clerkPeople.findOrCreate('2348012345671'), /Clerk refused.*This phone number already exists/);
+    } finally {
+      await clerk.close();
+    }
+  });
+});
