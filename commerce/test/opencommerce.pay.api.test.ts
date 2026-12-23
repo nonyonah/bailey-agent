@@ -432,8 +432,9 @@ describe('paying an opencommerce order with the vault card', () => {
     assert.equal(order.receipt, null);
   });
 
-  it('refuses a confirmation the store answered with another cart', async () => {
+  it('refuses a confirmation the store answered with another cart, and releases the hold', async () => {
     const { orderId } = await orderFor('shopper-other', 'oc-other-1');
+    const held = (await apiStore.spend(developer.id, 'USD'))[0]?.units ?? 0;
     script = [{
       status: 'order_placed',
       reply: 'Order placed.',
@@ -446,7 +447,45 @@ describe('paying an opencommerce order with the vault card', () => {
     assert.equal(refused.status, 409, JSON.stringify(refused.body));
     assert.equal(refused.body.error, 'conflict');
     const order = await apiStore.order(developer.id, orderId);
-    assert.equal(order.status, 'awaiting_user');
+    assert.equal(order.status, 'failed', 'the order cannot be paid as quoted, so it ends');
     assert.equal(order.receipt, null);
+    const after = (await apiStore.spend(developer.id, 'USD'))[0]?.units ?? 0;
+    assert.equal(after, held - 2048, 'the hold is released');
+  });
+
+  it('releases the hold when the store could not be reached to place the order', async () => {
+    const { orderId } = await orderFor('shopper-unavailable', 'oc-unavailable-1');
+    const held = (await apiStore.spend(developer.id, 'USD'))[0]?.units ?? 0;
+    assert.ok(held >= 2048, 'the order holds its ceiling while it waits');
+    script = [{
+      status: 'needs_input',
+      reply: 'The store did not answer.',
+      conversation_id: 'conv_1',
+      cart: null,
+      carts: [],
+      order_id: null,
+    }];
+    const failed = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(failed.status, 503, JSON.stringify(failed.body));
+    assert.equal(failed.body.error, 'store_unavailable');
+    const order = await apiStore.order(developer.id, orderId);
+    assert.equal(order.status, 'failed');
+    assert.equal(order.receipt, null);
+    const after = (await apiStore.spend(developer.id, 'USD'))[0]?.units ?? 0;
+    assert.equal(after, held - 2048, 'the hold is released once the buy failed');
+  });
+
+  it('releases the hold when the quote expired before the card was asked', async () => {
+    const { orderId, quoteId } = await orderFor('shopper-expired', 'oc-expired-1');
+    const held = (await apiStore.spend(developer.id, 'USD'))[0]?.units ?? 0;
+    const terms = await apiStore.quote(developer.id, quoteId);
+    await apiStore.rememberQuote(developer.id, quoteId, { ...terms, expiresAt: Date.now() - 1_000 });
+    const expired = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(expired.status, 410, JSON.stringify(expired.body));
+    assert.equal(expired.body.error, 'quote_expired');
+    const order = await apiStore.order(developer.id, orderId);
+    assert.equal(order.status, 'failed');
+    const after = (await apiStore.spend(developer.id, 'USD'))[0]?.units ?? 0;
+    assert.equal(after, held - 2048, 'the hold is released once the quote ran out');
   });
 });
