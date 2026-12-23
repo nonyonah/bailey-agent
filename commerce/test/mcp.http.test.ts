@@ -180,6 +180,41 @@ describe('the remote MCP endpoint', async () => {
       await keys.close();
     }
   });
+
+  it('tells the model Solana is switched off when the deployment runs on Base alone', async () => {
+    const keys = await jwksServer();
+    const endpoint = await serve(createMcpHttp({
+      publicUrl: 'https://mcp.bailey.test',
+      apiUrl: 'http://127.0.0.1:9',
+      apiKey: 'x'.repeat(24),
+      clerk: { issuer: keys.issuer, audience: 'https://mcp.bailey.test/mcp' },
+      solanaEnabled: false,
+    }));
+    try {
+      const token = await keys.sign({ sub: 'user_abc' }, { audience: 'https://mcp.bailey.test/mcp' });
+      const response = await fetch(`${endpoint.url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2026-07-28', capabilities: {}, clientInfo: { name: 'claude', version: '1' } },
+        }),
+      });
+      assert.equal(response.status, 200);
+      const text = await response.text();
+      assert.match(text, /Solana is switched off on this deployment: only Base is in use/);
+      assert.match(text, /Never offer or attempt a Solana wallet/);
+    } finally {
+      await endpoint.close();
+      await keys.close();
+    }
+  });
 });
 
 describe('a tool call with no person on it', async () => {

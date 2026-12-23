@@ -31,6 +31,8 @@ export interface McpHttpOptions {
   readonly oauthClient?: ClerkOAuthClient | null;
   /** Guest sessions, when the deployment is a sandbox: connect without an account. */
   readonly guest?: { readonly secret: string; readonly ttlSeconds?: number } | null;
+  /** False when Solana is switched off: the instructions say only Base is in use. */
+  readonly solanaEnabled?: boolean;
   readonly path?: string;
   readonly now?: () => number;
 }
@@ -172,6 +174,7 @@ export function createMcpHttp(options: McpHttpOptions): McpHttp {
         apiKey: options.apiKey,
         defaultUserRef: caller.userRef,
         client: 'mcp',
+        ...(options.solanaEnabled === undefined ? {} : { solanaEnabled: options.solanaEnabled }),
       }), { responseMode: 'auto' });
 
       let response: Response;

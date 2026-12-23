@@ -278,6 +278,23 @@ describe('a plan run', async () => {
     }
   });
 
+  it('leaves a Solana plan alone while Solana is switched off', async () => {
+    const { store: db, close } = store();
+    try {
+      const solana = await db.createStockPlan({ userRefHash: 'h5', symbol: 'AAPLX', usdcUnits: 100, frequency: 'daily', chain: 'solana', nextRunAt: 0, now: 1_000 * DAY });
+      const base = await db.createStockPlan({ userRefHash: 'h5', symbol: 'AAPLc', usdcUnits: 100, frequency: 'daily', nextRunAt: 0, now: 1_000 * DAY });
+      const report = await runDuePlans(deps(db, { solanaEnabled: false }));
+      assert.equal(report.due, 1, 'only the Base plan is picked up');
+      assert.equal(report.bought, 1);
+      assert.ok((await db.stockPlan(base.id)).nextRunAt > 1_000 * DAY);
+      // The Solana plan is neither run nor failed: it waits, untouched.
+      assert.equal((await db.stockPlan(solana.id)).nextRunAt, 0);
+      assert.equal((await db.stockAttempts('h5')).length, 1);
+    } finally {
+      close();
+    }
+  });
+
   it('says nothing bought when the kill switch is off', async () => {
     const { store: db, close } = store();
     try {

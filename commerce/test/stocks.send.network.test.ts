@@ -129,6 +129,7 @@ function runtime(
       signer: solanaCalls ? (solanaStub(solanaCalls, usdcCalls) as never) : null,
       gate: { minReserveUsd: 0, maxImpactPct: 100 },
     },
+    solanaEnabled: true,
   };
 }
 
