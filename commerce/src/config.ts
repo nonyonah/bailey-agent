@@ -391,10 +391,11 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   const opencommerceSecret = String(env.AGENTCARD_CLIENT_SECRET ?? '').trim();
   // Agentcard's own budget for one turn is 110 seconds, after which it answers
   // `turn_continues`; the client waits past that, then reads the conversation for
-  // up to a minute while the turn finishes. The queue window covers both waits so
-  // it never cuts off a call the client is still waiting on.
+  // up to a minute while the turn finishes. One quote can take several turns — a
+  // pick, the store asking for the address, the cart it then builds — so the queue
+  // window covers a few of them instead of cutting the quote off mid-way.
   const opencommerceTimeoutMs = Number(env.COMMERCE_OPENCOMMERCE_TIMEOUT_MS ?? 130_000);
-  const opencommerceQueueTimeoutMs = Number(env.COMMERCE_OPENCOMMERCE_QUEUE_TIMEOUT_MS ?? opencommerceTimeoutMs + 70_000);
+  const opencommerceQueueTimeoutMs = Number(env.COMMERCE_OPENCOMMERCE_QUEUE_TIMEOUT_MS ?? Math.max(opencommerceTimeoutMs + 70_000, 300_000));
   if (opencommerceId !== '' && opencommerceSecret !== '') {
     registry.register(
       new OpencommerceAdapter({
