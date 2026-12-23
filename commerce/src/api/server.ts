@@ -3760,6 +3760,22 @@ export function createApiServer(options: ApiOptions) {
           throw error;
         }
       }
+      if (terms && kongaBrowserCard(terms)) {
+        // Konga's card step has no page this generic vault checkout can open. The
+        // person approves the ceiling on Bailey's link, then pay-card drives Konga.
+        // Sending them back here is how a browser buy used to die with no link.
+        const link = approvalLink(options, id, order.termsHash);
+        send(response, 200, {
+          order_id: id,
+          status: order.approval === null ? 'awaiting_approval' : 'awaiting_user',
+          authorization_id: null,
+          approval_url: order.approval === null ? link : null,
+          next_step: order.approval === null
+            ? 'Send this approval link to the person as a message of its own. Once they approve this ceiling with their passkey, call pay_card with this order id to drive Konga\'s checkout. Do not call pay_with_vault again: it has no page to drive.'
+            : 'The person already approved this ceiling. Call pay_card with this order id to drive Konga\'s checkout to its card step. pay_with_vault cannot drive Konga.',
+        });
+        return;
+      }
       const checkouts = options.vaultCheckouts ?? null;
       if (!checkouts) throw new CommerceError('rail_unavailable', 'this deployment has no vault card rail configured');
       const vaultUser = await store.vaultUser(order.userRefHash);

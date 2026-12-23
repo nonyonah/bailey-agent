@@ -636,6 +636,52 @@ describe('the store path tools', () => {
     assert.ok(seen.some((entry) => entry.tool === 'payVault'));
   });
 
+  it('hands a Konga browser buy the approval link and does not send the model to pay_with_vault', async () => {
+    const { client, seen } = storeRecorder();
+    const konga = {
+      ...client,
+      async quote(itemId: string, delivery: unknown, options: unknown) {
+        seen.push({ tool: 'quote', args: { itemId, delivery, options } });
+        return {
+          quote_id: 'qte_000000000000000000000001', merchant: 'konga', title: 'Wireless Earbuds',
+          quantity: 1, unit_price: { amount: '7500.00', currency: 'NGN' },
+          subtotal: { amount: '7500.00', currency: 'NGN' },
+          fees: { delivery: { amount: '0.00', currency: 'NGN' }, service: { amount: '0.00', currency: 'NGN' }, other: [] },
+          delivery: 'Enugu', total: { amount: '7500.00', currency: 'NGN' }, total_is_final: true,
+          payment_method: 'vaulted_card', mode: 'browser',
+        };
+      },
+      async createOrder(input: Record<string, unknown>) {
+        seen.push({ tool: 'createOrder', args: input });
+        return {
+          order_id: 'ord_000000000000000000000003', status: 'awaiting_user', merchant: 'konga',
+          title: 'Wireless Earbuds', quantity: 1, total: { amount: '7500.00', currency: 'NGN' },
+          approval_required: true, approved: false, receipt: null, updated_at: '2026-12-23T00:00:00.000Z',
+          approval_url: 'https://review.bailey.test/approve?order=ord_konga',
+          next_step: 'Once they approve this ceiling with their passkey, call pay_card with this order id to drive Konga\'s checkout.',
+        };
+      },
+    } as unknown as typeof client;
+    const delivered: string[] = [];
+    const handlers = createToolHandlers({
+      client: konga,
+      defaultUserRef: 'photon:+2348000000000',
+      deliverLink: async (link) => void delivered.push(link.url),
+    });
+    const bought = text(await handlers.buy({
+      item_id: 'konga:earbuds',
+      delivery: { address: ADDRESS },
+      mode: 'browser',
+      max_spend: { amount: '10000.00', currency: 'NGN' },
+      idempotency_key: 'k-konga',
+    }));
+    assert.equal(bought.approval_url, 'https://review.bailey.test/approve?order=ord_konga');
+    assert.match(String(bought.next_step), /pay_card/i);
+    assert.doesNotMatch(String(bought.next_step), /call pay_with_vault with this order id/i);
+    assert.deepEqual(delivered, ['https://review.bailey.test/approve?order=ord_konga']);
+    assert.equal(seen.some((entry) => entry.tool === 'payVault'), false);
+  });
+
   it('drives the store own card step from pay_with_vault when the generic checkout cannot', async () => {
     const { client, seen } = storeRecorder();
     const driving = {
