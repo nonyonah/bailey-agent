@@ -249,6 +249,15 @@ function declineMessage(answer: OpencommerceAnswer): string {
   return `opencommerce declined the order: ${answer.decline_code ?? 'no reason given'}`;
 }
 
+/**
+ * The key a quoted cart is kept under. The expiry is left out: a quote whose life
+ * was extended while the person answers a link is the same cart, and the confirm
+ * still has to find the conversation that built it.
+ */
+function quoteKey(terms: QuoteTerms): string {
+  return hashTerms({ ...terms, expiresAt: 0 });
+}
+
 export class OpencommerceAdapter implements MerchantAdapter {
   readonly id = OPENCOMMERCE_MERCHANT;
   /** The person pays from their own card in the vault, approved by passkey. */
@@ -307,6 +316,9 @@ export class OpencommerceAdapter implements MerchantAdapter {
       shopperId: context.userId,
       threadId,
       ...(fresh || open === undefined ? {} : { conversationId: open.conversationId }),
+      // A process that restarted has no conversation id to send; the thread still
+      // holds the open purchase, and resuming it is how the person's answer lands.
+      ...(fresh || open !== undefined ? {} : { resume: true }),
     });
     if (answer.conversation_id !== null) {
       this.#threads.set(threadId, {
@@ -622,7 +634,7 @@ export class OpencommerceAdapter implements MerchantAdapter {
       ...(lines.length > 1 ? { lines } : {}),
     };
     if (answer.conversation_id !== null) {
-      this.#quoted.set(hashTerms(terms), {
+      this.#quoted.set(quoteKey(terms), {
         productId: wanted,
         conversationId: answer.conversation_id,
         ...(cart.hash === undefined ? {} : { cartHash: cart.hash }),
@@ -640,7 +652,7 @@ export class OpencommerceAdapter implements MerchantAdapter {
    * it is the only thing that books a seat or places an order.
    */
   async startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
-    const quoted = this.#quoted.get(hashTerms(request.terms));
+    const quoted = this.#quoted.get(quoteKey(request.terms));
     const { productId } = parseOpencommerceItemId(request.terms.itemId);
     const wanted = quoted?.productId ?? productId;
     const threadId = this.#thread(context);
@@ -677,6 +689,13 @@ export class OpencommerceAdapter implements MerchantAdapter {
         productId: wanted,
         confirm: true,
       });
+    }
+    // The store needs the shopper's identity verified before it will issue the card
+    // this purchase is paid with. The page that finishes the check is read for them
+    // and handed back; when the check has already passed, the same yes confirms the
+    // same cart again.
+    if (answer.status === 'declined' && answer.decline_code === 'kyc_required') {
+      answer = await this.#afterKycRefusal(context, wanted, request.vaultUserId, answer);
     }
     // The confirmation is only this order's when the cart it answered with is this
     // item at the quantity quoted. A different basket means the conversation had
@@ -762,6 +781,50 @@ export class OpencommerceAdapter implements MerchantAdapter {
       next_action: answer.next_action,
       conversation_id: answer.conversation_id,
     });
+  }
+
+  /**
+   * The store refused the confirm because the shopper has not finished identity
+   * verification, and this purchase needs a card issued in their name. The refusal
+   * is about the shopper: the hosted page that finishes the check is read for them
+   * and handed back, never collected in chat. A check that has already passed is
+   * confirmed again with the same yes; one still under review waits.
+   */
+  async #afterKycRefusal(
+    context: MerchantContext,
+    wanted: string,
+    vaultUserId: string | undefined,
+    answer: OpencommerceAnswer,
+  ): Promise<OpencommerceAnswer> {
+    const read = async () => (vaultUserId === undefined ? null : await this.#options.client.kyc(vaultUserId).catch(() => null));
+    let kyc = await read();
+    if (kyc !== null && kyc.status === 'approved') {
+      const again = await this.#ask(context, { ask: 'yes, place the order', productId: wanted, confirm: true });
+      if (!(again.status === 'declined' && again.decline_code === 'kyc_required')) return again;
+      answer = again;
+      kyc = await read();
+    }
+    if (kyc !== null && kyc.status === 'rejected') {
+      throw new CommerceError(
+        'payment_failed',
+        `identity verification was rejected${kyc.reason === null ? '' : `: ${kyc.reason.slice(0, 200)}`}; nothing was charged and no order was placed`,
+        { decline_code: 'kyc_required', kyc_status: kyc.status },
+      );
+    }
+    if (kyc !== null && kyc.iframeUrl !== null) {
+      throw new CommerceError('approval_required', 'the person needs to verify their identity before this order can be paid', {
+        verification_url: kyc.iframeUrl,
+        kyc_status: kyc.status,
+        conversation_id: answer.conversation_id,
+      });
+    }
+    throw new CommerceError(
+      'approval_required',
+      kyc === null
+        ? 'the store says the person must finish identity verification before this order can be paid'
+        : 'the person’s identity verification is under review; nothing more can be done until it is approved',
+      { kyc_status: kyc === null ? 'unknown' : kyc.status, conversation_id: answer.conversation_id },
+    );
   }
 
   async getStatus(ref: MerchantOrderRef): Promise<MerchantStatus | null> {

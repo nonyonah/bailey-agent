@@ -21,6 +21,7 @@ export interface LinkRef {
 export const LINK_FIELDS: ReadonlySet<string> = new Set([
   'approval_url',
   'add_card_url',
+  'verification_url',
   'connect_url',
   'page_url',
   'limits_url',

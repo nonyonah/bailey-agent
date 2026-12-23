@@ -184,6 +184,12 @@ export interface StartOrderRequest {
   readonly maxSpend: Money;
   /** Salted hash only. The store never receives the caller's user reference. */
   readonly userRefHash: string;
+  /**
+   * The shopper's own id in the vault, when one is linked. A store that asks for
+   * identity verification is answered with the page that finishes it, read for
+   * this shopper; without the id the refusal stands and no link can be fetched.
+   */
+  readonly vaultUserId?: string;
 }
 
 export interface MerchantOrderRef {

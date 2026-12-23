@@ -87,6 +87,9 @@ let asked: Array<Record<string, unknown>> = [];
 let script: Array<Record<string, unknown>> = [];
 /** What /buy answers once the script is empty. */
 let answer: Record<string, unknown> = {};
+/** What GET /api/v2/kyc answers, and which shopper it was asked for. */
+let kyc: Record<string, unknown> = {};
+let kycAsked: string[] = [];
 
 let api: { base: string; key: string; close(): Promise<void> };
 let apiStore: Store;
@@ -106,6 +109,10 @@ before(async () => {
       if (url.pathname === '/buy') {
         asked.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>);
         return send(200, script.length > 0 ? (script.shift() as Record<string, unknown>) : answer);
+      }
+      if (url.pathname === '/api/v2/kyc') {
+        kycAsked.push(url.searchParams.get('user_id') ?? '');
+        return send(200, kyc);
       }
       return send(404, { error: 'not_found' });
     });
@@ -368,6 +375,72 @@ describe('paying an opencommerce order with the vault card', () => {
     assert.equal(second.body.status, 'awaiting_approval');
     assert.equal(second.body.approval_url, 'https://vault.agentcard.sh/approve/coa_5');
     assert.equal(second.body.add_card_url, null);
+  });
+
+  it('keeps the quote readable while the person answers the link', async () => {
+    const { orderId, quoteId } = await orderFor('shopper-hold', 'oc-hold-1');
+    script = [{
+      status: 'needs_card',
+      reply: 'Add a card to pay.',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      add_card_url: 'https://vault.agentcard.sh/card/coa_6',
+    }];
+    const first = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.body.status, 'needs_card');
+    // The quote's own minutes are gone; the terms stand for a day while the person
+    // adds the card, so the confirm after they come back still finds them.
+    const terms = await apiStore.quote(developer.id, quoteId);
+    assert.ok(terms.expiresAt > Date.now() + 23 * 60 * 60_000, 'the quote outlives the link');
+  });
+
+  it('hands back the verification link when the store needs the shopper verified', async () => {
+    const userRef = 'shopper-kyc';
+    const { orderId } = await orderFor(userRef, 'oc-kyc-1');
+    await apiStore.linkVaultUser({ userRefHash: apiStore.userRefHash(userRef, SALT), userId: 'usr_7g8h9i', testMode: false });
+    kycAsked = [];
+    kyc = { object: 'kyc', status: 'requires_verification', iframe_url: 'https://in.sumsub.com/websdk/p/kyc_1' };
+    script = [{
+      status: 'declined',
+      reply: 'Checkout says identity verification is needed before it can place this order.',
+      decline_code: 'kyc_required',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      order_id: null,
+    }];
+    const waiting = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(waiting.status, 200, JSON.stringify(waiting.body));
+    assert.equal(waiting.body.status, 'awaiting_verification');
+    assert.equal(waiting.body.verification_url, 'https://in.sumsub.com/websdk/p/kyc_1');
+    assert.equal(waiting.body.kyc_status, 'requires_verification');
+    assert.match(String(waiting.body.next_step), /verify their identity/i);
+    assert.deepEqual(kycAsked, ['usr_7g8h9i'], 'the check is read for the shopper the vault linked');
+
+    const read = await call(`/v1/orders/${orderId}/pay-vault`);
+    assert.equal(read.status, 200, JSON.stringify(read.body));
+    assert.equal(read.body.status, 'awaiting_verification');
+    assert.equal(read.body.verification_url, 'https://in.sumsub.com/websdk/p/kyc_1');
+
+    const order = await apiStore.order(developer.id, orderId);
+    assert.equal(order.status, 'awaiting_user', 'nothing is ordered until the check passes');
+
+    // The person finished verification: the same confirm now places the order.
+    kyc = { object: 'kyc', status: 'approved' };
+    script = [{
+      status: 'order_placed',
+      reply: 'Order placed.',
+      conversation_id: 'conv_1',
+      order_id: 'ord_kyc_1',
+      cart: CART,
+      carts: [CART],
+    }];
+    const placed = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    assert.equal(placed.status, 200, JSON.stringify(placed.body));
+    assert.equal(placed.body.status, 'paid');
+    assert.equal(placed.body.merchant_order_ref, 'ord_kyc_1');
   });
 
   it('places the order when the vault pays without asking', async () => {
