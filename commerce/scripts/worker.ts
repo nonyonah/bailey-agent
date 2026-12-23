@@ -54,6 +54,7 @@ const worker = new Worker({
   },
   onTick: (report) => {
     const parts = [`settled=${report.settled}`, `advanced=${report.advanced}`, `delivered=${report.delivered}`];
+    if (report.expired > 0) parts.push(`expired=${report.expired}`);
     if (report.failed > 0) parts.push(`failed=${report.failed}`);
     process.stdout.write(`tick ${new Date().toISOString()} ${parts.join(' ')}\n`);
   },

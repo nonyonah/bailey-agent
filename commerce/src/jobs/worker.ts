@@ -70,6 +70,8 @@ export interface TickReport {
   readonly failed: number;
   /** Orders advanced by the store's own page. */
   readonly observed: number;
+  /** Unpaid orders that waited too long and were ended, releasing their holds. */
+  readonly expired: number;
 }
 
 export class Worker {
@@ -119,6 +121,8 @@ export class Worker {
     let settled = 0;
     let advanced = 0;
     let failed = 0;
+
+    const expired = await this.#expire(batch);
 
     for (const order of await this.#options.store.ordersToReconcile(batch)) {
       try {
@@ -173,9 +177,31 @@ export class Worker {
     }
 
     const attempts = this.#options.webhooks ? await this.#options.webhooks.deliverDue(batch) : [];
-    const report: TickReport = { settled, advanced, delivered: attempts.length, failed, observed };
+    const report: TickReport = { settled, advanced, delivered: attempts.length, failed, observed, expired };
     this.#options.onTick?.(report);
     return report;
+  }
+
+  /**
+   * Ends orders waiting on a person who never paid: a hold nothing will settle
+   * only locks the person out of their own cap. The order is failed and its hold
+   * released; a fresh quote is the way back.
+   */
+  async #expire(batch: number): Promise<number> {
+    const at = this.#now();
+    let ended = 0;
+    for (const due of await this.#options.store.ordersToExpire({ now: at, limit: batch })) {
+      try {
+        const order = await this.#options.store.order(due.developerId, due.orderId);
+        if (order.status !== 'awaiting_user') continue;
+        const next = await this.#options.store.recordEvent(order.developerId, order.id, { type: 'failed', actor: 'system' }, { now: at });
+        await this.#notify(next);
+        ended += 1;
+      } catch {
+        // An order that moved on between the read and the write is left alone.
+      }
+    }
+    return ended;
   }
 
   /**

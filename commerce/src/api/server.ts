@@ -3512,6 +3512,12 @@ export function createApiServer(options: ApiOptions) {
         }
       }
       if (terms === null) {
+        // The quote ran out before anything was paid: this order can no longer be
+        // paid, so what it held against the person's caps is released.
+        if (order.status === 'awaiting_user') {
+          const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'system' }, { now: at }).catch(() => null);
+          if (failed) notify(failed);
+        }
         throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
       }
       if (cardThroughStore) {
@@ -3603,9 +3609,10 @@ export function createApiServer(options: ApiOptions) {
             return;
           }
           Object.assign(entry, { status: 'failed', reason: error instanceof Error ? error.message : 'the store did not place the order' });
-          // A declined payment ends this order: nothing more will be paid for it, so
-          // what it held against the person's caps is released.
-          if (error instanceof CommerceError && error.code === 'payment_failed' && order.status === 'awaiting_user') {
+          // A buy that failed before anything was placed ends this order: nothing
+          // more will be paid for it, so what it held against the person's caps is
+          // released. Only an outcome the store is still deciding keeps its hold.
+          if (order.status === 'awaiting_user' && !(error instanceof CommerceError && error.code === 'outcome_unknown')) {
             const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at }).catch(() => null);
             if (failed) notify(failed);
           }
@@ -3681,6 +3688,12 @@ export function createApiServer(options: ApiOptions) {
           status: 'failed',
           reason: error instanceof Error ? error.message : 'the checkout could not be paid with the vault card',
         });
+        // The run ended before the vault captured a payment: nothing was paid, so
+        // what the order held against the person's caps is released.
+        if (order.status === 'awaiting_user') {
+          const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'system' }, { now: at }).catch(() => null);
+          if (failed) notify(failed);
+        }
         throw error;
       }
       Object.assign(entry, {

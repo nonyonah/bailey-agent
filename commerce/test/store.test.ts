@@ -108,6 +108,73 @@ describe('caps and reservations', async () => {
     await assert.rejects(() => store.createOrder({ ...input, termsHash: 'other-terms' }, caps), /different order/);
     await assert.rejects(() => store.createOrder({ ...input, maxSpend: naira('7000.00') }, caps), /different order/);
   });
+
+  it('names the orders holding the cap when a new order is refused', async () => {
+    const shopper = await store.registerDeveloper({ name: 'cap namer' });
+    const first = await store.createOrder(orderInput({ developerId: shopper.id, title: 'Pikachu plush toy', maxSpend: naira('40000.00'), total: naira('39000.00') }), caps);
+    await store.recordEvent(shopper.id, first.id, { type: 'approval_opened', actor: 'system' });
+    const second = await store.createOrder(orderInput({ developerId: shopper.id, title: 'Flight to Lagos', maxSpend: naira('40000.00'), total: naira('39000.00') }), caps);
+    await assert.rejects(
+      () => store.createOrder(orderInput({ developerId: shopper.id, title: 'Third order', maxSpend: naira('40000.00'), total: naira('39000.00') }), caps),
+      (error: Error & { code?: string; details?: Record<string, unknown> }) => {
+        assert.equal(error.code, 'spend_cap');
+        assert.match(error.message, /held by/);
+        assert.match(error.message, new RegExp(first.id));
+        assert.match(error.message, /Pikachu plush toy/);
+        assert.match(error.message, /awaiting_user/);
+        const held = error.details?.held_by as Array<{ order_id: string; title: string; amount: { units: number; currency: string } }>;
+        assert.equal(held.length, 2);
+        assert.equal(held[0]?.order_id, second.id, 'newest first');
+        assert.deepEqual(held[0]?.amount, { currency: 'NGN', units: 4_000_000 });
+        return true;
+      },
+    );
+  });
+
+  it('ends an unpaid order that waited too long and releases its hold', async () => {
+    const shopper = await store.registerDeveloper({ name: 'stale shopper' });
+    const t0 = Date.now();
+    const first = await store.createOrder(orderInput({ developerId: shopper.id, maxSpend: naira('40000.00'), total: naira('39000.00') }), caps, t0);
+    await store.recordEvent(shopper.id, first.id, { type: 'approval_opened', actor: 'system' }, { now: t0 });
+    // Three hours later the order is still waiting on a person who never paid:
+    // the next order ends it and takes the cap it was holding.
+    const later = t0 + 3 * 60 * 60_000;
+    const second = await store.createOrder(orderInput({ developerId: shopper.id, maxSpend: naira('40000.00'), total: naira('39000.00') }), caps, later);
+    assert.equal((await store.order(shopper.id, first.id)).status, 'failed');
+    assert.equal((await store.order(shopper.id, second.id)).status, 'quoted');
+    const held = (await store.spend(shopper.id, 'NGN', later))[0]?.units ?? 0;
+    assert.equal(held, 4_000_000, 'only the new order holds anything');
+  });
+
+  it('keeps the hold of an order whose payment instruction is still live', async () => {
+    const shopper = await store.registerDeveloper({ name: 'live instruction' });
+    const t0 = Date.now();
+    const first = await store.createOrder(orderInput({ developerId: shopper.id, maxSpend: naira('50000.00'), total: naira('49000.00') }), caps, t0);
+    await store.recordEvent(shopper.id, first.id, { type: 'approval_opened', actor: 'system' }, { now: t0 });
+    await store.recordEvent(shopper.id, first.id, { type: 'approval_verified', actor: 'human' }, {
+      now: t0,
+      approval: { challengeId: 'apt_1', verifiedAt: t0, termsHash: first.termsHash },
+    });
+    await store.recordPayment(shopper.id, first.id, {
+      rail: 'bank_transfer',
+      reference: first.id,
+      bank: 'Test Bank',
+      accountName: 'PAYSTACK CHECKOUT',
+      accountNumber: '1231051389',
+      amount: first.total,
+      expiresAt: t0 + 5 * 60 * 60_000,
+      createdAt: t0,
+    }, t0);
+    const later = t0 + 3 * 60 * 60_000;
+    // The instruction still has two hours to run, so the hold stands and the
+    // next order that would pass the daily cap is refused.
+    await store.createOrder(orderInput({ developerId: shopper.id, maxSpend: naira('50000.00'), total: naira('49000.00') }), caps, later);
+    await assert.rejects(
+      () => store.createOrder(orderInput({ developerId: shopper.id, maxSpend: naira('50000.00'), total: naira('49000.00') }), caps, later),
+      (error: Error & { code?: string }) => error.code === 'spend_cap',
+    );
+    assert.equal((await store.order(shopper.id, first.id)).status, 'awaiting_user');
+  });
 });
 
 describe('a dollar quote against naira caps', async () => {

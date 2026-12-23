@@ -389,6 +389,12 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   // configured, because the credential is the whole surface.
   const opencommerceId = String(env.AGENTCARD_CLIENT_ID ?? '').trim();
   const opencommerceSecret = String(env.AGENTCARD_CLIENT_SECRET ?? '').trim();
+  // Agentcard's own budget for one turn is 110 seconds, after which it answers
+  // `turn_continues`; the client waits past that, then reads the conversation for
+  // up to a minute while the turn finishes. The queue window covers both waits so
+  // it never cuts off a call the client is still waiting on.
+  const opencommerceTimeoutMs = Number(env.COMMERCE_OPENCOMMERCE_TIMEOUT_MS ?? 130_000);
+  const opencommerceQueueTimeoutMs = Number(env.COMMERCE_OPENCOMMERCE_QUEUE_TIMEOUT_MS ?? opencommerceTimeoutMs + 70_000);
   if (opencommerceId !== '' && opencommerceSecret !== '') {
     registry.register(
       new OpencommerceAdapter({
@@ -396,6 +402,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
           clientId: opencommerceId,
           clientSecret: opencommerceSecret,
           ...(env.OPENCOMMERCE_BASE_URL ? { baseUrl: env.OPENCOMMERCE_BASE_URL } : {}),
+          timeoutMs: opencommerceTimeoutMs,
         }),
         quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
       }),
@@ -449,6 +456,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     queue: new MerchantQueue({
       concurrency: Number(env.COMMERCE_QUEUE_CONCURRENCY ?? 2),
       timeoutMs: Number(env.COMMERCE_QUEUE_TIMEOUT_MS ?? 60_000),
+      timeouts: { opencommerce: opencommerceQueueTimeoutMs },
     }),
     webhooks,
     userSalt,
