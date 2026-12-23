@@ -249,3 +249,91 @@ describe('a tool call with no person on it', async () => {
     assert.deepEqual(calls, ['clerk:user_abc', 'photon:+2340000000000']);
   });
 });
+
+describe('a flight buy over the remote MCP endpoint', async () => {
+  it('publishes the traveler on the buy tool and forwards it to the quote', async () => {
+    const seen: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const api = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const body = chunks.length > 0 ? (JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>) : {};
+        seen.push({ path: req.url ?? '', body });
+        const send = (status: number, payload: unknown) => {
+          res.writeHead(status, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(payload));
+        };
+        if (req.url === '/v1/quote') {
+          return send(200, {
+            quote_id: 'qte_flight_1',
+            merchant: 'opencommerce',
+            title: 'Air Peace Limited: LOS→ABV nonstop',
+            quantity: 1,
+            total: { amount: '145.76', currency: 'USD' },
+            payment_method: 'vaulted_card',
+            mode: 'handoff',
+          });
+        }
+        if (req.url === '/v1/orders') {
+          return send(201, {
+            order_id: 'ord_' + 'a'.repeat(24),
+            status: 'awaiting_user',
+            approval_url: 'https://review.bailey.test/approve?order=x',
+          });
+        }
+        return send(404, { error: 'not_found' });
+      });
+    });
+    await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
+    const apiUrl = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
+    const keys = await jwksServer();
+    const endpoint = await serve(createMcpHttp({
+      publicUrl: 'https://mcp.bailey.test',
+      apiUrl,
+      apiKey: 'x'.repeat(24),
+      clerk: { issuer: keys.issuer, audience: 'https://mcp.bailey.test/mcp' },
+    }));
+    try {
+      const token = await keys.sign({ sub: 'user_abc' }, { audience: 'https://mcp.bailey.test/mcp' });
+      const call = (id: number, method: string, params: Record<string, unknown>) =>
+        fetch(`${endpoint.url}/mcp`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${token}` },
+          body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+        });
+      const init = await call(1, 'initialize', {
+        protocolVersion: '2026-07-28',
+        capabilities: {},
+        clientInfo: { name: 'claude', version: '1' },
+      });
+      assert.equal(init.status, 200);
+      await init.text();
+      const listing = await (await call(2, 'tools/list', {})).text();
+      assert.match(listing, /"traveler"/, 'the buy tool publishes the traveler');
+      const called = await call(3, 'tools/call', {
+        name: 'buy',
+        arguments: {
+          item_id: 'opencommerce:p_flight_1@Airline',
+          delivery: { address: { name: 'Nonso Onah', phone: '+2348012345678', street: '12 Admiralty Way', city: 'Lekki', state: 'Lagos' } },
+          traveler: { name: 'Nonso Onah', date_of_birth: '1990-05-12', gender: 'm', email: 'nonso@example.com', phone: '+2348012345678' },
+          max_spend: { amount: '145.76', currency: 'USD' },
+          idempotency_key: 'k-flight-1',
+        },
+      });
+      const calledText = await called.text();
+      const quote = seen.find((entry) => entry.path === '/v1/quote');
+      assert.ok(quote, `the quote was asked for: ${calledText.slice(0, 300)}`);
+      assert.deepEqual(quote.body.traveler, {
+        name: 'Nonso Onah',
+        date_of_birth: '1990-05-12',
+        gender: 'm',
+        email: 'nonso@example.com',
+        phone: '+2348012345678',
+      });
+    } finally {
+      await endpoint.close();
+      await keys.close();
+      await new Promise<void>((resolve) => api.close(() => resolve()));
+    }
+  });
+});

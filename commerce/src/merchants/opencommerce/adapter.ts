@@ -136,6 +136,21 @@ function cartFor(answer: OpencommerceAnswer, productId: string, quantity: number
 
 const DETAILS_ASK = /(full name|your name|email|phone|delivery address|shipping address|postal code|street address|house number)/i;
 const DETAILS_FAILED = /(couldn't|could not|can't|cannot|unable to) (match|find|verify|ship)/i;
+const ADDRESS_REFUSED = /(couldn't|could not|can't|cannot|unable to) (match|find|verify|geocode|use)/i;
+
+/**
+ * What the store's reply asks for that the address does not hold. A store that
+ * fills its own checkout asks for the email the receipt goes to and the postal
+ * code it geocodes with, and neither can be guessed: the caller is told which
+ * one to add instead of being told the store went quiet.
+ */
+function missingDetails(reply: string, address: Address): string[] {
+  const said = reply.toLowerCase();
+  const missing: string[] = [];
+  if (/e-?mail/.test(said) && address.email === undefined) missing.push('email');
+  if (/postal|zip/.test(said) && address.postalCode === undefined) missing.push('postal code');
+  return missing;
+}
 
 /**
  * Whether the store is asking who the parcel is for and where it goes before it
@@ -522,6 +537,38 @@ export class OpencommerceAdapter implements MerchantAdapter {
           'store_unavailable',
           `opencommerce priced that at quantity ${held} instead of ${count}${said === '' ? '' : `: ${said.slice(0, 200)}`}`,
           { status: answer.status, next_action: answer.next_action, product_id: productId, quantity: held },
+        );
+      }
+      // A store that fills its own checkout states what it needs before it
+      // prices: an email for the receipt, a postal code it geocodes with, or an
+      // address it can match. That is the caller's to add, not a store outage.
+      if (request.delivery.type === 'address' && answer.carts.length === 0) {
+        const missing = missingDetails(said, request.delivery.address);
+        if (missing.length > 0) {
+          const what = missing.join(' and the ');
+          throw new CommerceError(
+            'invalid_input',
+            `this store needs the ${what} before it prices the order: quote it again with the ${what} in the delivery address${said === '' ? '' : ` — ${said.slice(0, 300)}`}`,
+            { reply: said.slice(0, 300), missing, next_action: answer.next_action },
+          );
+        }
+        if (asksForDetails(answer) || ADDRESS_REFUSED.test(said)) {
+          throw new CommerceError(
+            'invalid_input',
+            `the store could not use that address: quote it again with the full delivery address, including the street, city, state and postal code${said === '' ? '' : ` — ${said.slice(0, 300)}`}`,
+            { reply: said.slice(0, 300), next_action: answer.next_action },
+          );
+        }
+      }
+      if (answer.status === 'declined') {
+        // Agentcard tried the store and it stopped: `decline_code` names why and
+        // the reply says it in words the model can pass on. A store that blocked
+        // the visit is not one that went quiet, and saying so lets the caller
+        // pick another store or product instead of retrying the same wall.
+        throw new CommerceError(
+          answer.decline_code === 'bot_wall' ? 'merchant_blocked' : 'merchant_unsupported',
+          said === '' ? 'the store declined to price this' : `the store declined to price this: ${said.slice(0, 300)}`,
+          { status: answer.status, decline_code: answer.decline_code, next_action: answer.next_action },
         );
       }
       // The store said why in its own words — a delivery minimum, a pickup-only

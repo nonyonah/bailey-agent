@@ -468,7 +468,76 @@ describe('opencommerce as a merchant', async () => {
     await shelf(one);
     script = [
       { status: 'needs_input', reply: 'shop.example needs your delivery address, full name, email and phone number for the order.', conversation_id: 'conv_1', next_action: 'shipping_details', cart: null, carts: [] },
-      { status: 'needs_input', reply: "The store couldn't match that address, so I can't ship it yet. Could you check the street address and send it again with the house number, street, city and postal code?", conversation_id: 'conv_1', cart: null, carts: [] },
+      {
+        status: 'needs_input',
+        reply: "The store couldn't match that address, so I can't ship it yet. Could you check the street address and send it again with the house number, street, city and postal code?",
+        conversation_id: 'conv_1',
+        cart: null,
+        carts: [],
+      },
+    ];
+    await assert.rejects(
+      one.quote(
+        {
+          ...quoteRequest(),
+          delivery: {
+            type: 'address',
+            address: { name: 'A', phone: '+1', street: '1 Main', city: 'Austin', state: 'TX', email: 'a@example.com', postalCode: '78701' },
+          },
+        },
+        context,
+      ),
+      (error: Error & { code?: string }) => {
+        assert.equal(error.code, 'invalid_input');
+        assert.match(error.message, /could not use that address/);
+        assert.match(error.message, /couldn't match that address/);
+        return true;
+      },
+    );
+    assert.equal(asked.length, 3, 'the address was sent once, not repeated at the same store');
+  });
+
+  it('asks for the email when the store needs one and the address has none', async () => {
+    asked = [];
+    const one = adapter();
+    await shelf(one);
+    script = [
+      {
+        status: 'needs_input',
+        reply: 'retail.era.ca needs your delivery address, full name, email and phone number for the order. Send them over when you are ready.',
+        conversation_id: 'conv_1',
+        next_action: 'shipping_details',
+        cart: null,
+        carts: [],
+      },
+    ];
+    await assert.rejects(
+      one.quote(quoteRequest(), context),
+      (error: Error & { code?: string; details?: Record<string, unknown> }) => {
+        assert.equal(error.code, 'invalid_input', 'the store was not unavailable; it asked for a field');
+        assert.match(error.message, /needs the email before it prices the order/);
+        assert.match(error.message, /quote it again with the email in the delivery address/);
+        assert.match(error.message, /retail\.era\.ca needs your delivery address/);
+        assert.deepEqual(error.details?.missing, ['email']);
+        return true;
+      },
+    );
+    assert.equal(asked.length, 2, 'nothing was invented to answer it');
+  });
+
+  it('asks for the postal code when the store cannot match the address without one', async () => {
+    asked = [];
+    const one = adapter();
+    await shelf(one);
+    script = [
+      { status: 'needs_input', reply: 'shop.example needs your delivery address, full name, email and phone number for the order.', conversation_id: 'conv_1', next_action: 'shipping_details', cart: null, carts: [] },
+      {
+        status: 'needs_input',
+        reply: 'I couldn\'t find "1 Main, Austin, TX" as a street address. Could you send the full delivery address with its city, state or region, and postal code? Your name, email and phone are noted for the order.',
+        conversation_id: 'conv_1',
+        cart: null,
+        carts: [],
+      },
     ];
     await assert.rejects(
       one.quote(
@@ -481,23 +550,61 @@ describe('opencommerce as a merchant', async () => {
         },
         context,
       ),
-      /couldn't match that address/,
+      (error: Error & { code?: string; details?: Record<string, unknown> }) => {
+        assert.equal(error.code, 'invalid_input');
+        assert.match(error.message, /needs the postal code before it prices the order/);
+        assert.match(error.message, /quote it again with the postal code in the delivery address/);
+        assert.deepEqual(error.details?.missing, ['postal code']);
+        return true;
+      },
     );
-    assert.equal(asked.length, 3, 'the address was sent once, not repeated at the same store');
+    assert.equal(asked.length, 3, 'the address went to the store once');
   });
 
-  it('stops asking for details when the address has no email to give', async () => {
+  it('says a store that blocked the visit is blocked, not unavailable', async () => {
     asked = [];
     const one = adapter();
     await shelf(one);
-    script = [
-      { status: 'needs_input', reply: 'shop.example needs your email for the order.', conversation_id: 'conv_1', next_action: 'shipping_details', cart: null, carts: [] },
-    ];
+    answer = {
+      status: 'declined',
+      decline_code: 'bot_wall',
+      reply: 'The purchase at ebay.com stopped because the store showed a security check that only a person can answer. Nothing was charged. The same item was not found at another store we can buy from.',
+      conversation_id: 'conv_1',
+      cart: null,
+      carts: [],
+    };
     await assert.rejects(
       one.quote(quoteRequest(), context),
-      /needs your email for the order/,
+      (error: Error & { code?: string; details?: Record<string, unknown> }) => {
+        assert.equal(error.code, 'merchant_blocked');
+        assert.match(error.message, /security check that only a person can answer/);
+        assert.equal(error.details?.decline_code, 'bot_wall');
+        return true;
+      },
     );
-    assert.equal(asked.length, 2, 'nothing was invented to answer it');
+  });
+
+  it('says a store that declined to price the item is unsupported, with its own words', async () => {
+    asked = [];
+    const one = adapter();
+    await shelf(one);
+    answer = {
+      status: 'declined',
+      decline_code: 'out_of_stock',
+      reply: 'The store has sold out of that item. Nothing was charged.',
+      conversation_id: 'conv_1',
+      cart: null,
+      carts: [],
+    };
+    await assert.rejects(
+      one.quote(quoteRequest(), context),
+      (error: Error & { code?: string; details?: Record<string, unknown> }) => {
+        assert.equal(error.code, 'merchant_unsupported');
+        assert.match(error.message, /sold out of that item/);
+        assert.equal(error.details?.decline_code, 'out_of_stock');
+        return true;
+      },
+    );
   });
 
   it('asks for the address rather than guessing when a store ships to a street', async () => {
