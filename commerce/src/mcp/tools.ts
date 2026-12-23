@@ -817,6 +817,9 @@ export function createToolHandlers(options: {
     async payWithVault(input: { order_id: string; delivery: DeliveryInput }): Promise<ToolResult> {
       try {
         const paid = await options.client.payVault(input.order_id, addressOf(input.delivery));
+        if (paid.next_step && /pay-card|pay_card/i.test(paid.next_step)) {
+          return ok(paid);
+        }
         return ok({
           ...paid,
           next_step: paid.approval_url
@@ -1081,7 +1084,15 @@ export function createToolHandlers(options: {
           ...order,
           ...(vault === null ? {} : { vault }),
           ...(approvalUrl === undefined ? {} : { approval_url: approvalUrl }),
-          next_step: approvalUrl !== undefined
+          next_step: order.next_step && /pay-card|pay_card/i.test(order.next_step)
+            ? [
+                order.paying ? `Say which way this is being paid before the link: “${order.paying}”` : '',
+                order.next_step,
+                'pay_with_vault cannot drive this order.',
+              ]
+                .filter((part) => part !== '')
+                .join(' ')
+            : approvalUrl !== undefined
             ? [
                 order.paying ? `Say which way this is being paid before the link: “${order.paying}”` : '',
                 'Send this approval link to the person it is for and wait. The purchase is not paid until they approve with their passkey and complete the merchant checkout. Do not approve or pay from the agent. Once they say they approved, call pay_with_vault with this order id to read the outcome.',
