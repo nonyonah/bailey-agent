@@ -36,7 +36,7 @@ import { payoutFromEnv, type PayoutRail } from './payments/rails.ts';
 import { StockCatalogue } from './stocks/api.ts';
 import { BaseChain, type ChainReader } from './stocks/chain.ts';
 import { dexFromEnv, type StockDex } from './stocks/dex.ts';
-import { stockRulesFromEnv, type StockRules } from './stocks/limits.ts';
+import { flag, stockRulesFromEnv, type StockRules } from './stocks/limits.ts';
 import { privySignerFromEnv } from './stocks/signer.ts';
 import type { StockSigner } from './stocks/buy.ts';
 import { CoinGeckoStocks, categoriesFromEnv } from './stocks/coingecko.ts';
@@ -117,6 +117,12 @@ export interface StockRuntime {
   readonly signer: StockSigner | null;
   /** The Solana rail: tokenized stocks from CoinGecko, filled through Jupiter. */
   readonly solana: SolanaStockRail;
+  /**
+   * Whether Solana is in use at all. Off unless the operator turns it on
+   * (`COMMERCE_SOLANA_ENABLED=true`): the product runs on Base alone, and every
+   * Solana path — stocks, wallet, transfers and swaps — refuses with that reason.
+   */
+  readonly solanaEnabled: boolean;
 }
 
 export interface SolanaStockRail {
@@ -488,6 +494,8 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
         signer: solanaSignerFromEnv(env),
         gate: gateFromEnv(env),
       },
+      // Base only until the operator asks for Solana back.
+      solanaEnabled: flag(env, 'COMMERCE_SOLANA_ENABLED'),
     },
   };
 }

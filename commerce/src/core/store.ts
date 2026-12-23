@@ -1324,11 +1324,16 @@ export class Store {
   }
 
   /** Due plans, oldest first. An inactive plan is never returned. */
-  async stockPlansDue(now = Date.now(), limit = 20): Promise<StockPlan[]> {
-    const rows = await this.#all<StockPlanRow>(
-      'SELECT * FROM stock_plans WHERE active=1 AND next_run_at<=$1 ORDER BY next_run_at LIMIT $2',
-      [now, limit],
-    );
+  async stockPlansDue(now = Date.now(), limit = 20, chain?: StockChain): Promise<StockPlan[]> {
+    const rows = chain === undefined
+      ? await this.#all<StockPlanRow>(
+          'SELECT * FROM stock_plans WHERE active=1 AND next_run_at<=$1 ORDER BY next_run_at LIMIT $2',
+          [now, limit],
+        )
+      : await this.#all<StockPlanRow>(
+          'SELECT * FROM stock_plans WHERE active=1 AND next_run_at<=$1 AND chain=$3 ORDER BY next_run_at LIMIT $2',
+          [now, limit, chain],
+        );
     return rows.map(toStockPlan);
   }
 

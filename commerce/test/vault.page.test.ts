@@ -83,6 +83,7 @@ function runtime(): StockRuntime {
       signer: null,
       gate: { minReserveUsd: 0, maxImpactPct: 100 },
     },
+    solanaEnabled: false,
   };
 }
 

@@ -6,6 +6,7 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { CommerceClient } from '../sdk/client.ts';
+import { flag } from '../stocks/limits.ts';
 import { createToolHandlers, schemas } from './tools.ts';
 
 export interface McpOptions {
@@ -16,9 +17,12 @@ export interface McpOptions {
   readonly defaultUserRef?: string;
   /** Which surface these calls are counted as, for usage. */
   readonly client?: 'mcp' | 'bailey';
+  /** False when Solana is switched off: the instructions say only Base is in use. */
+  readonly solanaEnabled?: boolean;
 }
 
 export function createMcpServer(options: McpOptions): McpServer {
+  const solanaEnabled = options.solanaEnabled ?? true;
   const client = new CommerceClient({ baseUrl: options.baseUrl, apiKey: options.apiKey, client: options.client ?? 'mcp' });
   const handlers = createToolHandlers({
     client,
@@ -37,6 +41,9 @@ export function createMcpServer(options: McpOptions): McpServer {
       'When a card is needed, read vault_status and send the person page_url — that is the card vault page where they add the card and set its rules. limits_url is Bailey\'s own limits page for transfers and stock buys, and it cannot add a card, so never send it for a card purchase.',
       'Repeat buys need the person\'s explicit permission, granted by them to their agent and to no one else: ask with repeat_grant, send them the link, and only use repeat_grant_id once they have approved it with their passkey. Never approve a grant yourself, never claim one is approved before the person has, and never reuse a grant outside the terms it names.',
       'If a tool refuses, say why in its own words rather than working around it: every refusal here names the reason.',
+      ...(solanaEnabled
+        ? []
+        : ['Solana is switched off on this deployment: only Base is in use. Never offer or attempt a Solana wallet, a Solana transfer, a Solana stock or a Solana swap; if the person asks, say Solana is switched off for now and everything here runs on Base.']),
     ].join('\n\n'),
   });
 
@@ -83,6 +90,6 @@ if (invokedDirectly) {
     console.error('Set COMMERCE_API_URL and COMMERCE_API_KEY before starting the MCP server.');
     process.exit(2);
   }
-  void serveStdio(() => createMcpServer({ baseUrl, apiKey }));
+  void serveStdio(() => createMcpServer({ baseUrl, apiKey, solanaEnabled: flag(process.env, 'COMMERCE_SOLANA_ENABLED') }));
   console.error('bailey-commerce MCP server running on stdio');
 }

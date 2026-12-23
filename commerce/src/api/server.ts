@@ -286,6 +286,10 @@ async function solBalances(address: string, fetchImpl: typeof fetch = fetch): Pr
 export function createApiServer(options: ApiOptions) {
   const { store } = options;
   const now = () => options.now?.() ?? Date.now();
+  // Base only unless the runtime says Solana is in use. A deployment with no
+  // stocks runtime at all (tests of the swap routes) keeps them as they were.
+  const solanaEnabled = options.stocks?.solanaEnabled ?? true;
+  const solanaOff = () => new CommerceError('merchant_unsupported', 'Solana is switched off on this deployment; only Base is in use');
 
   const resolver = new StoreResolver({ ...(options.registry ? { adapters: options.registry } : {}) });
 
@@ -1318,6 +1322,7 @@ export function createApiServer(options: ApiOptions) {
     });
 
     if (method === 'GET' && path === '/v1/swap/wallet') {
+      if (!solanaEnabled) throw solanaOff();
       if (!privySigner) throw new CommerceError('merchant_unsupported', 'agent signing is not configured');
       const walletAddress = await privySigner.address();
       send(response, 200, {
@@ -1332,6 +1337,7 @@ export function createApiServer(options: ApiOptions) {
     }
 
     if (method === 'POST' && path === '/v1/transfer/prepare') {
+      if (!solanaEnabled) throw solanaOff();
       const body = await readBody(request);
       const network = body.network === 'mainnet' ? 'mainnet' : 'devnet';
       const to = String(body.to ?? '');
@@ -1357,6 +1363,7 @@ export function createApiServer(options: ApiOptions) {
     }
 
     if (method === 'POST' && path === '/v1/swap/quote') {
+      if (!solanaEnabled) throw solanaOff();
       const body = await readBody(request);
       const inputMint = fromSymbol(String(body.input ?? 'SOL')) ?? String(body.input ?? '');
       const outputMint = fromSymbol(String(body.output ?? 'USDC')) ?? String(body.output ?? '');
@@ -1381,6 +1388,7 @@ export function createApiServer(options: ApiOptions) {
     }
 
     if (method === 'POST' && path === '/v1/swap/prepare') {
+      if (!solanaEnabled) throw solanaOff();
       const body = await readBody(request);
       const inputMint = fromSymbol(String(body.input ?? 'SOL')) ?? String(body.input ?? '');
       const outputMint = fromSymbol(String(body.output ?? 'USDC')) ?? String(body.output ?? '');
@@ -1421,6 +1429,9 @@ export function createApiServer(options: ApiOptions) {
 
     const swapPageMatch = /^\/swap$/.exec(path);
     if (swapPageMatch && method === 'GET') {
+      if (!solanaEnabled) {
+        return sendHtmlScripted(response, 410, swapPage({ summary: '', wallet: '', expired: true, transaction: '' }));
+      }
       const token = url.searchParams.get('t') ?? '';
       const pending = pendingSwaps.get(token);
       if (!pending || pending.expiresAt <= at) {
@@ -1432,6 +1443,7 @@ export function createApiServer(options: ApiOptions) {
     }
 
     if (method === 'POST' && path === '/v1/swap/execute') {
+      if (!solanaEnabled) throw solanaOff();
       const body = await readBody(request);
       const token = String(body.t ?? '');
       const pending = pendingSwaps.get(token);
@@ -2056,6 +2068,7 @@ export function createApiServer(options: ApiOptions) {
         if (wanted !== 'all' && wanted !== 'base' && wanted !== 'solana') {
           throw new CommerceError('invalid_input', 'chain must be base, solana or all');
         }
+        if (wanted === 'solana' && !solanaEnabled) throw solanaOff();
         const body: Record<string, unknown> = {
           network: rules.network,
           enabled: rules.enabled,
@@ -2081,7 +2094,7 @@ export function createApiServer(options: ApiOptions) {
             chain: 'base',
           }));
         }
-        if (wanted !== 'base') {
+        if (wanted !== 'base' && solanaEnabled) {
           // An empty catalogue and an unreachable one look identical to a person, so
           // the failure travels with the answer instead of becoming zero rows.
           let solana: Awaited<ReturnType<typeof stocks.solana.stocks.stocks>> = [];
@@ -2113,6 +2126,7 @@ export function createApiServer(options: ApiOptions) {
             })),
           };
         }
+        if (!solanaEnabled) body.note = 'Solana is switched off on this deployment; only Base is in use.';
         send(response, 200, body);
         return;
       }
@@ -2148,12 +2162,14 @@ export function createApiServer(options: ApiOptions) {
           }
         };
         const base = await walletOf('base', stocks.signer);
-        const solana = await walletOf('solana', stocks.solana.signer);
+        const solana = solanaEnabled ? await walletOf('solana', stocks.solana.signer) : null;
         send(response, 200, {
           network: rules.network,
           base: { ...base, asset: 'USDC on Base' },
-          solana: { ...solana, asset: 'USDC on Solana' },
-          note: 'These are this person\'s own wallets, created for them. Every wallet starts empty: fund it with USDC on the right chain before a live buy, and the mock network needs no funding at all.',
+          solana: solana === null ? null : { ...solana, asset: 'USDC on Solana' },
+          note: solanaEnabled
+            ? 'These are this person\'s own wallets, created for them. Every wallet starts empty: fund it with USDC on the right chain before a live buy, and the mock network needs no funding at all.'
+            : 'This is this person\'s own wallet, created for them. Solana is switched off on this deployment, so only the Base wallet is in use. Every wallet starts empty: fund it with USDC on Base before a live buy, and the mock network needs no funding at all.',
         });
         return;
       }
@@ -2190,15 +2206,18 @@ export function createApiServer(options: ApiOptions) {
             };
           }
         };
-        const [base, solana] = await Promise.all([read('base'), read('solana')]);
+        const [base, solana] = await Promise.all([read('base'), solanaEnabled ? read('solana') : Promise.resolve(null)]);
         send(response, 200, {
           network: rules.network,
           read_on: rules.network === 'mainnet' ? 'mainnet' : 'testnet',
           base,
           solana,
-          note: rules.network === 'mainnet'
-            ? 'Balances are read on mainnet, where the wallet is funded.'
-            : `Balances are read on the test networks (Base Sepolia and Solana devnet), where this deployment's wallet lives. Fund it there and a transfer signs the same way a mainnet one would.`,
+          note: [
+            rules.network === 'mainnet'
+              ? 'Balances are read on mainnet, where the wallet is funded.'
+              : `Balances are read on the test networks (Base Sepolia and Solana devnet), where this deployment's wallet lives. Fund it there and a transfer signs the same way a mainnet one would.`,
+            solanaEnabled ? '' : 'Solana is switched off on this deployment; only the Base balance is read.',
+          ].filter((part) => part !== '').join(' '),
         });
         return;
       }
@@ -2248,6 +2267,7 @@ export function createApiServer(options: ApiOptions) {
         const person = String(body.user_ref ?? '').trim();
         if (!person) throw new CommerceError('invalid_input', 'pass user_ref so the transfer leaves the right wallet');
         const chain = chainOf(body.chain);
+        if (chain === 'solana' && !solanaEnabled) throw solanaOff();
         const asset = String(body.asset ?? 'usdc').trim().toLowerCase();
         // Production moves stablecoins: USDC on Base and, as an SPL token, on Solana.
         // A test deployment signs native sends too, so the whole ceremony can be
@@ -2398,6 +2418,7 @@ export function createApiServer(options: ApiOptions) {
         // the mock network exists precisely so a first run needs no ceremony.
         if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_buy');
         const chain = chainOf(body.chain);
+        if (chain === 'solana' && !solanaEnabled) throw solanaOff();
         if (chain === 'solana') {
           const stock = await stocks.solana.stocks.find(String(body.symbol ?? ''));
           const bought = await buySolanaStock(
@@ -2444,6 +2465,7 @@ export function createApiServer(options: ApiOptions) {
         const rule = parseRule(body.rule);
         if (rules.network === 'mainnet') requireApproval(request, body, userRefHash, 'stock_plan_create');
         const chain = chainOf(body.chain);
+        if (chain === 'solana' && !solanaEnabled) throw solanaOff();
         // A plan that could never run is refused at creation, with the reason.
         const token = chain === 'solana'
           ? await stocks.solana.stocks.find(symbol)
