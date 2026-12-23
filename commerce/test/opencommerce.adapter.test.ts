@@ -22,6 +22,9 @@ let asked: Array<Record<string, unknown>> = [];
 let answer: Record<string, unknown> = {};
 /** A queue of answers, for a conversation that takes several turns. */
 let script: Array<Record<string, unknown>> = [];
+/** What GET /api/v2/kyc answers, and which shopper it was asked for. */
+let kyc: Record<string, unknown> = {};
+let kycAsked: string[] = [];
 
 const context = { userId: 'shopper-1', city: 'Austin', device: 'desktop' as const };
 
@@ -132,6 +135,10 @@ before(async () => {
       if (url.pathname === '/buy') {
         asked.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>);
         return send(200, script.length > 0 ? (script.shift() as Record<string, unknown>) : answer);
+      }
+      if (url.pathname === '/api/v2/kyc') {
+        kycAsked.push(url.searchParams.get('user_id') ?? '');
+        return send(200, kyc);
       }
       return send(404, { error: 'not_found' });
     });
@@ -744,6 +751,85 @@ describe('opencommerce as a merchant', async () => {
         return true;
       },
     );
+  });
+
+  it('hands back the verification link when the store needs the shopper verified', async () => {
+    asked = [];
+    kycAsked = [];
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    const terms = await one.quote(quoteRequest(), context);
+    answer = {
+      status: 'declined',
+      reply: 'Checkout says identity verification is needed before it can place this order.',
+      decline_code: 'kyc_required',
+      conversation_id: 'conv_1',
+      cart: CART,
+      carts: [CART],
+      order_id: null,
+    };
+    kyc = { object: 'kyc', status: 'requires_verification', iframe_url: 'https://in.sumsub.com/websdk/p/kyc_1' };
+    await assert.rejects(
+      one.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u', vaultUserId: 'usr_7g8h9i' }, context),
+      (error: Error & { code?: string; details?: { verification_url?: string; kyc_status?: string } }) => {
+        assert.equal(error.code, 'approval_required');
+        assert.equal(error.details?.verification_url, 'https://in.sumsub.com/websdk/p/kyc_1');
+        assert.equal(error.details?.kyc_status, 'requires_verification');
+        return true;
+      },
+    );
+    assert.deepEqual(kycAsked, ['usr_7g8h9i'], 'the check is read for the shopper the vault linked');
+  });
+
+  it('confirms again once the identity check has passed', async () => {
+    asked = [];
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    const terms = await one.quote(quoteRequest(), context);
+    script = [
+      { status: 'declined', reply: 'Identity verification is needed.', decline_code: 'kyc_required', conversation_id: 'conv_1', cart: CART, carts: [CART], order_id: null },
+      { status: 'order_placed', reply: 'Order placed.', conversation_id: 'conv_1', order_id: 'ord_kyc', cart: CART, carts: [CART] },
+    ];
+    kyc = { object: 'kyc', status: 'approved' };
+    const placed = await one.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u', vaultUserId: 'usr_7g8h9i' }, context);
+    assert.equal(placed.merchantOrderId, 'ord_kyc');
+    assert.equal(asked.filter((entry) => entry.confirm === true).length, 2, 'the same yes confirms again once the check passed');
+  });
+
+  it('waits when the identity check is still under review', async () => {
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    const terms = await one.quote(quoteRequest(), context);
+    answer = { status: 'declined', reply: 'Identity verification is needed.', decline_code: 'kyc_required', conversation_id: 'conv_1', cart: CART, carts: [CART], order_id: null };
+    kyc = { object: 'kyc', status: 'pending' };
+    await assert.rejects(
+      one.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u', vaultUserId: 'usr_7g8h9i' }, context),
+      (error: Error & { code?: string; details?: { verification_url?: string; kyc_status?: string } }) => {
+        assert.equal(error.code, 'approval_required');
+        assert.equal(error.details?.verification_url, undefined);
+        assert.equal(error.details?.kyc_status, 'pending');
+        return true;
+      },
+    );
+  });
+
+  it('resumes the thread when the process has no conversation id to send', async () => {
+    asked = [];
+    const first = adapter();
+    await shelf(first);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_1', cart: CART, carts: [CART] };
+    const terms = await first.quote(quoteRequest(), context);
+    // A restart loses the in-memory thread; the shopper's chat still holds the purchase.
+    const restarted = adapter();
+    answer = { status: 'order_placed', reply: 'Order placed.', conversation_id: 'conv_1', order_id: 'ord_resumed', cart: CART, carts: [CART] };
+    const placed = await restarted.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context);
+    assert.equal(placed.merchantOrderId, 'ord_resumed');
+    const confirm = asked[asked.length - 1] as Record<string, unknown>;
+    assert.equal(confirm.conversation_id, undefined);
+    assert.equal(confirm.resume, true, 'the thread is resumed instead of starting a new conversation');
   });
 
   it('says plainly when the sandbox stops before payment, with no link to send', async () => {

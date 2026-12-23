@@ -181,6 +181,25 @@ export class KongaAdapter implements MerchantAdapter {
     };
   }
 
+  /**
+   * The card run may follow Konga onto the processor it opens. Search and quote
+   * stay on Konga's own hosts; only this payment step is allowed to leave them.
+   */
+  #cardScope(context: MerchantContext): RunContext {
+    return {
+      ...this.#scope(context, true),
+      allowlist: [
+        ...this.allowlist,
+        'checkout.paystack.com',
+        'paystack.com',
+        'standard.paystack.co',
+        'js.paystack.co',
+        'checkout.flutterwave.com',
+        'flutterwave.com',
+      ],
+    };
+  }
+
   async search(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
     const key = `konga|${input.query.trim().toLowerCase()}|${input.limit}|${context.city}`;
     const cached = this.#cache.get(key);
@@ -549,6 +568,43 @@ export class KongaAdapter implements MerchantAdapter {
   }
 
   /**
+   * Open Konga's card step and hand back the page the person pays on.
+   *
+   * Used when the issued-card vault is off: nothing is filled and nothing is
+   * charged. A processor that opens in its own page is the link; otherwise the
+   * checkout itself is, and the person finishes it there.
+   */
+  async handPayment(
+    order: StoredOrder,
+    context: MerchantContext,
+    item?: { readonly id: string; readonly quantity: number },
+  ): Promise<{ url: string }> {
+    return this.#provider.run(this.#cardScope(context), async (run) => {
+      const checkout = order.checkoutUrl ?? (await this.#reachCheckout(run, item));
+      if (order.checkoutUrl) await run.open(checkout);
+      const cardOption = run.page
+        .getByRole('button', { name: /pay with card|card payment|debit.{0,3}credit card/i })
+        .first();
+      if ((await cardOption.count().catch(() => 0)) > 0) {
+        await cardOption.click({ timeout: 5_000 }).catch(() => undefined);
+        await run.page.waitForTimeout(1_000);
+      }
+      const pay = run.page
+        .getByRole('button', { name: /pay now|place order|complete order|make payment|confirm order/i })
+        .first();
+      const popup = run.page.waitForEvent('popup', { timeout: 6_000 }).catch(() => null);
+      if ((await pay.count().catch(() => 0)) > 0) await pay.click({ timeout: 8_000 }).catch(() => undefined);
+      const opened = await popup;
+      const landed = opened?.url() || run.page.url();
+      if (!landed || landed === 'about:blank') {
+        throw new CommerceError('store_unavailable', 'the checkout did not open a payment page');
+      }
+      await run.audit('card_page_handed', { observed_url: landed });
+      return { url: landed };
+    });
+  }
+
+  /**
    * The card step. Konga takes cards through its own payment options — Paystack,
    * Flutterwave or Konga Pay behind them — so the form is the processor's and the
    * injection searches frames. Only Konga's own pay control is clicked.
@@ -559,7 +615,7 @@ export class KongaAdapter implements MerchantAdapter {
     vault: CardVault,
     item?: { readonly id: string; readonly quantity: number },
   ): Promise<CardCheckoutResult> {
-    return this.#provider.run(this.#scope(context, true), async (run) => {
+    return this.#provider.run(this.#cardScope(context), async (run) => {
       const url = order.checkoutUrl ?? (await this.#reachCheckout(run, item));
       if (order.checkoutUrl) await run.open(url);
       const domain = new URL(url).hostname;

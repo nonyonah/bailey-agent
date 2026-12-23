@@ -459,8 +459,8 @@ describe('the store path tools', () => {
     });
   });
 
-  it('says plainly when a store is not one the card path can drive', async () => {
-    const { client } = storeRecorder();
+  it('refuses cleanly when a store is not one the card path can drive', async () => {
+    const { client, seen } = storeRecorder();
     const refusing = {
       ...client,
       async payVault() {
@@ -468,16 +468,20 @@ describe('the store path tools', () => {
       },
     } as unknown as typeof client;
     const handlers = createToolHandlers({ client: refusing, defaultUserRef: 'photon:+2348000000000' });
-    const bought = text(await handlers.buy({
+    const result = await handlers.buy({
       item_id: 'chowdeck:123377:1732136',
       delivery: { address: ADDRESS },
       max_spend: { amount: '16000.00', currency: 'NGN' },
       idempotency_key: 'k-card-2',
-    }));
+    });
+    const refused = text(result);
 
-    assert.equal(bought.approval_url, undefined);
-    assert.match(String(bought.next_step), /not one the card path can drive/i);
-    assert.match(String(bought.next_step), /do not say the order is placed/i);
+    assert.equal(result.isError, true, 'an order nothing can pay is refused, not left awaiting a person');
+    assert.equal(refused.error, 'merchant_unsupported');
+    assert.match(String(refused.detail), /not one the card path can drive/i);
+    assert.match(String(refused.detail), /nothing was paid and nothing was ordered/i);
+    assert.equal(refused.order_id, 'ord_000000000000000000000002');
+    assert.ok(seen.some((entry) => entry.tool === 'cancelOrder'), 'the unpayable order is cancelled so its hold is released');
   });
 
   it('falls back to the store own card step when the generic one cannot drive it', async () => {
@@ -521,6 +525,58 @@ describe('the store path tools', () => {
     const sent = seen[0]?.args as Record<string, any>;
     assert.equal(sent.orderId, 'ord_000000000000000000000001');
     assert.equal(sent.delivery.street, '12 Admiralty Way');
+  });
+
+  it('hands the person the verification link when the store needs their identity verified', async () => {
+    const { client } = storeRecorder();
+    const verifying = {
+      ...client,
+      async payVault(orderId: string) {
+        return {
+          order_id: orderId, status: 'awaiting_verification', authorization_id: null,
+          verification_url: 'https://in.sumsub.com/websdk/p/kyc_1', kyc_status: 'requires_verification',
+          next_step: 'send the link',
+        };
+      },
+    } as unknown as typeof client;
+    const delivered: string[] = [];
+    const handlers = createToolHandlers({
+      client: verifying,
+      defaultUserRef: 'photon:+2348000000000',
+      deliverLink: async (link) => void delivered.push(link.url),
+    });
+    const bought = text(await handlers.buy({
+      item_id: 'opencommerce:p_flight_1@Airline',
+      delivery: { address: ADDRESS },
+      max_spend: { amount: '145.76', currency: 'USD' },
+      idempotency_key: 'k-kyc',
+    }));
+    assert.equal(bought.verification_url, 'https://in.sumsub.com/websdk/p/kyc_1');
+    assert.deepEqual(delivered, ['https://in.sumsub.com/websdk/p/kyc_1']);
+    assert.match(String(bought.next_step), /verify their identity/i);
+
+    const paid = text(await handlers.payWithVault({ order_id: 'ord_000000000000000000000001', delivery: { address: ADDRESS } }));
+    assert.equal(paid.verification_url, 'https://in.sumsub.com/websdk/p/kyc_1');
+    assert.match(String(paid.next_step), /verify their identity/i);
+  });
+
+  it('drives the store own card step from pay_with_vault when the generic checkout cannot', async () => {
+    const { client, seen } = storeRecorder();
+    const driving = {
+      ...client,
+      async payVault() {
+        throw Object.assign(new Error('this order has no store page to drive'), { code: 'merchant_unsupported' });
+      },
+      async payCard(orderId: string) {
+        seen.push({ tool: 'payCard', args: orderId });
+        return { order_id: orderId, status: 'paying' as const };
+      },
+    } as unknown as typeof client;
+    const handlers = createToolHandlers({ client: driving, defaultUserRef: 'photon:+2348000000000' });
+    const paid = text(await handlers.payWithVault({ order_id: 'ord_000000000000000000000001', delivery: { address: ADDRESS } }));
+    assert.equal(paid.status, 'paying');
+    assert.match(String(paid.next_step), /call pay_card/i);
+    assert.ok(seen.some((entry) => entry.tool === 'payCard'));
   });
 
   it('reads the store page and passes on the waybill without overclaiming', async () => {

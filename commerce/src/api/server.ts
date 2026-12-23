@@ -181,6 +181,23 @@ const CONSOLE_NOTICES: Record<string, string> = {
 };
 const CLIENT_SOURCES = new Set(['bailey', 'mcp', 'sdk', 'rest']);
 const APPROVAL_WINDOW_SECONDS = 120;
+/**
+ * How long a quote stays readable once a link has been handed to the person.
+ *
+ * A quote is short-lived because a price is only good for minutes, but the person
+ * answering an add-card, approval or identity link takes as long as they take; the
+ * terms are kept for a day so the order can still be confirmed when they come back.
+ */
+const LINK_QUOTE_HOLD_MS = 24 * 60 * 60_000;
+
+/** Konga's browser card step has no page the generic vault checkout can open. */
+function kongaBrowserCard(terms: { merchant: string; mode: string; paymentMethod: string }): boolean {
+  return terms.merchant === 'konga' && terms.mode === 'browser' && terms.paymentMethod === 'vaulted_card';
+}
+
+function approvalLink(options: { reviewBaseUrl: string; approvalSecret: string }, orderId: string, termsHash: string): string {
+  return `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${orderId}&terms=${encodeURIComponent(termsHash)}&sig=${approvalSignature(options.approvalSecret, orderId, termsHash)}`;
+}
 
 /** The rail a stock request names. Base stays the default so no old caller changes. */
 export function chainOf(value: unknown): 'base' | 'solana' {
@@ -665,6 +682,10 @@ export function createApiServer(options: ApiOptions) {
     charged_kind: string | null;
     reason: string | null;
     add_card_url?: string | null;
+    /** When the store needs the person's identity verified: the page that finishes it. */
+    verification_url?: string | null;
+    /** Where that verification stands: actionable, pending, rejected or unknown. */
+    kyc_status?: string | null;
   };
   const vaultPayments = new Map<string, VaultPaymentView>();
 
@@ -3141,18 +3162,28 @@ export function createApiServer(options: ApiOptions) {
         // the person's passkey over this exact total, so there is no second approval
         // link here and nothing to open before the card step. A repeat grant is the
         // person's passkey approval already given for this order, so it needs no link.
+        // Konga's browser checkout is the exception. The generic vault path has no
+        // page to open, so the person approves the ceiling here first, and only then
+        // is Konga's own checkout driven to its card step.
         ...(usedGrant !== null
           ? {
               next_step: terms.paymentMethod === 'vaulted_card'
-                ? 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/pay-vault to pay it with the vault card.'
+                ? kongaBrowserCard(terms)
+                  ? 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/pay-card to drive Konga\'s checkout to its card step.'
+                  : 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/pay-vault to pay it with the vault card.'
                 : 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/place to place it.',
             }
           : terms.paymentMethod === 'vaulted_card'
-            ? {
-                next_step: 'The vault card pays this order and the vault approves it: call POST /v1/orders/:id/pay-vault, which drives the store and returns the vault\'s own approval link. Send that link to the person; nothing is charged before they approve it there.',
-              }
+            ? kongaBrowserCard(terms)
+              ? {
+                  approval_url: approvalLink(options, stored.id, termsHash),
+                  next_step: 'Send this approval link to the person as a message of its own. Once they approve this ceiling with their passkey, call POST /v1/orders/:id/pay-card to drive Konga\'s checkout to its card step; nothing is ordered before that.',
+                }
+              : {
+                  next_step: 'The vault card pays this order and the vault approves it: call POST /v1/orders/:id/pay-vault, which drives the store and returns the vault\'s own approval link. Send that link to the person; nothing is charged before they approve it there.',
+                }
             : {
-                approval_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${stored.id}&terms=${encodeURIComponent(termsHash)}&sig=${approvalSignature(options.approvalSecret, stored.id, termsHash)}`,
+                approval_url: approvalLink(options, stored.id, termsHash),
               }),
       });
       return;
@@ -3329,26 +3360,72 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
-      if (running && running.status === 'paid') {
-        send(response, 200, { order_id: id, ...running });
+      if (running && (running.status === 'paid' || typeof running.approval_url === 'string')) {
+        send(response, 200, {
+          order_id: id,
+          ...running,
+          ...(typeof running.approval_url === 'string'
+            ? { next_step: 'Send this payment page to the person as a message of its own. They finish the card payment there; nothing is paid until they do.' }
+            : {}),
+        });
         return;
       }
       const vault = options.vault;
-      if (!vault || !vault.enabled) {
-        throw new CommerceError('rail_unavailable', 'the card vault is off; hand the page to the person instead');
-      }
       // A card order is approved where the card is: the vault asks the person for
-      // their passkey over this exact total, and that approval is the consent. Any
-      // other rail still needs the person to approve the order here first.
+      // their passkey over this exact total, and that approval is the consent. Konga's
+      // browser checkout is the exception: there is no page for that vault path to
+      // open, so the person approves the ceiling here before the checkout is driven.
       const terms = await store.quote(developer.id, order.quoteId).catch(() => null);
       const cardOrder = terms?.paymentMethod === 'vaulted_card';
-      if (order.approval === null && !cardOrder) {
-        throw new CommerceError('approval_required', 'the person has not approved this order yet');
+      const kongaCeiling = order.merchant === 'konga' && cardOrder && terms?.mode === 'browser';
+      if (order.approval === null && (!cardOrder || kongaCeiling)) {
+        throw new CommerceError('approval_required', 'the person has not approved this order yet', kongaCeiling
+          ? { approval_url: approvalLink(options, id, order.termsHash) }
+          : {});
+      }
+      const item = terms === null ? undefined : { id: terms.itemId, quantity: order.quantity };
+      const adapter = options.registry.get(order.merchant);
+      const handPayment = (adapter as {
+        handPayment?(
+          placed: typeof order,
+          context: { userId: string; city: string; device: typeof order.device },
+          item?: { id: string; quantity: number },
+        ): Promise<{ url: string }>;
+      }).handPayment;
+      // The issued-card vault pays the processor's fields. When it is off, a store
+      // that can open its own card step still has a page to hand the person: that
+      // page is the payment, and nothing is charged here.
+      if ((!vault || !vault.enabled) && order.approval !== null && typeof handPayment === 'function') {
+        cardPayments.set(id, { status: 'paying', started_at: at });
+        void (async () => {
+          try {
+            const handed = await handPayment(
+              order,
+              { userId: order.userRefHash, city: order.city, device: order.device },
+              item,
+            );
+            cardPayments.set(id, { status: 'pending', approval_url: handed.url, settled_at: Date.now() });
+          } catch (error) {
+            cardPayments.set(id, {
+              status: 'failed',
+              reason: error instanceof Error ? error.message : 'the checkout could not be opened',
+              settled_at: Date.now(),
+            });
+          }
+        })();
+        send(response, 200, {
+          order_id: id,
+          status: 'paying',
+          next_step: 'The store checkout is opening. Call pay_card with this order id in a few seconds; it returns the payment page for the person to finish. Nothing is paid until they pay there.',
+        });
+        return;
+      }
+      if (!vault || !vault.enabled) {
+        throw new CommerceError('rail_unavailable', 'the card vault is off; hand the page to the person instead');
       }
       // The card step reads the approval it needs from the order it is given, so a
       // card order carries the vault's own approval rather than a page of ours.
       const approved = order.approval ?? { challengeId: `vault_${order.id}`, verifiedAt: at, termsHash: order.termsHash };
-      const adapter = options.registry.get(order.merchant);
       if (!adapter.payByCard) {
         throw new CommerceError('merchant_unsupported', `${order.merchant} cannot be paid by card`);
       }
@@ -3359,7 +3436,6 @@ export function createApiServer(options: ApiOptions) {
       // re-add rather than failing on an empty cart.
       // The quote may have been pruned since the order was placed; a missing one only
       // costs us the item id, which the cart re-add uses, so the payment still runs.
-      const item = terms === null ? undefined : { id: terms.itemId, quantity: order.quantity };
       // The run is started and answered at once: a browser payment outlives any
       // caller's patience, and a caller that gave up must not be told it failed.
       const payByCard = adapter.payByCard.bind(adapter);
@@ -3425,6 +3501,9 @@ export function createApiServer(options: ApiOptions) {
       const approvalNextStep = 'Send this link to the person: they approve the store and the amount with their passkey in the vault, and the card pays the checkout then. Nothing more is sent by the caller.';
       const merchantApprovalNextStep = 'Send this link to the person: they approve the store and the amount with their passkey in the vault, and the order is placed then. Nothing more is sent by the caller.';
       const addCardNextStep = 'Send this link to the person: they add a card in the vault, then call POST /v1/orders/:id/pay-vault again to place the order. Nothing is ordered before that.';
+      const verificationNextStep = 'Send this link to the person as a message of its own: they verify their identity with the provider there, and nothing is ordered until it passes. Once they say it is done, call POST /v1/orders/:id/pay-vault again to place the order.';
+      const kycPendingNextStep = 'The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call POST /v1/orders/:id/pay-vault again to place the order.';
+      const kycUnknownNextStep = 'The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call POST /v1/orders/:id/pay-vault again to retry; nothing was ordered.';
       // A store that takes the vault card through its own API (opencommerce) has no
       // page to drive: confirming the order is the payment, and the answer is the
       // placed order or the vault's own approval link.
@@ -3442,7 +3521,13 @@ export function createApiServer(options: ApiOptions) {
               ? approvalStep
               : running.status === 'needs_card'
                 ? addCardNextStep
-                : 'The vault card is paying the store; read this again for the outcome.',
+                : running.status === 'awaiting_verification'
+                  ? running.verification_url
+                    ? verificationNextStep
+                    : running.kyc_status === 'pending'
+                      ? kycPendingNextStep
+                      : kycUnknownNextStep
+                  : 'The vault card is paying the store; read this again for the outcome.',
           });
           return;
         }
@@ -3481,6 +3566,9 @@ export function createApiServer(options: ApiOptions) {
         });
       } else {
         terms = await store.quote(developer.id, order.quoteId);
+        // A card order is approved where the card is, except a browser-mode one: its
+        // checkout is driven after the person approves the ceiling on Bailey's own
+        // link, the same as any other browser order.
         if (order.approval === null && terms.paymentMethod !== 'vaulted_card') {
           throw new CommerceError('approval_required', 'the person has not approved this order yet');
         }
@@ -3500,7 +3588,7 @@ export function createApiServer(options: ApiOptions) {
       // approval link while the person has not answered it yet. Asking it again is
       // how the outcome is read once they have: the placed order, or the sandbox's
       // nothing-charged answer. A browser checkout is read from its own run instead.
-      const waitingOnPerson = known !== undefined && (known.status === 'awaiting_approval' || known.status === 'needs_card');
+      const waitingOnPerson = known !== undefined && (known.status === 'awaiting_approval' || known.status === 'needs_card' || known.status === 'awaiting_verification');
       if (!cardThroughStore) {
         if (known && known.status === 'awaiting_approval') {
           send(response, 200, { order_id: id, ...known, already: true, next_step: approvalStep });
@@ -3547,6 +3635,9 @@ export function createApiServer(options: ApiOptions) {
               reason: null,
             };
         if (!retrying) vaultPayments.set(id, entry);
+        // The shopper's own id in the vault is where an identity check is read for
+        // them: without it a `kyc_required` refusal has no page to hand back.
+        const vaultUser = await store.vaultUser(order.userRefHash).catch(() => null);
         try {
           const placed = await viaQueue(order.merchant, () => adapter.startOrder(
             {
@@ -3554,6 +3645,7 @@ export function createApiServer(options: ApiOptions) {
               approvalUrl: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${id}`,
               maxSpend: order.maxSpend,
               userRefHash: order.userRefHash,
+              ...(vaultUser === null ? {} : { vaultUserId: vaultUser.userId }),
             },
             orderContext(order),
           ));
@@ -3568,7 +3660,7 @@ export function createApiServer(options: ApiOptions) {
           notify(paid);
           const confirmed = await store.recordEvent(developer.id, id, { type: 'merchant_confirmed', actor: 'merchant' }, { now: at });
           notify(confirmed);
-          Object.assign(entry, { status: 'paid', authorization_id: placed.merchantOrderId, approval_url: null, add_card_url: null, reason: null });
+          Object.assign(entry, { status: 'paid', authorization_id: placed.merchantOrderId, approval_url: null, add_card_url: null, verification_url: null, kyc_status: null, reason: null });
           send(response, 200, {
             order_id: id,
             ...entry,
@@ -3583,18 +3675,36 @@ export function createApiServer(options: ApiOptions) {
           const addCardUrl = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.add_card_url === 'string'
             ? error.details.add_card_url
             : null;
-          if (approvalUrl !== null || addCardUrl !== null) {
+          const verificationUrl = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.verification_url === 'string'
+            ? error.details.verification_url
+            : null;
+          const kycStatus = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.kyc_status === 'string'
+            ? error.details.kyc_status
+            : null;
+          if (approvalUrl !== null || addCardUrl !== null || kycStatus !== null) {
             // The link is the person's next step, and it outlives the quote: keep the
             // terms readable while it is open so asking again after they answer can
-            // confirm the same cart instead of expiring on them.
-            await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + 15 * 60_000) }, at).catch(() => undefined);
+            // confirm the same cart instead of expiring on them. Adding a card or
+            // finishing identity verification takes as long as it takes, so the terms
+            // stand for a day rather than the quote's own minutes.
+            await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + LINK_QUOTE_HOLD_MS) }, at).catch(() => undefined);
             if (approvalUrl !== null) {
-              Object.assign(entry, { status: 'awaiting_approval', approval_url: approvalUrl, add_card_url: null, reason: null });
+              Object.assign(entry, { status: 'awaiting_approval', approval_url: approvalUrl, add_card_url: null, verification_url: null, kyc_status: null, reason: null });
               send(response, 200, { order_id: id, ...entry, ...(retrying ? { already: true } : {}), next_step: approvalStep });
               return;
             }
-            Object.assign(entry, { status: 'needs_card', add_card_url: addCardUrl, approval_url: null, reason: error instanceof Error ? error.message : null });
-            send(response, 200, { order_id: id, ...entry, ...(retrying ? { already: true } : {}), next_step: addCardNextStep });
+            if (addCardUrl !== null) {
+              Object.assign(entry, { status: 'needs_card', add_card_url: addCardUrl, approval_url: null, verification_url: null, kyc_status: null, reason: error instanceof Error ? error.message : null });
+              send(response, 200, { order_id: id, ...entry, ...(retrying ? { already: true } : {}), next_step: addCardNextStep });
+              return;
+            }
+            Object.assign(entry, { status: 'awaiting_verification', verification_url: verificationUrl, kyc_status: kycStatus, approval_url: null, add_card_url: null, reason: null });
+            send(response, 200, {
+              order_id: id,
+              ...entry,
+              ...(retrying ? { already: true } : {}),
+              next_step: verificationUrl !== null ? verificationNextStep : kycStatus === 'pending' ? kycPendingNextStep : kycUnknownNextStep,
+            });
             return;
           }
           if (error instanceof CommerceError && error.code === 'outcome_unknown') {
@@ -3688,12 +3798,9 @@ export function createApiServer(options: ApiOptions) {
           status: 'failed',
           reason: error instanceof Error ? error.message : 'the checkout could not be paid with the vault card',
         });
-        // The run ended before the vault captured a payment: nothing was paid, so
-        // what the order held against the person's caps is released.
-        if (order.status === 'awaiting_user') {
-          const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'system' }, { now: at }).catch(() => null);
-          if (failed) notify(failed);
-        }
+        // The checkout never started, so nothing was paid and the order is still the
+        // person's to pay another way. Failing it here would release the hold and
+        // leave them with no order to finish.
         throw error;
       }
       Object.assign(entry, {

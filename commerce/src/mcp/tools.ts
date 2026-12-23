@@ -455,6 +455,28 @@ export function createToolHandlers(options: {
     }
     return resolved;
   };
+
+  /**
+   * The answer a store's own card step gave, with the one next step that fits it:
+   * a run still going is read back, a link is sent, a PIN is handed over.
+   */
+  const cardResult = async (orderId: string, paid: Awaited<ReturnType<CommerceClient['payCard']>>): Promise<ToolResult> => {
+    const approvalUrl = paid.approval_url ?? undefined;
+    if (approvalUrl !== undefined) await options.deliverLink?.({ orderId, url: approvalUrl });
+    const orderPin = paid.order_pin ?? undefined;
+    return ok({
+      ...paid,
+      ...(approvalUrl === undefined ? {} : { approval_url: approvalUrl }),
+      ...(orderPin === undefined ? {} : { order_pin: orderPin }),
+      next_step: paid.status === 'paying'
+        ? 'The card is paying the store on its own checkout. Call pay_card with this order id in a few seconds to read the outcome; do not tell the person it is paid until it says paid.'
+        : approvalUrl !== undefined
+          ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in the vault, and the card pays the store then; nothing is paid before that.'
+          : orderPin !== undefined
+            ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, in the same message as the confirmation — the rider asks for it at the door.`
+            : 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+    });
+  };
   return {
     async search(input: {
       query: string;
@@ -687,9 +709,12 @@ export function createToolHandlers(options: {
       try {
         const paid = await options.client.payCard(input.order_id);
         const orderPin = paid.order_pin ?? undefined;
+        const approvalUrl = paid.approval_url ?? undefined;
+        if (approvalUrl !== undefined) await options.deliverLink?.({ orderId: input.order_id, url: approvalUrl });
         return ok({
           ...paid,
           ...(orderPin === undefined ? {} : { order_pin: orderPin }),
+          ...(approvalUrl === undefined ? {} : { approval_url: approvalUrl }),
           next_step: paid.status === 'paying'
             ? 'The card is paying the store. Call pay_card again with this order id in a few seconds; do not tell the person it is paid until it says paid.'
             : paid.status === 'paid'
@@ -697,7 +722,7 @@ export function createToolHandlers(options: {
                 ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, with the confirmation — the rider asks for it at the door.`
                 : 'The vault card paid the store. Read the order to see it placed, and do not say the money moved until the order says paid.'
               : paid.status === 'pending'
-                ? 'The store wants the person to finish on its own page. Send them the approval link and wait; nothing is paid until they do.'
+                ? 'Send this payment page to the person as a message of its own. They finish the card payment there; nothing is paid until they do.'
                 : 'The card payment failed. Say so plainly, name the reason, and do not claim the order is placed.',
         });
       } catch (error) {
@@ -790,13 +815,31 @@ export function createToolHandlers(options: {
             ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in their vault, and the card pays the store then; nothing is paid before that. Once they say they approved, call pay_with_vault with this order id again to read the outcome.'
             : paid.add_card_url
               ? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_with_vault with this order id again.'
-              : paid.merchant_order_ref
-                ? `The vault card paid the store and the order is placed. Give the person the order number ${paid.merchant_order_ref} and tell them the store will send tracking.`
-                : paid.status === 'placing'
-                  ? 'The store is placing the order. Call pay_with_vault with this order id again in a few seconds to read the outcome; do not ask the person to approve again.'
-                  : 'The vault is paying the store now. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+              : paid.verification_url
+                ? 'Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.'
+                : paid.status === 'awaiting_verification'
+                  ? paid.kyc_status === 'pending'
+                    ? 'The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.'
+                    : 'The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.'
+                  : paid.merchant_order_ref
+                    ? `The vault card paid the store and the order is placed. Give the person the order number ${paid.merchant_order_ref} and tell them the store will send tracking.`
+                    : paid.status === 'placing'
+                      ? 'The store is placing the order. Call pay_with_vault with this order id again in a few seconds to read the outcome; do not ask the person to approve again.'
+                      : 'The vault is paying the store now. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
         });
       } catch (error) {
+        const refused = error as { code?: string };
+        if (refused.code === 'merchant_unsupported') {
+          // The generic vault checkout could not drive this store (Konga, Jumia): its
+          // own card step is asked instead, filling the same vault card into the
+          // store's checkout, and the run is read back through pay_card.
+          const byMerchant = await options.client.payCard(input.order_id).catch((cardError: unknown) => cardError);
+          if (byMerchant !== null && typeof byMerchant === 'object' && 'status' in byMerchant) {
+            const paid = byMerchant as Awaited<ReturnType<typeof options.client.payCard>>;
+            if (paid.status !== 'failed') return cardResult(input.order_id, paid);
+          }
+          if (byMerchant instanceof Error && (byMerchant as { code?: string }).code === 'approval_required') return fail(byMerchant);
+        }
         return fail(error);
       }
     },
@@ -958,12 +1001,34 @@ export function createToolHandlers(options: {
               });
             }
             // Neither card route can drive this store. The basket is built and priced,
-            // so the person pays it in the store's own app.
-            return ok({
-              ...order,
-              next_step: `The basket is built and priced at ${quote.merchant}, but its checkout is not one the card path can drive, so nothing was paid and nothing was ordered. Send the person to ${quote.merchant}'s own app to pay it there, and do not say the order is placed.`,
-            });
+            // so the person pays it in the store's own app — and the order is ended so
+            // what it held against the person's caps is released instead of leaving an
+            // order nothing can pay.
+            await options.client.cancelOrder(order.order_id).catch(() => undefined);
+            throw new CommerceError(
+              'merchant_unsupported',
+              `the basket is built and priced at ${quote.merchant}, but its checkout is not one the card path can drive, so nothing was paid and nothing was ordered; send the person to ${quote.merchant}'s own app to pay it there`,
+              { order_id: order.order_id },
+            );
           }
+        }
+        if (approvalUrl === undefined && vault?.verification_url) {
+          await options.deliverLink?.({ orderId: order.order_id, url: vault.verification_url });
+          return ok({
+            ...order,
+            vault,
+            verification_url: vault.verification_url,
+            next_step: 'Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.',
+          });
+        }
+        if (approvalUrl === undefined && vault?.status === 'awaiting_verification') {
+          return ok({
+            ...order,
+            vault,
+            next_step: vault.kyc_status === 'pending'
+              ? 'The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.'
+              : 'The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.',
+          });
         }
         if (approvalUrl === undefined && vault?.add_card_url) {
           await options.deliverLink?.({ orderId: order.order_id, url: vault.add_card_url });

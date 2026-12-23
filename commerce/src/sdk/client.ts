@@ -36,6 +36,10 @@ export interface VaultPaymentView {
   approval_url?: string | null;
   /** When the vault has no card for the person yet: where they add one. */
   add_card_url?: string | null;
+  /** When the store needs the person's identity verified: the page that finishes it. */
+  verification_url?: string | null;
+  /** Where that verification stands: actionable, pending, rejected or unknown. */
+  kyc_status?: string | null;
   amount_display?: string | null;
   expires_at?: string | null;
   charged_amount?: number | null;

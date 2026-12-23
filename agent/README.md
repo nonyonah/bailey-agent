@@ -20,11 +20,11 @@ drift apart.
    `external_id = wa:<wa_id>`. Its id is the `user_ref` every commerce call is
    filed under.
 5. The model runs with the commerce tools (`agent/src/agent/loop.ts`). It never
-   sees a step link: any `approval_url`, `add_card_url`, `connect_url`, `page_url`
-   or `limits_url` a tool result carries is lifted out, sent to the person as its
-   own message straight away, and replaced with `link_sent: true`
-   (`agent/src/agent/links.ts`). A link the model retypes anyway is stripped from
-   its words before they go out.
+   sees a step link: any `approval_url`, `add_card_url`, `verification_url`,
+   `connect_url`, `page_url` or `limits_url` a tool result carries is lifted out,
+   sent to the person as its own message straight away, and replaced with
+   `link_sent: true` (`agent/src/agent/links.ts`). A link the model retypes anyway
+   is stripped from its words before they go out.
 6. The answer is sent in WhatsApp-sized pieces (4096 characters) and the whole
    exchange is kept as the session for the next message. One person's messages are
    handled in order, one at a time (`PersonQueue`); two people never wait on each

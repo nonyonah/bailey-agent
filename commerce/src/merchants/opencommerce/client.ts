@@ -17,6 +17,7 @@ const DEFAULT_BASE = 'https://api.agentcard.sh';
 const TOKEN_PATH = '/api/v2/oauth/token';
 const BUY_PATH = '/buy';
 const CONVERSATIONS_PATH = '/buy/conversations';
+const KYC_PATH = '/api/v2/kyc';
 /**
  * How long one shopper message may take. Agentcard's own budget for a turn is
  * 110 seconds, after which it answers with `turn_continues` rather than holding
@@ -110,6 +111,18 @@ export interface OpencommerceAnswer {
   readonly decline_code: string | null;
 }
 
+/**
+ * Where a shopper's identity verification stands. Every actionable status carries
+ * the hosted page that collects what the check still needs; the link is short-lived
+ * and is read fresh rather than stored.
+ */
+export interface OpencommerceKyc {
+  readonly status: string;
+  readonly iframeUrl: string | null;
+  readonly requiredFields: readonly string[];
+  readonly reason: string | null;
+}
+
 export interface OpencommerceBuyInput {
   /** The shopper's own words. A link they sent goes in whole. */
   readonly ask: string;
@@ -132,6 +145,12 @@ export interface OpencommerceBuyInput {
    * shopper and thread, and only finds the shelf it just showed when this comes back.
    */
   readonly conversationId?: string;
+  /**
+   * Continue the shopper's newest open conversation in this thread instead of
+   * starting one. A process that restarted has no conversation id to send, and the
+   * thread still holds the purchase the person was answering.
+   */
+  readonly resume?: boolean;
 }
 
 export interface OpencommerceOptions {
@@ -198,6 +217,16 @@ interface RawConversation {
   latest_reply?: Record<string, unknown> | null;
   error?: string | null;
   error_code?: string | null;
+}
+
+interface RawKyc {
+  object?: string;
+  status?: string;
+  iframe_url?: string | null;
+  required_fields?: unknown;
+  reason?: string | null;
+  error?: string | null;
+  code?: string | null;
 }
 
 function text(value: unknown): string | undefined {
@@ -518,6 +547,7 @@ export class OpencommerceClient {
         ...(input.productId === undefined ? {} : { product_id: input.productId }),
         ...(input.storeId === undefined ? {} : { store_id: input.storeId }),
         ...(input.conversationId === undefined ? {} : { conversation_id: input.conversationId }),
+        ...(input.resume === true ? { resume: true } : {}),
         ...(input.returnUrl === undefined ? {} : { return_url: input.returnUrl }),
       }),
     }).catch((error: unknown) => {
@@ -579,6 +609,48 @@ export class OpencommerceClient {
       if (this.#now >= deadline) return null;
       await sleep(pollMs);
     }
+  }
+
+  /**
+   * Where the shopper's identity verification stands, and the hosted page that
+   * collects whatever it still needs. A purchase that needs a card issued in the
+   * shopper's name is refused with `kyc_required` until this check passes.
+   */
+  async kyc(userId: string): Promise<OpencommerceKyc> {
+    const doFetch = this.#options.fetchImpl ?? fetch;
+    const token = await this.#accessToken();
+    const url = `${this.#base}${KYC_PATH}?user_id=${encodeURIComponent(userId)}`;
+    const response = await doFetch(url, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+      signal: AbortSignal.timeout(this.#options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+    }).catch((error: unknown) => {
+      if (error instanceof Error && error.name === 'TimeoutError') {
+        throw new CommerceError('store_unavailable', 'Agentcard did not answer the identity check in time', { timeout: true });
+      }
+      throw new CommerceError('store_unavailable', `Agentcard could not be reached: ${error instanceof Error ? error.message : 'the request failed'}`);
+    });
+    const body = (await response.json().catch(() => null)) as RawKyc | null;
+    if (body === null) {
+      throw new CommerceError('store_unavailable', `Agentcard answered ${response.status} with no body`);
+    }
+    if (response.status === 401) {
+      throw new CommerceError('unauthorized', 'Agentcard refused the opencommerce token; check the client credentials');
+    }
+    if (!response.ok) {
+      const said = text(body.error) ?? text(body.code) ?? `HTTP ${response.status}`;
+      throw new CommerceError('merchant_unsupported', `Agentcard refused to read the identity check: ${said}`, {
+        status: response.status,
+      });
+    }
+    return {
+      status: text(body.status) ?? 'unknown',
+      iframeUrl: text(body.iframe_url) ?? null,
+      requiredFields: Array.isArray(body.required_fields)
+        ? body.required_fields.filter((field): field is string => typeof field === 'string')
+        : [],
+      reason: text(body.reason) ?? null,
+    };
   }
 
   async #conversation(conversationId: string, shopperId: string): Promise<RawConversation> {
