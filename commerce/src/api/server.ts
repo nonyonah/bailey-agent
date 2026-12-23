@@ -2770,7 +2770,9 @@ export function createApiServer(options: ApiOptions) {
       const ref = String(url.searchParams.get('user_ref') ?? '').trim();
       if (ref.length === 0) throw new CommerceError('invalid_input', "pass user_ref= to read a person's identity check");
       const userRefHash = store.userRefHash(ref, options.userSalt);
-      const stored = await store.vaultUser(userRefHash).catch(() => null);
+      // A card stored a moment ago is known to the vault before the webhook lands.
+      // Reading only the stored row is how a just-added card looked like no account.
+      const stored = await vaultUserFor(userRefHash, at).catch(() => null);
       const reader = options.registry.has('opencommerce')
         ? (options.registry.get('opencommerce') as { identity?(userId: string): Promise<{ status: string; iframeUrl: string | null; reason: string | null }> }).identity
         : undefined;
@@ -2783,13 +2785,23 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
-      const kyc = await reader.call(options.registry.get('opencommerce'), stored.userId).catch(() => null);
-      const status = kyc?.status ?? 'unknown';
-      const verificationUrl = kyc?.iframeUrl ?? null;
+      const kyc = await reader.call(options.registry.get('opencommerce'), stored.userId).catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : 'the identity check could not be read';
+        const status = error instanceof CommerceError && typeof error.details.status === 'number' ? error.details.status : 0;
+        // No verification on file is not a status. A refused read is not "unknown".
+        const missing = status === 404 || /not found|no kyc|no verification/i.test(message);
+        return {
+          status: missing ? 'not_started' : 'unread',
+          iframeUrl: null,
+          reason: missing ? null : message,
+        };
+      });
+      const status = kyc.status && kyc.status !== 'unknown' ? kyc.status : 'unread';
+      const verificationUrl = kyc.iframeUrl ?? null;
       send(response, 200, {
         status,
         verification_url: verificationUrl,
-        ...(kyc?.reason ? { reason: kyc.reason } : {}),
+        ...(kyc.reason ? { reason: kyc.reason } : {}),
         why: IDENTITY_WHY,
         next_step: identityNextStep(status, verificationUrl !== null),
       });
@@ -3668,7 +3680,7 @@ export function createApiServer(options: ApiOptions) {
         if (!retrying) vaultPayments.set(id, entry);
         // The shopper's own id in the vault is where an identity check is read for
         // them: without it a `kyc_required` refusal has no page to hand back.
-        const vaultUser = await store.vaultUser(order.userRefHash).catch(() => null);
+        const vaultUser = await vaultUserFor(order.userRefHash, at).catch(() => null);
         try {
           const placed = await viaQueue(order.merchant, () => adapter.startOrder(
             {
@@ -3734,7 +3746,13 @@ export function createApiServer(options: ApiOptions) {
               order_id: id,
               ...entry,
               ...(retrying ? { already: true } : {}),
-              next_step: verificationUrl !== null ? verificationNextStep : kycStatus === 'pending' ? kycPendingNextStep : kycUnknownNextStep,
+              next_step: verificationUrl !== null
+                ? verificationNextStep
+                : kycStatus === 'pending'
+                  ? kycPendingNextStep
+                  : kycStatus === 'unread'
+                    ? 'The store says the person must finish identity verification, and the provider did not return a page just now. Do not say their status is unknown. Call POST /v1/orders/:id/pay-vault again to retry; nothing was ordered.'
+                    : kycUnknownNextStep,
             });
             return;
           }

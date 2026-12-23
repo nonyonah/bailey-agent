@@ -29,6 +29,9 @@ export function identityNextStep(status: string, hasLink: boolean): string {
   if (status === 'rejected') {
     return `${IDENTITY_WHY} The provider rejected the check. Say so plainly. Nothing that needs a card in their name can be booked until it passes. Do not collect documents in chat.`;
   }
+  if (status === 'unread') {
+    return `${IDENTITY_WHY} The provider did not return a page just now. Do not tell the person their status is unknown. Say the check could not be read, and that the page is the one a flight checkout asks for. Do not collect documents in chat.`;
+  }
   if (hasLink) {
     return `${IDENTITY_WHY} Send the verification link as a message of its own, and explain why in those words before you answer anything else. Do not collect documents in chat. Once they say it is done, call identity again; do not start a flight checkout until it says approved.`;
   }

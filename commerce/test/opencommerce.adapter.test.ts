@@ -1094,6 +1094,56 @@ describe('opencommerce as a merchant', async () => {
     assert.deepEqual(terms.fees.service, { currency: 'USD', units: 217 });
     // What the person approves is who is flying, not where a parcel goes.
     assert.equal(terms.delivery.summary, 'Nonso Onah, born 1990-05-12');
+    assert.equal(terms.traveler?.name, 'Nonso Onah');
+  });
+
+  it('sends the quoted passenger when the booking asks for them again', async () => {
+    asked = [];
+    script = [];
+    const one = adapter();
+    await shelf(one);
+    const flight = {
+      merchant: 'flights',
+      merchant_name: 'Flights',
+      currency: 'usd',
+      items: [{ name: 'Air Peace Limited: LOS→ABV nonstop, 6:30am to 7:50am', qty: 1, priceCents: 8660, lineTotalCents: 8660, ref: 'p_flight_1' }],
+      subtotalCents: 8660,
+      serviceFeesCents: 217,
+      totalCents: 8877,
+      totalIsEstimate: false,
+    };
+    answer = { status: 'needs_input', reply: 'At Flights: Air Peace LOS to ABV, $86.60.', conversation_id: 'conv_f', next_action: 'confirm', cart: flight, carts: [flight] };
+    const terms = await one.quote(
+      {
+        itemId: 'opencommerce:p_flight_1@Airline',
+        quantity: 1,
+        mode: 'handoff',
+        delivery: { type: 'address', address: { name: 'A', phone: '+2348012345678', street: '1 Main', city: 'Lagos', state: 'Lagos' } },
+        traveler: { name: 'Chinonso Emmanuel Onah', dateOfBirth: '1994-11-25', gender: 'm', email: 'nonyonah@gmail.com', phone: '+2348153324197' },
+      },
+      context,
+    );
+    script = [
+      {
+        status: 'needs_input',
+        reply: "I can't book yet because I don't have the passenger's details. What's their full legal name, as it appears on their ID?",
+        conversation_id: 'conv_f',
+        next_action: 'confirm',
+        cart: flight,
+        carts: [flight],
+      },
+      { status: 'needs_input', reply: 'Passenger saved. Say yes to place the order.', conversation_id: 'conv_f', next_action: 'confirm', cart: flight, carts: [flight] },
+      { status: 'order_placed', reply: 'Booked.', conversation_id: 'conv_f', order_id: 'ord_flight', cart: flight, carts: [flight] },
+    ];
+    const placed = await one.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context);
+    assert.equal(placed.merchantOrderId, 'ord_flight');
+    const told = asked.find((entry) => String(entry.ask).includes('Chinonso Emmanuel Onah'));
+    assert.equal(told?.confirm, undefined);
+    assert.match(String(told?.ask), /1994-11-25/);
+    assert.match(String(told?.ask), /nonyonah@gmail.com/);
+    assert.match(String(told?.ask), /\+2348153324197/);
+    const confirms = asked.filter((entry) => entry.confirm === true);
+    assert.equal(confirms.length, 2);
   });
 
   it('asks for the traveler rather than guessing when a seat needs one', async () => {
