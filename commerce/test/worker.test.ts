@@ -325,6 +325,37 @@ describe('the worker', async () => {
     const report = await worker.tick();
     assert.equal(report.delivered, delivered.length);
   });
+
+  it('ends an unpaid order that waited too long and releases its hold', async () => {
+    const rail = new StubRail();
+    const worker = new Worker({ store, registry, userSalt, rail: () => rail });
+    const past = Date.now() - 3 * 60 * 60_000;
+    const created = await store.createOrder(
+      {
+        developerId,
+        merchant: 'fixture',
+        quoteId: 'qte_' + 'd'.repeat(24),
+        termsHash: 'c'.repeat(43),
+        title: 'Stale order',
+        quantity: 1,
+        total: naira('5000.00'),
+        maxSpend: naira('5000.00'),
+        userRefHash,
+        idempotencyKey: `stale-${Math.random().toString(36).slice(2)}`,
+        city: 'Lagos',
+        device: 'desktop',
+      },
+      caps,
+      past,
+    );
+    await store.recordEvent(developerId, created.id, { type: 'approval_opened', actor: 'system' }, { now: past });
+    const heldBefore = (await store.spend(developerId, 'NGN'))[0]?.units ?? 0;
+    const report = await worker.tick();
+    assert.ok(report.expired >= 1);
+    assert.equal((await store.order(developerId, created.id)).status, 'failed');
+    const heldAfter = (await store.spend(developerId, 'NGN'))[0]?.units ?? 0;
+    assert.equal(heldAfter, heldBefore - 500_000, 'the hold is released');
+  });
 });
 
 describe('the transfer route', async () => {

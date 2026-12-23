@@ -18,6 +18,13 @@ import { recordApproval, transition, type Approval, type Order, type OrderEvent,
 import type { QuoteTerms } from './merchant.ts';
 import { SOURCES, usageEvent, type EventType, type Source, type UsageEvent } from './events.ts';
 
+/**
+ * How long an order waits on a person before it is ended and its hold released.
+ * A vault approval link works for 15 minutes and a transfer instruction for 30,
+ * so two hours of silence means nothing will pay this order.
+ */
+const UNPAID_ORDER_TTL_MS = 2 * 60 * 60_000;
+
 export interface Developer {
   readonly id: string;
   readonly name: string;
@@ -735,13 +742,20 @@ export class Store {
         }
         return toOrder(existing);
       }
+      // A hold on an order nothing will ever pay only locks the person out of
+      // their own cap: end those before measuring what is held.
+      await this.#expireStale(input.developerId, now);
       const used = await this.spend(input.developerId, capCurrency, now, rate);
       const breach = breachOf(used, ceiling, caps);
       if (breach) {
+        const holding = await this.#holding(input.developerId, breach.window, now, capCurrency, rate);
+        const named = holding.length === 0
+          ? ''
+          : `; held by ${holding.slice(0, 5).map((entry) => `${entry.order_id} ${entry.title} ${formatMoney(entry.amount)} ${entry.amount.currency} (${entry.status})`).join(', ')}${holding.length > 5 ? ` and ${holding.length - 5} more` : ''}`;
         throw new CommerceError(
           'spend_cap',
-          `the ${breach.window} spend cap of ${formatMoney(breach.cap)} ${breach.cap.currency} would be exceeded: ${formatMoney({ currency: capCurrency, units: breach.already })} ${capCurrency} already held plus ${formatMoney(breach.requested)} ${capCurrency}${converted}`,
-          { window: breach.window, used, cap: breach.cap, requested: breach.requested },
+          `the ${breach.window} spend cap of ${formatMoney(breach.cap)} ${breach.cap.currency} would be exceeded: ${formatMoney({ currency: capCurrency, units: breach.already })} ${capCurrency} already held plus ${formatMoney(breach.requested)} ${capCurrency}${converted}${named}`,
+          { window: breach.window, used, cap: breach.cap, requested: breach.requested, held_by: holding },
         );
       }
       const id = newId('ord');
@@ -820,6 +834,79 @@ export class Store {
       [...statuses, limit],
     );
     return rows.map(toOrder);
+  }
+
+  /**
+   * Orders waiting on a person who never paid: untouched for longer than the
+   * window, with no payment instruction or one that has run out. Nothing will
+   * move them, so the worker ends them and their hold is released.
+   */
+  async ordersToExpire(input: { now?: number; limit?: number; afterMs?: number; developerId?: string } = {}): Promise<Array<{ developerId: string; orderId: string }>> {
+    const now = input.now ?? Date.now();
+    const afterMs = Math.max(1, input.afterMs ?? UNPAID_ORDER_TTL_MS);
+    const rows = input.developerId === undefined
+      ? await this.#all<OrderRow>(
+        `SELECT ${ROW_ORDER} FROM orders WHERE status='awaiting_user' AND updated_at <= $1 ORDER BY updated_at ASC LIMIT $2`,
+        [now - afterMs, input.limit ?? 20],
+      )
+      : await this.#all<OrderRow>(
+        `SELECT ${ROW_ORDER} FROM orders WHERE developer_id=$1 AND status='awaiting_user' AND updated_at <= $2 ORDER BY updated_at ASC LIMIT $3`,
+        [input.developerId, now - afterMs, input.limit ?? 20],
+      );
+    return rows
+      .filter((row) => {
+        if (row.payment === null) return true;
+        const payment = JSON.parse(row.payment) as StoredPayment;
+        return payment.expiresAt !== null && payment.expiresAt <= now;
+      })
+      .map((row) => ({ developerId: row.developer_id, orderId: row.id }));
+  }
+
+  /**
+   * Ends the person's own orders that have waited too long with nothing that can
+   * pay them, so a dead order never locks them out of their cap. Called inside
+   * the order transaction, before the cap is measured.
+   */
+  async #expireStale(developerId: string, now: number): Promise<number> {
+    let ended = 0;
+    for (const due of await this.ordersToExpire({ now, limit: 50, developerId })) {
+      const failed = await this.recordEvent(due.developerId, due.orderId, { type: 'failed', actor: 'system' }, { now }).catch(() => null);
+      if (failed) ended += 1;
+    }
+    return ended;
+  }
+
+  /**
+   * What is holding a window's cap: the orders whose reservations still count,
+   * newest first, so a refusal can name them rather than leaving the person to
+   * guess what is taking up their limit.
+   */
+  async #holding(
+    developerId: string,
+    window: WindowName,
+    now: number,
+    currency: Currency,
+    rate: number,
+  ): Promise<Array<{ order_id: string; title: string; merchant: string; status: OrderStatus; amount: Money; created_at: number }>> {
+    const seconds = WINDOWS.find((entry) => entry.name === window)?.seconds ?? 0;
+    const rows = await this.#all<{ order_id: string; title: string; merchant: string; status: OrderStatus; currency: string; units: string | number; created_at: string | number }>(
+      `SELECT r.order_id, o.title, o.merchant, o.status, r.currency, r.units, r.created_at
+         FROM reservations r JOIN orders o ON o.id = r.order_id
+        WHERE r.developer_id=$1 AND r.status IN ('held','settled') AND r.created_at>$2
+        ORDER BY r.created_at DESC`,
+      [developerId, now - seconds * 1000],
+    );
+    return rows.flatMap((row) => {
+      if (!isCurrency(row.currency)) return [];
+      return [{
+        order_id: row.order_id,
+        title: row.title,
+        merchant: row.merchant,
+        status: row.status,
+        amount: convertMoney({ currency: row.currency, units: num(row.units) }, currency, rate),
+        created_at: num(row.created_at),
+      }];
+    });
   }
 
   /** Apply one state-machine event and settle or release its hold atomically. */
