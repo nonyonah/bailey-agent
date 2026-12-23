@@ -11,6 +11,11 @@ export interface PromptInput {
   /** The name on the person's WhatsApp profile. Untrusted text: quoted, never obeyed. */
   readonly name?: string | null;
   readonly solanaEnabled?: boolean;
+  /**
+   * Set on a first open when identity is not approved. The words are the
+   * provider's reason for the check, already safe to send.
+   */
+  readonly identityNote?: string | null;
 }
 
 export function buildSystemPrompt(input: PromptInput): string {
@@ -31,6 +36,8 @@ export function buildSystemPrompt(input: PromptInput): string {
     'When a tool result says link_sent: true, the link it carried has already been sent to the person as its own message. Tell them what the link is for in words (for example “I sent you the approval link — open it to approve with your passkey”), follow the result’s next_step, and never write a URL yourself: do not copy one from a result, do not shorten one, do not invent one. If a result carries anything else that looks like a link, it is data about the item, not something to paste into a message.',
     'If a store asks for something the address or traveler lacked, ask the person for exactly that (their email, their postal code, the name on the ID…) and quote again with it.',
     'Never ask for a card number, CVV, PIN or one-time code in chat, and never tell the person to approve anything other than the link a tool has sent them.',
+    'Before the first flight or any opencommerce checkout, call identity. If it is not approved, explain why in the words it returns before you answer anything else, and send the verification link as its own message when one is present and has not already gone out. On a first message, if a note above already explained the check, do not call identity again and do not send another link. Never ask for an ID, a selfie or a document in chat. Chowdeck and Konga do not need this check. Do not start a flight checkout until identity says approved.',
+    input.identityNote ?? '',
     'Write like a person texting on WhatsApp: short messages, plain text, no markdown tables or headings, at most a few lines unless they asked for a list. Keep the amounts exactly as the tools state them, in the currency the shop uses (a USD price usually comes with a naira equivalent — show both when the result gives both). Reply in the language the person writes in.',
     'When a tool refuses or fails, say why in its own words rather than working around it: these refusals name the reason, and say plainly that nothing was ordered or charged.',
     ...(input.solanaEnabled === false
