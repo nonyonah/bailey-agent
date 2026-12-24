@@ -466,7 +466,9 @@ describe('konga adapter over a local store', async () => {
       (error: Error & { code?: string; details?: { login_required?: boolean; reconnect_url?: string } }) => {
         assert.equal(error.code, 'approval_required');
         assert.equal(error.details?.login_required, true);
-        assert.match(error.details?.reconnect_url ?? '', /^http:\/\/127\.0\.0\.1:\d+\/$/);
+        assert.match(error.details?.reconnect_url ?? '', /^http:\/\/127\.0\.0\.1:\d+\/account\/login$/);
+        assert.equal((error.details as { needs?: string }).needs, 'signin');
+        assert.doesNotMatch(JSON.stringify(error.details), /storage_state/);
         return true;
       },
     );
@@ -500,6 +502,8 @@ describe('konga adapter over a local store', async () => {
     assert.deepEqual(konga.rails, ['bank_transfer']);
     assert.deepEqual(konga.modes, ['handoff', 'browser']);
     assert.deepEqual(konga.allowlist, ['www.konga.com', 'konga.com']);
-    assert.match(konga.loginHandoff().instructions, /one-time code/i);
+    assert.match(konga.loginHandoff().url, /\/account\/login$/);
+    assert.match(konga.loginHandoff().instructions, /Never send a password, PIN or one-time code/i);
+    assert.doesNotMatch(konga.loginHandoff().instructions, /export the browser storage state/i);
   });
 });

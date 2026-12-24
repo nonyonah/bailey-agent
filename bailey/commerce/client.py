@@ -108,7 +108,8 @@ class CommerceClient:
             return False
         return True
 
-    def search(self, query, user_ref=None, category=None, limit=10):
+    def search(self, query, user_ref=None, category=None, limit=10, merchant=None, city=None,
+               origin=None, destination=None, departure_date=None, adults=None, check_in=None, check_out=None):
         if not isinstance(query, str) or not query.strip() or len(query) > 200:
             raise CommerceError('invalid_input', 'search needs a query of up to 200 characters')
         payload = {'query': query.strip(), 'limit': int(limit)}
@@ -116,15 +117,41 @@ class CommerceClient:
             payload['category'] = category
         if user_ref:
             payload['user_ref'] = user_ref
+        if merchant:
+            payload['merchant'] = merchant
+        if city:
+            payload['city'] = city
+        if origin:
+            payload['origin'] = origin
+        if destination:
+            payload['destination'] = destination
+        if departure_date:
+            payload['departure_date'] = departure_date
+        if adults:
+            payload['adults'] = int(adults)
+        if check_in:
+            payload['check_in'] = check_in
+        if check_out:
+            payload['check_out'] = check_out
         return self._call('POST', '/v1/search', payload)
 
     def item(self, item_id):
         return self._call('GET', f'/v1/items/{quote(item_id)}')
 
-    def quote(self, item_id, delivery, quantity=1, mode='handoff', user_ref=None):
+    def quote(self, item_id, delivery, quantity=1, mode='handoff', user_ref=None, guest=None, showing=None, traveler=None, payment_method=None, special_requests=None):
         payload = {'item_id': item_id, 'quantity': int(quantity), 'mode': mode, 'delivery': delivery}
         if user_ref:
             payload['user_ref'] = user_ref
+        if guest:
+            payload['guest'] = guest
+        if showing:
+            payload['showing'] = showing
+        if traveler:
+            payload['traveler'] = traveler
+        if payment_method:
+            payload['payment_method'] = payment_method
+        if special_requests is not None:
+            payload['special_requests'] = special_requests
         return self._call('POST', '/v1/quote', payload)
 
     def buy(self, quote_id, mode, idempotency_key, max_spend, user_ref):

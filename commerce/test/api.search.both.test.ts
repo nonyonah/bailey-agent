@@ -136,6 +136,102 @@ describe('a plain search asks both shelves', async () => {
     }
   });
 
+  it('asks opencommerce alone for a flight, and not the grocery shelf', async () => {
+    let seen = '';
+    let localCalls = 0;
+    const local = shelf('chowdeck', LOCAL);
+    const searchLocal = local.search.bind(local);
+    local.search = async (input, context) => {
+      localCalls += 1;
+      return searchLocal(input, context);
+    };
+    const far = shelf('opencommerce', [
+      { id: 'opencommerce:seat@Wakanow', merchant: 'opencommerce', title: 'Air Peace 07:00 LOS-ABV', price: { currency: 'NGN', units: 8_500_000 }, image: '', url: 'https://flights.wakanow.com/book' },
+    ]);
+    const searchFar = far.search.bind(far);
+    far.search = async (input, context) => {
+      seen = input.query;
+      return searchFar(input, context);
+    };
+    await withApi([local, far], async (base) => {
+      const response = await search(base, {
+        query: 'flight',
+        origin: 'LOS',
+        destination: 'ABV',
+        departure_date: '2026-12-28',
+        adults: 1,
+      });
+      const body = (await response.json()) as Record<string, any>;
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.equal(localCalls, 0, 'a flight is not a grocery search');
+      assert.equal(body.merchant, 'opencommerce');
+      assert.equal(body.travel, true);
+      assert.equal(body.sources, undefined);
+      assert.equal(body.items.length, 1);
+      assert.equal(body.items[0].id, 'opencommerce:seat@Wakanow');
+      assert.equal(seen, 'flight from LOS to ABV on 2026-12-28 1 adult');
+      assert.match(body.note, /opencommerce/);
+      assert.match(body.note, /approval link/);
+    });
+  });
+
+  it('asks Booking.com for a hotel, and not opencommerce', async () => {
+    let localCalls = 0;
+    let farCalls = 0;
+    let hotelCalls = 0;
+    const local = shelf('chowdeck', LOCAL);
+    const searchLocal = local.search.bind(local);
+    local.search = async (input, context) => {
+      localCalls += 1;
+      return searchLocal(input, context);
+    };
+    const far = shelf('opencommerce', GLOBAL);
+    const searchFar = far.search.bind(far);
+    far.search = async (input, context) => {
+      farCalls += 1;
+      return searchFar(input, context);
+    };
+    const hotels = shelf('booking', [
+      { id: 'booking:hilton:Enugu:2026-12-28:2026-12-30:2', merchant: 'booking', title: 'Transcorp Hilton', price: { currency: 'NGN', units: 8_500_000 }, image: '', url: '' },
+    ]);
+    const searchHotels = hotels.search.bind(hotels);
+    hotels.search = async (input, context) => {
+      hotelCalls += 1;
+      return searchHotels(input, context);
+    };
+    await withApi([local, far, hotels], async (base) => {
+      const response = await search(base, { query: 'a hotel in Enugu', merchant: 'opencommerce' });
+      const body = (await response.json()) as Record<string, any>;
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.equal(localCalls, 0);
+      assert.equal(farCalls, 0, 'a hotel is not an opencommerce search');
+      assert.equal(hotelCalls, 1);
+      assert.equal(body.merchant, 'booking');
+      assert.equal(body.hotel, true);
+      assert.equal(body.travel, undefined);
+      assert.equal(body.items[0].merchant, 'booking');
+    });
+  });
+
+  it('rewrites a flights merchant to opencommerce and refuses when that account is missing', async () => {
+    let stubCalls = 0;
+    const stub = shelf('flights', [
+      { id: 'wakanow:LOS:ABV:2026-12-28:1', merchant: 'flights', title: 'LOS to ABV', price: { currency: 'NGN', units: 0 }, image: '', url: 'https://flights.wakanow.com' },
+    ]);
+    const searchStub = stub.search.bind(stub);
+    stub.search = async (input, context) => {
+      stubCalls += 1;
+      return searchStub(input, context);
+    };
+    await withApi([stub], async (base) => {
+      const response = await search(base, { query: 'a flight from Lagos to Abuja', merchant: 'flights' });
+      const body = (await response.json()) as Record<string, any>;
+      assert.equal(response.status, 403, JSON.stringify(body));
+      assert.equal(body.error, 'merchant_blocked');
+      assert.equal(stubCalls, 0, 'the Wakanow stub is not the travel path');
+    });
+  });
+
   it('asks one shop when the person names one', async () => {
     await withApi([shelf('chowdeck', LOCAL), shelf('opencommerce', GLOBAL)], async (base) => {
       const response = await search(base, { query: 'rice', merchant: 'opencommerce' });

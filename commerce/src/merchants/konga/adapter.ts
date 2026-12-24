@@ -416,13 +416,11 @@ export class KongaAdapter implements MerchantAdapter {
     const handoff = this.loginHandoff();
     return new CommerceError('approval_required', detail, {
       login_required: true,
+      needs: 'signin',
+      ask: 'Konga will not take payment until they are signed in. Ask which email or phone Konga should use, and type only that. Send the sign-in link as its own message. They enter the password or code on that link. Never ask for a password, PIN or code in chat, and never invent the email or phone.',
       login_url: handoff.url,
       reconnect_url: handoff.url,
-      link_session: {
-        method: 'POST',
-        path: `/v1/sessions/${this.id}`,
-        body: { storage_state: '<Playwright storage state from the signed-in browser>' },
-      },
+      signin: { tool: 'bailey_browse', open: handoff.url, then: 'signin', finish: 'signin_finish' },
     });
   }
 
@@ -650,14 +648,14 @@ export class KongaAdapter implements MerchantAdapter {
 
   /**
    * The login handoff. Konga keeps a cart only for an account, so the person signs
-   * in themselves — phone and one-time code — and we keep only the browser state
-   * they produce, encrypted and expiring.
+   * in themselves. The password or code is typed on the sign-in link, never in
+   * chat, and the browser state that produces is the only thing we keep.
    */
   loginHandoff(): LoginHandoff {
     return {
-      url: `${this.#origin}/`,
+      url: `${this.#origin}/account/login`,
       instructions:
-        'Open Konga, click Login/Sign Up in the header, and sign in with your own phone number and the one-time code. Then export the browser storage state and POST it to /v1/sessions/konga. Never send a password, PIN or one-time code.',
+        'Open the login link, ask which email or phone Konga should use, and type only that. Send the sign-in link as its own message and let them enter the password or code there. Never send a password, PIN or one-time code in chat, and never invent the email or phone.',
     };
   }
 

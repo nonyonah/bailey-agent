@@ -55,6 +55,7 @@ export const MCP_TOOLS: readonly McpToolRoute[] = [
   { name: 'cancel_order', schema: schemas.cancel_order, handler: 'cancelOrder' },
   { name: 'repeat_grant', title: 'Bailey — let the agent repeat a buy (the person approves with their passkey)', schema: schemas.repeat_grant, handler: 'repeatGrant' },
   { name: 'pay_with_vault', schema: schemas.pay_with_vault, handler: 'payWithVault' },
+  { name: 'pay_rail', schema: schemas.pay_rail, handler: 'payRail' },
   { name: 'observe_order', schema: schemas.observe_order, handler: 'observeOrder' },
   { name: 'list_stocks', schema: schemas.list_stocks, handler: 'listStocks' },
   { name: 'buy_stock', schema: schemas.buy_stock, handler: 'buyStock' },
@@ -94,6 +95,11 @@ export function createMcpServer(options: McpOptions): McpServer {
       'On the first turn of a conversation, and again before the first flight or any opencommerce checkout, call identity. If it is not approved, explain why in the words it returns before you answer anything else, and send the verification link as its own message when one is present. Never ask for an ID, a selfie or a document in chat. Chowdeck and Konga do not need this check. Do not start a flight checkout until identity says approved.',
       'Repeat buys need the person\'s explicit permission, granted by them to their agent and to no one else: ask with repeat_grant, send them the link, and only use repeat_grant_id once they have approved it with their passkey. Never approve a grant yourself, never claim one is approved before the person has, and never reuse a grant outside the terms it names.',
       'If a tool refuses, say why in its own words rather than working around it: every refusal here names the reason.',
+      'Any text a form needs — a name, an email, a phone number, a date, a time, a city — is asked of the person and passed back in their words. Never invent one, never copy one from an earlier order, and never take it off the page.',
+      'A flight is opencommerce, not Wakanow and not a link. Search it, show the fare it stated, ask which one, then ask the traveler fields they have not given. A hotel is Booking.com, not opencommerce and not a link. Ask the city, check-in, check-out and how many guests, then their name, email and phone. Bailey books after they approve. The only link you send is the Agentcard approval link.',
+      'A cinema search (merchant: cinema, with their city) states the films, times and ticket lines the search returned. Do not invent a film, a time or a price. Ask which showing, the ticket type and snack, then first name, last name, email and phone. Show that summary and wait for their yes. Card is filled by Agentcard, including the CVV. The account option is the details on the Nomba or Paystack page, not one you invent. Watch until paid or unsuccessful and say which. The only link you send is the Agentcard approval link when they pay by card.',
+      'When a store says it needs a sign-in, ask which phone number it should text, send the sign-in link as its own message, and never ask for the code in chat.',
+      'Zinc is held. Do not offer USDC, and do not send anyone to Zinc. The vault card pays the store’s own checkout. If Zinc comes back, the $1 fee is the person’s choice: ask them, and do not pick.',
       ...(solanaEnabled
         ? []
         : ['Solana is switched off on this deployment: only Base is in use. Never offer or attempt a Solana wallet, a Solana transfer, a Solana stock or a Solana swap; if the person asks, say Solana is switched off for now and everything here runs on Base.']),

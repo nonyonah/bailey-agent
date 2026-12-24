@@ -12,6 +12,7 @@ import { CommerceError, asCommerceError } from '../core/errors.ts';
 import { paymentModeChoices, paymentModeStatement, paymentModesLine } from '../core/paymentmodes.ts';
 import { IDENTITY_WHY, identityNextStep } from '../core/identityprompt.ts';
 import { searchSupermart } from '../merchants/supermart/search.ts';
+import { FLIGHT_NOTE, HOTEL_NOTE, isFlightSearch, isHotelSearch, travelAsk } from '../merchants/travel.ts';
 import { isSupermartItemId, supermartQuote, type SupermartQuoteInput } from '../merchants/supermart/quote.ts';
 import { readDelivery } from '../merchants/browser/shipping.ts';
 import { CHOWDECK_CALLBACK_PATH, clientMetadataDocument } from '../merchants/chowdeck/oauth.ts';
@@ -22,6 +23,7 @@ import { reconcileOrder } from '../jobs/reconcile.ts';
 import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
 import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
+import { assertNoChatSecret } from '../core/chatsecret.ts';
 import type { CardVault } from '../payments/vault.ts';
 import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
@@ -66,6 +68,7 @@ import { StoreResolver } from '../merchants/resolver.ts';
 import { buyAtUcpStore } from '../merchants/ucp/buy.ts';
 import { choosePayment, completeTransferOrder, reachCardForm } from '../merchants/browser/checkout.ts';
 import { observeBrowserOrder } from '../jobs/observe.ts';
+import { paymentWatchUrl } from '../payments/pagewatch.ts';
 import { quotePage } from '../merchants/browser/quote.ts';
 import { readDeliveryAddress } from '../core/address.ts';
 import type { UcpPurchases } from '../payments/sapiom.ts';
@@ -606,6 +609,41 @@ export function createApiServer(options: ApiOptions) {
       throw new CommerceError('invalid_input', 'date_of_birth is the date on their ID, as 1990-05-12');
     }
     return { name, dateOfBirth, gender, email, phone };
+  };
+
+  /** Text the person typed for a guest checkout. A blank field is left blank so the adapter can ask. */
+  const guestOf = (body: Record<string, unknown>) => {
+    const raw = body.guest;
+    if (raw === undefined || raw === null) return undefined;
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new CommerceError('invalid_input', 'guest must be an object');
+    }
+    const row = raw as Record<string, unknown>;
+    return {
+      name: typeof row.name === 'string' ? row.name.trim() : '',
+      email: typeof row.email === 'string' ? row.email.trim() : '',
+      phone: typeof row.phone === 'string' ? row.phone.trim() : '',
+      ...(typeof row.first_name === 'string' ? { firstName: row.first_name.trim() } : {}),
+      ...(typeof row.last_name === 'string' ? { lastName: row.last_name.trim() } : {}),
+    };
+  };
+
+  /** The showing they picked. Incomplete on purpose when they have not answered yet. */
+  const showingOf = (body: Record<string, unknown>) => {
+    const raw = body.showing;
+    if (raw === undefined || raw === null) return undefined;
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new CommerceError('invalid_input', 'showing must be an object');
+    }
+    const row = raw as Record<string, unknown>;
+    return {
+      film: typeof row.film === 'string' ? row.film.trim() : '',
+      date: typeof row.date === 'string' ? row.date.trim() : '',
+      time: typeof row.time === 'string' ? row.time.trim() : '',
+      tickets: typeof row.tickets === 'number' ? row.tickets : 0,
+      ...(typeof row.ticket_type === 'string' ? { ticketType: row.ticket_type.trim() } : {}),
+      ...(typeof row.snack === 'string' ? { snack: row.snack.trim() } : {}),
+    };
   };
 
   const viaQueue = <T>(merchant: string, work: () => Promise<T>): Promise<T> =>
@@ -2628,16 +2666,14 @@ export function createApiServer(options: ApiOptions) {
           merchant,
           login_url: handoff.url,
           instructions: handoff.instructions,
-          link: {
-            method: 'POST',
-            path: `/v1/sessions/${merchant}`,
-            body: { storage_state: '<Playwright storage state object>', user_ref: ref ?? undefined, ttl_seconds: 1_800 },
-          },
+          signin: { tool: 'bailey_browse', open: handoff.url, then: 'signin', finish: 'signin_finish' },
+          chat_never_carries: ['password', 'pin', 'one_time_code', 'card'],
         });
         return;
       }
       if (method === 'POST') {
         const body = await readBody(request);
+        assertNoChatSecret(body);
         const ref = userRefOf(body, false);
         const ttl = typeof body.ttl_seconds === 'number' ? body.ttl_seconds : 1_800;
         const linked = await adapter.linkSession(body.storage_state, contextOf(developer.id, ref));
@@ -2694,6 +2730,7 @@ export function createApiServer(options: ApiOptions) {
     // Sign-in relay and claim: the keyed side of the one-time password handoff.
     if (method === 'POST' && path === '/v1/signin') {
       const body = await readBody(request);
+      assertNoChatSecret(body);
       const origin = typeof body.origin === 'string' ? body.origin.trim() : '';
       if (!/^https?:\/\/[^\s/]+/.test(origin) || origin.length > 300) {
         throw new CommerceError('invalid_input', 'origin must be an http(s) origin');
@@ -2858,12 +2895,40 @@ export function createApiServer(options: ApiOptions) {
       const query = typeof body.query === 'string' ? body.query.trim() : '';
       if (query.length === 0 || query.length > 200) throw new CommerceError('invalid_input', 'query is required');
       const asked = typeof body.merchant === 'string' && body.merchant.trim() !== '' ? body.merchant.trim() : '';
+      const origin = typeof body.origin === 'string' ? body.origin.trim() : '';
+      const destination = typeof body.destination === 'string' ? body.destination.trim() : '';
+      const departureDate = typeof body.departure_date === 'string' ? body.departure_date.trim() : '';
+      const adults = typeof body.adults === 'number' ? body.adults : undefined;
+      const checkIn = typeof body.check_in === 'string' ? body.check_in.trim() : '';
+      const checkOut = typeof body.check_out === 'string' ? body.check_out.trim() : '';
+      if (origin.length > 40 || destination.length > 40) {
+        throw new CommerceError('invalid_input', 'origin and destination must be 40 characters or fewer');
+      }
+      if (checkIn.length > 10 || checkOut.length > 10) {
+        throw new CommerceError('invalid_input', 'check-in and check-out must be dates');
+      }
+      // A flight is opencommerce. A hotel is Booking.com. Neither is mixed into
+      // the grocery shelf, and neither is the Wakanow page.
+      const flight = isFlightSearch(asked, query, { origin, destination });
+      const hotel = isHotelSearch(asked, query);
+      if (flight && hotel) {
+        throw new CommerceError('invalid_input', 'that names both a flight and a hotel. Ask which one to book first.');
+      }
+      if (flight && !options.registry.has('opencommerce')) {
+        throw new CommerceError(
+          'merchant_blocked',
+          'flights are booked through opencommerce, and that account is not configured on this deployment',
+        );
+      }
+      if (hotel && !options.registry.has('booking')) {
+        throw new CommerceError('merchant_blocked', 'hotels are booked on Booking.com, and that adapter is not configured on this deployment');
+      }
       // Which shop answers a plain search. Chowdeck is the default: its website API
       // answers a guest and its catalogue is priced against the place the person
       // names. Supermart still answers when asked by name, and still ignores the
       // city, which is why it is no longer what an unqualified search means.
       const preferred = (process.env.SEARCH_MERCHANT ?? '').trim() || 'chowdeck';
-      const merchant = asked || preferred;
+      const merchant = flight ? 'opencommerce' : hotel ? 'booking' : asked || preferred;
       // Jumia stays out of the rotation until its bot wall is solved: every browser
       // profile we have is challenged, so it answers with a wall rather than a shelf.
       // Set JUMIA_ENABLED=true to put it back in.
@@ -2889,16 +2954,28 @@ export function createApiServer(options: ApiOptions) {
           })),
           cached: result.cached,
           merchant,
-          ...(result.items.length === 0 ? { note: 'the store matched nothing for that query; its search reads product names, so try a product word (rice, milk, tomatoes) or another store' } : {}),
+          ...(result.note
+            ? { note: result.note }
+            : result.items.length === 0
+              ? { note: 'the store matched nothing for that query; its search reads product names, so try a product word (rice, milk, tomatoes) or another store' }
+              : {}),
         });
         return;
       }
       const context = contextOf(developer.id, ref, city === '' ? undefined : city);
       const searchInput = {
-        query,
+        query: flight
+          ? travelAsk({ query, origin, destination, departureDate, adults, city })
+          : query,
         category: typeof body.category === 'string' ? body.category : undefined,
         limit: typeof body.limit === 'number' ? body.limit : 10,
         ...(address !== '' ? { address } : {}),
+        ...(origin !== '' ? { origin } : {}),
+        ...(destination !== '' ? { destination } : {}),
+        ...(departureDate !== '' ? { departureDate } : {}),
+        ...(adults !== undefined ? { adults } : {}),
+        ...(checkIn !== '' ? { checkIn } : {}),
+        ...(checkOut !== '' ? { checkOut } : {}),
       };
       // A plain search asks both shelves at once: the shop that delivers to this
       // person, and the millions of stores opencommerce reaches. The local answer is
@@ -2972,7 +3049,17 @@ export function createApiServer(options: ApiOptions) {
         }),
         cached: result.cached,
         merchant,
-        ...(result.items.length === 0 ? { note: 'the store matched nothing for that query; its search reads product names, so try a product word (rice, milk, tomatoes) or another store' } : {}),
+        ...(flight ? { travel: true } : {}),
+        ...(hotel ? { hotel: true } : {}),
+        ...(result.note
+          ? { note: result.note }
+          : result.items.length === 0
+            ? { note: 'the store matched nothing for that query; its search reads product names, so try a product word (rice, milk, tomatoes) or another store' }
+            : flight
+              ? { note: FLIGHT_NOTE }
+              : hotel
+                ? { note: HOTEL_NOTE }
+                : {}),
       });
       return;
     }
@@ -3016,6 +3103,8 @@ export function createApiServer(options: ApiOptions) {
       const asked: OrderMode = body.mode === 'browser' ? 'browser' : 'handoff';
       const delivery = deliveryOf(body);
       const traveler = travelerOf(body);
+      const guest = guestOf(body);
+      const showing = showingOf(body);
       const ref = userRefOf(body, false);
       // A searched item from a store we reach through the browser answers with its
       // own page's price: the id a search returns is the id a quote takes, so a
@@ -3049,10 +3138,13 @@ export function createApiServer(options: ApiOptions) {
                 ...(items.length > 1 ? { items } : {}),
                 delivery,
                 ...(traveler === undefined ? {} : { traveler }),
+                ...(guest === undefined ? {} : { guest }),
+                ...(showing === undefined ? {} : { showing }),
                 mode,
                 ...(typeof body.payment_method === 'string' && body.payment_method.trim() !== ''
                   ? { paymentMethod: body.payment_method.trim() }
                   : {}),
+                ...(typeof body.special_requests === 'string' ? { requests: body.special_requests } : {}),
               },
               contextOf(developer.id, ref, delivery.type === 'address' ? delivery.address.city : undefined),
             ));
@@ -4135,6 +4227,13 @@ export function createApiServer(options: ApiOptions) {
       if (signature && !verify(options.approvalSecret, assertion, signature, at, APPROVAL_WINDOW_SECONDS)) {
         throw new CommerceError('unauthorized', 'worker assertion is not valid');
       }
+      const paymentUrl = typeof body.payment_url === 'string' ? body.payment_url.trim() : '';
+      if (paymentUrl !== '') {
+        if (!paymentWatchUrl(paymentUrl)) {
+          throw new CommerceError('invalid_input', 'a payment watch only reads a Nomba or Paystack checkout page');
+        }
+        await store.rememberPaymentPage(id, paymentUrl, observedAt);
+      }
       const order = await store.order(developer.id, id);
       // A placed or shipped order stays observable: watching it is how the store's
       // later words — dispatched, delivered — reach the person at all.
@@ -4146,14 +4245,17 @@ export function createApiServer(options: ApiOptions) {
       }
       // A browser order has no adapter to ask: the store's own order page is the
       // witness, because the person paid it directly and nothing passed through us.
+      // A Nomba or Paystack checkout is read from the status that page polls, so
+      // it does not need a browser and its address is not sent to the person.
       if (order.statusUrl) {
+        const watchingPayment = paymentWatchUrl(order.statusUrl);
         const provider = options.provider;
-        if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to read an order page with');
+        if (!watchingPayment && !provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to read an order page with');
         // The same reader the worker's schedule uses, so a caller's look and a
         // tick agree — and both stamp the order, so neither is read again for free.
         const found = await observeBrowserOrder({
           store,
-          provider,
+          ...(provider ? { provider } : {}),
           developerId: developer.id,
           order,
           now: observedAt,
@@ -4168,6 +4270,7 @@ export function createApiServer(options: ApiOptions) {
             placed: found.observed.placed,
             shipped: found.observed.shipped,
             delivered: found.observed.delivered,
+            unsuccessful: found.observed.unsuccessful,
             tracking: found.observed.tracking,
             carrier: found.observed.carrier,
             evidence: found.observed.evidence,

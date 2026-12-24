@@ -400,6 +400,23 @@ def _login(action, secret=None):
     return _LOGIN_JS % spec
 
 
+def storage_state():
+    """Playwright storage state for the open page. The caller uploads it and must not return it to chat."""
+    from .sessionlink import cookies_to_storage_state
+
+    async def work(client, session_id):
+        origin = await _evaluate_async(client, session_id, 'location.origin') or ''
+        await client.send_raw('Network.enable', {}, session_id=session_id)
+        raw = await client.send_raw('Network.getCookies', {}, session_id=session_id)
+        local = await _evaluate_async(
+            client, session_id,
+            'Object.entries(localStorage).map(([name, value]) => ({name, value}))',
+        ) or []
+        return cookies_to_storage_state((raw or {}).get('cookies') or [], origin, local)
+
+    return _run(work)
+
+
 def login_probe():
     async def work(client, session_id):
         return await _evaluate_async(client, session_id, _login('probe')) or {'found': False}

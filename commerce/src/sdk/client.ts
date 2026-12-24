@@ -405,11 +405,38 @@ export class CommerceClient {
 
   search(
     query: string,
-    options: { category?: string; limit?: number; userRef?: string; city?: string; address?: string; merchant?: string } = {},
+    options: {
+      category?: string;
+      limit?: number;
+      userRef?: string;
+      city?: string;
+      address?: string;
+      merchant?: string;
+      origin?: string;
+      destination?: string;
+      departureDate?: string;
+      adults?: number;
+      checkIn?: string;
+      checkOut?: string;
+    } = {},
   ) {
-    return this.#call<{ items: SearchItem[]; cached: boolean; merchant?: string }>('/v1/search', {
+    return this.#call<{ items: SearchItem[]; cached: boolean; merchant?: string; note?: string }>('/v1/search', {
       method: 'POST',
-      body: JSON.stringify({ query, ...options, user_ref: options.userRef }),
+      body: JSON.stringify({
+        query,
+        category: options.category,
+        limit: options.limit,
+        user_ref: options.userRef,
+        city: options.city,
+        address: options.address,
+        merchant: options.merchant,
+        origin: options.origin,
+        destination: options.destination,
+        departure_date: options.departureDate,
+        adults: options.adults,
+        check_in: options.checkIn,
+        check_out: options.checkOut,
+      }),
     });
   }
 
@@ -435,9 +462,15 @@ export class CommerceClient {
       items?: Array<{ itemId: string; quantity: number }>;
       /** Who is flying, on a seat that is not delivered. */
       traveler?: { name: string; dateOfBirth: string; gender: 'm' | 'f'; email: string; phone: string };
+      /** Name, email and phone the person typed for a guest checkout. */
+      guest?: { name?: string; first_name?: string; last_name?: string; email: string; phone: string };
+      /** The film, date, time and ticket count they picked. */
+      showing?: { film: string; date: string; time: string; tickets: number; ticket_type?: string; snack?: string };
+      /** A hotel note they asked for. "none" is an answer. */
+      specialRequests?: string;
     } = {},
   ) {
-    const { paymentMethod, userRef, items, traveler, ...rest } = options;
+    const { paymentMethod, userRef, items, traveler, guest, showing, specialRequests, ...rest } = options;
     return this.#call<QuoteView>('/v1/quote', {
       method: 'POST',
       body: JSON.stringify({
@@ -456,7 +489,10 @@ export class CommerceClient {
               },
             }
           : {}),
+        ...(guest ? { guest } : {}),
+        ...(showing ? { showing } : {}),
         ...(paymentMethod ? { payment_method: paymentMethod } : {}),
+        ...(specialRequests !== undefined ? { special_requests: specialRequests } : {}),
         user_ref: userRef,
       }),
     });
@@ -688,7 +724,7 @@ export class CommerceClient {
   }
 
   /** Ask the store's own page what happened, now, rather than at the next tick. */
-  observeOrder(orderId: string) {
+  observeOrder(orderId: string, paymentUrl?: string) {
     return this.#call<{
       order_id: string;
       status: string;
@@ -699,12 +735,16 @@ export class CommerceClient {
         placed: boolean;
         shipped: boolean;
         delivered: boolean;
+        unsuccessful: boolean;
         tracking: string | null;
         carrier: string | null;
         evidence: string;
       };
       advanced: string[];
-    }>(`/v1/orders/${encodeURIComponent(orderId)}/observe`, { method: 'POST', body: '{}' });
+    }>(`/v1/orders/${encodeURIComponent(orderId)}/observe`, {
+      method: 'POST',
+      body: JSON.stringify(paymentUrl ? { payment_url: paymentUrl } : {}),
+    });
   }
 
   createOrder(input: {

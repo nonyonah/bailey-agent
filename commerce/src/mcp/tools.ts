@@ -8,6 +8,8 @@
 import * as z from 'zod/v4';
 import { CommerceError } from '../core/errors.ts';
 import { IDENTITY_WHY, identityBlocksCheckout } from '../core/identityprompt.ts';
+import { chooseRail, offerFromUrl, type PayRail } from '../merchants/payrail.ts';
+import { isFlightSearch, isHotelSearch } from '../merchants/travel.ts';
 import type { CommerceClient } from '../sdk/client.ts';
 
 export const deliverySchema = z
@@ -56,7 +58,7 @@ const MODE_DESCRIPTION =
 export const schemas = {
   search: {
     description:
-      'Search for what the person wants to buy, with prices read from the stores themselves. An unqualified search asks both shelves at once: the local shops that deliver to the person (Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu) and the global stores opencommerce reaches (Amazon, Walmart, Target, Best Buy, and flights — including Nigerian domestic seats, so "a flight from Lagos to Abuja on 12 January" is a search this answers). It also books hotels, rental cars, event tickets, fitness classes and restaurant tables. Those are not local shops: pass merchant: "opencommerce" and put the whole request in the query. A hotel query names the city, check-in, check-out and guests ("a hotel in Lagos for 2 nights from 10 January, one room, one guest"). A date with no year is the next time that date occurs. Leave any of those out and it asks again instead of listing rooms. Both come back in one list, each item tagged with its merchant, and the global prices are converted into the money the person spends with the store’s own price beside them. The local shelf answers first; the global one gets a short budget, so a search is never held up by a slow store. Search matches what a shop sells, so give it a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category: a word like "groceries" names no product and matches no shelf. When a whole basket is wanted, search the staples one at a time. Pass city whenever you know where they are: the local store picks the saved address, the branches that deliver and the delivery fee from it. Name a store only when the person names one: merchant: "chowdeck" for groceries around Enugu, merchant: "opencommerce" when they want only the global shelf (that one takes 25–40 seconds, because it is a shopping call rather than a catalogue query). Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty.',
+      'Search for what the person wants to buy, with prices read from the stores themselves. An unqualified product search asks both shelves at once: the local shops that deliver to the person (Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu) and the global stores opencommerce reaches (Amazon, Walmart, Target, Best Buy). Both come back in one list, each item tagged with its merchant, and the global prices are converted into the money the person spends with the store’s own price beside them. The local shelf answers first; the global one gets a short budget, so a search is never held up by a slow store. A flight is not mixed into that list: it is opencommerce alone, and it waits for the fare. Wakanow is not the flight path until its API key is configured. A hotel is Booking.com, not opencommerce. Ask the city, check-in, check-out and how many guests, and pass only what they said. Do not assume Lagos. Search matches what a shop sells, so give a product search a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category. Pass city whenever you know where they are. Name a store only when the person names one. Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty. Rental cars, event tickets, fitness classes and restaurant tables that are not a cinema or a hotel stay on opencommerce: pass merchant: "opencommerce" and put the whole request in the query.',
     inputSchema: z.object({
       query: z.string().min(1).max(200).describe('What the person wants. A shop matches a product word ("rice", "milk", "tomatoes"), not a category. A hotel, rental car, event ticket, class or restaurant table is the exception: pass the whole request, including the city and the dates.'),
       merchant: z
@@ -64,7 +66,7 @@ export const schemas = {
         .min(1)
         .max(40)
         .optional()
-        .describe('Which store to ask — chowdeck, supermart, jumia, konga or opencommerce. Omit it for the usual case: the local shops and the global shelf are searched together and come back in one list. Name one only when the person names one, and always pass "opencommerce" for a hotel, rental car, event ticket, class or restaurant table.'),
+        .describe('Which store to ask — chowdeck, supermart, jumia, konga, cinema, booking or opencommerce. Omit it for a product: the local shops and the global shelf are searched together. Name one only when the person names one. cinema is Filmhouse, Genesis and Viva, picked from their city. A flight is opencommerce. Do not pass flights: Wakanow is not connected. A hotel is booking. Ask the route, date and adults, or the city, check-in, check-out and guests, and pass only what they said. A rental car, event ticket, class or restaurant table that is not a cinema stays on opencommerce.'),
       city: z
         .string()
         .min(1)
@@ -79,6 +81,12 @@ export const schemas = {
         .describe('Their street and area, such as "Ogui Road, Enugu". Chowdeck prices against a real address; a bare city is an outline it delivers nothing to, so pass this whenever you know it.'),
       category: z.string().max(80).optional(),
       limit: z.number().int().min(1).max(20).optional(),
+      origin: z.string().min(1).max(40).optional().describe('Where the flight leaves from, as they said it. Ask. Do not assume Lagos.'),
+      destination: z.string().min(1).max(40).optional().describe('Where the flight lands, as they said it. Ask.'),
+      departure_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('The departure date they named, as YYYY-MM-DD.'),
+      adults: z.number().int().min(1).max(9).optional().describe('How many adults are flying, or how many hotel guests. Ask. Do not assume one.'),
+      check_in: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('The hotel check-in they named, as YYYY-MM-DD.'),
+      check_out: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('The hotel check-out they named, as YYYY-MM-DD.'),
       user_ref: z.string().min(1).max(200).optional().describe('Your own reference for this person; we store only a salted hash.'),
     }),
   },
@@ -108,7 +116,7 @@ export const schemas = {
   },
   quote: {
     description:
-      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. A hotel is quoted from the search that already named the city, dates and guests. If the store asks for the guest\'s name, ask the person. Do not invent one. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code). When the quote stops asking for one of them, ask the person for it and quote again with it in the address.',
+      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. For a cinema, pass the branch they picked as item_id, plus showing (film, date, time, tickets, ticket type, snack) and guest (first name, last name, email, phone). Show that summary and wait for their yes, then pass payment_method as card or account. For a hotel, pass the payment timing the listing offers and any special request. Every one of those was asked of the person. Never invent a name, email, phone, date, time, or price. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code). When the quote stops asking for one of them, ask the person for it and quote again with it in the address.',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to quote, unless items names a basket.'),
       items: z
@@ -119,6 +127,37 @@ export const schemas = {
         .describe('A basket instead of one item, all from the same shop — a store\'s cart is one shop\'s cart. Each line carries its own quantity; item_id above is then ignored.'),
       delivery: deliverySchema,
       traveler: travelerSchema.optional(),
+      guest: z
+        .object({
+          name: z.string().max(120).optional().describe('Their name, as they said it. A hotel uses this. A cinema uses first and last name instead.'),
+          first_name: z.string().max(60).optional().describe('Cinema guest form. Ask. Do not split a full name yourself.'),
+          last_name: z.string().max(60).optional().describe('Cinema guest form. Ask. Do not split a full name yourself.'),
+          email: z.string().email().describe('The email they gave for the confirmation. Ask before passing it.'),
+          phone: z.string().min(7).max(30).describe('The phone they gave. Ask before passing it.'),
+        })
+        .optional()
+        .describe('Guest checkout text they just gave. Ask each field. Never invent one.'),
+      showing: z
+        .object({
+          film: z.string().min(1).max(120).describe('The film they picked.'),
+          date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('The date they picked, as 2026-01-10.'),
+          time: z.string().regex(/^\d{2}:\d{2}$/).describe('The showing they picked, as 19:30.'),
+          tickets: z.number().int().min(1).max(10).describe('How many tickets they asked for.'),
+          ticket_type: z.string().max(80).optional().describe('The ticket type they picked from the cinema page.'),
+          snack: z.string().max(80).optional().describe('The snack they picked, or none.'),
+        })
+        .optional()
+        .describe('The cinema showing they picked. Ask film, date, time, tickets, ticket type and snack before passing this.'),
+      payment_method: z
+        .string()
+        .max(40)
+        .optional()
+        .describe('Cinema: card or account, after they confirm the summary. Hotel: pay_now, pay_later, or pay_at_property, from the options that listing offers.'),
+      special_requests: z
+        .string()
+        .max(240)
+        .optional()
+        .describe('What they asked the hotel to note. Pass none when they have none. Do not invent one.'),
       quantity: z.number().int().min(1).max(10).optional(),
       mode: z
         .enum(['handoff', 'browser'])
@@ -267,10 +306,23 @@ export const schemas = {
       delivery: deliverySchema,
     }),
   },
+  pay_rail: {
+    description:
+      'How a product link can be paid. Zinc is held: do not offer USDC, and do not pass choice usdc. vault means the store’s own checkout and the Agentcard card. When Zinc is turned back on, a product that can take both is a question for the person, because Zinc adds $1 and some people will not want that. Never pick for them. This call pays nothing.',
+    inputSchema: z.object({
+      url: z.string().url().describe('The product link Channel3 or Zinc returned.'),
+      vault_checkout: z.boolean().optional().describe('True only when that store’s checkout is one the vault card can pay. Do not guess.'),
+      shopify: z.boolean().optional().describe('True when the link is a Shopify store Zinc can order.'),
+      choice: z.enum(['usdc', 'vault']).optional().describe('What the person picked. Omit until they have said.'),
+    }),
+  },
   observe_order: {
     description:
-      'Look at the store’s own order page now, without waiting for the schedule, and advance the order when the page says so: paid, placed, shipped, with the carrier waybill. Reading presses no control and moves no money. The worker also watches on its own, every half hour while the person may still be paying and hourly after.',
-    inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
+      'Look now, without waiting for the schedule, and advance the order when the page says so: paid, unsuccessful, placed, shipped, with the carrier waybill. For a cinema, pass the Nomba or Paystack checkout the cinema opened as payment_url. That page is watched until it says paid or unsuccessful. Never send that page, or any cinema or store link, to the person. The only link they get is the Agentcard approval link. Reading presses no control and moves no money.',
+    inputSchema: z.object({
+      order_id: z.string().min(1).max(64),
+      payment_url: z.string().url().optional().describe('The Nomba or Paystack checkout the cinema opened. Never send this to the person.'),
+    }),
   },
   status: {
     description: 'Read one order’s status. Status is quoted, awaiting_user, paid, placed, shipped, failed or cancelled.',
@@ -503,6 +555,12 @@ export function createToolHandlers(options: {
       city?: string;
       address?: string;
       merchant?: string;
+      origin?: string;
+      destination?: string;
+      departure_date?: string;
+      adults?: number;
+      check_in?: string;
+      check_out?: string;
     }): Promise<ToolResult> {
       try {
         const userRef = input.user_ref ?? options.defaultUserRef;
@@ -512,23 +570,63 @@ export function createToolHandlers(options: {
           ...(input.merchant ? { merchant: input.merchant } : {}),
           ...(input.city ? { city: input.city } : {}),
           ...(input.address ? { address: input.address } : {}),
+          ...(input.origin ? { origin: input.origin } : {}),
+          ...(input.destination ? { destination: input.destination } : {}),
+          ...(input.departure_date ? { departureDate: input.departure_date } : {}),
+          ...(input.adults ? { adults: input.adults } : {}),
+          ...(input.check_in ? { checkIn: input.check_in } : {}),
+          ...(input.check_out ? { checkOut: input.check_out } : {}),
           ...(userRef ? { userRef } : {}),
         });
         // Choosing is the person's job, and it happens here rather than on a page of
         // its own: the items come back with what a picker needs, and the basket goes
         // back through quote with the lines they chose.
+        const cinema = found.items.length > 0 && found.items.every((item) => item.id.startsWith('cinema:'));
+        const travel = isFlightSearch(input.merchant ?? '', input.query, {
+          origin: input.origin,
+          destination: input.destination,
+        });
+        const hotel = isHotelSearch(input.merchant ?? '', input.query);
+        const choices = found.items.map(({ url: _storePage, ...item }) => item);
         return ok({
           ...found,
+          items: choices,
           ...(found.items.length > 0
             ? {
-                next_step:
-                  'Show these to the person as a numbered list with their prices and ask which ones and how many of each. These are the live shelf: do not replace them with a web search or your own memory, and do not wait for the person to mention Bailey again. When they answer, call quote with item_id (or items: [{ item_id, quantity }, …]). Every line has to come from the same shop, so when the list spans several, ask which shop first.',
-                selection: {
-                  ask: 'Which of these, and how many of each?',
-                  items: found.items.map((item) => ({ item_id: item.id, title: item.title, price: item.price })),
-                  next_step:
-                    'Show these as a numbered list with their prices and ask which ones and how many of each. When they answer, call quote with items: [{ item_id, quantity }, …]. Every line has to come from the same shop, so when the list spans several, ask which shop first.',
-                },
+                next_step: cinema
+                  ? 'If a line names a film and a time, state it. That is this week\'s schedule. Do not add a film or a time that is not listed. These are the live shelf: do not replace them with a web search or your own memory.'
+                  : travel
+                    ? 'Show the numbered list with the price stated. These are opencommerce fares, not a Wakanow page. Do not replace them with a web search.'
+                    : hotel
+                      ? 'Show the numbered list with the rate Booking.com stated. These are Booking.com rooms, not an opencommerce search. Do not replace them with a web search.'
+                      : 'Show these to the person as a numbered list with their prices and ask which ones and how many of each. These are the live shelf: do not replace them with a web search or your own memory, and do not wait for the person to mention Bailey again. When they answer, call quote with item_id (or items: [{ item_id, quantity }, …]). Every line has to come from the same shop, so when the list spans several, ask which shop first.',
+                selection: cinema
+                  ? {
+                      ask: 'Which cinema, which film, which date and time, which ticket type and which snack? Then ask first name, last name, email and phone. Do not fill any of those yourself.',
+                      items: found.items.map((item) => ({ item_id: item.id, title: item.title })),
+                      next_step:
+                        'If a line names a film and a time, state it. That is this week\'s schedule. Do not add a film or a time that is not listed. When they pick one, ask the ticket type and snack, then first name, last name, email and phone. Show that summary and wait for their yes. Then offer card or the account on the Nomba or Paystack page the cinema opened. card is filled by Agentcard, including the CVV; never ask for a card in chat. account is the details on that page, not one you invent. Watch until paid or unsuccessful and say which. The only link you send is approval_url when they pay by card.',
+                    }
+                  : travel
+                    ? {
+                        ask: 'These are opencommerce fares, not a Wakanow page. Ask which one, then the traveler fields they have not given. Do not send a link.',
+                        items: found.items.map((item) => ({ item_id: item.id, title: item.title, price: item.price })),
+                        next_step:
+                          'Show the numbered list with the price stated. Ask which one. A seat needs name, date of birth, gender, email and phone. Do not invent a field. Do not send a store link. The only link is approval_url when they are ready to pay. Wakanow is not this path until its API key arrives.',
+                      }
+                    : hotel
+                      ? {
+                          ask: 'These are Booking.com rooms, not an opencommerce search. Ask which one, then their name, email and phone. Do not send a link.',
+                          items: found.items.map((item) => ({ item_id: item.id, title: item.title, price: item.price })),
+                          next_step:
+                            'Show the numbered list with the rate Booking.com stated. Ask which room. Then ask their name, email and phone. Read whether that listing is pay now, pay later, or pay at the property, and ask which they want. Pay at the property is a reservation: they show the confirmation email at check-in and pay the hotel. Ask special requests, and ask about a car or shuttle only when the listing offers one. Do not invent a field or a rate. Do not send a Booking.com link. The only link is approval_url, and only when they are paying online.',
+                        }
+                      : {
+                          ask: 'Which of these, and how many of each?',
+                          items: found.items.map((item) => ({ item_id: item.id, title: item.title, price: item.price })),
+                          next_step:
+                            'Show these as a numbered list with their prices and ask which ones and how many of each. These are the live shelf: do not replace them with a web search or your own memory. Do not send a store link. When they answer, call quote with items: [{ item_id, quantity }, …]. Every line has to come from the same shop, so when the list spans several, ask which shop first. The only link you send is approval_url when they are ready to pay.',
+                        },
               }
             : {
                 next_step:
@@ -876,15 +974,17 @@ export function createToolHandlers(options: {
       }
     },
 
-    async observeOrder(input: { order_id: string }): Promise<ToolResult> {
+    async observeOrder(input: { order_id: string; payment_url?: string }): Promise<ToolResult> {
       try {
-        const found = await options.client.observeOrder(input.order_id);
+        const found = await options.client.observeOrder(input.order_id, input.payment_url);
+        const moved = found.status === 'failed'
+          ? 'The payment page said it was unsuccessful. Tell the person that. Do not ask for a card number, CVV, or PIN, and do not send the payment page.'
+          : found.advanced.length > 0
+            ? `The page moved this order to ${found.status}. Tell the person what changed, and pass on any waybill verbatim. Do not send a store, cinema, or payment link.`
+            : 'The page said nothing new. The order stands where it was; do not read silence as a failed payment and do not promise a delivery date it did not give.';
         return ok({
           ...found,
-          next_step:
-            found.advanced.length > 0
-              ? `The store’s own page moved this order to ${found.status}. Tell the person what changed, and pass on any waybill verbatim.`
-              : 'The store’s page said nothing new. The order stands where it was; do not read silence as a change and do not promise a delivery date it did not give.',
+          next_step: moved,
         });
       } catch (error) {
         return fail(error);
@@ -896,6 +996,9 @@ export function createToolHandlers(options: {
       items?: Array<{ item_id: string; quantity: number }>;
       delivery: DeliveryInput;
       traveler?: { name: string; date_of_birth: string; gender: 'm' | 'f'; email: string; phone: string };
+      guest?: { name?: string; first_name?: string; last_name?: string; email: string; phone: string };
+      showing?: { film: string; date: string; time: string; tickets: number; ticket_type?: string; snack?: string };
+      special_requests?: string;
       quantity?: number;
       mode?: 'handoff' | 'browser';
       payment_method?: string;
@@ -925,6 +1028,9 @@ export function createToolHandlers(options: {
                 },
               }
             : {}),
+          ...(input.guest ? { guest: input.guest } : {}),
+          ...(input.showing ? { showing: input.showing } : {}),
+          ...(input.special_requests !== undefined ? { specialRequests: input.special_requests } : {}),
           ...(ref === '' ? {} : { userRef: ref }),
         });
         // The quote knows how this store can be paid and which way this one is being
@@ -1280,6 +1386,15 @@ export function createToolHandlers(options: {
         // Same fallback as every other stock tool: a signed-in caller is this
         // person, so asking for their wallets must not demand they name themselves.
         return ok(await options.client.stockWallets(who(input.user_ref)));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async payRail(input: { url: string; vault_checkout?: boolean; shopify?: boolean; choice?: PayRail }): Promise<ToolResult> {
+      try {
+        const offer = offerFromUrl(input.url, input.vault_checkout === true, input.shopify === true);
+        return ok(chooseRail(offer, input.choice));
       } catch (error) {
         return fail(error);
       }

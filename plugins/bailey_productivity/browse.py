@@ -160,6 +160,41 @@ def _signin(args):
     }
 
 
+def _link_signed_in(url):
+    """Upload the signed-in browser to commerce. The result never includes the cookie jar."""
+    from bailey.browse.sessionlink import merchant_for, public_session
+    from bailey.browse import driver
+    merchant = merchant_for(url)
+    if not merchant:
+        return None
+    try:
+        from .payments import tester_identity
+        user_ref = tester_identity()
+    except Exception:
+        return public_session({
+            'merchant': merchant,
+            'linked': False,
+            'reason': 'no verified sender, so the session was not linked',
+        })
+    try:
+        state = driver.storage_state()
+        linked = _client().link_session(state, merchant=merchant, user_ref=user_ref)
+    except Exception:
+        return public_session({
+            'merchant': merchant,
+            'linked': False,
+            'reason': 'the signed-in browser could not be linked',
+        })
+    finally:
+        if 'state' in locals() and isinstance(state, dict):
+            state.clear()
+    return public_session({
+        'merchant': merchant,
+        'linked': True,
+        'expires_at': linked.get('expires_at') if isinstance(linked, dict) else None,
+    })
+
+
 def _signin_finish(args):
     from bailey.browse import driver
     from bailey.commerce.client import CommerceError
@@ -174,18 +209,23 @@ def _signin_finish(args):
                               'the password has not arrived yet, or that link is spent; ask them to use the link again') from None
         raise
     kind = claimed.get('kind') or 'password'
-    secret = claimed.get('password')
+    secret = claimed.pop('password', None)
     page = driver.code_finish(secret) if kind == 'code' else driver.login_finish(secret)
+    secret = None
     await_code = bool(page.get('needs_code'))
     if not page.get('signed_in') and not await_code:
         code = driver.code_probe()
         interaction = driver.login_probe()
         await_code = bool(code.get('found')) and not interaction.get('found')
+    session = _link_signed_in(page.get('url')) if page.get('signed_in') else None
     return {**page, 'origin': claimed.get('origin'), 'kind': kind,
             'signed_in': page.get('signed_in'), 'needs_code': await_code,
+            'session': session,
             'presentation': _presentation(page),
             'next_step': ('This page now wants a one-time code: call signin again and send the new link.'
-                          if await_code else None)}
+                          if await_code else
+                          'The signed-in browser is linked. Continue the order; do not ask for the password or code.'
+                          if session and session.get('linked') else None)}
 
 
 def dispatch(args):
