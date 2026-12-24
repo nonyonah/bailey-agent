@@ -141,17 +141,17 @@ describe('a plain search asks both shelves', async () => {
     let localCalls = 0;
     const local = shelf('chowdeck', LOCAL);
     const searchLocal = local.search.bind(local);
-    local.search = async (input) => {
+    local.search = async (input, context) => {
       localCalls += 1;
-      return searchLocal(input);
+      return searchLocal(input, context);
     };
     const far = shelf('opencommerce', [
       { id: 'opencommerce:seat@Wakanow', merchant: 'opencommerce', title: 'Air Peace 07:00 LOS-ABV', price: { currency: 'NGN', units: 8_500_000 }, image: '', url: 'https://flights.wakanow.com/book' },
     ]);
     const searchFar = far.search.bind(far);
-    far.search = async (input) => {
+    far.search = async (input, context) => {
       seen = input.query;
-      return searchFar(input);
+      return searchFar(input, context);
     };
     await withApi([local, far], async (base) => {
       const response = await search(base, {
@@ -181,23 +181,23 @@ describe('a plain search asks both shelves', async () => {
     let hotelCalls = 0;
     const local = shelf('chowdeck', LOCAL);
     const searchLocal = local.search.bind(local);
-    local.search = async (input) => {
+    local.search = async (input, context) => {
       localCalls += 1;
-      return searchLocal(input);
+      return searchLocal(input, context);
     };
     const far = shelf('opencommerce', GLOBAL);
     const searchFar = far.search.bind(far);
-    far.search = async (input) => {
+    far.search = async (input, context) => {
       farCalls += 1;
-      return searchFar(input);
+      return searchFar(input, context);
     };
     const hotels = shelf('booking', [
       { id: 'booking:hilton:Enugu:2026-12-28:2026-12-30:2', merchant: 'booking', title: 'Transcorp Hilton', price: { currency: 'NGN', units: 8_500_000 }, image: '', url: '' },
     ]);
     const searchHotels = hotels.search.bind(hotels);
-    hotels.search = async (input) => {
+    hotels.search = async (input, context) => {
       hotelCalls += 1;
-      return searchHotels(input);
+      return searchHotels(input, context);
     };
     await withApi([local, far, hotels], async (base) => {
       const response = await search(base, { query: 'a hotel in Enugu', merchant: 'opencommerce' });
@@ -219,9 +219,9 @@ describe('a plain search asks both shelves', async () => {
       { id: 'wakanow:LOS:ABV:2026-12-28:1', merchant: 'flights', title: 'LOS to ABV', price: { currency: 'NGN', units: 0 }, image: '', url: 'https://flights.wakanow.com' },
     ]);
     const searchStub = stub.search.bind(stub);
-    stub.search = async (input) => {
+    stub.search = async (input, context) => {
       stubCalls += 1;
-      return searchStub(input);
+      return searchStub(input, context);
     };
     await withApi([stub], async (base) => {
       const response = await search(base, { query: 'a flight from Lagos to Abuja', merchant: 'flights' });

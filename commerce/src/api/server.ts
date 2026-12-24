@@ -68,6 +68,7 @@ import { StoreResolver } from '../merchants/resolver.ts';
 import { buyAtUcpStore } from '../merchants/ucp/buy.ts';
 import { choosePayment, completeTransferOrder, reachCardForm } from '../merchants/browser/checkout.ts';
 import { observeBrowserOrder } from '../jobs/observe.ts';
+import { paymentWatchUrl } from '../payments/pagewatch.ts';
 import { quotePage } from '../merchants/browser/quote.ts';
 import { readDeliveryAddress } from '../core/address.ts';
 import type { UcpPurchases } from '../payments/sapiom.ts';
@@ -4226,6 +4227,13 @@ export function createApiServer(options: ApiOptions) {
       if (signature && !verify(options.approvalSecret, assertion, signature, at, APPROVAL_WINDOW_SECONDS)) {
         throw new CommerceError('unauthorized', 'worker assertion is not valid');
       }
+      const paymentUrl = typeof body.payment_url === 'string' ? body.payment_url.trim() : '';
+      if (paymentUrl !== '') {
+        if (!paymentWatchUrl(paymentUrl)) {
+          throw new CommerceError('invalid_input', 'a payment watch only reads a Nomba or Paystack checkout page');
+        }
+        await store.rememberPaymentPage(id, paymentUrl, observedAt);
+      }
       const order = await store.order(developer.id, id);
       // A placed or shipped order stays observable: watching it is how the store's
       // later words — dispatched, delivered — reach the person at all.
@@ -4237,14 +4245,17 @@ export function createApiServer(options: ApiOptions) {
       }
       // A browser order has no adapter to ask: the store's own order page is the
       // witness, because the person paid it directly and nothing passed through us.
+      // A Nomba or Paystack checkout is read from the status that page polls, so
+      // it does not need a browser and its address is not sent to the person.
       if (order.statusUrl) {
+        const watchingPayment = paymentWatchUrl(order.statusUrl);
         const provider = options.provider;
-        if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to read an order page with');
+        if (!watchingPayment && !provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to read an order page with');
         // The same reader the worker's schedule uses, so a caller's look and a
         // tick agree — and both stamp the order, so neither is read again for free.
         const found = await observeBrowserOrder({
           store,
-          provider,
+          ...(provider ? { provider } : {}),
           developerId: developer.id,
           order,
           now: observedAt,
@@ -4259,6 +4270,7 @@ export function createApiServer(options: ApiOptions) {
             placed: found.observed.placed,
             shipped: found.observed.shipped,
             delivered: found.observed.delivered,
+            unsuccessful: found.observed.unsuccessful,
             tracking: found.observed.tracking,
             carrier: found.observed.carrier,
             evidence: found.observed.evidence,

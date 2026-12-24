@@ -39,6 +39,31 @@ export function weekRange(now: Date): { from: string; to: string } {
   return { from, to };
 }
 
+/** The seven Lagos dates a week schedule covers, starting today. */
+export function weekDates(now = new Date()): string[] {
+  const [year, month, day] = lagosDate(now).split('-').map(Number);
+  const start = Date.UTC(year!, month! - 1, day!, 12);
+  return Array.from({ length: 7 }, (_, index) => lagosDate(new Date(start + index * 24 * 60 * 60 * 1000)));
+}
+
+/** A date and a clock the cinema stated, labelled in Lagos. `22.30` and `22:30` both count. */
+export function lagosLabel(date: string, hours: string): string {
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  const clock = /^(\d{1,2})[:.](\d{2})$/.exec(hours.trim());
+  if (!day || !clock) return '';
+  const at = new Date(Date.UTC(Number(day[1]), Number(day[2]) - 1, Number(day[3]), Number(clock[1]) - 1, Number(clock[2])));
+  if (Number.isNaN(at.getTime())) return '';
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: LAGOS,
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).format(at).replace(',', '');
+}
+
 export function formatVivaWeek(branchId: string, payload: unknown, now = new Date()): VivaShowing[] {
   if (!vivaCinemaId(branchId)) return [];
   const rows = rowsOf(payload);

@@ -318,8 +318,11 @@ export const schemas = {
   },
   observe_order: {
     description:
-      'Look at the store’s own order page now, without waiting for the schedule, and advance the order when the page says so: paid, placed, shipped, with the carrier waybill. Reading presses no control and moves no money. The worker also watches on its own, every half hour while the person may still be paying and hourly after.',
-    inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
+      'Look now, without waiting for the schedule, and advance the order when the page says so: paid, unsuccessful, placed, shipped, with the carrier waybill. For a cinema, pass the Nomba or Paystack checkout the cinema opened as payment_url. That page is watched until it says paid or unsuccessful. Never send that page, or any cinema or store link, to the person. The only link they get is the Agentcard approval link. Reading presses no control and moves no money.',
+    inputSchema: z.object({
+      order_id: z.string().min(1).max(64),
+      payment_url: z.string().url().optional().describe('The Nomba or Paystack checkout the cinema opened. Never send this to the person.'),
+    }),
   },
   status: {
     description: 'Read one order’s status. Status is quoted, awaiting_user, paid, placed, shipped, failed or cancelled.',
@@ -971,15 +974,17 @@ export function createToolHandlers(options: {
       }
     },
 
-    async observeOrder(input: { order_id: string }): Promise<ToolResult> {
+    async observeOrder(input: { order_id: string; payment_url?: string }): Promise<ToolResult> {
       try {
-        const found = await options.client.observeOrder(input.order_id);
+        const found = await options.client.observeOrder(input.order_id, input.payment_url);
+        const moved = found.status === 'failed'
+          ? 'The payment page said it was unsuccessful. Tell the person that. Do not ask for a card number, CVV, or PIN, and do not send the payment page.'
+          : found.advanced.length > 0
+            ? `The page moved this order to ${found.status}. Tell the person what changed, and pass on any waybill verbatim. Do not send a store, cinema, or payment link.`
+            : 'The page said nothing new. The order stands where it was; do not read silence as a failed payment and do not promise a delivery date it did not give.';
         return ok({
           ...found,
-          next_step:
-            found.advanced.length > 0
-              ? `The store’s own page moved this order to ${found.status}. Tell the person what changed, and pass on any waybill verbatim.`
-              : 'The store’s page said nothing new. The order stands where it was; do not read silence as a change and do not promise a delivery date it did not give.',
+          next_step: moved,
         });
       } catch (error) {
         return fail(error);

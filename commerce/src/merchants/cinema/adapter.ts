@@ -17,12 +17,15 @@ import type {
   QuoteRequest,
   QuoteTerms,
   SearchInput,
+  SearchItem,
   SearchResult,
   StartOrderRequest,
 } from '../../core/merchant.ts';
 import { CommerceError } from '../../core/errors.ts';
 import { askFor, CINEMA_GUEST_FIELDS, CINEMA_PAY_FIELDS, SHOWING_FIELDS } from '../ask.ts';
 import { branchById, branchesNear, type CinemaBranch } from './branches.ts';
+import { filmhouseLocationId, readFilmhouseWeek } from './filmhouse.ts';
+import { genesisCinemaId, readGenesisWeek } from './genesis.ts';
 import { readVivaWeek, vivaCinemaId, type VivaShowing } from './viva.ts';
 
 function ticketLines(tickets: VivaShowing['tickets']): string {
@@ -52,9 +55,17 @@ export class CinemaAdapter implements MerchantAdapter {
   readonly rails: readonly MerchantRailId[] = ['paystack', 'card_vault', 'bank_transfer'];
   readonly allowlist = ['www.filmhouseng.com', 'filmhouseng.com', 'genesiscinemas.com', 'www.genesiscinemas.com', 'web.vivacinemas.com', 'vivacinemas.com'];
   readonly #week: (branchId: string) => Promise<VivaShowing[]>;
+  readonly #filmhouse: (branchId: string) => Promise<VivaShowing[]>;
+  readonly #genesis: (branchId: string) => Promise<VivaShowing[]>;
 
-  constructor(options: { week?: (branchId: string) => Promise<VivaShowing[]> } = {}) {
+  constructor(options: {
+    week?: (branchId: string) => Promise<VivaShowing[]>;
+    filmhouse?: (branchId: string) => Promise<VivaShowing[]>;
+    genesis?: (branchId: string) => Promise<VivaShowing[]>;
+  } = {}) {
     this.#week = options.week ?? readVivaWeek;
+    this.#filmhouse = options.filmhouse ?? readFilmhouseWeek;
+    this.#genesis = options.genesis ?? readGenesisWeek;
   }
 
   async search(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
@@ -72,14 +83,14 @@ export class CinemaAdapter implements MerchantAdapter {
       });
     }
     const schedule = await this.#schedule(branches);
-    if (schedule.length > 0) {
-      const unread = branches.filter((branch) => !vivaCinemaId(branch.id)).map((branch) => branch.name);
+    if (schedule.items.length > 0) {
+      const unread = schedule.unread;
       return {
-        items: schedule.slice(0, input.limit),
+        items: schedule.items.slice(0, Math.max(input.limit, 20)),
         cached: false,
         note: unread.length > 0
-          ? `State these Viva films, times and ticket lines. They are from Viva's schedule, not a checkout total. ${unread.join(', ')} had no schedule read from here, so do not invent their films or times. Do not send a cinema link.`
-          : 'State these Viva films, times and ticket lines. They are from Viva\'s schedule, not a checkout total. Do not add a film that is not listed. Do not send a cinema link.',
+          ? `State these films, times and any ticket lines the schedule stated. They may be for a day or for the week. They are not a checkout total. ${unread.join(', ')} had no schedule read, so do not invent their films or times. Do not send a cinema link.`
+          : 'State these films, times and any ticket lines the schedule stated. They may be for a day or for the week. Do not add a film or a time that is not listed. Do not send a cinema link.',
       };
     }
     const items = branches.slice(0, input.limit).map((branch) => ({
@@ -142,14 +153,24 @@ export class CinemaAdapter implements MerchantAdapter {
     return null;
   }
 
-  async #schedule(branches: readonly CinemaBranch[]): Promise<SearchResult['items']> {
-    const items: SearchResult['items'] = [];
+  async #schedule(branches: readonly CinemaBranch[]): Promise<{ items: SearchItem[]; unread: string[] }> {
+    const items: SearchItem[] = [];
+    const unread: string[] = [];
     for (const branch of branches) {
-      if (!vivaCinemaId(branch.id)) continue;
+      const reader = vivaCinemaId(branch.id) ? this.#week : filmhouseLocationId(branch.id) ? this.#filmhouse : genesisCinemaId(branch.id) ? this.#genesis : null;
+      if (!reader) {
+        unread.push(branch.name);
+        continue;
+      }
       let showings: VivaShowing[] = [];
       try {
-        showings = await this.#week(branch.id);
+        showings = await reader(branch.id);
       } catch {
+        unread.push(branch.name);
+        continue;
+      }
+      if (showings.length === 0) {
+        unread.push(branch.name);
         continue;
       }
       const byFilm = new Map<string, VivaShowing[]>();
@@ -159,7 +180,7 @@ export class CinemaAdapter implements MerchantAdapter {
         byFilm.set(showing.film, group);
       }
       for (const [film, group] of byFilm) {
-        const times = group.slice(0, 6).map((showing) => showing.screen ? `${showing.when} ${showing.screen}` : showing.when);
+        const times = group.slice(0, 8).map((showing) => showing.screen ? `${showing.when} ${showing.screen}` : showing.when);
         const extra = group.length > times.length ? `, and ${group.length - times.length} more` : '';
         const tickets = ticketLines(group[0]?.tickets ?? []);
         items.push({
@@ -172,7 +193,7 @@ export class CinemaAdapter implements MerchantAdapter {
         });
       }
     }
-    return items;
+    return { items, unread };
   }
 
   #branch(id: string): CinemaBranch {

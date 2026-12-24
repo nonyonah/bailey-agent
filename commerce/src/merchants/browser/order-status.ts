@@ -21,6 +21,8 @@ export interface ObservedOrder {
   /** The store says it left, or is ready to leave. */
   readonly shipped: boolean;
   readonly delivered: boolean;
+  /** The page said the payment did not go through. */
+  readonly unsuccessful: boolean;
   readonly tracking: string | null;
   readonly carrier: string | null;
   /** The page's own words, kept short, so a claim can be checked later. */
@@ -31,6 +33,7 @@ const PAID = /\bpaid\b|payment (?:received|confirmed|complete)|fully paid/i;
 const PLACED = /\border (?:received|confirmed|confirmed|placed|accepted)\b|thank you for your order|we(?:'ve| have) received your order/i;
 const SHIPPED = /\bshipped\b|\bfulfilled\b|\bdispatched\b|out for delivery|in transit|on the way/i;
 const DELIVERED = /\bdelivered\b/i;
+const FAILED = /\b(payment failed|failed payment|transaction failed|payment unsuccessful|unsuccessful|payment declined|payment cancelled|payment canceled)\b/i;
 
 /** A waybill, in the shapes Nigerian couriers print them. */
 const TRACKING = [
@@ -48,6 +51,7 @@ export function readStatusText(text: string): ObservedOrder {
     placed: PLACED.test(flat),
     shipped: SHIPPED.test(flat),
     delivered: DELIVERED.test(flat),
+    unsuccessful: FAILED.test(flat) && !PAID.test(flat),
     tracking: tracking ? tracking.toUpperCase() : null,
     carrier,
     evidence: flat.slice(0, 400),

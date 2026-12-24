@@ -105,6 +105,7 @@ after(async () => {
 describe('how often a page is worth reading', () => {
   it('looks sooner while the person may still be paying', () => {
     assert.equal(observationIntervalMs('awaiting_user'), 30 * minute);
+    assert.equal(observationIntervalMs('awaiting_user', 'https://checkout.nomba.com/checkout/abc'), 15_000);
     assert.equal(observationIntervalMs('paid'), 60 * minute);
     assert.equal(observationIntervalMs('placed'), 60 * minute);
   });
@@ -214,6 +215,44 @@ describe('reading the store page for an order', () => {
     assert.deepEqual(result.advanced, []);
     assert.equal(result.order.status, 'awaiting_user');
     assert.equal((await store.order(developerId, order.id)).observedAt !== null, true, 'a wasted look is still stamped');
+  });
+
+  it('records paid when the Nomba page says the payment went through', async () => {
+    const order = await browserOrder({ statusUrl: 'https://checkout.nomba.com/checkout/abc' });
+    const result = await observeBrowserOrder({
+      store,
+      developerId,
+      order,
+      now: Date.now(),
+      readPayment: async () => ({ verdict: 'paid', evidence: 'Nomba said PAYMENT SUCCESSFUL.' }),
+    });
+    assert.deepEqual(result.advanced, ['paid']);
+    assert.equal(result.order.status, 'paid');
+    assert.equal(result.observed.unsuccessful, false);
+  });
+
+  it('does not treat a missing checkout as a failed payment, and does record an unsuccessful one', async () => {
+    const order = await browserOrder({ statusUrl: 'https://checkout.paystack.com/access-code' });
+    const pending = await observeBrowserOrder({
+      store,
+      developerId,
+      order,
+      now: Date.now(),
+      readPayment: async () => ({ verdict: 'pending', evidence: 'Nomba has no order for that checkout yet.' }),
+    });
+    assert.deepEqual(pending.advanced, []);
+    assert.equal(pending.order.status, 'awaiting_user');
+
+    const failed = await observeBrowserOrder({
+      store,
+      developerId,
+      order: await store.order(developerId, order.id),
+      now: Date.now(),
+      readPayment: async () => ({ verdict: 'failed', evidence: 'Paystack said abandoned.' }),
+    });
+    assert.deepEqual(failed.advanced, ['failed']);
+    assert.equal(failed.order.status, 'failed');
+    assert.equal(failed.observed.unsuccessful, true);
   });
 
   it('refuses an order with no page of its own', async () => {

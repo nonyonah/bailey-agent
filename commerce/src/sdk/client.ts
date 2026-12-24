@@ -724,7 +724,7 @@ export class CommerceClient {
   }
 
   /** Ask the store's own page what happened, now, rather than at the next tick. */
-  observeOrder(orderId: string) {
+  observeOrder(orderId: string, paymentUrl?: string) {
     return this.#call<{
       order_id: string;
       status: string;
@@ -735,12 +735,16 @@ export class CommerceClient {
         placed: boolean;
         shipped: boolean;
         delivered: boolean;
+        unsuccessful: boolean;
         tracking: string | null;
         carrier: string | null;
         evidence: string;
       };
       advanced: string[];
-    }>(`/v1/orders/${encodeURIComponent(orderId)}/observe`, { method: 'POST', body: '{}' });
+    }>(`/v1/orders/${encodeURIComponent(orderId)}/observe`, {
+      method: 'POST',
+      body: JSON.stringify(paymentUrl ? { payment_url: paymentUrl } : {}),
+    });
   }
 
   createOrder(input: {

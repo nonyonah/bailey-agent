@@ -17,6 +17,7 @@ import { assertCaps, breachOf, ngnPerUsd, WINDOWS, type Caps, type WindowName } 
 import { recordApproval, transition, type Approval, type Order, type OrderEvent, type OrderStatus } from './order.ts';
 import type { QuoteTerms } from './merchant.ts';
 import { SOURCES, usageEvent, type EventType, type Source, type UsageEvent } from './events.ts';
+import { paymentWatchUrl } from '../payments/pagewatch.ts';
 
 /**
  * How long an order waits on a person before it is ended and its hold released.
@@ -1164,8 +1165,8 @@ export class Store {
    */
   async ordersToObserve(input: { now?: number; limit?: number } = {}): Promise<Array<{ developerId: string; orderId: string }>> {
     const now = input.now ?? Date.now();
-    const rows = await this.#all<{ id: string; developer_id: string; status: string; observed_at: string | number | null; created_at: string | number }>(
-      `SELECT id,developer_id,status,observed_at,created_at FROM orders
+    const rows = await this.#all<{ id: string; developer_id: string; status: string; status_url: string | null; observed_at: string | number | null; created_at: string | number }>(
+      `SELECT id,developer_id,status,status_url,observed_at,created_at FROM orders
        WHERE status_url IS NOT NULL AND status IN ('awaiting_user','paid','placed')
        ORDER BY COALESCE(observed_at, 0) ASC LIMIT $1`,
       [input.limit ?? 20],
@@ -1173,7 +1174,8 @@ export class Store {
     return rows
       .filter((row) => {
         if (now - num(row.created_at) > 14 * 86_400_000) return false;
-        const interval = row.status === 'awaiting_user' ? 30 * 60_000 : 60 * 60_000;
+        const payment = paymentWatchUrl(row.status_url);
+        const interval = row.status === 'awaiting_user' ? (payment ? 15_000 : 30 * 60_000) : 60 * 60_000;
         const last = row.observed_at === null ? 0 : num(row.observed_at);
         return last === 0 || now - last >= interval;
       })
@@ -1185,6 +1187,12 @@ export class Store {
     await this.#all('UPDATE orders SET merchant_order_ref=COALESCE($2, merchant_order_ref), status_url=COALESCE($3, status_url), updated_at=$4 WHERE id=$1', [
       orderId, placed.ref, placed.statusUrl, now,
     ]);
+  }
+
+  /** Remember the Nomba or Paystack page a cinema opened, even when a store page was already stored. */
+  async rememberPaymentPage(orderId: string, statusUrl: string, now = Date.now()): Promise<void> {
+    if (!paymentWatchUrl(statusUrl)) return;
+    await this.#all('UPDATE orders SET status_url=$2, updated_at=$3 WHERE id=$1', [orderId, statusUrl, now]);
   }
 
   /** One quote's terms, as the API persists them before an order exists. */

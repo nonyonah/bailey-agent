@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { describe, it } from 'node:test';
 import { CinemaAdapter } from '../src/merchants/cinema/adapter.ts';
+import { passphraseFromScript } from '../src/merchants/cinema/filmhouse.ts';
 import { branchesNear } from '../src/merchants/cinema/branches.ts';
 import { CommerceError } from '../src/core/errors.ts';
 
@@ -33,6 +35,8 @@ describe('cinema branches', () => {
             tickets: [{ name: 'Ticket, Popcorn & Ice cream', naira: 10000 }],
           }]
         : [],
+      filmhouse: async () => [],
+      genesis: async () => [],
     });
     const result = await cinema.search({ query: 'what is showing', limit: 10 }, context);
     assert.equal(result.items.length, 1);
@@ -43,6 +47,36 @@ describe('cinema branches', () => {
     assert.equal(result.items[0]!.url, '');
     assert.match(result.note ?? '', /Genesis Polo Park/);
     assert.doesNotMatch(JSON.stringify(result), /https?:/);
+  });
+
+  it('states Filmhouse and Genesis times beside Viva when those schedules were read', async () => {
+    const cinema = new CinemaAdapter({
+      week: async () => [],
+      filmhouse: async (branchId) => branchId === 'cinema:filmhouse:lekki-imax'
+        ? [{ branchId, film: 'Jumanji: Open World', when: 'Wed 24 Dec 22:30', screen: 'Premium screen 1', tickets: [] }]
+        : [],
+      genesis: async (branchId) => branchId === 'cinema:genesis:lekki-purple'
+        ? [{ branchId, film: 'Avengers: Doomsday', when: 'Wed 24 Dec 21:50', screen: '', tickets: [] }]
+        : [],
+    });
+    const result = await cinema.search({ query: 'what is showing this week', limit: 10 }, { ...context, city: 'Lekki' });
+    const titles = result.items.map((item) => item.title).join('\n');
+    assert.match(titles, /Filmhouse Lekki IMAX/);
+    assert.match(titles, /Jumanji: Open World/);
+    assert.match(titles, /Wed 24 Dec 22:30/);
+    assert.match(titles, /Genesis Lekki Purple/);
+    assert.match(titles, /Avengers: Doomsday/);
+    assert.match(titles, /21:50/);
+    assert.equal(result.items.every((item) => item.url === ''), true);
+    assert.doesNotMatch(JSON.stringify(result), /https?:/);
+  });
+
+  it('reads Filmhouse’s page key from their public script and does not keep one here', async () => {
+    assert.equal(passphraseFromScript('n().AES.encrypt(t,"page-key-from-their-script").toString()'), 'page-key-from-their-script');
+    assert.equal(passphraseFromScript('no encrypt here'), null);
+    const source = await readFile(new URL('../src/merchants/cinema/filmhouse.ts', import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /const PASSPHRASE/);
+    assert.doesNotMatch(source, /ascvdWD34/);
   });
 
   it('does not assume Lagos when the city is missing', async () => {

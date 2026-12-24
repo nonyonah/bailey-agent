@@ -18,6 +18,7 @@ import type { MerchantQueue } from './queue.ts';
 import { reconcileOrder } from './reconcile.ts';
 import { runDuePlans, type DcaDeps, type DcaReport } from './dca.ts';
 import { observeBrowserOrder } from './observe.ts';
+import { paymentWatchUrl } from '../payments/pagewatch.ts';
 import type { BrowserProvider } from '../browser/session.ts';
 
 export interface WorkerOptions {
@@ -211,7 +212,6 @@ export class Worker {
    */
   async #observe(batch: number): Promise<number> {
     const provider = this.#options.browser;
-    if (!provider) return 0;
     const at = this.#now();
     let looked = 0;
     let advanced = 0;
@@ -219,9 +219,10 @@ export class Worker {
     for (const due of await this.#options.store.ordersToObserve({ now: at, limit: batch })) {
       try {
         const order = await this.#options.store.order(due.developerId, due.orderId);
+        if (!provider && !paymentWatchUrl(order.statusUrl)) continue;
         const result = await observeBrowserOrder({
           store: this.#options.store,
-          provider,
+          ...(provider ? { provider } : {}),
           developerId: due.developerId,
           order,
           now: at,

@@ -9,6 +9,7 @@ import type { Store } from '../core/store.ts';
 import type { StoredOrder } from '../core/store.ts';
 import type { BrowserProvider } from '../browser/session.ts';
 import { observeOrderPage, type ObservedOrder } from '../merchants/browser/order-status.ts';
+import { paymentWatchUrl, readPaymentPage } from '../payments/pagewatch.ts';
 
 export interface ObservedAdvance {
   readonly order: StoredOrder;
@@ -17,7 +18,8 @@ export interface ObservedAdvance {
 }
 
 /** How often a page is worth reading again, by where the order stands. */
-export function observationIntervalMs(status: string): number | null {
+export function observationIntervalMs(status: string, statusUrl?: string | null): number | null {
+  if (status === 'awaiting_user' && paymentWatchUrl(statusUrl)) return 15_000;
   if (status === 'awaiting_user') return 30 * 60_000;   // the person may still be paying
   if (status === 'paid' || status === 'placed') return 60 * 60_000;
   return null;                                          // shipped or terminal: nothing to watch
@@ -25,24 +27,25 @@ export function observationIntervalMs(status: string): number | null {
 
 export async function observeBrowserOrder(input: {
   store: Store;
-  provider: BrowserProvider;
+  provider?: BrowserProvider;
   developerId: string;
   order: StoredOrder;
   now?: number;
+  readPayment?: typeof readPaymentPage;
 }): Promise<ObservedAdvance> {
   const at = input.now ?? Date.now();
   if (!input.order.statusUrl) {
     throw new Error('this order has no status page to read');
   }
-  const { observed } = await observeOrderPage({
-    provider: input.provider,
-    url: input.order.statusUrl,
-    userId: input.order.userRefHash,
-    city: input.order.city,
-    device: input.order.device,
-  });
+  const observed = paymentWatchUrl(input.order.statusUrl)
+    ? await paymentObserved(input.order.statusUrl, input.readPayment)
+    : await pageObserved(input);
   let current = input.order;
   const advanced: string[] = [];
+  if (observed.unsuccessful && current.status === 'awaiting_user') {
+    current = await input.store.recordEvent(input.developerId, current.id, { type: 'failed', actor: 'merchant' }, { now: at });
+    advanced.push('failed');
+  }
   if ((observed.paid || observed.shipped || observed.delivered) && current.status === 'awaiting_user') {
     current = await input.store.recordEvent(input.developerId, current.id, { type: 'payment_confirmed', actor: 'merchant' }, { now: at });
     advanced.push('paid');
@@ -60,4 +63,35 @@ export async function observeBrowserOrder(input: {
   }
   await input.store.markOrderObserved(current.id, at);
   return { order: current, observed, advanced };
+}
+
+async function paymentObserved(url: string, readPayment: typeof readPaymentPage = readPaymentPage): Promise<ObservedOrder> {
+  const read = await readPayment(url);
+  return {
+    paid: read.verdict === 'paid',
+    placed: false,
+    shipped: false,
+    delivered: false,
+    unsuccessful: read.verdict === 'failed',
+    tracking: null,
+    carrier: null,
+    evidence: read.evidence,
+  };
+}
+
+async function pageObserved(input: {
+  provider?: BrowserProvider;
+  order: { statusUrl: string | null; userRefHash: string; city: string; device: 'desktop' | 'mobile' };
+}): Promise<ObservedOrder> {
+  if (!input.provider || !input.order.statusUrl) {
+    throw new Error('this order has no browser to read its page with');
+  }
+  const { observed } = await observeOrderPage({
+    provider: input.provider,
+    url: input.order.statusUrl,
+    userId: input.order.userRefHash,
+    city: input.order.city,
+    device: input.order.device,
+  });
+  return observed;
 }
