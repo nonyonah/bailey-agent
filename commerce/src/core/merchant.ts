@@ -47,6 +47,18 @@ export interface SearchInput {
   readonly limit: number;
   /** Where to deliver, when the store prices against a street rather than a city. */
   readonly address?: string;
+  /** A flight's origin, as the person said it. Absent means the adapter must ask. */
+  readonly origin?: string;
+  /** A flight's destination, as the person said it. Absent means the adapter must ask. */
+  readonly destination?: string;
+  /** Departure date as YYYY-MM-DD. Absent means the adapter must ask. */
+  readonly departureDate?: string;
+  /** How many adults are flying, or how many hotel guests. Absent means the adapter must ask. */
+  readonly adults?: number;
+  /** Hotel check-in as YYYY-MM-DD. Absent means the adapter must ask. */
+  readonly checkIn?: string;
+  /** Hotel check-out as YYYY-MM-DD. Absent means the adapter must ask. */
+  readonly checkOut?: string;
 }
 
 export interface SearchItem {
@@ -62,6 +74,8 @@ export interface SearchResult {
   readonly items: readonly SearchItem[];
   /** True only when the adapter served a cached result inside its window. */
   readonly cached: boolean;
+  /** A sentence the agent must show, when the items are choices rather than prices. */
+  readonly note?: string;
 }
 
 export interface Variant {
@@ -126,6 +140,36 @@ export interface QuoteRequest {
   readonly delivery: DeliveryTarget;
   /** Who is flying, on the stores that sell seats. */
   readonly traveler?: Traveler;
+  /**
+   * Text the person typed for a guest checkout: name, email, phone.
+   * Absent means the adapter must ask. Never filled from a guess.
+   */
+  readonly guest?: {
+    readonly name: string;
+    readonly email: string;
+    readonly phone: string;
+    /** A cinema form has two name boxes. Absent means ask, not split a full name. */
+    readonly firstName?: string;
+    readonly lastName?: string;
+  };
+  /**
+   * The showing they picked. Absent means the adapter must ask which film,
+   * date, time and how many tickets. Ticket type and snack are asked too:
+   * a snack of "none" is an answer, a blank is not.
+   */
+  readonly showing?: {
+    readonly film: string;
+    readonly date: string;
+    readonly time: string;
+    readonly tickets: number;
+    readonly ticketType?: string;
+    readonly snack?: string;
+  };
+  /**
+   * A note they asked the hotel to keep, such as a late arrival. "none" is an
+   * answer. A blank means it has not been asked.
+   */
+  readonly requests?: string;
   readonly mode: OrderMode;
   /**
    * Optional: which of the store's own payment options the person wants. A store

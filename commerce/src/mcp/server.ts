@@ -35,6 +35,11 @@ export function createMcpServer(options: McpOptions): McpServer {
       'Then quote the item they chose, show them the exact total, and only buy after they say yes. A quote is not an order and costs nothing.',
       'When a card is needed, read vault_status and send the person page_url — that is the card vault page where they add the card and set its rules. limits_url is Bailey\'s own limits page for transfers and stock buys, and it cannot add a card, so never send it for a card purchase.',
       'If a tool refuses, say why in its own words rather than working around it: every refusal here names the reason.',
+      'Any text a form needs — a name, an email, a phone number, a date, a time, a city — is asked of the person and passed back in their words. Never invent one, never copy one from an earlier order, and never take it off the page.',
+      'A flight is opencommerce, not Wakanow and not a link. Search it, show the fare it stated, ask which one, then ask the traveler fields they have not given. A hotel is Booking.com, not opencommerce and not a link. Ask the city, check-in, check-out and how many guests, then their name, email and phone. Bailey books after they approve. The only link you send is the Agentcard approval link.',
+      'A cinema search (merchant: cinema, with their city) returns branches, not tickets. Ask which branch, which film, which date, which time and how many, then their name, email and phone, before quoting.',
+      'When a store says it needs a sign-in, ask which phone number it should text, send the sign-in link as its own message, and never ask for the code in chat.',
+      'Zinc is held. Do not offer USDC, and do not send anyone to Zinc. The vault card pays the store’s own checkout. If Zinc comes back, the $1 fee is the person’s choice: ask them, and do not pick.',
     ].join('\n\n'),
   });
 
@@ -51,6 +56,7 @@ export function createMcpServer(options: McpOptions): McpServer {
   server.registerTool('place_transfer', schemas.place_transfer, async (input) => handlers.placeTransfer(input));
   server.registerTool('cancel_order', schemas.cancel_order, async (input) => handlers.cancelOrder(input));
   server.registerTool('pay_with_vault', schemas.pay_with_vault, async (input) => handlers.payWithVault(input));
+  server.registerTool('pay_rail', schemas.pay_rail, async (input) => handlers.payRail(input));
   server.registerTool('observe_order', schemas.observe_order, async (input) => handlers.observeOrder(input));
   server.registerTool('list_stocks', schemas.list_stocks, async (input) => handlers.listStocks(input));
   server.registerTool('buy_stock', schemas.buy_stock, async (input) => handlers.buyStock(input));

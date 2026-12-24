@@ -174,11 +174,37 @@ class CommerceToolTests(unittest.TestCase):
         self.assertIn('MEDIA:/home/bailey/data/media/products/card-1.jpg', presentation)
         self.assertNotIn('![', presentation)
         self.assertIn('1. Notebook — ₦5,200 · Jumia', presentation)
-        # A link only previews when it is the whole message, so it is posted alone.
-        self.assertEqual(posted, ['https://www.jumia.com.ng/x-418991663.html'])
+        # The store page stays in Bailey's browser. Chat gets the choice, not the link.
+        self.assertEqual(posted, [])
         self.assertNotIn('https://www.jumia.com.ng/x-418991663.html', presentation)
+        self.assertNotIn('https://www.jumia.com.ng/x-418991663.html', json.dumps(result))
         self.assertIn('reply with a number', presentation.lower())
-        self.assertIn('presentation', result['instruction'].lower())
+        self.assertIn('approval_url', result['instruction'])
+
+    def test_a_flight_search_asks_opencommerce_not_wakanow(self):
+        with patch.object(commerce, '_card_image', return_value='/tmp/card.jpg'):
+            result = self.dispatch('search', query='a flight from Lagos to Abuja', origin='LOS', destination='ABV', adults=1)
+        body = FakeCommerce.calls[0]['body']
+        self.assertEqual(body['merchant'], 'opencommerce')
+        self.assertNotIn('wakanow', body['merchant'])
+        self.assertIn('not a Wakanow page', result['instruction'])
+        self.assertIn('approval_url', result['instruction'])
+        self.assertNotIn('https://www.jumia.com.ng', json.dumps(result))
+        with patch.object(commerce, '_card_image', return_value='/tmp/card.jpg'):
+            shop = self.dispatch('search', query='rice', merchant='chowdeck')
+        self.assertEqual(FakeCommerce.calls[-1]['body']['merchant'], 'chowdeck')
+        self.assertNotIn('Wakanow', shop['instruction'])
+
+    def test_a_hotel_search_asks_booking_not_opencommerce(self):
+        with patch.object(commerce, '_card_image', return_value='/tmp/card.jpg'):
+            result = self.dispatch('search', query='a hotel in Enugu', merchant='opencommerce', city='Enugu', check_in='2026-12-28', check_out='2026-12-30', adults=2)
+        body = FakeCommerce.calls[0]['body']
+        self.assertEqual(body['merchant'], 'booking')
+        self.assertEqual(body['check_in'], '2026-12-28')
+        self.assertEqual(body['adults'], 2)
+        self.assertIn('Booking.com', result['instruction'])
+        self.assertIn('not opencommerce', result['instruction'])
+        self.assertIn('approval_url', result['instruction'])
 
     def test_buy_requires_a_request_key_and_returns_a_link_for_the_person(self):
         with self.assertRaisesRegex(CommerceError, 'request_key'):
@@ -187,6 +213,7 @@ class CommerceToolTests(unittest.TestCase):
                                max_spend='7000.00', request_key='buy-1')
         self.assertTrue(result['approval_required'])
         self.assertTrue(result['approval_url'].startswith('https://review.bailey.test/'))
+        self.assertIn('That is the only link', result['instruction'])
         self.assertIn('Chat cannot approve', result['instruction'])
         order_call = [call for call in FakeCommerce.calls if call['path'] == '/v1/orders'][0]
         self.assertEqual(order_call['body']['user_ref'], IDENTITY)
