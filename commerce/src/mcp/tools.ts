@@ -427,7 +427,10 @@ function fail(error: unknown): ToolResult {
   const code = (error as { code?: string }).code ?? 'internal';
   const details = (error as { details?: Record<string, unknown> }).details ?? {};
   const sentence = FRIENDLY[code] ?? FRIENDLY.internal;
-  const friendly = sentence === '' ? message : sentence;
+  // A finding the shopping agent already gave is what the person should hear.
+  // The generic line ("did not answer in time") is only for a silence.
+  const said = typeof details.say_this === 'string' ? details.say_this.trim() : '';
+  const friendly = said !== '' ? said : (sentence === '' ? message : sentence);
   return {
     content: [{ type: 'text', text: JSON.stringify({ error: code, message: friendly, detail: message, ...details }, null, 2) }],
     isError: true,

@@ -1167,7 +1167,50 @@ describe('opencommerce as a merchant', async () => {
     answer = { status: 'needs_input', reply: 'I could not find that at any store.', conversation_id: 'conv_5', catalog: { items: [] }, cart: null, carts: [] };
     await assert.rejects(
       adapter().search({ query: 'a unicorn', limit: 5 }, context),
-      /opencommerce found nothing to buy: I could not find that at any store\./,
+      (error: Error & { details?: Record<string, unknown> }) => {
+        assert.match(error.message, /I could not find that at any store\./);
+        assert.equal(error.details?.say_this, error.message);
+        return true;
+      },
+    );
+  });
+
+  it('starts a search as its own purchase, so an earlier cart cannot block it', async () => {
+    asked = [];
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Here are hotels.', conversation_id: 'conv_hotel', catalog: CATALOG, cart: null, carts: [] };
+    await one.search({ query: 'a hotel in Lagos for 2 nights', limit: 5 }, context);
+    const first = asked[0];
+    const second = asked[1];
+    assert.equal(first?.new_order, true);
+    assert.equal(second?.new_order, true);
+    assert.equal(second?.conversation_id, undefined);
+    assert.equal(second?.resume, undefined);
+    assert.notEqual(second?.thread_id, first?.thread_id);
+    assert.match(String(second?.thread_id), /^bailey-shopper-1-/);
+  });
+
+  it('says a sold-out time as its own finding and offers another', async () => {
+    asked = [];
+    const one = adapter();
+    await shelf(one);
+    answer = {
+      status: 'needs_input',
+      reply: 'The 6:30am Air Peace flight is sold out.',
+      conversation_id: 'conv_1',
+      cart: null,
+      carts: [],
+    };
+    await assert.rejects(
+      one.quote(quoteRequest('opencommerce:p_flight_1@Airline', 1), context),
+      (error: Error & { code?: string; details?: Record<string, unknown> }) => {
+        assert.equal(error.code, 'merchant_unsupported');
+        assert.match(error.message, /6:30am Air Peace flight is sold out/);
+        assert.match(error.message, /another time/);
+        assert.equal(error.details?.say_this, error.message);
+        return true;
+      },
     );
   });
 });
