@@ -168,7 +168,14 @@ export interface QuoteRequest {
     readonly time: string;
     readonly tickets: number;
     readonly ticketType?: string;
+    /**
+     * More than one ticket type. Each quantity is how many of that type.
+     * The quantities must add up to `tickets`. Absent means one type, `ticketType`, for all of them.
+     */
+    readonly ticketLines?: readonly { readonly type: string; readonly quantity: number }[];
     readonly snack?: string;
+    /** More than one snack, each with its own quantity. Absent means the single `snack`, or none. */
+    readonly snacks?: readonly { readonly name: string; readonly quantity: number }[];
   };
   /**
    * A note they asked the hotel to keep, such as a late arrival. "none" is an

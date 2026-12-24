@@ -628,6 +628,19 @@ export function createApiServer(options: ApiOptions) {
     };
   };
 
+  /** Ticket or snack lines. A bad quantity is kept so the cinema adapter can ask, not guess. */
+  const countedLines = (raw: unknown, nameKey: string, field: 'ticketLines' | 'snacks') => {
+    if (!Array.isArray(raw)) return {};
+    const lines = raw.flatMap((item) => {
+      if (!item || typeof item !== 'object') return [];
+      const row = item as Record<string, unknown>;
+      const name = typeof row[nameKey] === 'string' ? row[nameKey].trim() : '';
+      const quantity = typeof row.quantity === 'number' ? row.quantity : 0;
+      return name === '' ? [] : [{ ...(field === 'ticketLines' ? { type: name } : { name }), quantity }];
+    });
+    return lines.length > 0 ? { [field]: lines } : {};
+  };
+
   /** The showing they picked. Incomplete on purpose when they have not answered yet. */
   const showingOf = (body: Record<string, unknown>) => {
     const raw = body.showing;
@@ -643,6 +656,8 @@ export function createApiServer(options: ApiOptions) {
       tickets: typeof row.tickets === 'number' ? row.tickets : 0,
       ...(typeof row.ticket_type === 'string' ? { ticketType: row.ticket_type.trim() } : {}),
       ...(typeof row.snack === 'string' ? { snack: row.snack.trim() } : {}),
+      ...countedLines(row.ticket_lines, 'type', 'ticketLines'),
+      ...countedLines(row.snacks, 'name', 'snacks'),
     };
   };
 

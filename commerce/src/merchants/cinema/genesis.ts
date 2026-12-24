@@ -34,6 +34,16 @@ export function formatGenesisDay(branchId: string, html: string, date: string): 
   blocks.forEach((block, index) => {
     const film = strip(titles[index]?.[1] ?? '');
     if (film === '') return;
+    const booked = [...block.matchAll(/href="(https?:\/\/[^"]+\/booknow\/(\d+))"[^>]*>\s*(\d{1,2}:\d{2})/gi)];
+    if (booked.length > 0) {
+      for (const match of booked) {
+        const time = clock(match[3] ?? '');
+        const when = lagosLabel(date, time);
+        if (time === '' || when === '') continue;
+        showings.push({ branchId, film, when, screen: '', tickets: [], perfcode: match[2], bookUrl: match[1] });
+      }
+      return;
+    }
     const times = [...block.matchAll(/>(\d{1,2}:\d{2})\s*</g)].map((match) => match[1]!).filter((time, at, all) => all.indexOf(time) === at);
     if (times.length === 0) {
       if (/sold out/i.test(block)) showings.push({ branchId, film, when: `${date} sold out`, screen: '', tickets: [] });
@@ -68,6 +78,92 @@ export async function readGenesisWeek(branchId: string, now = new Date(), fetchI
     return formatGenesisDay(branchId, typeof payload.html === 'string' ? payload.html : '', date);
   }));
   return days.flat();
+}
+
+export interface GenesisTicket {
+  readonly name: string;
+  readonly naira: string;
+  readonly code: string;
+}
+
+/** Ticket lines the booking step stated. A price that is not exact naira is left out. */
+export function genesisTickets(html: string): GenesisTicket[] {
+  const tickets: GenesisTicket[] = [];
+  for (const block of html.split('ticket_data[').slice(1)) {
+    const name = /'description':\s*"([^"]+)"/.exec(block)?.[1]?.replace(/\s+/g, ' ').trim() ?? '';
+    const price = /'price':\s*([0-9]+(?:\.[0-9]+)?)/.exec(block)?.[1] ?? '';
+    const code = /"tpcode":\s*"([^"]+)"/.exec(block)?.[1] ?? '';
+    const naira = exactNaira(price);
+    if (name === '' || naira === null) continue;
+    tickets.push({ name, naira, code });
+  }
+  return tickets;
+}
+
+export function genesisSiteCode(html: string): string | null {
+  return /\/sales\/([A-Z0-9]+)\/book\?perfcode=/.exec(html)?.[1] ?? null;
+}
+
+/**
+ * The ticket list on the guest booking step for one showing.
+ *
+ * Continue as guest is on that page. It is hidden until the login box is
+ * dismissed, then the ticket step states the naira amount. This does not hold
+ * a seat and does not open Paystack.
+ */
+export async function readGenesisQuote(
+  branchId: string,
+  date: string,
+  film: string,
+  time: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ tickets: GenesisTicket[]; perfcode: string } | null> {
+  const cinemaId = genesisCinemaId(branchId);
+  if (!cinemaId || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) return null;
+  const body = new URLSearchParams({
+    action: 'jacro_filter_result',
+    film_date: date,
+    film_type: 'Now Showing',
+    cinema_id: cinemaId,
+  });
+  const response = await fetchImpl(AJAX, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+    body,
+  });
+  if (!response.ok) throw new Error(`genesis schedule ${response.status}`);
+  const payload = await response.json() as { html?: unknown };
+  const showing = formatGenesisDay(branchId, typeof payload.html === 'string' ? payload.html : '', date)
+    .find((row) => sameName(row.film, film) && row.when.includes(time) && row.perfcode && row.bookUrl);
+  if (!showing?.bookUrl || !showing.perfcode) return null;
+  const book = await fetchImpl(showing.bookUrl, { headers: { accept: 'text/html' } });
+  if (!book.ok) throw new Error(`genesis book ${book.status}`);
+  const site = genesisSiteCode(await book.text());
+  if (!site) return { tickets: [], perfcode: showing.perfcode };
+  const tickets = await fetchImpl(
+    `https://eu.internet-ticketing.com/sales/${site}/actual_book?perfcode=${showing.perfcode}&nodecorators=1`,
+    { headers: { accept: 'text/html' } },
+  );
+  if (!tickets.ok) throw new Error(`genesis tickets ${tickets.status}`);
+  return { tickets: genesisTickets(await tickets.text()), perfcode: showing.perfcode };
+}
+
+function sameName(left: string, right: string): boolean {
+  const fold = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  return fold(left) !== '' && fold(left) === fold(right);
+}
+
+function clock(value: string): string {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim());
+  if (!match) return '';
+  return `${match[1]!.padStart(2, '0')}:${match[2]}`;
+}
+
+function exactNaira(value: string): string | null {
+  const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(value.trim());
+  if (!match) return null;
+  const formatted = `${match[1]}.${(match[2] ?? '').padEnd(2, '0')}`;
+  return Number(formatted) > 0 ? formatted : null;
 }
 
 function strip(value: string): string {

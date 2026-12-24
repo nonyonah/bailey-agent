@@ -465,7 +465,16 @@ export class CommerceClient {
       /** Name, email and phone the person typed for a guest checkout. */
       guest?: { name?: string; first_name?: string; last_name?: string; email: string; phone: string };
       /** The film, date, time and ticket count they picked. */
-      showing?: { film: string; date: string; time: string; tickets: number; ticket_type?: string; snack?: string };
+      showing?: {
+        film: string;
+        date: string;
+        time: string;
+        tickets: number;
+        ticket_type?: string;
+        ticket_lines?: Array<{ type: string; quantity: number }>;
+        snack?: string;
+        snacks?: Array<{ name: string; quantity: number }>;
+      };
       /** A hotel note they asked for. "none" is an answer. */
       specialRequests?: string;
     } = {},

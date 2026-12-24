@@ -22,6 +22,8 @@ import type {
 import { CommerceError } from '../../core/errors.ts';
 import { hashTerms } from '../../core/ids.ts';
 import { askFor, type AskedField } from '../ask.ts';
+import type { BrowserProvider } from '../../browser/session.ts';
+import { readBookingPage } from './page.ts';
 import { parseRooms, type StatedRoom } from './parse.ts';
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -87,8 +89,8 @@ export class BookingAdapter implements MerchantAdapter {
   readonly #readPage: ((stay: Stay) => Promise<string>) | null;
   readonly #now: () => number;
 
-  constructor(options: { readPage?: (stay: Stay) => Promise<string>; now?: () => number } = {}) {
-    this.#readPage = options.readPage ?? null;
+  constructor(options: { readPage?: (stay: Stay) => Promise<string>; provider?: BrowserProvider; now?: () => number } = {}) {
+    this.#readPage = options.readPage ?? (options.provider ? (stay) => readBookingPage(options.provider!, stay) : null);
     this.#now = options.now ?? Date.now;
   }
 
@@ -102,6 +104,7 @@ export class BookingAdapter implements MerchantAdapter {
     if (rooms.length === 0) {
       throw new CommerceError('store_unavailable', 'Booking.com has not stated a rate for that stay', {
         needs: 'price',
+        say_this: 'Booking.com has not stated a rate for that stay. Do not invent one, and do not send a Booking.com link. This is not a silence and not an opencommerce search.',
         ask: 'Read the rate from Booking.com before showing a room. Do not invent one, and do not send a Booking.com link. This is not an opencommerce search.',
       });
     }
@@ -148,6 +151,7 @@ export class BookingAdapter implements MerchantAdapter {
     if (!room) {
       throw new CommerceError('store_unavailable', 'Booking.com has not stated a rate for that room', {
         needs: 'price',
+        say_this: 'Booking.com has not stated a rate for that room. Do not invent one, and do not send a Booking.com link. This is not a silence.',
         ask: 'Read the rate from Booking.com before quoting. Do not invent one, and do not send a Booking.com link.',
       });
     }
@@ -179,7 +183,10 @@ export class BookingAdapter implements MerchantAdapter {
     throw new CommerceError(
       'store_unavailable',
       'Booking.com is finished in Bailey\'s browser after they pick the payment that listing offers. That step is not in place yet, so this does not send a link and does not pretend the room is held.',
-      { needs: 'booking' },
+      {
+        needs: 'booking',
+        say_this: 'Booking.com is finished in Bailey\'s browser after they pick the payment that listing offers. That step is not in place yet, so this does not send a link and does not pretend the room is held. This is not a silence.',
+      },
     );
   }
 

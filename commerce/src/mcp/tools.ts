@@ -142,12 +142,20 @@ export const schemas = {
           film: z.string().min(1).max(120).describe('The film they picked.'),
           date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('The date they picked, as 2026-01-10.'),
           time: z.string().regex(/^\d{2}:\d{2}$/).describe('The showing they picked, as 19:30.'),
-          tickets: z.number().int().min(1).max(10).describe('How many tickets they asked for.'),
-          ticket_type: z.string().max(80).optional().describe('The ticket type they picked from the cinema page.'),
-          snack: z.string().max(80).optional().describe('The snack they picked, or none.'),
+          tickets: z.number().int().min(1).max(10).describe('How many tickets they asked for, in total.'),
+          ticket_type: z.string().max(160).optional().describe('One ticket type, or several with a quantity each, such as "2 Non Member, 1 Kids". Every type must be one the cinema page listed.'),
+          ticket_lines: z.array(z.object({
+            type: z.string().min(1).max(80),
+            quantity: z.number().int().min(1).max(10),
+          })).max(6).optional().describe('Ticket types and how many of each, when they want more than one type. Quantities must add up to tickets.'),
+          snack: z.string().max(240).optional().describe('One snack, several with a quantity each such as "2 Large Popcorn - Sugar, 1 Medium Popcorn", or none.'),
+          snacks: z.array(z.object({
+            name: z.string().min(1).max(80),
+            quantity: z.number().int().min(1).max(10),
+          })).max(6).optional().describe('Snacks and how many of each. Omit when snack is none.'),
         })
         .optional()
-        .describe('The cinema showing they picked. Ask film, date, time, tickets, ticket type and snack before passing this.'),
+        .describe('The cinema showing they picked. Ask film, date, time, how many tickets, which types and how many of each, and which snacks and how many of each. None is an answer for snacks.'),
       payment_method: z
         .string()
         .max(40)
@@ -602,10 +610,10 @@ export function createToolHandlers(options: {
                       : 'Show these to the person as a numbered list with their prices and ask which ones and how many of each. These are the live shelf: do not replace them with a web search or your own memory, and do not wait for the person to mention Bailey again. When they answer, call quote with item_id (or items: [{ item_id, quantity }, …]). Every line has to come from the same shop, so when the list spans several, ask which shop first.',
                 selection: cinema
                   ? {
-                      ask: 'Which cinema, which film, which date and time, which ticket type and which snack? Then ask first name, last name, email and phone. Do not fill any of those yourself.',
+                      ask: 'Which cinema, which film, which date and time, which ticket types and how many of each, and which snacks and how many of each? One of each is fine. None is an answer for snacks. Then ask first name, last name, email and phone. Do not fill any of those yourself.',
                       items: found.items.map((item) => ({ item_id: item.id, title: item.title })),
                       next_step:
-                        'If a line names a film and a time, state it. That is this week\'s schedule. Do not add a film or a time that is not listed. When they pick one, ask the ticket type and snack, then first name, last name, email and phone. Show that summary and wait for their yes. Then offer card or the account on the Nomba or Paystack page the cinema opened. card is filled by Agentcard, including the CVV; never ask for a card in chat. account is the details on that page, not one you invent. Watch until paid or unsuccessful and say which. The only link you send is approval_url when they pay by card.',
+                        'If a line names a film and a time, state it. That is this week\'s schedule. Do not add a film or a time that is not listed. When they pick one, ask the ticket types and how many of each, and the snacks and how many of each. One of each is fine. None is an answer for snacks. Then ask first name, last name, email and phone. Show that summary and wait for their yes. Then offer card or the account on the Nomba or Paystack page the cinema opened. card is filled by Agentcard, including the CVV; never ask for a card in chat. account is the details on that page, not one you invent. Watch until paid or unsuccessful and say which. The only link you send is approval_url when they pay by card.',
                     }
                   : travel
                     ? {
@@ -997,7 +1005,16 @@ export function createToolHandlers(options: {
       delivery: DeliveryInput;
       traveler?: { name: string; date_of_birth: string; gender: 'm' | 'f'; email: string; phone: string };
       guest?: { name?: string; first_name?: string; last_name?: string; email: string; phone: string };
-      showing?: { film: string; date: string; time: string; tickets: number; ticket_type?: string; snack?: string };
+      showing?: {
+        film: string;
+        date: string;
+        time: string;
+        tickets: number;
+        ticket_type?: string;
+        ticket_lines?: Array<{ type: string; quantity: number }>;
+        snack?: string;
+        snacks?: Array<{ name: string; quantity: number }>;
+      };
       special_requests?: string;
       quantity?: number;
       mode?: 'handoff' | 'browser';

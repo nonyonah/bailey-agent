@@ -5,6 +5,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { BookingAdapter, hotelItemId } from '../src/merchants/booking/adapter.ts';
+import { bookingSearchUrl } from '../src/merchants/booking/page.ts';
 import { CommerceError } from '../src/core/errors.ts';
 
 const context = { userId: 'ada', city: 'Enugu', device: 'desktop' as const };
@@ -56,6 +57,14 @@ describe('Booking.com search', () => {
     assert.equal(result.items[0]?.id, hotelItemId('Transcorp Hilton', stay));
     assert.match(result.note ?? '', /Booking\.com/);
     assert.doesNotMatch(JSON.stringify(result), /https?:/);
+  });
+
+  it('builds a Booking.com search for the stay they named, and does not put that URL in a quote', () => {
+    const url = new URL(bookingSearchUrl(stay));
+    assert.equal(url.hostname, 'www.booking.com');
+    assert.equal(url.searchParams.get('ss'), 'Enugu');
+    assert.equal(url.searchParams.get('checkin'), '2026-12-28');
+    assert.equal(url.searchParams.get('selected_currency'), 'NGN');
   });
 });
 

@@ -391,7 +391,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   registry.register(new CinemaAdapter());
   // Hotels are Booking.com. A rate is quoted only when that page stated one,
   // and the chat never gets a Booking.com link.
-  registry.register(new BookingAdapter());
+  registry.register(new BookingAdapter({ provider }));
   // Flights are opencommerce until a Wakanow API key arrives.
   // The page adapter is not registered: its search never returned a fare, and a
   // zero-price stub must not be offered as something Bailey can book.
