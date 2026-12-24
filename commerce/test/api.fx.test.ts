@@ -179,4 +179,34 @@ describe('the API converts at the rate the fx service states', async () => {
     assert.deepEqual(global.price, { amount: '20000.00', currency: 'NGN' });
     assert.deepEqual(global.price_original, { amount: '10.00', currency: 'USD' });
   });
+
+  it('prices a named dollar shelf in naira too, and says the quote in naira', async () => {
+    const response = await call('/v1/search', { query: 'plush', merchant: 'opencommerce', city: 'Lagos' });
+    const body = (await response.json()) as Record<string, any>;
+    assert.equal(response.status, 200, JSON.stringify(body));
+    assert.equal(body.items[0].merchant, 'opencommerce');
+    assert.deepEqual(body.items[0].price, { amount: '20000.00', currency: 'NGN' });
+    assert.deepEqual(body.items[0].price_original, { amount: '10.00', currency: 'USD' });
+
+    const quoted = await call('/v1/quote', {
+      item_id: 'opencommerce:p_plush@Amazon',
+      quantity: 1,
+      mode: 'handoff',
+      delivery: { type: 'address', address: ADDRESS },
+    });
+    const quote = (await quoted.json()) as Record<string, any>;
+    assert.equal(quoted.status, 200, JSON.stringify(quote));
+    // The store charges dollars; the person is told the naira it costs today.
+    assert.deepEqual(quote.total, { amount: '30.72', currency: 'USD' });
+    assert.deepEqual(quote.total_local, { amount: '61440.00', currency: 'NGN' });
+    assert.equal(quote.fx_rate, 2_000);
+  });
+
+  it('shows the rate it converted at on health, without waiting for the market', async () => {
+    const response = await fetch(`${base}/healthz`);
+    const body = (await response.json()) as Record<string, any>;
+    assert.equal(response.status, 200);
+    assert.equal(body.ok, true);
+    assert.deepEqual(body.fx, { rate: 2_000, source: 'fixed', at: null, age_seconds: null, error: null });
+  });
 });

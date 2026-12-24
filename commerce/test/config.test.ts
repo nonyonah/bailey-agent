@@ -74,6 +74,13 @@ describe('runtime config', async () => {
     assert.deepEqual(config.registry.get('konga').modes, ['handoff', 'browser']);
   });
 
+  it('runs on Base alone until the operator turns Solana on', async () => {
+    const baseOnly = boot(await env());
+    assert.equal(baseOnly.stocks.solanaEnabled, false);
+    const withSolana = boot(await env({ COMMERCE_SOLANA_ENABLED: 'true' }));
+    assert.equal(withSolana.stocks.solanaEnabled, true);
+  });
+
   it('reads the JForce tracker when the operator gives one', async () => {
     const config = boot(await env({
       JUMIA_AFFILIATE_LINK:

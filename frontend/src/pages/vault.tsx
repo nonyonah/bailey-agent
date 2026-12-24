@@ -10,7 +10,14 @@ import {
 import { FlowShell } from "@/flow/shell";
 import {
   amountText,
+  cleanMoney,
+  convertValues,
+  currencySymbol,
+  editableMoney,
+  grouped as groupDigits,
+  rateText,
   toNumbers,
+  type DisplayCurrency,
   type LimitFieldView,
   type LimitKey,
 } from "@/lib/limits";
@@ -33,48 +40,108 @@ type State =
 
 const GROUPS: Array<{ id: string; title: string; keys: LimitKey[] }> = [
   { id: "move", title: "Move stablecoins", keys: ["send_usdc"] },
+  { id: "shop", title: "Shop in stores", keys: ["shop_per_order"] },
   { id: "buy", title: "Buy tokenized stocks", keys: ["buy_per_usd", "buy_weekly_usd"] },
 ];
 
 const CAPTION: Partial<Record<LimitKey, string>> = {
   send_usdc: "Max per transfer",
+  shop_per_order: "Max per order",
   buy_per_usd: "Max per order",
   buy_weekly_usd: "Max per week",
 };
 
+/** The numbers the saved card repeats, in the order the page shows them. */
+const LEAD: LimitKey[] = ["send_usdc", "shop_per_order", "buy_per_usd"];
+
 function LimitInput({
   field,
   value,
+  currency,
   onChange,
   disabled,
   caption,
 }: {
   field: { label: string; usd: boolean; unit: string; help: string };
   value: string;
+  currency: DisplayCurrency;
   onChange: (next: string) => void;
   disabled: boolean;
   caption: string;
 }) {
+  // While the field is being edited it shows plain digits, so a cursor lands where
+  // it was tapped and a delete removes one digit; at rest it is grouped and to two
+  // decimals, as a statement reads it.
+  const [draft, setDraft] = useState<string | null>(null);
   return (
     <label className="flow-field">
       <span className="flow-input-shell">
-        {field.usd ? <span className="flow-unit">$</span> : null}
+        <span className="flow-unit">{currencySymbol(currency)}</span>
         <input
           className="flow-input"
           inputMode="decimal"
           autoComplete="off"
           spellCheck={false}
-          value={value}
+          value={draft ?? groupDigits(value)}
           disabled={disabled}
-          onChange={(event) => onChange(event.target.value.replace(/[^0-9.]/g, ""))}
+          onFocus={() => setDraft(editableMoney(value))}
+          onBlur={() => {
+            setDraft(null);
+            // At rest a field reads as money: two decimals, no half-typed dot.
+            const amount = Number(value);
+            if (value !== "" && Number.isFinite(amount)) {
+              const fixed = amount.toFixed(2);
+              if (fixed !== value) onChange(fixed);
+            }
+          }}
+          onChange={(event) => {
+            const next = cleanMoney(event.target.value);
+            setDraft(next);
+            onChange(next);
+          }}
           aria-label={field.label}
         />
-        <span className="flow-unit">{field.unit}</span>
+        <span className="flow-unit">{currency}</span>
       </span>
       <span className="flow-help" title={field.help}>
         {caption}
       </span>
     </label>
+  );
+}
+
+/** The switch that decides which money every limit is shown in. */
+function CurrencySwitch({
+  currency,
+  rate,
+  disabled,
+  onChange,
+}: {
+  currency: DisplayCurrency;
+  rate: number;
+  disabled: boolean;
+  onChange: (next: DisplayCurrency) => void;
+}) {
+  return (
+    <div className="flow-section">
+      <div className="flow-currency">
+        <span className="flow-label">Show amounts in</span>
+        <div className="flow-segment" role="group" aria-label="Currency">
+          {(["NGN", "USD"] as const).map((option) => (
+            <button
+              key={option}
+              type="button"
+              aria-pressed={currency === option}
+              disabled={disabled}
+              onClick={() => onChange(option)}
+            >
+              {option}
+            </button>
+          ))}
+        </div>
+      </div>
+      <p className="flow-help">Converted at ₦{rateText(rate)} per dollar.</p>
+    </div>
   );
 }
 
@@ -86,6 +153,10 @@ export function VaultPage() {
   const [saving, setSaving] = useState(false);
   const [adding, setAdding] = useState(false);
   const [cancelled, setCancelled] = useState(false);
+  const [currency, setCurrency] = useState<DisplayCurrency>("NGN");
+  const [rate, setRate] = useState(1);
+  const [dirty, setDirty] = useState<ReadonlySet<LimitKey>>(new Set());
+  const dismiss = useCallback(() => setCancelled(true), []);
   const query = window.location.search;
 
   useEffect(() => {
@@ -109,12 +180,15 @@ export function VaultPage() {
           return;
         }
         setState({ kind: "ready", data: body });
+        setCurrency(body.currency);
+        setRate(body.fx_rate);
         const numbers = toNumbers(body.limits, body.fields);
         setValues(
           Object.fromEntries(
-            body.fields.map((field) => [field.key, amountText(field, numbers[field.key])]),
+            body.fields.map((field) => [field.key, amountText(numbers[field.key])]),
           ) as Record<LimitKey, string>,
         );
+        setDirty(new Set());
       } catch {
         if (live) setState({ kind: "closed", reason: "Bailey could not be reached. Try again in a moment." });
       }
@@ -135,28 +209,43 @@ export function VaultPage() {
     setSaving(true);
     setProblem(null);
     try {
+      // Only what was typed is sent, in the currency on screen; the fields left
+      // alone keep the number they already had.
+      const typed = Object.fromEntries([...dirty].map((key) => [key, values[key]]));
       const response = await fetch("/vault", {
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify({ ...signedFields(), values }),
+        body: JSON.stringify({ ...signedFields(), values: typed, currency }),
       });
       const answer = (await response.json()) as {
         saved?: boolean;
         limits?: VaultPageData["limits"];
+        fields?: LimitFieldView[];
+        currency?: DisplayCurrency;
+        fx_rate?: number;
         message?: string;
       };
       if (!response.ok || !answer.saved) {
         setProblem(answer.message ?? "Those numbers could not be saved.");
         return;
       }
-      const next = answer.limits ? toNumbers(answer.limits, data.fields) : toNumbers(data.limits, data.fields);
+      const fields = answer.fields ?? data.fields;
+      const shownCurrency = answer.currency ?? currency;
+      const next = answer.limits ? toNumbers(answer.limits, fields) : toNumbers(data.limits, fields);
       const nextValues = Object.fromEntries(
-        data.fields.map((field) => [field.key, amountText(field, next[field.key])]),
+        fields.map((field) => [field.key, amountText(next[field.key])]),
       ) as Record<LimitKey, string>;
-      if (answer.limits) setValues(nextValues);
-      const lead = data.fields
-        .filter((field) => field.key === "send_usdc" || field.key === "buy_per_usd")
-        .map((field) => `${field.label}: $${nextValues[field.key]} ${field.unit}`)
+      if (answer.limits) {
+        setValues(nextValues);
+        setCurrency(shownCurrency);
+        if (answer.fx_rate) setRate(answer.fx_rate);
+        setState({ kind: "ready", data: { ...data, limits: answer.limits, fields } });
+        setDirty(new Set());
+      }
+      const lead = LEAD
+        .map((key) => fields.find((field) => field.key === key))
+        .filter((field): field is LimitFieldView => field !== undefined)
+        .map((field) => `${field.label}: ${currencySymbol(shownCurrency)}${groupDigits(nextValues[field.key])} ${shownCurrency}`)
         .join(" · ");
       setSaved({ lead });
     } catch {
@@ -164,7 +253,7 @@ export function VaultPage() {
     } finally {
       setSaving(false);
     }
-  }, [state, values, signedFields]);
+  }, [state, values, signedFields, dirty, currency]);
 
   const addCard = useCallback(async () => {
     setAdding(true);
@@ -245,7 +334,7 @@ export function VaultPage() {
   }
 
   return (
-    <FlowShell dismissible={!saving && !adding} onDismiss={() => setCancelled(true)}>
+    <FlowShell dismissible={!saving && !adding} onDismiss={dismiss}>
       <FlowCard
         title="Your card vault"
         lede="The card you stored, and the limits Bailey answers to."
@@ -296,10 +385,21 @@ export function VaultPage() {
             Bailey limits
           </h2>
           <p className="flow-help">
-            What your own wallet may move and what stock buys may spend. You set these; Bailey enforces
-            them.
+            What your own wallet may move, what a shopping order may cost and what stock buys may
+            spend. You set these; Bailey enforces them.
           </p>
         </div>
+
+        <CurrencySwitch
+          currency={currency}
+          rate={rate}
+          disabled={saving}
+          onChange={(next) => {
+            if (next === currency) return;
+            setValues((current) => (current ? convertValues(current, currency, next, rate) : current));
+            setCurrency(next);
+          }}
+        />
 
         {grouped.map((group) => (
           <div className="flow-section" key={group.id}>
@@ -310,12 +410,14 @@ export function VaultPage() {
               <LimitInput
                 key={field.key}
                 field={field}
+                currency={currency}
                 caption={CAPTION[field.key] ?? field.label}
                 value={values?.[field.key] ?? "0"}
                 disabled={saving}
-                onChange={(next) =>
-                  setValues((current) => (current ? { ...current, [field.key]: next } : current))
-                }
+                onChange={(next) => {
+                  setValues((current) => (current ? { ...current, [field.key]: next } : current));
+                  setDirty((current) => new Set(current).add(field.key));
+                }}
               />
             ))}
           </div>
@@ -332,8 +434,8 @@ export function VaultPage() {
           <div className="flow-section">
             <span className="flow-label">Bailey's own limits</span>
             <p className="flow-help" style={{ color: "var(--flow-ink)" }}>
-              They bound your own Bailey wallet: a USDC transfer, and tokenized stock buys. They never
-              cap your card.
+              They bound your own Bailey wallet: a USDC transfer, a shopping order, and tokenized stock
+              buys. They never cap your card.
             </p>
           </div>
         </div>

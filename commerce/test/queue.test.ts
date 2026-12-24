@@ -72,4 +72,19 @@ describe('merchant queue', async () => {
     assert.equal(await queue.run('jumia', async () => 'fine'), 'fine');
     assert.equal(queue.active, 0);
   });
+
+  it('gives a named merchant its own longer window', async () => {
+    const queue = new MerchantQueue({ timeoutMs: 20, timeouts: { opencommerce: 200 } });
+    await assert.rejects(
+      () => queue.run('jumia', () => new Promise(() => undefined)),
+      (error: Error & { code?: string }) => error.code === 'store_unavailable',
+    );
+    assert.equal(
+      await queue.run('opencommerce', async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return 'slow but fine';
+      }),
+      'slow but fine',
+    );
+  });
 });

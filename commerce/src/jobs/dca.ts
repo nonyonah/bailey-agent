@@ -41,6 +41,8 @@ export interface DcaDeps {
   readonly signer?: StockSigner | null;
   /** The Solana rail: a plan whose chain is `solana` is filled here instead. */
   readonly solana?: SolanaDcaDeps | null;
+  /** False when Solana is switched off: its plans wait instead of running or failing. */
+  readonly solanaEnabled?: boolean;
   readonly now?: () => number;
   readonly sampleIntervalSeconds?: number;
   /** Told about each finished plan run, so a person hears about a scheduled buy. */
@@ -82,7 +84,9 @@ export async function runDuePlans(deps: DcaDeps, limit = 10): Promise<DcaReport>
   await trackPrices(deps, now);
   await deps.store.pruneStockQuotes(now - RETENTION_DAYS * 86_400_000);
 
-  for (const plan of await deps.store.stockPlansDue(now, limit)) {
+  // With Solana switched off its plans are left alone rather than run or failed:
+  // they wait, untouched, and resume if the rail is turned back on.
+  for (const plan of await deps.store.stockPlansDue(now, limit, deps.solanaEnabled === false ? 'base' : undefined)) {
     report.due += 1;
     const advance = () => deps.store.updateStockPlan(plan.id, { nextRunAt: nextRunAfter(plan.frequency, now) }, now);
     const rule = storedRule(plan.rule);
@@ -106,7 +110,7 @@ export async function runDuePlans(deps: DcaDeps, limit = 10): Promise<DcaReport>
           tokensAtomic: null,
           now,
         });
-        advance();
+        await advance();
         await deps.notify?.({
           planId: plan.id,
           userRefHash: plan.userRefHash,
@@ -124,7 +128,7 @@ export async function runDuePlans(deps: DcaDeps, limit = 10): Promise<DcaReport>
         ? await buyOnSolana(deps, plan.userRefHash, plan.symbol, usdcAmount, plan.id)
         : await buyStock(deps, { userRefHash: plan.userRefHash, token, usdcAmount, planId: plan.id });
       report.bought += 1;
-      advance();
+      await advance();
       await deps.notify?.({
         planId: plan.id,
         userRefHash: plan.userRefHash,
@@ -145,7 +149,7 @@ export async function runDuePlans(deps: DcaDeps, limit = 10): Promise<DcaReport>
       if (failure.code === 'not_found') {
         await deps.store.updateStockPlan(plan.id, { active: false }, now);
       } else {
-        advance();
+        await advance();
       }
       await deps.notify?.({
         planId: plan.id,
@@ -189,6 +193,7 @@ function priceDeps(deps: DcaDeps): { dex: StockDex; signer?: StockSigner | null;
 async function trackPrices(deps: DcaDeps, now: number): Promise<void> {
   const interval = (deps.sampleIntervalSeconds ?? DEFAULT_SAMPLE_INTERVAL_SECONDS) * 1000;
   for (const { symbol, chain } of await deps.store.stockPlanTargets()) {
+    if (chain === 'solana' && deps.solanaEnabled === false) continue;
     try {
       const latest = await deps.store.latestStockQuote(symbol);
       if (latest && now - latest.at < interval) continue;

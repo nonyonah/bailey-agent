@@ -14,6 +14,11 @@ export interface Address {
   readonly city: string;
   readonly state: string;
   readonly landmark?: string;
+  /** Where a store that emails the receipt or asks before it ships reaches them. */
+  readonly email?: string;
+  readonly postalCode?: string;
+  /** ISO 3166-1 alpha-2, in capitals. */
+  readonly country?: string;
 }
 
 export interface Coordinates {
@@ -207,6 +212,11 @@ export interface QuoteTerms {
   readonly paymentMethod: string;
   readonly mode: OrderMode;
   readonly delivery: { readonly summary: string; readonly targetHash: string };
+  /**
+   * Who is flying, when this quote is a seat. The booking asks for them again
+   * even after the quote priced, and the confirm has to answer with the same person.
+   */
+  readonly traveler?: Traveler;
   readonly createdAt: number;
   readonly expiresAt: number;
   /**
@@ -223,11 +233,19 @@ export interface StartOrderRequest {
   readonly maxSpend: Money;
   /** Salted hash only. The store never receives the caller's user reference. */
   readonly userRefHash: string;
+  /**
+   * The shopper's own id in the vault, when one is linked. A store that asks for
+   * identity verification is answered with the page that finishes it, read for
+   * this shopper; without the id the refusal stands and no link can be fetched.
+   */
+  readonly vaultUserId?: string;
 }
 
 export interface MerchantOrderRef {
   readonly merchantOrderId: string;
   readonly url?: string;
+  /** What the store said when it placed the order, in its own words. */
+  readonly reply?: string;
 }
 
 export interface MerchantStatus {

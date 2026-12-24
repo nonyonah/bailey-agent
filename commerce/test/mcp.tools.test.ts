@@ -32,8 +32,10 @@ function recorder() {
     async stockLimits(userRef: string) {
       seen.push({ tool: 'stockLimits', userRef });
       return {
-        limits: { buy_per_usd: '2.00', buy_weekly_usd: '10.00', send_usdc: '25', send_eth: '0.05', send_sol: '0.05', updated_at: null },
+        limits: { buy_per_usd: '2.00', buy_weekly_usd: '10.00', send_usdc: '25', shop_per_order: '50000.00', send_eth: '0.05', send_sol: '0.05', currency: 'NGN', updated_at: null },
         fields: [],
+        currency: 'NGN',
+        fx_rate: 1397.54,
         url: 'https://bailey.test/limits?u=' + 'a'.repeat(40),
         expires_at: '2026-12-19T00:00:00.000Z',
         note: '',
@@ -435,8 +437,30 @@ describe('the store path tools', () => {
     assert.match(String(bought.next_step), /approve with their passkey/i);
   });
 
-  it('says plainly when a store is not one the card path can drive', async () => {
-    const { client } = storeRecorder();
+  it('carries the traveler into the quote a flight buy makes', async () => {
+    const { client, seen } = storeRecorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'photon:+2348000000000' });
+    const bought = text(await handlers.buy({
+      item_id: 'opencommerce:p_flight_1@Airline',
+      delivery: { address: ADDRESS },
+      traveler: { name: 'Nonso Onah', date_of_birth: '1990-05-12', gender: 'm', email: 'nonso@example.com', phone: '+2348012345678' },
+      max_spend: { amount: '145.76', currency: 'USD' },
+      idempotency_key: 'k-flight',
+    }));
+
+    assert.equal(bought.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
+    const quote = seen.find((entry) => entry.tool === 'quote')?.args as { options?: Record<string, unknown> };
+    assert.deepEqual(quote.options?.traveler, {
+      name: 'Nonso Onah',
+      dateOfBirth: '1990-05-12',
+      gender: 'm',
+      email: 'nonso@example.com',
+      phone: '+2348012345678',
+    });
+  });
+
+  it('refuses cleanly when a store is not one the card path can drive', async () => {
+    const { client, seen } = storeRecorder();
     const refusing = {
       ...client,
       async payVault() {
@@ -444,16 +468,20 @@ describe('the store path tools', () => {
       },
     } as unknown as typeof client;
     const handlers = createToolHandlers({ client: refusing, defaultUserRef: 'photon:+2348000000000' });
-    const bought = text(await handlers.buy({
+    const result = await handlers.buy({
       item_id: 'chowdeck:123377:1732136',
       delivery: { address: ADDRESS },
       max_spend: { amount: '16000.00', currency: 'NGN' },
       idempotency_key: 'k-card-2',
-    }));
+    });
+    const refused = text(result);
 
-    assert.equal(bought.approval_url, undefined);
-    assert.match(String(bought.next_step), /not one the card path can drive/i);
-    assert.match(String(bought.next_step), /do not say the order is placed/i);
+    assert.equal(result.isError, true, 'an order nothing can pay is refused, not left awaiting a person');
+    assert.equal(refused.error, 'merchant_unsupported');
+    assert.match(String(refused.detail), /not one the card path can drive/i);
+    assert.match(String(refused.detail), /nothing was paid and nothing was ordered/i);
+    assert.equal(refused.order_id, 'ord_000000000000000000000002');
+    assert.ok(seen.some((entry) => entry.tool === 'cancelOrder'), 'the unpayable order is cancelled so its hold is released');
   });
 
   it('falls back to the store own card step when the generic one cannot drive it', async () => {
@@ -497,6 +525,180 @@ describe('the store path tools', () => {
     const sent = seen[0]?.args as Record<string, any>;
     assert.equal(sent.orderId, 'ord_000000000000000000000001');
     assert.equal(sent.delivery.street, '12 Admiralty Way');
+  });
+
+  it('hands the person the verification link when the store needs their identity verified', async () => {
+    const { client } = storeRecorder();
+    const verifying = {
+      ...client,
+      async payVault(orderId: string) {
+        return {
+          order_id: orderId, status: 'awaiting_verification', authorization_id: null,
+          verification_url: 'https://in.sumsub.com/websdk/p/kyc_1', kyc_status: 'requires_verification',
+          next_step: 'send the link',
+        };
+      },
+    } as unknown as typeof client;
+    const delivered: string[] = [];
+    const handlers = createToolHandlers({
+      client: verifying,
+      defaultUserRef: 'photon:+2348000000000',
+      deliverLink: async (link) => void delivered.push(link.url),
+    });
+    const bought = text(await handlers.buy({
+      item_id: 'opencommerce:p_flight_1@Airline',
+      delivery: { address: ADDRESS },
+      max_spend: { amount: '145.76', currency: 'USD' },
+      idempotency_key: 'k-kyc',
+    }));
+    assert.equal(bought.verification_url, 'https://in.sumsub.com/websdk/p/kyc_1');
+    assert.deepEqual(delivered, ['https://in.sumsub.com/websdk/p/kyc_1']);
+    assert.match(String(bought.next_step), /verify their identity/i);
+
+    const paid = text(await handlers.payWithVault({ order_id: 'ord_000000000000000000000001', delivery: { address: ADDRESS } }));
+    assert.equal(paid.verification_url, 'https://in.sumsub.com/websdk/p/kyc_1');
+    assert.match(String(paid.next_step), /verify their identity/i);
+    assert.match(String(paid.next_step), /card provider/i);
+  });
+
+  it('stops an opencommerce buy and explains why before anything is ordered', async () => {
+    const { client, seen } = storeRecorder();
+    const checking = {
+      ...client,
+      async quote(itemId: string, delivery: unknown, options: unknown) {
+        seen.push({ tool: 'quote', args: { itemId, delivery, options } });
+        return {
+          quote_id: 'qte_000000000000000000000001', merchant: 'opencommerce', title: 'Lagos to Abuja',
+          quantity: 1, unit_price: { amount: '145.76', currency: 'USD' },
+          subtotal: { amount: '145.76', currency: 'USD' },
+          fees: { delivery: { amount: '0.00', currency: 'USD' }, service: { amount: '0.00', currency: 'USD' }, other: [] },
+          delivery: 'Lagos', total: { amount: '145.76', currency: 'USD' }, total_is_final: true,
+          payment_method: 'vaulted_card', mode: 'handoff',
+        };
+      },
+      async identity(userRef: string) {
+        seen.push({ tool: 'identity', args: userRef });
+        return {
+          status: 'requires_verification',
+          verification_url: 'https://in.sumsub.com/websdk/p/kyc_open',
+          why: 'A flight needs the card provider to verify your identity first.',
+          next_step: 'Send the verification link as a message of its own and explain why.',
+        };
+      },
+    } as unknown as typeof client;
+    const delivered: string[] = [];
+    const handlers = createToolHandlers({
+      client: checking,
+      defaultUserRef: 'photon:+2348000000000',
+      deliverLink: async (link) => void delivered.push(link.url),
+    });
+    const bought = text(await handlers.buy({
+      item_id: 'opencommerce:p_flight_1@Airline',
+      delivery: { address: ADDRESS },
+      max_spend: { amount: '145.76', currency: 'USD' },
+      idempotency_key: 'k-kyc-first',
+    }));
+    assert.equal(bought.status, 'awaiting_verification');
+    assert.equal(bought.verification_url, 'https://in.sumsub.com/websdk/p/kyc_open');
+    assert.match(String(bought.why), /card provider/);
+    assert.deepEqual(delivered, ['https://in.sumsub.com/websdk/p/kyc_open']);
+    assert.equal(seen.some((entry) => entry.tool === 'createOrder' || entry.tool === 'payVault'), false);
+  });
+
+  it('does not block an opencommerce buy when the identity check has not started', async () => {
+    const { client, seen } = storeRecorder();
+    const checking = {
+      ...client,
+      async quote(itemId: string, delivery: unknown, options: unknown) {
+        seen.push({ tool: 'quote', args: { itemId, delivery, options } });
+        return {
+          quote_id: 'qte_000000000000000000000001', merchant: 'opencommerce', title: 'Ofada + Asun',
+          quantity: 1, unit_price: { amount: '15236.95', currency: 'NGN' },
+          subtotal: { amount: '15236.95', currency: 'NGN' },
+          fees: { delivery: { amount: '0.00', currency: 'NGN' }, service: { amount: '0.00', currency: 'NGN' }, other: [] },
+          delivery: 'Lagos, Lagos', total: { amount: '15236.95', currency: 'NGN' }, total_is_final: true,
+          payment_method: 'vaulted_card', mode: 'browser',
+        };
+      },
+      async identity(userRef: string) {
+        seen.push({ tool: 'identity', args: userRef });
+        return { status: 'not_started', verification_url: null, why: 'why', next_step: 'explain why' };
+      },
+    } as unknown as typeof client;
+    const handlers = createToolHandlers({ client: checking, defaultUserRef: 'photon:+2348000000000' });
+    const bought = text(await handlers.buy({
+      item_id: 'opencommerce:p_1',
+      delivery: { address: ADDRESS },
+      max_spend: { amount: '15236.95', currency: 'NGN' },
+      idempotency_key: 'k-kyc-later',
+    }));
+    assert.equal(bought.order_id, 'ord_000000000000000000000002');
+    assert.ok(seen.some((entry) => entry.tool === 'payVault'));
+  });
+
+  it('hands a Konga browser buy the approval link and does not send the model to pay_with_vault', async () => {
+    const { client, seen } = storeRecorder();
+    const konga = {
+      ...client,
+      async quote(itemId: string, delivery: unknown, options: unknown) {
+        seen.push({ tool: 'quote', args: { itemId, delivery, options } });
+        return {
+          quote_id: 'qte_000000000000000000000001', merchant: 'konga', title: 'Wireless Earbuds',
+          quantity: 1, unit_price: { amount: '7500.00', currency: 'NGN' },
+          subtotal: { amount: '7500.00', currency: 'NGN' },
+          fees: { delivery: { amount: '0.00', currency: 'NGN' }, service: { amount: '0.00', currency: 'NGN' }, other: [] },
+          delivery: 'Enugu', total: { amount: '7500.00', currency: 'NGN' }, total_is_final: true,
+          payment_method: 'vaulted_card', mode: 'browser',
+        };
+      },
+      async createOrder(input: Record<string, unknown>) {
+        seen.push({ tool: 'createOrder', args: input });
+        return {
+          order_id: 'ord_000000000000000000000003', status: 'awaiting_user', merchant: 'konga',
+          title: 'Wireless Earbuds', quantity: 1, total: { amount: '7500.00', currency: 'NGN' },
+          approval_required: true, approved: false, receipt: null, updated_at: '2026-12-23T00:00:00.000Z',
+          approval_url: 'https://review.bailey.test/approve?order=ord_konga',
+          next_step: 'Once they approve this ceiling with their passkey, call pay_card with this order id to drive Konga\'s checkout.',
+        };
+      },
+    } as unknown as typeof client;
+    const delivered: string[] = [];
+    const handlers = createToolHandlers({
+      client: konga,
+      defaultUserRef: 'photon:+2348000000000',
+      deliverLink: async (link) => void delivered.push(link.url),
+    });
+    const bought = text(await handlers.buy({
+      item_id: 'konga:earbuds',
+      delivery: { address: ADDRESS },
+      mode: 'browser',
+      max_spend: { amount: '10000.00', currency: 'NGN' },
+      idempotency_key: 'k-konga',
+    }));
+    assert.equal(bought.approval_url, 'https://review.bailey.test/approve?order=ord_konga');
+    assert.match(String(bought.next_step), /pay_card/i);
+    assert.doesNotMatch(String(bought.next_step), /call pay_with_vault with this order id/i);
+    assert.deepEqual(delivered, ['https://review.bailey.test/approve?order=ord_konga']);
+    assert.equal(seen.some((entry) => entry.tool === 'payVault'), false);
+  });
+
+  it('drives the store own card step from pay_with_vault when the generic checkout cannot', async () => {
+    const { client, seen } = storeRecorder();
+    const driving = {
+      ...client,
+      async payVault() {
+        throw Object.assign(new Error('this order has no store page to drive'), { code: 'merchant_unsupported' });
+      },
+      async payCard(orderId: string) {
+        seen.push({ tool: 'payCard', args: orderId });
+        return { order_id: orderId, status: 'paying' as const };
+      },
+    } as unknown as typeof client;
+    const handlers = createToolHandlers({ client: driving, defaultUserRef: 'photon:+2348000000000' });
+    const paid = text(await handlers.payWithVault({ order_id: 'ord_000000000000000000000001', delivery: { address: ADDRESS } }));
+    assert.equal(paid.status, 'paying');
+    assert.match(String(paid.next_step), /call pay_card/i);
+    assert.ok(seen.some((entry) => entry.tool === 'payCard'));
   });
 
   it('reads the store page and passes on the waybill without overclaiming', async () => {
@@ -661,6 +863,15 @@ describe('clearing a cart a store is holding', async () => {
     assert.match(body.next_step, /Removed 2 lines/);
   });
 
+  it('clears an opencommerce purchase without a vendor id', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const body = text(await handlers.clearCart({ merchant: 'opencommerce' })) as { cleared: number; next_step: string };
+    assert.equal(body.cleared, 2);
+    assert.deepEqual(seen, [{ tool: 'clearCart', userRef: 'person-7', args: { merchant: 'opencommerce', vendorId: undefined } }]);
+    assert.match(body.next_step, /open purchase was dropped/i);
+  });
+
   it('refuses when it cannot tell which shop cart to empty', async () => {
     const { seen, client } = recorder();
     const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
@@ -727,5 +938,108 @@ describe('a search asked where the person is', async () => {
     const body = text(await handlers.search({ query: 'rice' })) as { merchant: string; city: string | null };
     assert.equal(body.merchant, 'supermart');
     assert.equal(body.city, null);
+  });
+});
+
+describe('repeat buys granted by the person', async () => {
+  const ADDRESS = { name: 'Nonso Onah', phone: '+2348012345678', street: '12 Admiralty Way', city: 'Lekki', state: 'Lagos' };
+  const grant = {
+    grant_id: 'rgr_000000000000000000000001',
+    status: 'pending_approval' as const,
+    merchant: 'opencommerce',
+    item_id: 'opencommerce:p_1@Amazon',
+    title: 'Rice 5kg',
+    quantity: 1,
+    max_per_order: { amount: '25000.00', currency: 'NGN' },
+    max_runs: 3,
+    runs_used: 0,
+    runs_left: 3,
+    expires_at: '2027-01-21T00:00:00.000Z',
+    approved_at: null,
+    summary: 'Repeat buys of Rice 5kg at opencommerce: up to 25000.00 NGN per order, 3 orders, until 2027-01-21.',
+    approval_url: 'https://bailey.test/approve?grant=rgr_000000000000000000000001&u=u_x&until=1&sig=' + 'a'.repeat(40),
+    terms: {},
+    terms_hash: 'h',
+    link_expires_at: '2026-12-23T00:00:00.000Z',
+    next_step: '',
+  };
+
+  it('asks for a grant and hands the person the passkey link, never approving it itself', async () => {
+    const seen: string[] = [];
+    const client = {
+      async requestRepeatGrant(input: Record<string, unknown>) {
+        seen.push(`request:${String(input.userRef)}:${String(input.itemId)}`);
+        return grant;
+      },
+      async repeatGrants(userRef: string) {
+        seen.push(`list:${userRef}`);
+        return { grants: [grant], note: '' };
+      },
+      async revokeRepeatGrant(grantId: string, userRef: string) {
+        seen.push(`revoke:${grantId}:${userRef}`);
+        return { ...grant, status: 'revoked' as const, revoked: true, next_step: '' };
+      },
+    } as unknown as Parameters<typeof createToolHandlers>[0]['client'];
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-9' });
+
+    const asked = text(await handlers.repeatGrant({
+      action: 'request',
+      merchant: 'opencommerce',
+      item_id: 'opencommerce:p_1@Amazon',
+      title: 'Rice 5kg',
+      max_per_order: { amount: '25000.00', currency: 'NGN' },
+    }));
+    assert.equal(asked.status, 'pending_approval');
+    assert.match(String(asked.approval_url), /\/approve\?grant=rgr_/);
+    assert.match(String(asked.next_step), /passkey/);
+    assert.match(String(asked.next_step), /cannot approve it/);
+    assert.match(String(asked.next_step), /no one else can grant it/);
+
+    const listed = text(await handlers.repeatGrant({ action: 'list' })) as { grants: unknown[]; next_step?: string };
+    assert.equal(listed.grants.length, 1);
+    assert.match(String(listed.next_step), /approved it with their passkey/);
+
+    const revoked = text(await handlers.repeatGrant({ action: 'revoke', grant_id: grant.grant_id }));
+    assert.equal(revoked.status, 'revoked');
+    assert.deepEqual(seen, ['request:person-9:opencommerce:p_1@Amazon', 'list:person-9', `revoke:${grant.grant_id}:person-9`]);
+  });
+
+  it('passes the grant into a repeat buy, and places it without an approval link', async () => {
+    const seen: Array<{ tool: string; args: unknown }> = [];
+    const client = {
+      async quote() {
+        return {
+          quote_id: 'qte_000000000000000000000001', merchant: 'opencommerce', title: 'Rice 5kg',
+          quantity: 1, unit_price: { amount: '12000.00', currency: 'NGN' },
+          subtotal: { amount: '12000.00', currency: 'NGN' },
+          fees: { delivery: { amount: '0.00', currency: 'NGN' }, service: { amount: '0.00', currency: 'NGN' }, other: [] },
+          delivery: 'Lekki, Lagos', total: { amount: '12000.00', currency: 'NGN' }, total_is_final: true,
+          payment_method: 'merchant_checkout', mode: 'handoff',
+        };
+      },
+      async createOrder(input: Record<string, unknown>) {
+        seen.push({ tool: 'createOrder', args: input });
+        return {
+          order_id: 'ord_000000000000000000000002', status: 'awaiting_user', merchant: 'opencommerce',
+          title: 'Rice 5kg', quantity: 1, total: { amount: '12000.00', currency: 'NGN' },
+          approval_required: false, approved: true, receipt: null, updated_at: '2026-12-22T00:00:00.000Z',
+          repeat_grant: { ...grant, status: 'active' as const, runs_used: 1, runs_left: 2 },
+        };
+      },
+    } as unknown as Parameters<typeof createToolHandlers>[0]['client'];
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-9' });
+    const bought = text(await handlers.buy({
+      item_id: 'opencommerce:p_1@Amazon',
+      delivery: { address: ADDRESS },
+      max_spend: { amount: '12000.00', currency: 'NGN' },
+      idempotency_key: 'k-grant-1',
+      repeat_grant_id: grant.grant_id,
+    })) as { approval_url?: string; repeat_grant?: { runs_left: number }; next_step?: string };
+    assert.equal(bought.approval_url, undefined);
+    assert.equal(bought.repeat_grant?.runs_left, 2);
+    assert.match(String(bought.next_step), /repeat grant covers this order/i);
+    assert.match(String(bought.next_step), /place_order/);
+    const created = seen.find((entry) => entry.tool === 'createOrder')?.args as Record<string, unknown>;
+    assert.equal(created.repeatGrantId, grant.grant_id);
   });
 });

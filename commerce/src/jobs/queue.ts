@@ -14,11 +14,18 @@ export interface MerchantQueueOptions {
   readonly concurrency?: number;
   /** How long one job may run. Defaults to 60 seconds. */
   readonly timeoutMs?: number;
+  /**
+   * How long one job may run for a named merchant, when its own work is slower
+   * than the default. opencommerce is one HTTP call with a 110-second budget on
+   * Agentcard's side, so it is given longer than a browser run.
+   */
+  readonly timeouts?: Readonly<Record<string, number>>;
 }
 
 export class MerchantQueue {
   readonly #concurrency: number;
   readonly #timeoutMs: number;
+  readonly #timeouts: Readonly<Record<string, number>>;
   readonly #tails = new Map<string, Promise<unknown>>();
   #active = 0;
   readonly #waiting: Array<() => void> = [];
@@ -26,6 +33,7 @@ export class MerchantQueue {
   constructor(options: MerchantQueueOptions = {}) {
     this.#concurrency = Math.max(1, options.concurrency ?? 2);
     this.#timeoutMs = Math.max(1, options.timeoutMs ?? 60_000);
+    this.#timeouts = options.timeouts ?? {};
   }
 
   get active(): number {
@@ -34,11 +42,12 @@ export class MerchantQueue {
 
   async run<T>(merchant: string, work: () => Promise<T>): Promise<T> {
     const previous = this.#tails.get(merchant) ?? Promise.resolve();
+    const timeoutMs = Math.max(1, this.#timeouts[merchant] ?? this.#timeoutMs);
     // FIFO per merchant, so two runs of one store never share a cart.
     const job = previous.then(async () => {
       await this.#acquire();
       try {
-        return await this.#withTimeout(work);
+        return await this.#withTimeout(work, timeoutMs);
       } finally {
         this.#release();
       }
@@ -64,7 +73,7 @@ export class MerchantQueue {
     this.#waiting.shift()?.();
   }
 
-  async #withTimeout<T>(work: () => Promise<T>): Promise<T> {
+  async #withTimeout<T>(work: () => Promise<T>, timeoutMs: number): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
@@ -72,7 +81,7 @@ export class MerchantQueue {
         new Promise<never>((_, reject) => {
           timer = setTimeout(
             () => reject(new CommerceError('store_unavailable', 'the merchant did not answer in time; treat the outcome as unknown')),
-            this.#timeoutMs,
+            timeoutMs,
           );
         }),
       ]);

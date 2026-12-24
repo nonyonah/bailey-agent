@@ -39,7 +39,7 @@ import { payoutFromEnv, type PayoutRail } from './payments/rails.ts';
 import { StockCatalogue } from './stocks/api.ts';
 import { BaseChain, type ChainReader } from './stocks/chain.ts';
 import { dexFromEnv, type StockDex } from './stocks/dex.ts';
-import { stockRulesFromEnv, type StockRules } from './stocks/limits.ts';
+import { flag, stockRulesFromEnv, type StockRules } from './stocks/limits.ts';
 import { privySignerFromEnv } from './stocks/signer.ts';
 import type { StockSigner } from './stocks/buy.ts';
 import { CoinGeckoStocks, categoriesFromEnv } from './stocks/coingecko.ts';
@@ -120,6 +120,12 @@ export interface StockRuntime {
   readonly signer: StockSigner | null;
   /** The Solana rail: tokenized stocks from CoinGecko, filled through Jupiter. */
   readonly solana: SolanaStockRail;
+  /**
+   * Whether Solana is in use at all. Off unless the operator turns it on
+   * (`COMMERCE_SOLANA_ENABLED=true`): the product runs on Base alone, and every
+   * Solana path — stocks, wallet, transfers and swaps — refuses with that reason.
+   */
+  readonly solanaEnabled: boolean;
 }
 
 export interface SolanaStockRail {
@@ -322,11 +328,13 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   // base that already names `/approve` would answer `/approve/approve`.
   const reviewBaseUrl = httpsUrl(reviewBase(env), 'COMMERCE_REVIEW_BASE_URL').replace(/\/approve$/, '');
 
+  // A person may raise their own per-order shopping cap to a million naira, so
+  // the day's window has to hold one: the defaults leave room for it.
   const caps: Caps = {
     perOrder: cap(env, 'COMMERCE_CAP_PER_ORDER', '50000.00'),
-    daily: cap(env, 'COMMERCE_CAP_DAILY', '200000.00'),
-    weekly: cap(env, 'COMMERCE_CAP_WEEKLY', '1000000.00'),
-    monthly: cap(env, 'COMMERCE_CAP_MONTHLY', '2000000.00'),
+    daily: cap(env, 'COMMERCE_CAP_DAILY', '1000000.00'),
+    weekly: cap(env, 'COMMERCE_CAP_WEEKLY', '5000000.00'),
+    monthly: cap(env, 'COMMERCE_CAP_MONTHLY', '10000000.00'),
   };
   // Refused at boot rather than at the first order, so a bad pair fails in front of the operator.
   try {
@@ -393,6 +401,13 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   // configured, because the credential is the whole surface.
   const opencommerceId = String(env.AGENTCARD_CLIENT_ID ?? '').trim();
   const opencommerceSecret = String(env.AGENTCARD_CLIENT_SECRET ?? '').trim();
+  // Agentcard's own budget for one turn is 110 seconds, after which it answers
+  // `turn_continues`; the client waits past that, then reads the conversation for
+  // up to a minute while the turn finishes. One quote can take several turns — a
+  // pick, the store asking for the address, the cart it then builds — so the queue
+  // window covers a few of them instead of cutting the quote off mid-way.
+  const opencommerceTimeoutMs = Number(env.COMMERCE_OPENCOMMERCE_TIMEOUT_MS ?? 130_000);
+  const opencommerceQueueTimeoutMs = Number(env.COMMERCE_OPENCOMMERCE_QUEUE_TIMEOUT_MS ?? Math.max(opencommerceTimeoutMs + 70_000, 300_000));
   if (opencommerceId !== '' && opencommerceSecret !== '') {
     registry.register(
       new OpencommerceAdapter({
@@ -400,6 +415,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
           clientId: opencommerceId,
           clientSecret: opencommerceSecret,
           ...(env.OPENCOMMERCE_BASE_URL ? { baseUrl: env.OPENCOMMERCE_BASE_URL } : {}),
+          timeoutMs: opencommerceTimeoutMs,
         }),
         quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
       }),
@@ -453,6 +469,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     queue: new MerchantQueue({
       concurrency: Number(env.COMMERCE_QUEUE_CONCURRENCY ?? 2),
       timeoutMs: Number(env.COMMERCE_QUEUE_TIMEOUT_MS ?? 60_000),
+      timeouts: { opencommerce: opencommerceQueueTimeoutMs },
     }),
     webhooks,
     userSalt,
@@ -490,6 +507,8 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
         signer: solanaSignerFromEnv(env),
         gate: gateFromEnv(env),
       },
+      // Base only until the operator asks for Solana back.
+      solanaEnabled: flag(env, 'COMMERCE_SOLANA_ENABLED'),
     },
   };
 }

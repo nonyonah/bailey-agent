@@ -18,6 +18,13 @@ import { recordApproval, transition, type Approval, type Order, type OrderEvent,
 import type { QuoteTerms } from './merchant.ts';
 import { SOURCES, usageEvent, type EventType, type Source, type UsageEvent } from './events.ts';
 
+/**
+ * How long an order waits on a person before it is ended and its hold released.
+ * A vault approval link works for 15 minutes and a transfer instruction for 30,
+ * so two hours of silence means nothing will pay this order.
+ */
+const UNPAID_ORDER_TTL_MS = 2 * 60 * 60_000;
+
 export interface Developer {
   readonly id: string;
   readonly name: string;
@@ -126,7 +133,8 @@ CREATE TABLE IF NOT EXISTS stock_send_approvals (
   PRIMARY KEY(user_ref_hash, terms_hash));
 CREATE TABLE IF NOT EXISTS stock_limits (
   user_ref_hash TEXT PRIMARY KEY, buy_per_usd TEXT NOT NULL, buy_weekly_usd TEXT NOT NULL,
-  send_usdc TEXT NOT NULL, send_eth TEXT NOT NULL, send_sol TEXT NOT NULL, updated_at BIGINT NOT NULL);
+  send_usdc TEXT NOT NULL, shop_per_order TEXT NOT NULL DEFAULT '50000.00',
+  send_eth TEXT NOT NULL, send_sol TEXT NOT NULL, currency TEXT NOT NULL DEFAULT 'NGN', updated_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS browser_sessions (
   user_id TEXT PRIMARY KEY, city TEXT NOT NULL, device TEXT NOT NULL,
   iv TEXT NOT NULL, tag TEXT NOT NULL, data TEXT NOT NULL,
@@ -149,6 +157,13 @@ CREATE TABLE IF NOT EXISTS vault_card_limits (
   summary TEXT NOT NULL DEFAULT '', updated_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS webhook_events (
   id TEXT PRIMARY KEY, source TEXT NOT NULL, received_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS repeat_grants (
+  id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, merchant TEXT NOT NULL, item_id TEXT NOT NULL,
+  title TEXT NOT NULL, quantity INTEGER NOT NULL, max_per_order_units BIGINT NOT NULL, currency TEXT NOT NULL,
+  max_runs INTEGER NOT NULL, runs_used INTEGER NOT NULL DEFAULT 0, terms_hash TEXT NOT NULL,
+  status TEXT NOT NULL, approved_at BIGINT, approval_challenge TEXT,
+  created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, revoked_at BIGINT);
+CREATE INDEX IF NOT EXISTS repeat_grants_user ON repeat_grants(user_ref_hash, created_at);
 `;
 
 const ROW_ORDER =
@@ -224,6 +239,55 @@ export interface StockPlan {
   readonly updatedAt: number;
 }
 
+/**
+ * A person's explicit permission for their agent to repeat one purchase.
+ *
+ * It exists only after the person approved its exact terms with their passkey;
+ * the agent can ask for one and spend it, never approve it. Every repeat order
+ * counts against maxRuns, and it stops at its expiry or when it is revoked.
+ */
+export interface RepeatGrant {
+  readonly id: string;
+  readonly userRefHash: string;
+  readonly merchant: string;
+  readonly itemId: string;
+  readonly title: string;
+  /** The most of the item one repeat order may carry. */
+  readonly quantity: number;
+  /** The ceiling for one repeat order, in the quote's currency. */
+  readonly maxPerOrderUnits: number;
+  readonly currency: string;
+  readonly maxRuns: number;
+  readonly runsUsed: number;
+  readonly termsHash: string;
+  readonly status: 'pending_approval' | 'active' | 'revoked';
+  readonly approvedAt: number | null;
+  readonly approvalChallenge: string | null;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly revokedAt: number | null;
+}
+
+interface RepeatGrantRow {
+  id: string;
+  user_ref_hash: string;
+  merchant: string;
+  item_id: string;
+  title: string;
+  quantity: number | string;
+  max_per_order_units: number | string;
+  currency: string;
+  max_runs: number | string;
+  runs_used: number | string;
+  terms_hash: string;
+  status: string;
+  approved_at: number | string | null;
+  approval_challenge: string | null;
+  created_at: number | string;
+  expires_at: number | string;
+  revoked_at: number | string | null;
+}
+
 /** One buy, kept whether it worked or was refused, so a person can always ask why. */
 export interface StoredPasskey {
   credentialId: string;
@@ -237,8 +301,11 @@ export interface StoredStockLimits {
   buy_per_usd: string;
   buy_weekly_usd: string;
   send_usdc: string;
+  shop_per_order: string;
   send_eth: string;
   send_sol: string;
+  /** The currency the person reads every limit in; the numbers stay in their own units. */
+  currency: 'NGN' | 'USD';
   updated_at: number;
 }
 
@@ -372,6 +439,29 @@ function toStockPlan(row: StockPlanRow): StockPlan {
   };
 }
 
+function toRepeatGrant(row: RepeatGrantRow): RepeatGrant {
+  const status = row.status === 'active' || row.status === 'revoked' ? row.status : 'pending_approval';
+  return {
+    id: row.id,
+    userRefHash: row.user_ref_hash,
+    merchant: row.merchant,
+    itemId: row.item_id,
+    title: row.title,
+    quantity: num(row.quantity),
+    maxPerOrderUnits: num(row.max_per_order_units),
+    currency: row.currency,
+    maxRuns: num(row.max_runs),
+    runsUsed: num(row.runs_used),
+    termsHash: row.terms_hash,
+    status,
+    approvedAt: row.approved_at === null ? null : num(row.approved_at),
+    approvalChallenge: row.approval_challenge,
+    createdAt: num(row.created_at),
+    expiresAt: num(row.expires_at),
+    revokedAt: row.revoked_at === null ? null : num(row.revoked_at),
+  };
+}
+
 function toStockAttempt(row: StockAttemptRow): StockAttempt {
   const outcome = row.outcome === 'bought' || row.outcome === 'refused' || row.outcome === 'skipped' ? row.outcome : 'failed';
   return {
@@ -453,6 +543,8 @@ export class Store {
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
       ALTER TABLE stock_attempts ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
       ALTER TABLE developers ADD COLUMN IF NOT EXISTS revoked_at BIGINT;
+      ALTER TABLE stock_limits ADD COLUMN IF NOT EXISTS shop_per_order TEXT NOT NULL DEFAULT '50000.00';
+      ALTER TABLE stock_limits ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'NGN';
     `);
   }
 
@@ -650,13 +742,20 @@ export class Store {
         }
         return toOrder(existing);
       }
+      // A hold on an order nothing will ever pay only locks the person out of
+      // their own cap: end those before measuring what is held.
+      await this.#expireStale(input.developerId, now);
       const used = await this.spend(input.developerId, capCurrency, now, rate);
       const breach = breachOf(used, ceiling, caps);
       if (breach) {
+        const holding = await this.#holding(input.developerId, breach.window, now, capCurrency, rate);
+        const named = holding.length === 0
+          ? ''
+          : `; held by ${holding.slice(0, 5).map((entry) => `${entry.order_id} ${entry.title} ${formatMoney(entry.amount)} ${entry.amount.currency} (${entry.status})`).join(', ')}${holding.length > 5 ? ` and ${holding.length - 5} more` : ''}`;
         throw new CommerceError(
           'spend_cap',
-          `the ${breach.window} spend cap of ${formatMoney(breach.cap)} ${breach.cap.currency} would be exceeded: ${formatMoney({ currency: capCurrency, units: breach.already })} ${capCurrency} already held plus ${formatMoney(breach.requested)} ${capCurrency}${converted}`,
-          { window: breach.window, used, cap: breach.cap, requested: breach.requested },
+          `the ${breach.window} spend cap of ${formatMoney(breach.cap)} ${breach.cap.currency} would be exceeded: ${formatMoney({ currency: capCurrency, units: breach.already })} ${capCurrency} already held plus ${formatMoney(breach.requested)} ${capCurrency}${converted}${named}`,
+          { window: breach.window, used, cap: breach.cap, requested: breach.requested, held_by: holding },
         );
       }
       const id = newId('ord');
@@ -735,6 +834,79 @@ export class Store {
       [...statuses, limit],
     );
     return rows.map(toOrder);
+  }
+
+  /**
+   * Orders waiting on a person who never paid: untouched for longer than the
+   * window, with no payment instruction or one that has run out. Nothing will
+   * move them, so the worker ends them and their hold is released.
+   */
+  async ordersToExpire(input: { now?: number; limit?: number; afterMs?: number; developerId?: string } = {}): Promise<Array<{ developerId: string; orderId: string }>> {
+    const now = input.now ?? Date.now();
+    const afterMs = Math.max(1, input.afterMs ?? UNPAID_ORDER_TTL_MS);
+    const rows = input.developerId === undefined
+      ? await this.#all<OrderRow>(
+        `SELECT ${ROW_ORDER} FROM orders WHERE status='awaiting_user' AND updated_at <= $1 ORDER BY updated_at ASC LIMIT $2`,
+        [now - afterMs, input.limit ?? 20],
+      )
+      : await this.#all<OrderRow>(
+        `SELECT ${ROW_ORDER} FROM orders WHERE developer_id=$1 AND status='awaiting_user' AND updated_at <= $2 ORDER BY updated_at ASC LIMIT $3`,
+        [input.developerId, now - afterMs, input.limit ?? 20],
+      );
+    return rows
+      .filter((row) => {
+        if (row.payment === null) return true;
+        const payment = JSON.parse(row.payment) as StoredPayment;
+        return payment.expiresAt !== null && payment.expiresAt <= now;
+      })
+      .map((row) => ({ developerId: row.developer_id, orderId: row.id }));
+  }
+
+  /**
+   * Ends the person's own orders that have waited too long with nothing that can
+   * pay them, so a dead order never locks them out of their cap. Called inside
+   * the order transaction, before the cap is measured.
+   */
+  async #expireStale(developerId: string, now: number): Promise<number> {
+    let ended = 0;
+    for (const due of await this.ordersToExpire({ now, limit: 50, developerId })) {
+      const failed = await this.recordEvent(due.developerId, due.orderId, { type: 'failed', actor: 'system' }, { now }).catch(() => null);
+      if (failed) ended += 1;
+    }
+    return ended;
+  }
+
+  /**
+   * What is holding a window's cap: the orders whose reservations still count,
+   * newest first, so a refusal can name them rather than leaving the person to
+   * guess what is taking up their limit.
+   */
+  async #holding(
+    developerId: string,
+    window: WindowName,
+    now: number,
+    currency: Currency,
+    rate: number,
+  ): Promise<Array<{ order_id: string; title: string; merchant: string; status: OrderStatus; amount: Money; created_at: number }>> {
+    const seconds = WINDOWS.find((entry) => entry.name === window)?.seconds ?? 0;
+    const rows = await this.#all<{ order_id: string; title: string; merchant: string; status: OrderStatus; currency: string; units: string | number; created_at: string | number }>(
+      `SELECT r.order_id, o.title, o.merchant, o.status, r.currency, r.units, r.created_at
+         FROM reservations r JOIN orders o ON o.id = r.order_id
+        WHERE r.developer_id=$1 AND r.status IN ('held','settled') AND r.created_at>$2
+        ORDER BY r.created_at DESC`,
+      [developerId, now - seconds * 1000],
+    );
+    return rows.flatMap((row) => {
+      if (!isCurrency(row.currency)) return [];
+      return [{
+        order_id: row.order_id,
+        title: row.title,
+        merchant: row.merchant,
+        status: row.status,
+        amount: convertMoney({ currency: row.currency, units: num(row.units) }, currency, rate),
+        created_at: num(row.created_at),
+      }];
+    });
   }
 
   /** Apply one state-machine event and settle or release its hold atomically. */
@@ -1152,11 +1324,16 @@ export class Store {
   }
 
   /** Due plans, oldest first. An inactive plan is never returned. */
-  async stockPlansDue(now = Date.now(), limit = 20): Promise<StockPlan[]> {
-    const rows = await this.#all<StockPlanRow>(
-      'SELECT * FROM stock_plans WHERE active=1 AND next_run_at<=$1 ORDER BY next_run_at LIMIT $2',
-      [now, limit],
-    );
+  async stockPlansDue(now = Date.now(), limit = 20, chain?: StockChain): Promise<StockPlan[]> {
+    const rows = chain === undefined
+      ? await this.#all<StockPlanRow>(
+          'SELECT * FROM stock_plans WHERE active=1 AND next_run_at<=$1 ORDER BY next_run_at LIMIT $2',
+          [now, limit],
+        )
+      : await this.#all<StockPlanRow>(
+          'SELECT * FROM stock_plans WHERE active=1 AND next_run_at<=$1 AND chain=$3 ORDER BY next_run_at LIMIT $2',
+          [now, limit, chain],
+        );
     return rows.map(toStockPlan);
   }
 
@@ -1555,17 +1732,21 @@ export class Store {
       buy_per_usd: string;
       buy_weekly_usd: string;
       send_usdc: string;
+      shop_per_order: string;
       send_eth: string;
       send_sol: string;
+      currency: string;
       updated_at: string | number;
-    }>('SELECT buy_per_usd,buy_weekly_usd,send_usdc,send_eth,send_sol,updated_at FROM stock_limits WHERE user_ref_hash=$1', [userRefHash]);
+    }>('SELECT buy_per_usd,buy_weekly_usd,send_usdc,shop_per_order,send_eth,send_sol,currency,updated_at FROM stock_limits WHERE user_ref_hash=$1', [userRefHash]);
     if (!row) return null;
     return {
       buy_per_usd: row.buy_per_usd,
       buy_weekly_usd: row.buy_weekly_usd,
       send_usdc: row.send_usdc,
+      shop_per_order: row.shop_per_order,
       send_eth: row.send_eth,
       send_sol: row.send_sol,
+      currency: row.currency === 'USD' ? 'USD' : 'NGN',
       updated_at: num(row.updated_at),
     };
   }
@@ -1573,10 +1754,10 @@ export class Store {
   /** Replace a person's limits in one statement, so no half-set row is ever read. */
   async saveStockLimits(input: StoredStockLimits & { userRefHash: string }): Promise<void> {
     await this.#all(
-      `INSERT INTO stock_limits(user_ref_hash,buy_per_usd,buy_weekly_usd,send_usdc,send_eth,send_sol,updated_at)
-       VALUES($1,$2,$3,$4,$5,$6,$7)
-       ON CONFLICT (user_ref_hash) DO UPDATE SET buy_per_usd=$2,buy_weekly_usd=$3,send_usdc=$4,send_eth=$5,send_sol=$6,updated_at=$7`,
-      [input.userRefHash, input.buy_per_usd, input.buy_weekly_usd, input.send_usdc, input.send_eth, input.send_sol, input.updated_at],
+      `INSERT INTO stock_limits(user_ref_hash,buy_per_usd,buy_weekly_usd,send_usdc,shop_per_order,send_eth,send_sol,currency,updated_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT (user_ref_hash) DO UPDATE SET buy_per_usd=$2,buy_weekly_usd=$3,send_usdc=$4,shop_per_order=$5,send_eth=$6,send_sol=$7,currency=$8,updated_at=$9`,
+      [input.userRefHash, input.buy_per_usd, input.buy_weekly_usd, input.send_usdc, input.shop_per_order, input.send_eth, input.send_sol, input.currency, input.updated_at],
     );
   }
 
@@ -1702,6 +1883,88 @@ export class Store {
       [userRefHash, now],
     );
     return row?.id ?? null;
+  }
+
+  /** A repeat grant, asked for by the agent and waiting on the person's passkey. */
+  async createRepeatGrant(input: {
+    userRefHash: string;
+    merchant: string;
+    itemId: string;
+    title: string;
+    quantity: number;
+    maxPerOrderUnits: number;
+    currency: string;
+    maxRuns: number;
+    termsHash: string;
+    expiresAt: number;
+    now?: number;
+  }): Promise<RepeatGrant> {
+    const at = input.now ?? Date.now();
+    const id = newId('rgr');
+    await this.#all(
+      `INSERT INTO repeat_grants(id,user_ref_hash,merchant,item_id,title,quantity,max_per_order_units,currency,
+         max_runs,runs_used,terms_hash,status,approved_at,approval_challenge,created_at,expires_at,revoked_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,0,$10,'pending_approval',NULL,NULL,$11,$12,NULL)`,
+      [id, input.userRefHash, input.merchant, input.itemId, input.title, input.quantity,
+       input.maxPerOrderUnits, input.currency, input.maxRuns, input.termsHash, at, input.expiresAt],
+    );
+    return this.repeatGrant(id);
+  }
+
+  async repeatGrant(id: string): Promise<RepeatGrant> {
+    const row = await this.#one<RepeatGrantRow>('SELECT * FROM repeat_grants WHERE id=$1', [id]);
+    if (!row) throw new CommerceError('not_found', 'no such repeat grant');
+    return toRepeatGrant(row);
+  }
+
+  async repeatGrants(userRefHash: string): Promise<RepeatGrant[]> {
+    const rows = await this.#all<RepeatGrantRow>('SELECT * FROM repeat_grants WHERE user_ref_hash=$1 ORDER BY created_at DESC', [userRefHash]);
+    return rows.map(toRepeatGrant);
+  }
+
+  /** The person's passkey approval, recorded once, over the exact terms they saw. */
+  async approveRepeatGrant(input: { id: string; userRefHash: string; challengeId: string; termsHash: string; at?: number }): Promise<RepeatGrant> {
+    const at = input.at ?? Date.now();
+    const grant = await this.repeatGrant(input.id);
+    if (grant.userRefHash !== input.userRefHash) throw new CommerceError('not_found', 'no such repeat grant');
+    if (grant.termsHash !== input.termsHash) {
+      throw new CommerceError('approval_changed', 'the grant terms changed since the link was sent; nothing was approved');
+    }
+    if (grant.status === 'revoked') throw new CommerceError('conflict', 'this repeat grant was revoked');
+    if (grant.status === 'active') return grant;
+    if (grant.expiresAt <= at) throw new CommerceError('quote_expired', 'this repeat grant request has expired; ask for a fresh one');
+    await this.#all(
+      "UPDATE repeat_grants SET status='active', approved_at=$1, approval_challenge=$2 WHERE id=$3 AND status='pending_approval'",
+      [at, input.challengeId, input.id],
+    );
+    return this.repeatGrant(input.id);
+  }
+
+  /** Count one repeat order against the grant, refusing past its runs or expiry. */
+  async useRepeatGrant(id: string, now = Date.now()): Promise<RepeatGrant> {
+    const grant = await this.repeatGrant(id);
+    if (grant.status !== 'active') {
+      throw new CommerceError('approval_required', 'this repeat grant is not active; the person has not approved it');
+    }
+    if (grant.expiresAt <= now) {
+      throw new CommerceError('approval_required', 'this repeat grant has expired; ask the person to approve a fresh one');
+    }
+    if (grant.runsUsed >= grant.maxRuns) {
+      throw new CommerceError('approval_required', 'this repeat grant has no orders left; ask the person to approve a fresh one');
+    }
+    const changed = await this.#all<{ id: string }>(
+      "UPDATE repeat_grants SET runs_used=runs_used+1 WHERE id=$1 AND status='active' AND runs_used<max_runs AND expires_at>$2 RETURNING id",
+      [id, now],
+    );
+    if (changed.length === 0) {
+      throw new CommerceError('approval_required', 'this repeat grant has no orders left; ask the person to approve a fresh one');
+    }
+    return this.repeatGrant(id);
+  }
+
+  async revokeRepeatGrant(id: string, now = Date.now()): Promise<RepeatGrant> {
+    await this.#all("UPDATE repeat_grants SET status='revoked', revoked_at=$1 WHERE id=$2 AND status<>'revoked'", [now, id]);
+    return this.repeatGrant(id);
   }
 
   /** Deliveries are at least once, so a repeat is recognised before it is acted on. */

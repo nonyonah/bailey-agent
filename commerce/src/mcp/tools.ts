@@ -7,6 +7,7 @@
  */
 import * as z from 'zod/v4';
 import { CommerceError } from '../core/errors.ts';
+import { IDENTITY_WHY, identityBlocksCheckout } from '../core/identityprompt.ts';
 import { chooseRail, offerFromUrl, type PayRail } from '../merchants/payrail.ts';
 import { isFlightSearch, isHotelSearch } from '../merchants/travel.ts';
 import type { CommerceClient } from '../sdk/client.ts';
@@ -22,6 +23,9 @@ export const deliverySchema = z
         street: z.string().min(1).max(200),
         city: z.string().min(1).max(80),
         state: z.string().min(1).max(80),
+        email: z.string().email().optional().describe('Where the store sends the receipt; a store abroad asks for it before it prices the order.'),
+        postal_code: z.string().min(1).max(32).optional().describe('The postal code the store geocodes the address with, such as 106104.'),
+        country: z.string().regex(/^[A-Za-z]{2}$/).optional().describe('Two-letter country code, such as NG or US.'),
       })
       .optional(),
   })
@@ -47,18 +51,22 @@ export const travelerSchema = z
   })
   .describe('Who is flying. A flight will not price without it, and it is the same information the airline asks for on its own site.');
 
+/** What a mode means, for the person choosing: the same words in quote and buy. */
+const MODE_DESCRIPTION =
+  'How the person pays. Omit it unless the person picked one: quote answers with say_this, which names every way this store takes payment. handoff means Bailey places the order and the person pays either from their own account in the store’s app (Chowdeck, Konga) or, at the stores opencommerce reaches, with the card in their vault: Bailey builds the cart at the real store, then sends one link where they approve the payment with their passkey. browser means Bailey drives the store’s own website and pays with the card in the vault; only Konga and Jumia are paid that way, and it needs the person signed in at the store once. Never pass a mode the quote did not offer.';
+
 export const schemas = {
   search: {
     description:
-      'Search for what the person wants to buy, with prices read from the stores themselves. An unqualified product search asks both shelves at once: the local shops that deliver to the person (Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu) and the global stores opencommerce reaches (Amazon, Walmart, Target, Best Buy). Both come back in one list, each item tagged with its merchant, and the global prices are converted into the money the person spends with the store’s own price beside them. The local shelf answers first; the global one gets a short budget, so a search is never held up by a slow store. A flight is not mixed into that list: it is opencommerce alone, and it waits for the fare. Wakanow is not the flight path until its API key is configured. A hotel is Booking.com, not opencommerce. Ask the city, check-in, check-out and how many guests, and pass only what they said. Do not assume Lagos. Search matches what a shop sells, so give a product search a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category. Pass city whenever you know where they are. Name a store only when the person names one. Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty.',
+      'Search for what the person wants to buy, with prices read from the stores themselves. An unqualified product search asks both shelves at once: the local shops that deliver to the person (Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu) and the global stores opencommerce reaches (Amazon, Walmart, Target, Best Buy). Both come back in one list, each item tagged with its merchant, and the global prices are converted into the money the person spends with the store’s own price beside them. The local shelf answers first; the global one gets a short budget, so a search is never held up by a slow store. A flight is not mixed into that list: it is opencommerce alone, and it waits for the fare. Wakanow is not the flight path until its API key is configured. A hotel is Booking.com, not opencommerce. Ask the city, check-in, check-out and how many guests, and pass only what they said. Do not assume Lagos. Search matches what a shop sells, so give a product search a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category. Pass city whenever you know where they are. Name a store only when the person names one. Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty. Rental cars, event tickets, fitness classes and restaurant tables that are not a cinema or a hotel stay on opencommerce: pass merchant: "opencommerce" and put the whole request in the query.',
     inputSchema: z.object({
-      query: z.string().min(1).max(200).describe('What the person wants, as a word the shop can match — a product ("rice", "milk", "tomatoes") or the shop’s own name — not a whole request.'),
+      query: z.string().min(1).max(200).describe('What the person wants. A shop matches a product word ("rice", "milk", "tomatoes"), not a category. A hotel, rental car, event ticket, class or restaurant table is the exception: pass the whole request, including the city and the dates.'),
       merchant: z
         .string()
         .min(1)
         .max(40)
         .optional()
-        .describe('Which store to ask — chowdeck, supermart, jumia, konga, cinema, booking or opencommerce. Omit it for a product: the local shops and the global shelf are searched together. Name one only when the person names one. cinema is Filmhouse, Genesis and Viva, picked from their city. A flight is opencommerce. Do not pass flights: Wakanow is not connected. A hotel is booking. Ask the route, date and adults, or the city, check-in, check-out and guests, and pass only what they said.'),
+        .describe('Which store to ask — chowdeck, supermart, jumia, konga, cinema, booking or opencommerce. Omit it for a product: the local shops and the global shelf are searched together. Name one only when the person names one. cinema is Filmhouse, Genesis and Viva, picked from their city. A flight is opencommerce. Do not pass flights: Wakanow is not connected. A hotel is booking. Ask the route, date and adults, or the city, check-in, check-out and guests, and pass only what they said. A rental car, event ticket, class or restaurant table that is not a cinema stays on opencommerce.'),
       city: z
         .string()
         .min(1)
@@ -84,9 +92,9 @@ export const schemas = {
   },
   clear_cart: {
     description:
-      'Empty the cart a store is holding for this person, so a basket from an earlier quote is not priced into the next one. A store cart belongs to one shop, so name the shop: pass item_id (any item from that shop, such as one a search returned) or vendor_id. Answers how many lines were removed.',
+      'Empty the cart a store is holding for this person, so a basket from an earlier quote is not priced into the next one. A store cart belongs to one shop, so name the shop: pass item_id (any item from that shop, such as one a search returned) or vendor_id. opencommerce has no shop id: pass merchant "opencommerce" and nothing else. Answers how many lines were removed, or how many open purchases were dropped.',
     inputSchema: z.object({
-      merchant: z.string().min(1).max(40).describe('Which store — chowdeck, konga, supermart or jumia.'),
+      merchant: z.string().min(1).max(40).describe('Which store — chowdeck, konga, supermart, jumia or opencommerce.'),
       item_id: z.string().min(1).max(200).optional().describe('Any item from the shop whose cart should be emptied; the shop is read from it.'),
       vendor_id: z.number().int().positive().optional().describe('The shop id, when it is already known.'),
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
@@ -108,7 +116,7 @@ export const schemas = {
   },
   quote: {
     description:
-      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. For a cinema, pass the branch they picked as item_id, plus showing (film, date, time, tickets, ticket type, snack) and guest (first name, last name, email, phone). Show that summary and wait for their yes, then pass payment_method as card or account. For a hotel, pass the payment timing the listing offers and any special request. Every one of those was asked of the person. Never invent a name, email, phone, date, time, or price.',
+      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. For a cinema, pass the branch they picked as item_id, plus showing (film, date, time, tickets, ticket type, snack) and guest (first name, last name, email, phone). Show that summary and wait for their yes, then pass payment_method as card or account. For a hotel, pass the payment timing the listing offers and any special request. Every one of those was asked of the person. Never invent a name, email, phone, date, time, or price. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code). When the quote stops asking for one of them, ask the person for it and quote again with it in the address.',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to quote, unless items names a basket.'),
       items: z
@@ -154,9 +162,7 @@ export const schemas = {
       mode: z
         .enum(['handoff', 'browser'])
         .optional()
-        .describe(
-          'How the person pays. browser fills the store’s own website and pays with the vault card; Chowdeck runs this way while its agent connection is off, and its checkout wants the person signed in at chowdeck.com once before it takes a card. handoff leaves payment to them in the store’s own app and needs that agent connection, so it is refused while the connection is off.',
-        ),
+        .describe(MODE_DESCRIPTION),
       user_ref: z
         .string()
         .min(1)
@@ -169,9 +175,10 @@ export const schemas = {
   },
   buy: {
     description:
-      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat.',
+      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat. A flight needs the same traveler the airline asks for on the quote; pass it here as well so the seat prices and books for that person. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code).',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to buy, unless items names a basket.'),
+      traveler: travelerSchema.optional(),
       items: z
         .array(z.object({ item_id: z.string().min(1), quantity: z.number().int().min(1).max(20) }))
         .min(1)
@@ -186,15 +193,35 @@ export const schemas = {
       mode: z
         .enum(['handoff', 'browser'])
         .optional()
-        .describe(
-          'How the person pays. browser fills the store’s own website and pays with the vault card; Chowdeck runs this way while its agent connection is off, and its checkout wants the person signed in at chowdeck.com once before it takes a card. handoff leaves payment to them in the store’s own app and needs that agent connection, so it is refused while the connection is off.',
-        ),
+        .describe(MODE_DESCRIPTION),
       payment_method: z
         .string()
         .min(1)
         .max(40)
         .optional()
         .describe('Which of the store’s own options to use in handoff mode, such as wallet or card. Omit to let the store choose; a name the store does not offer is refused with the list it does.'),
+      repeat_grant_id: z
+        .string()
+        .min(1)
+        .max(60)
+        .optional()
+        .describe('A repeat grant the person already approved with their passkey (from repeat_grant). Only when this order matches the grant exactly: same merchant and item, within its quantity and per-order ceiling, with orders left. It covers the approval, so no approval link is needed; anything outside the grant is refused and needs the person’s approval again.'),
+    }),
+  },
+  repeat_grant: {
+    description:
+      'Repeat buys need the person’s explicit permission, granted by them to their agent and to no one else. action "request" asks for one: it answers with an approval link the person opens to approve these exact terms with their passkey — the agent can ask for a grant and use it, but can never approve it, and no one else can grant it. Once they have approved, buy with repeat_grant_id to place a repeat order of that item within the grant’s ceiling and count without asking again. action "list" shows the grants and how many orders are left; action "revoke" ends one.',
+    inputSchema: z.object({
+      action: z.enum(['request', 'list', 'revoke']).describe('request asks the person for a grant; list shows their grants; revoke ends one.'),
+      user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
+      merchant: z.string().min(1).max(40).optional().describe('request: the shop the repeat buy is at, such as opencommerce or chowdeck.'),
+      item_id: z.string().min(1).max(200).optional().describe('request: the item the person is letting the agent buy again, exactly as a search or quote returned it.'),
+      title: z.string().min(1).max(160).optional().describe('request: the item’s name as the person saw it, shown on the approval page.'),
+      quantity: z.number().int().min(1).max(10).optional().describe('request: the most of the item one repeat order may carry. Defaults to 1.'),
+      max_per_order: z.object({ amount: z.string().regex(/^\d+(?:\.\d{1,2})?$/), currency: z.enum(['NGN', 'USDC', 'USD']) }).optional().describe('request: the ceiling for one repeat order, in the currency the quote priced.'),
+      max_runs: z.number().int().min(1).max(12).optional().describe('request: how many repeat orders the grant covers. Defaults to 3.'),
+      expires_in_days: z.number().int().min(1).max(90).optional().describe('request: how long the grant lasts. Defaults to 30 days.'),
+      grant_id: z.string().min(1).max(60).optional().describe('revoke: the grant to end.'),
     }),
   },
   store_resolve: {
@@ -273,7 +300,7 @@ export const schemas = {
   },
   pay_with_vault: {
     description:
-      'After the person approved a store order and stores a card in the vault: pay the store’s own checkout with that card and return the vault’s approval link. Nothing is paid until the person approves the store and the amount with their passkey; the card pays the store then, and the order reads paid when it does. Calling it again answers the same approval rather than paying twice.',
+      'After the person approved a store order and stores a card in the vault: pay the store’s own checkout with that card and return the vault’s approval link. Nothing is paid until the person approves the store and the amount with their passkey; the card pays the store then, and the order reads paid when it does. Calling it again while the approval is still open answers the same link; calling it once the person says they approved reads the outcome — the placed order, or plainly that nothing was charged and no order was placed.',
     inputSchema: z.object({
       order_id: z.string().min(1).max(64),
       delivery: deliverySchema,
@@ -349,7 +376,7 @@ export const schemas = {
   },
   stock_limits: {
     description:
-      'The limits this person set for themselves: the most one stock buy may spend, the weekly total, and the most one transfer may move. Also returns the page where they change them. Read the limits when someone asks what their limits are, and send them the url so they can move the sliders themselves. Never set a limit on their behalf.',
+      'The limits this person set for themselves, every number in the one currency they chose (currency: NGN or USD, converted at fx_rate, so the whole card reads in one money): the most one stock buy may spend, the weekly total, the most one transfer may move, and the most one shopping order may cost. Also returns the page where they change them, including the currency. Read the limits when someone asks what their limits are, or when an order is refused for hitting a cap, and send them the url so they can move the sliders themselves. Never set a limit on their behalf.',
     inputSchema: z.object({
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
@@ -387,9 +414,16 @@ export const schemas = {
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
   },
+  identity: {
+    description:
+      'Where this person’s identity check stands, and the provider page that finishes it. Call this before the first checkout of a flight or any opencommerce item. On a first message, call it only if the conversation has not already explained the check or sent the page. If it is not approved, explain why in the words it returns before you answer anything else, and send the verification link as its own message when one is present and has not already gone out. Never ask for an ID, a selfie or a document in chat. Chowdeck and Konga do not need this check. Do not start a flight checkout until this says approved.',
+    inputSchema: z.object({
+      user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
+    }),
+  },
   vault_status: {
     description:
-      'Whether this person already has a card stored in the vault, and which vault user it belongs to. It carries two links, and they are not interchangeable. page_url is the card vault\'s own page, where the person adds the card, sets its rules and turns auto approval on or off: that is the one to send whenever a card is needed, or when they ask about their card. limits_url is this service\'s page for the Bailey limits, which bound a USDC transfer and a stock buy, and it cannot add a card — never send it for a card purchase. If page_url is null the vault did not open a page, and page_error says so: ask again rather than substituting the limits link. Read this before telling anyone they need to add a card, and say plainly that the card number itself is not visible here.',
+      'Whether this person already has a card stored in the vault, and which vault user it belongs to. It carries two links, and they are not interchangeable. page_url is the card vault\'s own page, where the person adds the card, sets its rules and turns auto approval on or off: that is the one to send whenever a card is needed, or when they ask about their card. limits_url is this service\'s page for the Bailey limits, which bound a USDC transfer, a shopping order and a stock buy, and it cannot add a card — never send it for a card purchase. If page_url is null the vault did not open a page, and page_error says so: ask again rather than substituting the limits link. Read this before telling anyone they need to add a card, and say plainly that the card number itself is not visible here.',
     inputSchema: z.object({
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
@@ -415,6 +449,12 @@ function ok(value: unknown): ToolResult {
  * The code stays for machines, the sentence is what a person sees, and the
  * technical message is kept as `detail` so nothing an operator needs is lost.
  */
+/** The store's own words, so the model relays them instead of inventing a status. */
+function relayStore(reply: unknown): string {
+  if (typeof reply !== 'string' || reply.trim() === '') return '';
+  return ` Say what the store said, in these words: “${reply.trim().slice(0, 500)}”.`;
+}
+
 const FRIENDLY: Record<string, string> = {
   // These messages are written for people already — they name the missing field —
   // so the sentence is the message itself.
@@ -442,7 +482,10 @@ function fail(error: unknown): ToolResult {
   const code = (error as { code?: string }).code ?? 'internal';
   const details = (error as { details?: Record<string, unknown> }).details ?? {};
   const sentence = FRIENDLY[code] ?? FRIENDLY.internal;
-  const friendly = sentence === '' ? message : sentence;
+  // A finding the shopping agent already gave is what the person should hear.
+  // The generic line ("did not answer in time") is only for a silence.
+  const said = typeof details.say_this === 'string' ? details.say_this.trim() : '';
+  const friendly = said !== '' ? said : (sentence === '' ? message : sentence);
   return {
     content: [{ type: 'text', text: JSON.stringify({ error: code, message: friendly, detail: message, ...details }, null, 2) }],
     isError: true,
@@ -477,6 +520,28 @@ export function createToolHandlers(options: {
       throw new CommerceError('invalid_input', 'this call needs a signed-in person or an explicit user_ref');
     }
     return resolved;
+  };
+
+  /**
+   * The answer a store's own card step gave, with the one next step that fits it:
+   * a run still going is read back, a link is sent, a PIN is handed over.
+   */
+  const cardResult = async (orderId: string, paid: Awaited<ReturnType<CommerceClient['payCard']>>): Promise<ToolResult> => {
+    const approvalUrl = paid.approval_url ?? undefined;
+    if (approvalUrl !== undefined) await options.deliverLink?.({ orderId, url: approvalUrl });
+    const orderPin = paid.order_pin ?? undefined;
+    return ok({
+      ...paid,
+      ...(approvalUrl === undefined ? {} : { approval_url: approvalUrl }),
+      ...(orderPin === undefined ? {} : { order_pin: orderPin }),
+      next_step: paid.status === 'paying'
+        ? 'The card is paying the store on its own checkout. Call pay_card with this order id in a few seconds to read the outcome; do not tell the person it is paid until it says paid.'
+        : approvalUrl !== undefined
+          ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in the vault, and the card pays the store then; nothing is paid before that.'
+          : orderPin !== undefined
+            ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, in the same message as the confirmation — the rider asks for it at the door.`
+            : 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+    });
   };
   return {
     async search(input: {
@@ -525,6 +590,13 @@ export function createToolHandlers(options: {
           items: choices,
           ...(found.items.length > 0
             ? {
+                next_step: cinema
+                  ? 'If a line names a film and a time, state it. That is this week\'s schedule. Do not add a film or a time that is not listed. These are the live shelf: do not replace them with a web search or your own memory.'
+                  : travel
+                    ? 'Show the numbered list with the price stated. These are opencommerce fares, not a Wakanow page. Do not replace them with a web search.'
+                    : hotel
+                      ? 'Show the numbered list with the rate Booking.com stated. These are Booking.com rooms, not an opencommerce search. Do not replace them with a web search.'
+                      : 'Show these to the person as a numbered list with their prices and ask which ones and how many of each. These are the live shelf: do not replace them with a web search or your own memory, and do not wait for the person to mention Bailey again. When they answer, call quote with item_id (or items: [{ item_id, quantity }, …]). Every line has to come from the same shop, so when the list spans several, ask which shop first.',
                 selection: cinema
                   ? {
                       ask: 'Which cinema, which film, which date and time, which ticket type and which snack? Then ask first name, last name, email and phone. Do not fill any of those yourself.',
@@ -546,14 +618,17 @@ export function createToolHandlers(options: {
                           next_step:
                             'Show the numbered list with the rate Booking.com stated. Ask which room. Then ask their name, email and phone. Read whether that listing is pay now, pay later, or pay at the property, and ask which they want. Pay at the property is a reservation: they show the confirmation email at check-in and pay the hotel. Ask special requests, and ask about a car or shuttle only when the listing offers one. Do not invent a field or a rate. Do not send a Booking.com link. The only link is approval_url, and only when they are paying online.',
                         }
-                  : {
-                      ask: 'Which of these, and how many of each?',
-                      items: found.items.map((item) => ({ item_id: item.id, title: item.title, price: item.price })),
-                      next_step:
-                        'Show these as a numbered list with their prices and ask which ones and how many of each. Do not send a store link. When they answer, call quote with items: [{ item_id, quantity }, …]. Every line has to come from the same shop, so when the list spans several, ask which shop first. The only link you send is approval_url when they are ready to pay.',
-                    },
+                      : {
+                          ask: 'Which of these, and how many of each?',
+                          items: found.items.map((item) => ({ item_id: item.id, title: item.title, price: item.price })),
+                          next_step:
+                            'Show these as a numbered list with their prices and ask which ones and how many of each. These are the live shelf: do not replace them with a web search or your own memory. Do not send a store link. When they answer, call quote with items: [{ item_id, quantity }, …]. Every line has to come from the same shop, so when the list spans several, ask which shop first. The only link you send is approval_url when they are ready to pay.',
+                        },
               }
-            : {}),
+            : {
+                next_step:
+                  'Nothing on this shelf matched. Say so plainly, then try one more search with a product word the shop would use (for example "rice" or "phone case") or name another shop — do not fall back to a web search for prices.',
+              }),
         });
       } catch (error) {
         return fail(error);
@@ -567,12 +642,24 @@ export function createToolHandlers(options: {
       user_ref?: string;
     }): Promise<ToolResult> {
       try {
+        const ref = (input.user_ref ?? options.defaultUserRef ?? '').trim();
+        // opencommerce holds a purchase per thread, not a numbered shop cart.
+        if (input.merchant === 'opencommerce') {
+          const cleared = await options.client.clearCart(input.merchant, {
+            ...(ref === '' ? {} : { userRef: ref }),
+          });
+          return ok({
+            ...cleared,
+            next_step: cleared.cleared === 0
+              ? 'Nothing was held, so nothing was dropped. Search again for what they want now. Do not confirm an old cart.'
+              : 'The open purchase was dropped. Search again for what they want now. Do not confirm an old cart.',
+          });
+        }
         // The shop is the cart's owner, so an item id names it as well as a vendor id.
         const vendorId = input.vendor_id ?? (input.item_id ? Number(input.item_id.split(':')[1]) : NaN);
         if (!Number.isSafeInteger(vendorId) || vendorId <= 0) {
           throw new CommerceError('invalid_input', 'clear_cart needs item_id from the shop, or its vendor_id');
         }
-        const ref = (input.user_ref ?? options.defaultUserRef ?? '').trim();
         const cleared = await options.client.clearCart(input.merchant, {
           vendorId,
           ...(ref === '' ? {} : { userRef: ref }),
@@ -746,9 +833,12 @@ export function createToolHandlers(options: {
       try {
         const paid = await options.client.payCard(input.order_id);
         const orderPin = paid.order_pin ?? undefined;
+        const approvalUrl = paid.approval_url ?? undefined;
+        if (approvalUrl !== undefined) await options.deliverLink?.({ orderId: input.order_id, url: approvalUrl });
         return ok({
           ...paid,
           ...(orderPin === undefined ? {} : { order_pin: orderPin }),
+          ...(approvalUrl === undefined ? {} : { approval_url: approvalUrl }),
           next_step: paid.status === 'paying'
             ? 'The card is paying the store. Call pay_card again with this order id in a few seconds; do not tell the person it is paid until it says paid.'
             : paid.status === 'paid'
@@ -756,7 +846,7 @@ export function createToolHandlers(options: {
                 ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, with the confirmation — the rider asks for it at the door.`
                 : 'The vault card paid the store. Read the order to see it placed, and do not say the money moved until the order says paid.'
               : paid.status === 'pending'
-                ? 'The store wants the person to finish on its own page. Send them the approval link and wait; nothing is paid until they do.'
+                ? 'Send this payment page to the person as a message of its own. They finish the card payment there; nothing is paid until they do.'
                 : 'The card payment failed. Say so plainly, name the reason, and do not claim the order is placed.',
         });
       } catch (error) {
@@ -790,16 +880,93 @@ export function createToolHandlers(options: {
       }
     },
 
+    async repeatGrant(input: {
+      action: 'request' | 'list' | 'revoke';
+      user_ref?: string;
+      merchant?: string;
+      item_id?: string;
+      title?: string;
+      quantity?: number;
+      max_per_order?: { amount: string; currency: 'NGN' | 'USDC' | 'USD' };
+      max_runs?: number;
+      expires_in_days?: number;
+      grant_id?: string;
+    }): Promise<ToolResult> {
+      try {
+        const userRef = who(input.user_ref);
+        if (input.action === 'list') {
+          const listed = await options.client.repeatGrants(userRef);
+          return ok({
+            ...listed,
+            next_step: listed.grants.length === 0
+              ? 'This person has no repeat grants. Ask for one with action request when they want the agent to be able to buy the same thing again without asking each time.'
+              : 'A grant is active only after the person approved it with their passkey. Use repeat_grant_id on buy for an active grant; anything outside its ceiling, count or expiry needs the person’s approval again.',
+          });
+        }
+        if (input.action === 'revoke') {
+          if (!input.grant_id) throw new CommerceError('invalid_input', 'revoke needs grant_id');
+          const revoked = await options.client.revokeRepeatGrant(input.grant_id, userRef);
+          return ok({ ...revoked, next_step: 'The grant is revoked: it covers no further orders, and the agent must ask the person again.' });
+        }
+        if (!input.merchant || !input.item_id || !input.max_per_order) {
+          throw new CommerceError('invalid_input', 'request needs merchant, item_id and max_per_order { amount, currency }');
+        }
+        const grant = await options.client.requestRepeatGrant({
+          userRef,
+          merchant: input.merchant,
+          itemId: input.item_id,
+          ...(input.title ? { title: input.title } : {}),
+          ...(input.quantity === undefined ? {} : { quantity: input.quantity }),
+          maxPerOrder: input.max_per_order,
+          ...(input.max_runs === undefined ? {} : { maxRuns: input.max_runs }),
+          ...(input.expires_in_days === undefined ? {} : { expiresInDays: input.expires_in_days }),
+        });
+        return ok({
+          ...grant,
+          next_step: 'Send this link to the person as a message of its own. Nothing repeats until they approve these exact terms with their passkey on it — the agent cannot approve it, and no one else can grant it. Once they have, call repeat_grant list to see it active, then buy with repeat_grant_id.',
+        });
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
     async payWithVault(input: { order_id: string; delivery: DeliveryInput }): Promise<ToolResult> {
       try {
         const paid = await options.client.payVault(input.order_id, addressOf(input.delivery));
+        if (paid.next_step && /pay-card|pay_card/i.test(paid.next_step)) {
+          return ok(paid);
+        }
         return ok({
           ...paid,
           next_step: paid.approval_url
-            ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in their vault, and the card pays the store then; nothing is paid before that. Read the order afterwards to see it paid.'
-            : 'The vault is paying the store now. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+            ? `Send this link to the person as a message of its own. They approve the store and the amount with their passkey in their vault, and the card pays the store then; nothing is paid before that.${relayStore(paid.reply)} If they also asked for another item, buy that one now and send its own approval link. Do not say a second link appears after they pay this one. Once they say they approved, call pay_with_vault with this order id again and say what the store said.`
+            : paid.add_card_url
+              ? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_with_vault with this order id again.'
+              : paid.verification_url
+                ? `${IDENTITY_WHY} Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.`
+                : paid.status === 'awaiting_verification'
+                  ? paid.kyc_status === 'pending'
+                    ? `${IDENTITY_WHY} The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.`
+                    : `${IDENTITY_WHY} The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.`
+                  : paid.merchant_order_ref
+                    ? `The vault card paid the store and the order is placed. Give the person the order number ${paid.merchant_order_ref} and tell them the store will send tracking.${relayStore(paid.reply)} If they also asked for another item, buy that one now and send its own approval link. Do not say a second link appears after they pay this one.`
+                    : paid.status === 'placing'
+                      ? 'The store is placing the order. Call pay_with_vault with this order id again in a few seconds to read the outcome; do not ask the person to approve again.'
+                      : 'The vault is paying the store now. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
         });
       } catch (error) {
+        const refused = error as { code?: string };
+        if (refused.code === 'merchant_unsupported') {
+          // The generic vault checkout could not drive this store (Konga, Jumia): its
+          // own card step is asked instead, filling the same vault card into the
+          // store's checkout, and the run is read back through pay_card.
+          const byMerchant = await options.client.payCard(input.order_id).catch((cardError: unknown) => cardError);
+          if (byMerchant !== null && typeof byMerchant === 'object' && 'status' in byMerchant) {
+            const paid = byMerchant as Awaited<ReturnType<typeof options.client.payCard>>;
+            if (paid.status !== 'failed') return cardResult(input.order_id, paid);
+          }
+          if (byMerchant instanceof Error && (byMerchant as { code?: string }).code === 'approval_required') return fail(byMerchant);
+        }
         return fail(error);
       }
     },
@@ -867,6 +1034,9 @@ export function createToolHandlers(options: {
           ...view,
           next_step: [
             view.paying ? `Say which way this is being paid before anything else, in these words: “${view.paying}”` : '',
+            view.total_local
+              ? `State the total as ${view.total.amount} ${view.total.currency}, about ${view.total_local.amount} ${view.total_local.currency} at the market rate.`
+              : '',
             view.say_this
               ? 'If the person has not chosen yet, send say_this as it stands: it names each option by who pays and asks.'
               : '',
@@ -884,12 +1054,14 @@ export function createToolHandlers(options: {
       item_id?: string;
       items?: Array<{ item_id: string; quantity: number }>;
       delivery: DeliveryInput;
+      traveler?: { name: string; date_of_birth: string; gender: 'm' | 'f'; email: string; phone: string };
       user_ref?: string;
       max_spend: { amount: string; currency: 'NGN' | 'USDC' | 'USD' };
       idempotency_key: string;
       quantity?: number;
       mode?: 'handoff' | 'browser';
       payment_method?: string;
+      repeat_grant_id?: string;
     }): Promise<ToolResult> {
       try {
         const basket = (input.items ?? []).map((line) => ({ itemId: line.item_id, quantity: line.quantity }));
@@ -900,14 +1072,47 @@ export function createToolHandlers(options: {
           mode: input.mode,
           ...(basket.length > 0 ? { items: basket } : {}),
           ...(input.payment_method ? { paymentMethod: input.payment_method } : {}),
+          // A seat will not price without the traveler, the same as on quote: the
+          // airline asks who is flying before it builds the cart.
+          ...(input.traveler
+            ? {
+                traveler: {
+                  name: input.traveler.name,
+                  dateOfBirth: input.traveler.date_of_birth,
+                  gender: input.traveler.gender,
+                  email: input.traveler.email,
+                  phone: input.traveler.phone,
+                },
+              }
+            : {}),
           userRef: who(input.user_ref),
         });
+        // A flight, and any opencommerce checkout, pays with a card in the person's
+        // name. If the provider already has a page or a decision, stop here and say
+        // why — do not open an order nothing can pay. A check that has not started
+        // is left alone, because that is how the card account, and then the page, appears.
+        if (quote.merchant === 'opencommerce' && typeof options.client.identity === 'function') {
+          const read = await options.client.identity(who(input.user_ref)).catch(() => null);
+          if (read && identityBlocksCheckout(read.status, read.verification_url !== null)) {
+            if (read.verification_url) await options.deliverLink?.({ orderId: 'identity', url: read.verification_url });
+            return ok({
+              status: 'awaiting_verification',
+              merchant: quote.merchant,
+              identity_status: read.status,
+              why: read.why,
+              ...(read.verification_url ? { verification_url: read.verification_url } : {}),
+              ...(read.reason ? { reason: read.reason } : {}),
+              next_step: read.next_step,
+            });
+          }
+        }
         const order = await options.client.createOrder({
           quoteId: quote.quote_id,
           mode: input.mode ?? 'handoff',
           idempotencyKey: input.idempotency_key,
           maxSpend: input.max_spend,
           userRef: who(input.user_ref),
+          ...(input.repeat_grant_id ? { repeatGrantId: input.repeat_grant_id } : {}),
         });
         // A card order is approved where the card is, so the order carries no link of
         // its own: paying it starts the vault's authorization, and that is the link
@@ -948,27 +1153,77 @@ export function createToolHandlers(options: {
               });
             }
             // Neither card route can drive this store. The basket is built and priced,
-            // so the person pays it in the store's own app.
-            return ok({
-              ...order,
-              next_step: `The basket is built and priced at ${quote.merchant}, but its checkout is not one the card path can drive, so nothing was paid and nothing was ordered. Send the person to ${quote.merchant}'s own app to pay it there, and do not say the order is placed.`,
-            });
+            // so the person pays it in the store's own app — and the order is ended so
+            // what it held against the person's caps is released instead of leaving an
+            // order nothing can pay.
+            await options.client.cancelOrder(order.order_id).catch(() => undefined);
+            throw new CommerceError(
+              'merchant_unsupported',
+              `the basket is built and priced at ${quote.merchant}, but its checkout is not one the card path can drive, so nothing was paid and nothing was ordered; send the person to ${quote.merchant}'s own app to pay it there`,
+              { order_id: order.order_id },
+            );
           }
+        }
+        if (approvalUrl === undefined && vault?.verification_url) {
+          await options.deliverLink?.({ orderId: order.order_id, url: vault.verification_url });
+          return ok({
+            ...order,
+            vault,
+            verification_url: vault.verification_url,
+            why: IDENTITY_WHY,
+            next_step: `${IDENTITY_WHY} Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.`,
+          });
+        }
+        if (approvalUrl === undefined && vault?.status === 'awaiting_verification') {
+          return ok({
+            ...order,
+            vault,
+            why: IDENTITY_WHY,
+            next_step: vault.kyc_status === 'pending'
+              ? `${IDENTITY_WHY} The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.`
+              : `${IDENTITY_WHY} The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.`,
+          });
+        }
+        if (approvalUrl === undefined && vault?.add_card_url) {
+          await options.deliverLink?.({ orderId: order.order_id, url: vault.add_card_url });
+          return ok({
+            ...order,
+            vault,
+            add_card_url: vault.add_card_url,
+            next_step: 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_with_vault with this order id to place the order.',
+          });
+        }
+        if (approvalUrl === undefined && vault === null && order.repeat_grant) {
+          return ok({
+            ...order,
+            next_step: 'The person’s repeat grant covers this order, so there is no approval link to send: call place_order with this order id to place it, and tell the person what was bought and for how much.',
+          });
         }
         if (approvalUrl === undefined && vault === null) throw new Error('the API did not return an approval link');
         if (approvalUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: approvalUrl });
+        const placedRef = vault?.merchant_order_ref ?? undefined;
         return ok({
           ...order,
           ...(vault === null ? {} : { vault }),
           ...(approvalUrl === undefined ? {} : { approval_url: approvalUrl }),
-          next_step: approvalUrl !== undefined
+          next_step: order.next_step && /pay-card|pay_card/i.test(order.next_step)
             ? [
                 order.paying ? `Say which way this is being paid before the link: “${order.paying}”` : '',
-                'Send this approval link to the person it is for and wait. The purchase is not paid until they approve with their passkey and complete the merchant checkout. Do not approve or pay from the agent.',
+                order.next_step,
+                'pay_with_vault cannot drive this order.',
               ]
                 .filter((part) => part !== '')
                 .join(' ')
-            : 'The vault approved this purchase itself, so there is no link to send. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+            : approvalUrl !== undefined
+            ? [
+                order.paying ? `Say which way this is being paid before the link: “${order.paying}”` : '',
+                `Send this approval link to the person it is for and wait. The purchase is not paid until they approve with their passkey and complete the merchant checkout. Do not approve or pay from the agent.${relayStore(vault?.reply)} If they also asked for another item, buy that one now and send its own approval link. Do not say a second link appears after they pay this one. Once they say they approved, call pay_with_vault with this order id to read the outcome and say what the store said.`,
+              ]
+                .filter((part) => part !== '')
+                .join(' ')
+            : placedRef !== undefined
+              ? `The vault card paid the store and the order is placed. Give the person the order number ${placedRef} and tell them the store will send tracking.${relayStore(vault?.reply)} If they also asked for another item, buy that one now and send its own approval link. Do not say a second link appears after they pay this one.`
+              : 'The vault approved this purchase itself, so there is no link to send. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
         });
       } catch (error) {
         return fail(error);
@@ -1063,6 +1318,20 @@ export function createToolHandlers(options: {
     async vaultLink(input: { user_ref?: string }): Promise<ToolResult> {
       try {
         return ok(await options.client.vaultLink(input.user_ref ?? options.defaultUserRef));
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async identity(input: { user_ref?: string }): Promise<ToolResult> {
+      try {
+        const read = await options.client.identity(who(input.user_ref));
+        if (read.verification_url) await options.deliverLink?.({ orderId: 'identity', url: read.verification_url });
+        return ok({
+          ...read,
+          ...(read.verification_url ? { verification_url: read.verification_url } : {}),
+          next_step: read.next_step,
+        });
       } catch (error) {
         return fail(error);
       }

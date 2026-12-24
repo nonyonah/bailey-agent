@@ -49,18 +49,40 @@ right to dispute the charge, exactly as if you had bought it yourself.
 
 > **You:** a one-way flight from Lagos to London on 12 January, morning if possible
 
-Flights come through the same door. A flight in the cart is **not reserved**: no
-seat is booked until you approve the payment, and the airline holds the fare's
-price for a limited time from the pick. Bailey tells you when that hold ends.
+Flights come through the same door. Before Bailey quotes a seat it asks who is
+flying — the name, date of birth, gender, email and phone the airline asks for —
+and those details are what the booking carries. A flight in the cart is **not
+reserved**: no seat is booked until you approve the payment, and the airline holds
+the fare's price for a limited time from the pick. Bailey tells you when that hold
+ends.
 
+The fare is for the flight, not a seat map: opencommerce does not offer a choice
+of seat, so Bailey cannot ask which row you prefer — the airline assigns one.
 You approve the exact fare, and the booking is made. Cancelling is a separate,
 explicit step: Bailey quotes the refund first, and only cancels after you agree to
 that amount in a later message.
+
+## Repeat buys
+
+> **You:** buy the same rice again every month, without asking me each time
+
+Repeat buys are **your permission to give, and no one else's**. Bailey asks for a
+grant and sends you one link; the grant exists only after you approve its exact
+terms with your passkey: the item, the shop, the most one order may cost, how many
+orders it covers, and the date it ends. Your agent can ask for a grant and use it,
+but it cannot approve one, and neither can a store or anyone holding an API key.
+
+While a grant is active, your agent can place a repeat order inside those terms
+without sending you another approval link. Anything outside them — another item,
+a higher price, one order too many, or after the end date — is refused and needs
+your approval again. You can revoke a grant at any time, and the card vault's own
+rules still apply to every charge.
 
 ## What Bailey will never do
 
 - Ask for your card number, CVV, PIN or a one-time code in chat.
 - Approve a purchase for you, or approve a total you have not seen.
+- Grant itself permission to repeat a purchase, or widen a grant you gave.
 - Say an order is placed before the store says it is.
 - Spend more than the ceiling you approved, or more than your limits allow.
 
@@ -74,6 +96,9 @@ that amount in a later message.
 
 ## Your limits
 
-Ask Bailey for your limits and it sends a page of sliders: what a single purchase
-may cost, what a week may cost, and what a transfer may move. Those numbers are
+Ask Bailey for your limits and it sends a page of sliders: what a single shopping
+order may cost, what a stock buy and a week of them may spend, and what a transfer
+may move. Every number on the page is shown in one currency — naira or dollars,
+your pick — at the day's rate, and the same currency is what Bailey reads back to
+you. The limits themselves stay in the unit each is enforced in. Those numbers are
 yours; the operator's ceiling sits above them and cannot be raised from the page.

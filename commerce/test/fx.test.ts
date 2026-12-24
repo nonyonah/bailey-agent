@@ -97,6 +97,33 @@ describe('the market rate', async () => {
     assert.equal(pinnedRate({ COMMERCE_NGN_PER_USD: 'nonsense' }), 1_600);
   });
 
+  it('says where the rate came from and why the last read failed', async () => {
+    let now = 1_000_000;
+    let fail = false;
+    const rate = new MarketRate({
+      read: async () => {
+        if (fail) throw new Error('CoinGecko answered HTTP 401 for /simple/price');
+        return 1_398.4;
+      },
+      fallback: 1_600,
+      ttlMs: 60_000,
+      now: () => now,
+    });
+    assert.deepEqual(rate.status(), { rate: 1_600, source: 'fallback', at: null, age_seconds: null, error: null });
+    await rate.ngnPerUsd();
+    assert.equal(rate.status().source, 'market');
+    assert.equal(rate.status().rate, 1_398.4);
+    assert.equal(rate.status().error, null);
+    fail = true;
+    now += 120_000;
+    await rate.ngnPerUsd();
+    const stale = rate.status();
+    assert.equal(stale.source, 'last');
+    assert.equal(stale.rate, 1_398.4);
+    assert.equal(stale.age_seconds, 120);
+    assert.match(String(stale.error), /HTTP 401/);
+  });
+
   it('keeps the cache window sane whatever the environment says', async () => {
     assert.equal(fxTtlMs({}), 300_000);
     assert.equal(fxTtlMs({ COMMERCE_FX_TTL_SECONDS: '60' }), 60_000);
@@ -120,6 +147,25 @@ describe('CoinGecko as the market read', async () => {
     const coingecko = new CoinGeckoStocks({ apiKey: '', fetchImpl });
     assert.equal(await coingecko.usdNgn(), 1_396.86);
     assert.match(seen[0] ?? '', /\/simple\/price\?ids=usd-coin&vs_currencies=ngn$/);
+  });
+
+  it('finds the pro host again after a ping that timed out, instead of failing every read', async () => {
+    const seen: Array<{ url: string; key: string | null }> = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      seen.push({ url, key: headers.get('x-cg-pro-api-key') ?? headers.get('x-cg-demo-api-key') });
+      if (url === 'https://pro-api.coingecko.com/api/v3/ping') throw new Error('the ping timed out');
+      if (url.startsWith('https://api.coingecko.com/')) {
+        return new Response(JSON.stringify({ error_code: 10010, status: { error_message: 'use the pro host' } }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ 'usd-coin': { ngn: 1_398.41 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+    const coingecko = new CoinGeckoStocks({ apiKey: 'pro-key', fetchImpl });
+    assert.equal(await coingecko.usdNgn(), 1_398.41);
+    assert.equal(seen.filter((entry) => entry.url === 'https://pro-api.coingecko.com/api/v3/ping').length, 1, 'the ping is asked once');
+    const answered = seen.find((entry) => entry.url.startsWith('https://pro-api.coingecko.com/api/v3/simple/price'));
+    assert.equal(answered?.key, 'pro-key', 'the pro key reaches the pro host');
   });
 
   it('refuses an answer with no naira price in it', async () => {

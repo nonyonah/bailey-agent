@@ -37,7 +37,7 @@ export interface StockRules {
   readonly slippageBps: number;
 }
 
-function flag(env: NodeJS.ProcessEnv, name: string): boolean {
+export function flag(env: NodeJS.ProcessEnv, name: string): boolean {
   const value = String(env[name] ?? '').trim().toLowerCase();
   return value === '1' || value === 'true' || value === 'yes' || value === 'on';
 }

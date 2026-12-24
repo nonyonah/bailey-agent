@@ -37,6 +37,7 @@ const mcpHttp = config.mcpHttp
       clerk: config.mcpHttp.clerk,
       oauthClient: config.mcpHttp.oauthClient,
       guest: config.mcpHttp.guest,
+      solanaEnabled: config.stocks.solanaEnabled,
     })
   : undefined;
 

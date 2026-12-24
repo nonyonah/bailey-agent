@@ -1,0 +1,19 @@
+{
+  "name": "bailey-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Bailey on WhatsApp: the webhook, who is talking, the model and the commerce tools.",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 \"test/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "serve": "node scripts/serve.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "typescript": "^5.9.3"
+  }
+}

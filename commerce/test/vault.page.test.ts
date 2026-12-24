@@ -17,7 +17,7 @@ import { AdapterRegistry } from '../src/core/merchant.ts';
 import { createApiServer } from '../src/api/server.ts';
 import { parseMoney } from '../src/core/money.ts';
 import { stockRulesFromEnv } from '../src/stocks/limits.ts';
-import { readVaultPageLink, vaultPageLink } from '../src/api/limitslink.ts';
+import { limitsLink, readVaultPageLink, vaultPageLink } from '../src/api/limitslink.ts';
 import { cardPresetName, type VaultPresets } from '../src/payments/vaultpreset.ts';
 import type { StockRuntime } from '../src/config.ts';
 
@@ -83,6 +83,7 @@ function runtime(): StockRuntime {
       signer: null,
       gate: { minReserveUsd: 0, maxImpactPct: 100 },
     },
+    solanaEnabled: false,
   };
 }
 
@@ -199,16 +200,84 @@ describe('the vault page, before a card is stored', () => {
   });
 
   it('saves the Bailey limits from the same page', async () => {
+    // The page sends what the person reads, in their currency: naira by default.
     const response = await post(api, '/vault', {
-      values: { send_usdc: '10', buy_per_usd: '3', buy_weekly_usd: '20' },
+      values: { send_usdc: '16000', buy_per_usd: '4800', buy_weekly_usd: '32000' },
     });
     const body = (await response.json()) as Record<string, any>;
     assert.equal(response.status, 200, JSON.stringify(body));
     assert.equal(body.saved, true);
-    assert.equal(body.limits.send_usdc, '10.00');
+    assert.equal(body.currency, 'NGN');
+    assert.equal(body.limits.send_usdc, '16000.00');
     assert.equal(body.card_limit, undefined, 'no card limit was sent, so none was saved');
     const stored = await api.store.stockLimits(api.userRefHash);
-    assert.equal(stored?.send_usdc, '10.00');
+    assert.equal(stored?.send_usdc, '10.00', 'the limit itself is kept in the dollar it is enforced in');
+    assert.equal(stored?.buy_per_usd, '3.00');
+  });
+
+  it('shows the shopping cap on the limits page, right after the transfer', async () => {
+    const link = limitsLink({ secret: SECRET, origin: api.base, userRefHash: api.userRefHash, now: Date.now() });
+    const query = new URL(link.url).searchParams.toString();
+    const response = await fetch(`${api.base}/limits/data?${query}`);
+    const body = (await response.json()) as Record<string, any>;
+    assert.equal(response.status, 200, JSON.stringify(body));
+    const keys = body.fields.map((field: { key: string }) => field.key);
+    assert.equal(keys.indexOf('shop_per_order'), keys.indexOf('send_usdc') + 1, 'the shopping cap follows the transfer');
+    const shop = body.fields.find((field: { key: string }) => field.key === 'shop_per_order');
+    assert.equal(shop.unit, 'NGN');
+    assert.equal(shop.ceiling, '200000.00');
+    assert.equal(body.limits.shop_per_order, '50000.00');
+    assert.equal(body.currency, 'NGN');
+    assert.equal(body.fx_rate, 1600);
+    // Every limit is in the one currency, so the dollar limits are shown in naira.
+    assert.equal(body.limits.send_usdc, '16000.00');
+    assert.equal(body.fields.find((field: { key: string }) => field.key === 'send_usdc').unit, 'NGN');
+
+    const saved = await fetch(`${api.base}/limits`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...Object.fromEntries(new URLSearchParams(query)),
+        values: { send_usdc: '16000', buy_per_usd: '4800', buy_weekly_usd: '32000', shop_per_order: '120000' },
+      }),
+    });
+    const savedBody = (await saved.json()) as Record<string, any>;
+    assert.equal(saved.status, 200, JSON.stringify(savedBody));
+    assert.equal(savedBody.limits.shop_per_order, '120000.00');
+    assert.equal((await api.store.stockLimits(api.userRefHash))?.shop_per_order, '120000.00');
+
+    const again = await fetch(`${api.base}/limits/data?${query}`);
+    const againBody = (await again.json()) as Record<string, any>;
+    assert.equal(againBody.limits.shop_per_order, '120000.00');
+  });
+
+  it('shows every limit in dollars when the person switches the currency', async () => {
+    const link = limitsLink({ secret: SECRET, origin: api.base, userRefHash: api.userRefHash, now: Date.now() });
+    const query = new URL(link.url).searchParams.toString();
+    const saved = await fetch(`${api.base}/limits`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...Object.fromEntries(new URLSearchParams(query)),
+        currency: 'USD',
+        values: { shop_per_order: '75.00' },
+      }),
+    });
+    const savedBody = (await saved.json()) as Record<string, any>;
+    assert.equal(saved.status, 200, JSON.stringify(savedBody));
+    assert.equal(savedBody.currency, 'USD');
+    assert.equal(savedBody.limits.shop_per_order, '75.00');
+    assert.equal(savedBody.limits.send_usdc, '10.00', 'the dollar limits are unchanged');
+    assert.equal(savedBody.fields.find((field: { key: string }) => field.key === 'shop_per_order').unit, 'USD');
+    // The limit itself is kept in naira, the unit it is enforced in: $75 at 1,600.
+    assert.equal((await api.store.stockLimits(api.userRefHash))?.shop_per_order, '120000.00');
+    assert.equal((await api.store.stockLimits(api.userRefHash))?.currency, 'USD');
+
+    const read = await fetch(`${api.base}/limits/data?${query}`);
+    const readBody = (await read.json()) as Record<string, any>;
+    assert.equal(readBody.currency, 'USD');
+    assert.equal(readBody.limits.shop_per_order, '75.00');
+    assert.equal(readBody.limits.buy_per_usd, '3.00');
   });
 
   it('refuses a card limit before any card is stored there', async () => {
@@ -276,7 +345,8 @@ describe('the vault page, with a card stored', () => {
     assert.equal(body.card_limit.source, 'saved');
     assert.equal(body.card_limit.summary, 'Up to $50.00 per day.');
     assert.equal(body.card_limit.attached, true);
-    assert.equal(body.limits.send_usdc, '25');
+    assert.equal(body.currency, 'NGN');
+    assert.equal(body.limits.send_usdc, '40000.00', 'the default 25 USDC shown in naira at 1,600');
   });
 
   it('puts a saved cap back on a card that lost it', async () => {

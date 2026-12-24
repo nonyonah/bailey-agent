@@ -31,8 +31,14 @@ export function FlowShell({
     window.setTimeout(onDismiss, 180);
   }, [leaving, onDismiss]);
 
+  // Focus moves into the dialog once, when it opens. Doing it on every render
+  // would pull focus out of whatever field the person is typing in — on a phone
+  // that closes the keyboard at the first keystroke.
   useEffect(() => {
     dialog.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape" && dismissible) dismiss();
     };
