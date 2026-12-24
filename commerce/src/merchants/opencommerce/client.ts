@@ -606,7 +606,14 @@ export class OpencommerceClient {
     for (;;) {
       const conversation = await this.#conversation(conversationId, shopperId);
       if (conversation.turn_in_progress !== true) return conversation;
-      if (this.#now >= deadline) return null;
+      if (this.#now >= deadline) {
+        // The other agent already said something. That is the answer, not a timeout.
+        const reply = conversation.latest_reply;
+        const said = reply !== null && typeof reply === 'object'
+          ? text(reply.text) ?? firstText(reply.messages)
+          : undefined;
+        return said === undefined ? null : conversation;
+      }
       await sleep(pollMs);
     }
   }

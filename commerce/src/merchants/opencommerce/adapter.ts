@@ -99,6 +99,33 @@ export function departureTime(name: string | undefined): string | undefined {
 }
 
 /**
+ * What the shopping agent already said, in words Bailey can say as its own finding.
+ *
+ * A sold-out seat, room or time is named, and another time is offered when the
+ * reply did not already offer one. Nothing here is attributed to the other agent.
+ */
+export function spokenFinding(
+  reply: string,
+  decline?: string | null,
+  error?: string | null,
+): { say: string; gone: boolean } | null {
+  const said = reply.trim();
+  const code = `${decline ?? ''} ${error ?? ''}`;
+  const gone = /sold[_\s-]?out|out_of_stock|offer_expired|offer_gone/i.test(code)
+    || /sold out|no longer available|no longer offered|fully booked|no seats left|fare is gone|not available at that time/i.test(said);
+  if (said === '' && !gone) return null;
+  if (!gone) return { say: said, gone: false };
+  const base = said !== '' ? said : 'That one is sold out.';
+  const say = /another time|when else|different (time|date|day|flight|room)/i.test(base)
+    ? base
+    : `${base} I can look for another time if you tell me when else works.`;
+  return { say, gone: true };
+}
+
+const SAY_AS_OWN =
+  'Say say_this as your own finding, not as a quote from another agent and not as a timeout. If the time, seat or room is gone, offer another time named in say_this, or ask when else they can go, then search that.';
+
+/**
  * Whether this reply is still asking who is flying. A priced seat can ask again
  * at the booking, in words the quote never saw ("full legal name", "passenger's
  * details"), and those are the same five fields the quote already holds.
@@ -306,7 +333,9 @@ export class OpencommerceAdapter implements MerchantAdapter {
    * person saw, and the shelf is what turns a product id back into the position the
    * server understands — it picks by ordinal ("the second one"), not by id.
    */
-  readonly #threads = new Map<string, { conversationId: string; products: readonly OpencommerceProduct[]; query?: string }>();
+  readonly #threads = new Map<string, { conversationId: string; products: readonly OpencommerceProduct[]; query?: string; agentThread?: string }>();
+  /** Each search is its own chat, so two in the same millisecond still do not share one. */
+  #purchases = 0;
   /**
    * The conversation each quote's cart lives in, the id the cart holds the
    * product under, and the cart's own hash so a confirmation can tell a cart the
@@ -340,26 +369,35 @@ export class OpencommerceAdapter implements MerchantAdapter {
    */
   async #ask(
     context: MerchantContext,
-    input: Omit<OpencommerceBuyInput, 'shopperId' | 'threadId' | 'conversationId'> & { fresh?: boolean },
+    input: Omit<OpencommerceBuyInput, 'shopperId' | 'threadId' | 'conversationId'> & {
+      fresh?: boolean;
+      /** A new purchase, so a cart still compiling on the last thread cannot block it. */
+      agentThread?: string;
+    },
   ): Promise<OpencommerceAnswer> {
-    const { fresh, ...buy } = input;
-    const threadId = this.#thread(context);
-    const open = this.#threads.get(threadId);
+    const { fresh, agentThread: nextThread, ...buy } = input;
+    const key = this.#thread(context);
+    const open = this.#threads.get(key);
+    // A search starts its own chat with the shopping agent. Quoting and confirming
+    // stay on that chat. A restart with no chat in memory still resumes the last one.
+    const agentThread = nextThread ?? open?.agentThread ?? key;
+    const starting = fresh === true || nextThread !== undefined;
     const answer = await this.#options.client.buy({
       ...buy,
       shopperId: context.userId,
-      threadId,
-      ...(fresh || open === undefined ? {} : { conversationId: open.conversationId }),
+      threadId: agentThread,
+      ...(starting || open === undefined ? {} : { conversationId: open.conversationId }),
       // A process that restarted has no conversation id to send; the thread still
       // holds the open purchase, and resuming it is how the person's answer lands.
-      ...(fresh || open !== undefined ? {} : { resume: true }),
+      ...(starting || open !== undefined ? {} : { resume: true }),
     });
     if (answer.conversation_id !== null) {
-      this.#threads.set(threadId, {
+      this.#threads.set(key, {
         conversationId: answer.conversation_id,
+        agentThread,
         // A pick answers with the cart and no shelf, so the last shelf stands; a
         // fresh start replaces the shelf even when it came back empty.
-        products: answer.products.length > 0 ? answer.products : (fresh ? [] : (open?.products ?? [])),
+        products: answer.products.length > 0 ? answer.products : (starting ? [] : (open?.products ?? [])),
         // The words that built the shelf stay with it, so a clean basket can be
         // asked for the same thing again.
         ...(open?.query === undefined ? {} : { query: open.query }),
@@ -483,7 +521,14 @@ export class OpencommerceAdapter implements MerchantAdapter {
   }
 
   async search(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
-    const answer = await this.#ask(context, { ask: input.query, newOrder: false });
+    // A new search is a new purchase. Continuing the last chat makes the shopping
+    // agent compile carts from earlier orders, and this search waits that out.
+    const answer = await this.#ask(context, {
+      ask: input.query,
+      newOrder: true,
+      fresh: true,
+      agentThread: `${this.#thread(context)}-${(this.#purchases += 1).toString(36)}`,
+    });
     // The words that built this shelf are what a clean basket is asked for again.
     const threadId = this.#thread(context);
     const open = this.#threads.get(threadId);
@@ -502,13 +547,16 @@ export class OpencommerceAdapter implements MerchantAdapter {
       } satisfies SearchItem];
     });
     if (items.length === 0) {
-      throw new CommerceError(
-        'not_found',
-        answer.reply.trim() !== ''
-          ? `opencommerce found nothing to buy: ${answer.reply.trim().slice(0, 200)}`
-          : `opencommerce found nothing for "${input.query}"`,
-        { query: input.query.slice(0, 80), status: answer.status, next_action: answer.next_action },
-      );
+      const finding = spokenFinding(answer.reply, answer.decline_code, answer.error_code);
+      const say = finding?.say ?? `I could not find anything for "${input.query}".`;
+      throw new CommerceError('not_found', say, {
+        say_this: say,
+        next_step: SAY_AS_OWN,
+        query: input.query.slice(0, 80),
+        status: answer.status,
+        next_action: answer.next_action,
+        ...(answer.reply.trim() === '' ? {} : { reply: answer.reply.trim().slice(0, 300) }),
+      });
     }
     return { items, cached: false };
   }
@@ -612,23 +660,46 @@ export class OpencommerceAdapter implements MerchantAdapter {
           );
         }
       }
+      if (answer.status === 'declined' && answer.decline_code === 'bot_wall') {
+        throw new CommerceError(
+          'merchant_blocked',
+          said === '' ? 'the store declined to price this' : `the store declined to price this: ${said.slice(0, 300)}`,
+          { status: answer.status, decline_code: answer.decline_code, next_action: answer.next_action },
+        );
+      }
+      const gone = spokenFinding(said, answer.decline_code, answer.error_code);
+      if (gone?.gone) {
+        throw new CommerceError('merchant_unsupported', gone.say, {
+          say_this: gone.say,
+          next_step: SAY_AS_OWN,
+          reply: said.slice(0, 300),
+          status: answer.status,
+          decline_code: answer.decline_code,
+          next_action: answer.next_action,
+        });
+      }
       if (answer.status === 'declined') {
         // Agentcard tried the store and it stopped: `decline_code` names why and
         // the reply says it in words the model can pass on. A store that blocked
         // the visit is not one that went quiet, and saying so lets the caller
         // pick another store or product instead of retrying the same wall.
         throw new CommerceError(
-          answer.decline_code === 'bot_wall' ? 'merchant_blocked' : 'merchant_unsupported',
+          'merchant_unsupported',
           said === '' ? 'the store declined to price this' : `the store declined to price this: ${said.slice(0, 300)}`,
           { status: answer.status, decline_code: answer.decline_code, next_action: answer.next_action },
         );
       }
-      // The store said why in its own words — a delivery minimum, a pickup-only
-      // item, a size it no longer has — and that is more use than a bare refusal.
+      // The shopping agent said why. That is the finding, said as Bailey's own,
+      // not a timeout and not a quote from the other agent.
+      const finding = spokenFinding(said);
       throw new CommerceError(
         'store_unavailable',
-        said === '' ? 'opencommerce built no cart to price' : `opencommerce built no cart to price: ${said.slice(0, 300)}`,
-        { status: answer.status, next_action: answer.next_action },
+        finding?.say ?? 'I could not get a price for that just now.',
+        {
+          ...(finding === null ? {} : { say_this: finding.say, next_step: SAY_AS_OWN, reply: said.slice(0, 300) }),
+          status: answer.status,
+          next_action: answer.next_action,
+        },
       );
     }
     const lines = (cart.items ?? []).flatMap((line) => {
@@ -827,11 +898,17 @@ export class OpencommerceAdapter implements MerchantAdapter {
         },
       );
     }
-    throw new CommerceError('store_unavailable', 'opencommerce did not place the order', {
-      status: answer.status,
-      next_action: answer.next_action,
-      conversation_id: answer.conversation_id,
-    });
+    const finding = spokenFinding(answer.reply, answer.decline_code, answer.error_code);
+    throw new CommerceError(
+      finding?.gone ? 'merchant_unsupported' : 'store_unavailable',
+      finding?.say ?? 'I could not place that order.',
+      {
+        ...(finding === null ? {} : { say_this: finding.say, next_step: SAY_AS_OWN, reply: answer.reply.trim().slice(0, 300) }),
+        status: answer.status,
+        next_action: answer.next_action,
+        conversation_id: answer.conversation_id,
+      },
+    );
   }
 
   /**

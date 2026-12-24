@@ -291,6 +291,27 @@ describe('a turn that outlives the call', () => {
     assert.equal(answer.next_action, 'approve');
   });
 
+  it('reads what the agent already said when the turn is still running', async () => {
+    asked = [];
+    reads = [];
+    buyScript = [];
+    conversationScript = {
+      conv_1: [{
+        conversation_id: 'conv_1',
+        status: 'open',
+        turn_in_progress: true,
+        latest_reply: { text: 'The 6:30am flight is sold out. The 9:15am still has seats.' },
+      }],
+    };
+    buyAnswer = {
+      status: 200,
+      body: { status: 'needs_input', reply: 'One sec.', conversation_id: 'conv_1', turn_continues: true, carts: [] },
+    };
+    const answer = await client().buy({ ask: 'the 6:30am', shopperId: 'shopper-1', threadId: 'bailey-1' });
+    assert.match(answer.reply, /sold out/);
+    assert.match(answer.reply, /9:15am/);
+  });
+
   it('gives up as store_unavailable when the turn never finishes', async () => {
     asked = [];
     reads = [];
