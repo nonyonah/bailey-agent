@@ -211,7 +211,9 @@ describe('paying an opencommerce order with the vault card', () => {
     assert.equal(paid.status, 200, JSON.stringify(paid.body));
     assert.equal(paid.body.status, 'awaiting_approval');
     assert.equal(paid.body.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
+    assert.equal(paid.body.reply, 'Approve to pay.');
     assert.match(String(paid.body.next_step), /the order is placed then/);
+    assert.match(String(paid.body.next_step), /Do not say a second link appears/);
 
     // The confirmation is the person's yes to the cart they saw, and nothing else.
     const confirm = asked[before] as Record<string, unknown>;
@@ -275,6 +277,8 @@ describe('paying an opencommerce order with the vault card', () => {
     assert.equal(placed.status, 200, JSON.stringify(placed.body));
     assert.equal(placed.body.status, 'paid');
     assert.equal(placed.body.merchant_order_ref, 'ord_11');
+    assert.equal(placed.body.reply, 'Order placed.');
+    assert.match(String(placed.body.next_step), /The store said: “Order placed.”/);
     assert.equal(placed.body.approval_url, null);
 
     const order = await apiStore.order(developer.id, orderId);
