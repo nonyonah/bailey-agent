@@ -125,6 +125,12 @@ export function spokenFinding(
 const SAY_AS_OWN =
   'Say say_this as your own finding, not as a quote from another agent and not as a timeout. If the time, seat or room is gone, offer another time named in say_this, or ask when else they can go, then search that.';
 
+/** The store's own words, short enough to hand back with a link or an order number. */
+function storeReply(answer: OpencommerceAnswer): { reply: string } | Record<string, never> {
+  const said = answer.reply.trim();
+  return said === '' ? {} : { reply: said.slice(0, 500) };
+}
+
 /**
  * Whether this reply is still asking who is flying. A priced seat can ask again
  * at the booking, in words the quote never saw ("full legal name", "passenger's
@@ -343,7 +349,7 @@ export class OpencommerceAdapter implements MerchantAdapter {
    * and the yes opens another conversation, and a clean conversation lists the
    * product under a new id.
    */
-  readonly #quoted = new Map<string, { productId: string; conversationId: string; cartHash?: string }>();
+  readonly #quoted = new Map<string, { productId: string; conversationId: string; cartHash?: string; agentThread?: string }>();
   /** Who a seat was quoted for, so a later booking in this process can still answer. */
   readonly #travelers = new Map<string, Traveler>();
 
@@ -373,25 +379,39 @@ export class OpencommerceAdapter implements MerchantAdapter {
       fresh?: boolean;
       /** A new purchase, so a cart still compiling on the last thread cannot block it. */
       agentThread?: string;
+      /**
+       * Confirm this purchase, not whichever search ran last. A conversation id
+       * sent on another thread_id is refused, so the thread travels with it.
+       */
+      purchase?: { agentThread: string; conversationId: string };
     },
   ): Promise<OpencommerceAnswer> {
-    const { fresh, agentThread: nextThread, ...buy } = input;
+    const { fresh, agentThread: nextThread, purchase, ...buy } = input;
     const key = this.#thread(context);
     const open = this.#threads.get(key);
-    // A search starts its own chat with the shopping agent. Quoting and confirming
-    // stay on that chat. A restart with no chat in memory still resumes the last one.
-    const agentThread = nextThread ?? open?.agentThread ?? key;
-    const starting = fresh === true || nextThread !== undefined;
+    // A search starts its own chat with the shopping agent. Quoting stays on that
+    // chat. A confirm stays on the chat that built the cart, even after a later
+    // search replaced the slot. A restart with no chat in memory still resumes.
+    const agentThread = purchase?.agentThread ?? nextThread ?? open?.agentThread ?? key;
+    const starting = purchase === undefined && (fresh === true || nextThread !== undefined);
     const answer = await this.#options.client.buy({
       ...buy,
       shopperId: context.userId,
       threadId: agentThread,
-      ...(starting || open === undefined ? {} : { conversationId: open.conversationId }),
+      ...(purchase
+        ? { conversationId: purchase.conversationId }
+        : starting || open === undefined
+          ? {}
+          : { conversationId: open.conversationId }),
       // A process that restarted has no conversation id to send; the thread still
       // holds the open purchase, and resuming it is how the person's answer lands.
-      ...(starting || open !== undefined ? {} : { resume: true }),
+      ...(purchase || starting || open !== undefined ? {} : { resume: true }),
     });
-    if (answer.conversation_id !== null) {
+    if (purchase && answer.conversation_id !== null) purchase.conversationId = answer.conversation_id;
+    // A confirm of an earlier purchase must not replace the shelf the person is
+    // looking at now. The slot moves only when this call is that shelf's chat.
+    const sameShelf = purchase === undefined || open === undefined || open.agentThread === undefined || open.agentThread === agentThread;
+    if (answer.conversation_id !== null && sameShelf) {
       this.#threads.set(key, {
         conversationId: answer.conversation_id,
         agentThread,
@@ -746,9 +766,12 @@ export class OpencommerceAdapter implements MerchantAdapter {
       ...(lines.length > 1 ? { lines } : {}),
     };
     if (answer.conversation_id !== null) {
+      const slot = this.#threads.get(this.#thread(context));
       this.#quoted.set(quoteKey(terms), {
         productId: wanted,
         conversationId: answer.conversation_id,
+        // The confirm has to name this chat, not whichever search replaced the slot.
+        ...(slot?.agentThread === undefined ? {} : { agentThread: slot.agentThread }),
         ...(cart.hash === undefined ? {} : { cartHash: cart.hash }),
       });
       if (this.#quoted.size > 200) {
@@ -769,12 +792,19 @@ export class OpencommerceAdapter implements MerchantAdapter {
     const wanted = quoted?.productId ?? productId;
     const threadId = this.#thread(context);
     const open = this.#threads.get(threadId);
-    if (quoted !== undefined && open !== undefined && open.conversationId !== quoted.conversationId) {
-      // A search since the quote opened another conversation; the cart quoted is
-      // still in the one that built it.
+    // The cart lives on the chat that built it. Putting only its conversation id
+    // onto the latest search's thread is refused as a mismatch, and the other
+    // purchase never gets its own approval link.
+    const purchase = quoted?.agentThread === undefined
+      ? undefined
+      : { agentThread: quoted.agentThread, conversationId: quoted.conversationId };
+    if (purchase === undefined && quoted !== undefined && open !== undefined && open.conversationId !== quoted.conversationId) {
       this.#threads.set(threadId, { ...open, conversationId: quoted.conversationId });
     }
-    let answer = await this.#ask(context, {
+    const ask = (
+      input: Omit<OpencommerceBuyInput, 'shopperId' | 'threadId' | 'conversationId'> & { productId?: string },
+    ) => this.#ask(context, { ...input, ...(purchase === undefined ? {} : { purchase }) });
+    let answer = await ask({
       ask: 'yes, place the order',
       productId: wanted,
       confirm: true,
@@ -796,7 +826,7 @@ export class OpencommerceAdapter implements MerchantAdapter {
       && (firstTotal.currency !== request.maxSpend.currency || compareMoney(firstTotal, request.maxSpend) <= 0);
     const expired = answer.status === 'declined' && answer.decline_code === 'vault_approval_expired';
     if (repriced || expired) {
-      answer = await this.#ask(context, {
+      answer = await ask({
         ask: 'yes, place the order',
         productId: wanted,
         confirm: true,
@@ -807,9 +837,9 @@ export class OpencommerceAdapter implements MerchantAdapter {
     // then confirm the cart that now has them.
     const traveler = request.terms.traveler ?? this.#travelers.get(threadId);
     if (traveler !== undefined && needsPassenger(answer.reply)) {
-      answer = await this.#fillPassenger(context, traveler, wanted, answer);
+      answer = await this.#fillPassenger(context, traveler, wanted, answer, purchase);
       if (answer.order_id === null && answer.status !== 'declined' && !needsPassenger(answer.reply)) {
-        answer = await this.#ask(context, {
+        answer = await ask({
           ask: 'yes, place the order',
           productId: wanted,
           confirm: true,
@@ -817,7 +847,7 @@ export class OpencommerceAdapter implements MerchantAdapter {
       }
     }
     if (answer.status === 'declined' && answer.decline_code === 'kyc_required') {
-      answer = await this.#afterKycRefusal(context, wanted, request.vaultUserId, answer);
+      answer = await this.#afterKycRefusal(context, wanted, request.vaultUserId, answer, purchase);
     }
     // The confirmation is only this order's when the cart it answered with is this
     // item at the quantity quoted. A different basket means the conversation had
@@ -851,6 +881,7 @@ export class OpencommerceAdapter implements MerchantAdapter {
       throw new CommerceError('approval_required', 'the person approves this purchase on the link before anything is charged', {
         approval_url: approval.url,
         conversation_id: answer.conversation_id,
+        ...storeReply(answer),
         ...(answer.decline_code === null ? {} : { decline_code: answer.decline_code }),
       });
     }
@@ -875,13 +906,14 @@ export class OpencommerceAdapter implements MerchantAdapter {
         approved_not_charged: true,
       });
     }
-    if (answer.order_id !== null) return { merchantOrderId: answer.order_id };
+    if (answer.order_id !== null) return { merchantOrderId: answer.order_id, ...storeReply(answer) };
     if (answer.status === 'placing') {
       // The vault's own rule paid and the store is placing the order: there is no
       // link to send and no order number yet, so the caller reads it again.
       throw new CommerceError('outcome_unknown', 'the store is placing the order; read it again in a few seconds and do not ask the person to approve again', {
         status: answer.status,
         conversation_id: answer.conversation_id,
+        ...storeReply(answer),
       });
     }
     if (answer.status === 'needs_input' && answer.next_action === 'confirm') {
@@ -920,12 +952,13 @@ export class OpencommerceAdapter implements MerchantAdapter {
     traveler: Traveler,
     wanted: string,
     answer: OpencommerceAnswer,
+    purchase?: { agentThread: string; conversationId: string },
   ): Promise<OpencommerceAnswer> {
     const time = departureTime(this.#productName(context, wanted));
     for (let turn = 0; turn < 8 && needsPassenger(answer.reply); turn += 1) {
       const said = nextFlightAnswer(answer.reply, traveler, time);
       if (said === null) break;
-      answer = await this.#ask(context, { ask: said });
+      answer = await this.#ask(context, { ask: said, ...(purchase === undefined ? {} : { purchase }) });
     }
     return answer;
   }
@@ -947,6 +980,7 @@ export class OpencommerceAdapter implements MerchantAdapter {
     wanted: string,
     vaultUserId: string | undefined,
     answer: OpencommerceAnswer,
+    purchase?: { agentThread: string; conversationId: string },
   ): Promise<OpencommerceAnswer> {
     const read = async (): Promise<OpencommerceKyc | null> => {
       if (vaultUserId === undefined) return null;
@@ -965,7 +999,12 @@ export class OpencommerceAdapter implements MerchantAdapter {
     };
     let kyc = await read();
     if (kyc !== null && kyc.status === 'approved') {
-      const again = await this.#ask(context, { ask: 'yes, place the order', productId: wanted, confirm: true });
+      const again = await this.#ask(context, {
+        ask: 'yes, place the order',
+        productId: wanted,
+        confirm: true,
+        ...(purchase === undefined ? {} : { purchase }),
+      });
       if (!(again.status === 'declined' && again.decline_code === 'kyc_required')) return again;
       answer = again;
       kyc = await read();
@@ -994,6 +1033,37 @@ export class OpencommerceAdapter implements MerchantAdapter {
           : 'the person’s identity verification is under review; nothing more can be done until it is approved',
       { kyc_status: kyc === null ? 'not_started' : kyc.status, conversation_id: answer.conversation_id },
     );
+  }
+
+  /**
+   * Drop the open purchase on this person's chats. opencommerce has no shop id:
+   * `new_order` is what clears the cart Agentcard is holding on that thread.
+   */
+  async clearCart(context: MerchantContext, _vendorId: number): Promise<{ cleared: number }> {
+    const prefix = this.#thread(context);
+    const threads = new Set<string>();
+    const open = this.#threads.get(prefix);
+    threads.add(open?.agentThread ?? prefix);
+    for (const quoted of this.#quoted.values()) {
+      if (quoted.agentThread === prefix || quoted.agentThread?.startsWith(`${prefix}-`)) {
+        threads.add(quoted.agentThread);
+      }
+    }
+    let cleared = 0;
+    for (const agentThread of threads) {
+      await this.#options.client.buy({
+        ask: 'clear the cart',
+        shopperId: context.userId,
+        threadId: agentThread,
+        newOrder: true,
+      });
+      cleared += 1;
+    }
+    if (open?.agentThread === undefined || threads.has(open.agentThread)) this.#threads.delete(prefix);
+    for (const [key, quoted] of this.#quoted) {
+      if (quoted.agentThread !== undefined && threads.has(quoted.agentThread)) this.#quoted.delete(key);
+    }
+    return { cleared };
   }
 
   async getStatus(ref: MerchantOrderRef): Promise<MerchantStatus | null> {

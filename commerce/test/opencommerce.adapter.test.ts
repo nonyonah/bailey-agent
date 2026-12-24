@@ -657,7 +657,54 @@ describe('opencommerce as a merchant', async () => {
     assert.equal(placed.merchantOrderId, 'ord_11');
     const confirm = asked.find((entry) => entry.confirm === true);
     assert.equal(confirm?.conversation_id, 'conv_1');
+    assert.equal(confirm?.thread_id, asked[0]?.thread_id, 'the confirm stays on the quote thread, not the later search');
+    assert.notEqual(confirm?.thread_id, asked.find((entry) => entry.ask === 'AA batteries' && entry !== asked[0])?.thread_id);
     assert.equal(confirm?.product_id, 'p_0a02f4ebb745');
+  });
+
+  it('confirms a flight on its own thread after a later hotel search', async () => {
+    asked = [];
+    const one = adapter();
+    await shelf(one);
+    const flightThread = asked[0]?.thread_id;
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_flight', cart: CART, carts: [CART] };
+    const terms = await one.quote(quoteRequest(), context);
+    answer = { status: 'needs_input', reply: 'Here are hotels.', conversation_id: 'conv_hotel', catalog: CATALOG, cart: null, carts: [] };
+    await one.search({ query: 'a hotel in Lagos for 2 nights', limit: 5 }, context);
+    const hotelThread = asked.at(-1)?.thread_id;
+    assert.notEqual(hotelThread, flightThread);
+    answer = {
+      status: 'order_placed',
+      reply: 'Flight booked, reference AB123.',
+      conversation_id: 'conv_flight',
+      order_id: 'ord_flight',
+      cart: CART,
+      carts: [CART],
+    };
+    const placed = await one.startOrder({ terms, approvalUrl: 'https://review.invalid/#x', maxSpend: terms.total, userRefHash: 'u' }, context);
+    const confirm = asked.find((entry) => entry.confirm === true);
+    assert.equal(confirm?.thread_id, flightThread);
+    assert.equal(confirm?.conversation_id, 'conv_flight');
+    assert.notEqual(confirm?.thread_id, hotelThread);
+    assert.equal(placed.reply, 'Flight booked, reference AB123.');
+  });
+
+  it('drops an open purchase without a vendor id', async () => {
+    asked = [];
+    const one = adapter();
+    await shelf(one);
+    answer = { status: 'needs_input', reply: 'Added.', conversation_id: 'conv_flight', cart: CART, carts: [CART] };
+    await one.quote(quoteRequest(), context);
+    answer = { status: 'needs_input', reply: 'Here are hotels.', conversation_id: 'conv_hotel', catalog: CATALOG, cart: null, carts: [] };
+    await one.search({ query: 'a hotel in Lagos for 2 nights', limit: 5 }, context);
+    const held = new Set(asked.map((entry) => entry.thread_id));
+    answer = { status: 'needs_input', reply: 'Cleared.', conversation_id: 'conv_new', cart: null, carts: [] };
+    const cleared = await one.clearCart(context, 0);
+    const drops = asked.filter((entry) => entry.ask === 'clear the cart');
+    assert.equal(cleared.cleared, drops.length);
+    assert.ok(drops.length >= 2, 'each open purchase is dropped');
+    assert.equal(drops.every((entry) => entry.new_order === true && entry.confirm === undefined), true);
+    assert.deepEqual(new Set(drops.map((entry) => entry.thread_id)), held);
   });
 
   it('quotes the cart the store built, with its own total and fees', async () => {

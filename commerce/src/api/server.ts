@@ -687,6 +687,8 @@ export function createApiServer(options: ApiOptions) {
     verification_url?: string | null;
     /** Where that verification stands: actionable, pending, rejected or unknown. */
     kyc_status?: string | null;
+    /** What the store said, so the caller can relay it instead of inventing a next step. */
+    reply?: string | null;
   };
   const vaultPayments = new Map<string, VaultPaymentView>();
 
@@ -2666,7 +2668,10 @@ export function createApiServer(options: ApiOptions) {
       const merchant = clearCartMatch[1] as string;
       const body = await readBody(request);
       const vendorId = Number(body.vendor_id);
-      if (!Number.isSafeInteger(vendorId) || vendorId <= 0) {
+      const opencommerce = merchant === 'opencommerce';
+      // A shop cart needs the shop. opencommerce holds one purchase per thread, and
+      // clearing it does not have a numeric shop id to name.
+      if (!opencommerce && (!Number.isSafeInteger(vendorId) || vendorId <= 0)) {
         throw new CommerceError('invalid_input', 'vendor_id is required: a store cart belongs to one shop');
       }
       const adapter = options.registry.get(merchant);
@@ -2676,9 +2681,13 @@ export function createApiServer(options: ApiOptions) {
       const ref = userRefOf(body, false);
       const cleared = await viaQueue(merchant, () => adapter.clearCart!(
         contextOf(developer.id, ref),
-        vendorId,
+        Number.isSafeInteger(vendorId) && vendorId > 0 ? vendorId : 0,
       ));
-      send(response, 200, { merchant, vendor_id: vendorId, cleared: cleared.cleared });
+      send(response, 200, {
+        merchant,
+        ...(opencommerce ? {} : { vendor_id: vendorId }),
+        cleared: cleared.cleared,
+      });
       return;
     }
 
@@ -3542,7 +3551,13 @@ export function createApiServer(options: ApiOptions) {
       const paidNextStep = 'The vault card paid the store; the store’s own page is the witness to the order. Watch it with POST /v1/orders/:id/observe.';
       const placedNextStep = 'The vault card paid the store and the order is placed. Give the person the order number and tell them the store will send tracking; do not promise a delivery date the store did not give.';
       const approvalNextStep = 'Send this link to the person: they approve the store and the amount with their passkey in the vault, and the card pays the checkout then. Nothing more is sent by the caller.';
-      const merchantApprovalNextStep = 'Send this link to the person: they approve the store and the amount with their passkey in the vault, and the order is placed then. Nothing more is sent by the caller.';
+      const merchantApprovalNextStep = 'Send this link to the person: they approve the store and the amount with their passkey in the vault, and the order is placed then.';
+      const otherPurchase = ' If they also asked for another item, buy that one now and send its own approval link. Do not say a second link appears after they pay this one.';
+      const relay = (step: string, reply: string | null | undefined): string => {
+        const said = (reply ?? '').trim();
+        const words = said === '' ? step : `${step} The store said: “${said.slice(0, 500)}”. Say that.`;
+        return cardThroughStore ? `${words}${otherPurchase}` : words;
+      };
       const addCardNextStep = 'Send this link to the person: they add a card in the vault, then call POST /v1/orders/:id/pay-vault again to place the order. Nothing is ordered before that.';
       const verificationNextStep = 'Send this link to the person as a message of its own: they verify their identity with the provider there, and nothing is ordered until it passes. Once they say it is done, call POST /v1/orders/:id/pay-vault again to place the order.';
       const kycPendingNextStep = 'The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call POST /v1/orders/:id/pay-vault again to place the order.';
@@ -3561,7 +3576,7 @@ export function createApiServer(options: ApiOptions) {
             order_id: id,
             ...running,
             next_step: running.status === 'awaiting_approval'
-              ? approvalStep
+              ? relay(approvalStep, running.reply)
               : running.status === 'needs_card'
                 ? addCardNextStep
                 : running.status === 'awaiting_verification'
@@ -3580,8 +3595,8 @@ export function createApiServer(options: ApiOptions) {
             status: 'paid',
             authorization_id: recorded,
             ...(cardThroughStore ? { merchant_order_ref: recorded } : {}),
-            ...(running ? { charged_amount: running.charged_amount, charged_kind: running.charged_kind } : {}),
-            next_step: cardThroughStore ? placedNextStep : paidNextStep,
+            ...(running ? { charged_amount: running.charged_amount, charged_kind: running.charged_kind, reply: running.reply } : {}),
+            next_step: cardThroughStore ? relay(placedNextStep, running?.reply) : paidNextStep,
           });
           return;
         }
@@ -3616,17 +3631,18 @@ export function createApiServer(options: ApiOptions) {
           throw new CommerceError('approval_required', 'the person has not approved this order yet');
         }
       }
+      const known = vaultPayments.get(id);
       if (recorded) {
         send(response, 200, {
           order_id: id,
           status: 'paid',
           authorization_id: recorded,
           already: true,
-          next_step: cardThroughStore ? placedNextStep : paidNextStep,
+          ...(known?.reply ? { reply: known.reply } : {}),
+          next_step: cardThroughStore ? relay(placedNextStep, known?.reply) : paidNextStep,
         });
         return;
       }
-      const known = vaultPayments.get(id);
       // A store that takes the vault card through its own API answers the same
       // approval link while the person has not answered it yet. Asking it again is
       // how the outcome is read once they have: the placed order, or the sandbox's
@@ -3660,7 +3676,8 @@ export function createApiServer(options: ApiOptions) {
             authorization_id: order.merchantOrderRef,
             merchant_order_ref: order.merchantOrderRef,
             already: true,
-            next_step: placedNextStep,
+            ...(known?.reply ? { reply: known.reply } : {}),
+            next_step: relay(placedNextStep, known?.reply),
           });
           return;
         }
@@ -3703,12 +3720,21 @@ export function createApiServer(options: ApiOptions) {
           notify(paid);
           const confirmed = await store.recordEvent(developer.id, id, { type: 'merchant_confirmed', actor: 'merchant' }, { now: at });
           notify(confirmed);
-          Object.assign(entry, { status: 'paid', authorization_id: placed.merchantOrderId, approval_url: null, add_card_url: null, verification_url: null, kyc_status: null, reason: null });
+          Object.assign(entry, {
+            status: 'paid',
+            authorization_id: placed.merchantOrderId,
+            approval_url: null,
+            add_card_url: null,
+            verification_url: null,
+            kyc_status: null,
+            reason: null,
+            reply: placed.reply ?? null,
+          });
           send(response, 200, {
             order_id: id,
             ...entry,
             merchant_order_ref: placed.merchantOrderId,
-            next_step: placedNextStep,
+            next_step: cardThroughStore ? relay(placedNextStep, placed.reply) : placedNextStep,
           });
           return;
         } catch (error) {
@@ -3731,9 +3757,10 @@ export function createApiServer(options: ApiOptions) {
             // finishing identity verification takes as long as it takes, so the terms
             // stand for a day rather than the quote's own minutes.
             await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + LINK_QUOTE_HOLD_MS) }, at).catch(() => undefined);
+            const storeReply = error instanceof CommerceError && typeof error.details.reply === 'string' ? error.details.reply : null;
             if (approvalUrl !== null) {
-              Object.assign(entry, { status: 'awaiting_approval', approval_url: approvalUrl, add_card_url: null, verification_url: null, kyc_status: null, reason: null });
-              send(response, 200, { order_id: id, ...entry, ...(retrying ? { already: true } : {}), next_step: approvalStep });
+              Object.assign(entry, { status: 'awaiting_approval', approval_url: approvalUrl, add_card_url: null, verification_url: null, kyc_status: null, reason: null, reply: storeReply });
+              send(response, 200, { order_id: id, ...entry, ...(retrying ? { already: true } : {}), next_step: relay(approvalStep, storeReply) });
               return;
             }
             if (addCardUrl !== null) {
@@ -3759,11 +3786,15 @@ export function createApiServer(options: ApiOptions) {
           if (error instanceof CommerceError && error.code === 'outcome_unknown') {
             // The vault's own rule paid and the store is placing the order: no link
             // to send, no order number yet, and nothing to ask the person again.
-            Object.assign(entry, { status: 'placing', reason: null });
+            const placingReply = typeof error.details.reply === 'string' ? error.details.reply : null;
+            Object.assign(entry, { status: 'placing', reason: null, reply: placingReply });
             send(response, 200, {
               order_id: id,
               ...entry,
-              next_step: 'The store is placing the order. Call pay_with_vault with this order id again in a few seconds to read the outcome; do not ask the person to approve again.',
+              next_step: relay(
+                'The store is placing the order. Call pay_with_vault with this order id again in a few seconds to read the outcome; do not ask the person to approve again.',
+                placingReply,
+              ),
             });
             return;
           }

@@ -48,6 +48,8 @@ export interface VaultPaymentView {
   already?: boolean;
   /** The store's own order number, when the vault paid the store through its API. */
   merchant_order_ref?: string | null;
+  /** What the store said, when it said anything. */
+  reply?: string | null;
   next_step: string;
 }
 
@@ -800,10 +802,13 @@ export class CommerceClient {
   }
 
   /** Empty the cart a store holds for this person, so a stale basket is not priced. */
-  clearCart(merchant: string, input: { vendorId: number; userRef?: string }) {
+  clearCart(merchant: string, input: { vendorId?: number; userRef?: string } = {}) {
     return this.#call<{ merchant: string; cleared: number }>(`/v1/carts/${encodeURIComponent(merchant)}/clear`, {
       method: 'POST',
-      body: JSON.stringify({ vendor_id: input.vendorId, ...(input.userRef ? { user_ref: input.userRef } : {}) }),
+      body: JSON.stringify({
+        ...(input.vendorId === undefined ? {} : { vendor_id: input.vendorId }),
+        ...(input.userRef ? { user_ref: input.userRef } : {}),
+      }),
     });
   }
 

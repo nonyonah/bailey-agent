@@ -863,6 +863,15 @@ describe('clearing a cart a store is holding', async () => {
     assert.match(body.next_step, /Removed 2 lines/);
   });
 
+  it('clears an opencommerce purchase without a vendor id', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const body = text(await handlers.clearCart({ merchant: 'opencommerce' })) as { cleared: number; next_step: string };
+    assert.equal(body.cleared, 2);
+    assert.deepEqual(seen, [{ tool: 'clearCart', userRef: 'person-7', args: { merchant: 'opencommerce', vendorId: undefined } }]);
+    assert.match(body.next_step, /open purchase was dropped/i);
+  });
+
   it('refuses when it cannot tell which shop cart to empty', async () => {
     const { seen, client } = recorder();
     const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });

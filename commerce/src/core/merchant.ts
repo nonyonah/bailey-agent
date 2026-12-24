@@ -200,6 +200,8 @@ export interface StartOrderRequest {
 export interface MerchantOrderRef {
   readonly merchantOrderId: string;
   readonly url?: string;
+  /** What the store said when it placed the order, in its own words. */
+  readonly reply?: string;
 }
 
 export interface MerchantStatus {
