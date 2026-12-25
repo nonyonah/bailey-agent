@@ -41,8 +41,8 @@ export const SHOWING_FIELDS: readonly AskedField[] = [
   { field: 'date', ask: 'Ask which date.' },
   { field: 'time', ask: 'Ask which showing.' },
   { field: 'tickets', ask: 'Ask how many tickets.' },
-  { field: 'ticket_type', ask: 'Ask which ticket type, from the types the cinema page listed. Do not invent one.' },
-  { field: 'snack', ask: 'Ask which snack they want. None is an answer if they do not want one. Do not invent a snack.' },
+  { field: 'ticket_type', ask: 'Ask which ticket types and how many of each, from the types the cinema page listed. One type is fine. The quantities must add up to the ticket count. Do not invent a type.' },
+  { field: 'snack', ask: 'Ask which snacks and how many of each. One snack is fine. None is an answer if they do not want any. Do not invent a snack.' },
 ];
 
 export const CINEMA_PAY_FIELDS: readonly AskedField[] = [

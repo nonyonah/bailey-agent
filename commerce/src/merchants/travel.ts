@@ -1,6 +1,7 @@
 /**
- * Flights are opencommerce until a Wakanow API key arrives.
- * Hotels are Booking.com. A named shop still wins: "chowdeck" means Chowdeck.
+ * Flights, hotels and the rest of travel are opencommerce until a Wakanow API
+ * key arrives. Booking.com is not used. A named shop still wins: "chowdeck"
+ * means Chowdeck.
  */
 
 const NAMED_SHOPS = new Set(['chowdeck', 'supermart', 'jumia', 'konga', 'cinema']);
@@ -15,7 +16,7 @@ export const FLIGHT_NOTE =
   'These choices are from opencommerce, not a Wakanow page. Show the price it stated and ask which one. A seat needs the traveler they name: name, date of birth, gender, email and phone. Do not invent any of those. The only link you send is the Agentcard approval link when they are ready to pay.';
 
 export const HOTEL_NOTE =
-  'These rooms are from Booking.com, not a link and not opencommerce. Show the rate it stated and ask which one. A room needs the city, check-in, check-out and guests they named, then their name, email and phone. Do not invent any of those. The only link you send is the Agentcard approval link when they are ready to pay.';
+  'These rooms are from opencommerce, not a Booking.com page and not a link. Show the rate it stated and ask which one. A room needs the city, check-in, check-out and guests they named, then their name, email and phone. Do not invent any of those. The only link you send is the Agentcard approval link when they are ready to pay.';
 
 function namedShop(asked: string): boolean {
   return NAMED_SHOPS.has(asked.trim().toLowerCase());
@@ -55,6 +56,8 @@ export function travelAsk(input: {
   departureDate?: string;
   adults?: number;
   city?: string;
+  checkIn?: string;
+  checkOut?: string;
 }): string {
   const query = input.query.trim();
   const has = (value: string) => query.toLowerCase().includes(value.trim().toLowerCase());
@@ -62,8 +65,10 @@ export function travelAsk(input: {
   if (input.origin && !has(input.origin)) extra.push(`from ${input.origin.trim()}`);
   if (input.destination && !has(input.destination)) extra.push(`to ${input.destination.trim()}`);
   if (input.departureDate && !has(input.departureDate)) extra.push(`on ${input.departureDate.trim()}`);
+  if (input.checkIn && !has(input.checkIn)) extra.push(`check-in ${input.checkIn.trim()}`);
+  if (input.checkOut && !has(input.checkOut)) extra.push(`check-out ${input.checkOut.trim()}`);
   if (input.city && !has(input.city)) extra.push(`in ${input.city.trim()}`);
-  if (input.adults !== undefined && Number.isFinite(input.adults) && !/\badults?\b/i.test(query)) {
+  if (input.adults !== undefined && Number.isFinite(input.adults) && !/\badults?\b/i.test(query) && !/\bguests?\b/i.test(query)) {
     const count = Math.trunc(input.adults);
     if (count >= 1) extra.push(`${count} adult${count === 1 ? '' : 's'}`);
   }

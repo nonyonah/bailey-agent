@@ -16,6 +16,10 @@ export interface VivaShowing {
   readonly when: string;
   readonly screen: string;
   readonly tickets: readonly VivaTicket[];
+  /** Genesis booknow id, when that schedule stated one. */
+  readonly perfcode?: string;
+  /** Genesis booknow page, used to read the ticket list. Never sent to the person. */
+  readonly bookUrl?: string;
 }
 
 const VIVA_CINEMA_ID: Readonly<Record<string, string>> = {

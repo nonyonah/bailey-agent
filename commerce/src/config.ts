@@ -20,7 +20,6 @@ import { browserFromEnv } from './browser/remote.ts';
 import { JumiaAdapter } from './merchants/jumia/adapter.ts';
 import { KongaAdapter } from './merchants/konga/adapter.ts';
 import { CinemaAdapter } from './merchants/cinema/adapter.ts';
-import { BookingAdapter } from './merchants/booking/adapter.ts';
 
 import { ChowdeckAdapter } from './merchants/chowdeck/adapter.ts';
 import { OpencommerceAdapter } from './merchants/opencommerce/adapter.ts';
@@ -389,10 +388,8 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   // Filmhouse, Genesis and Viva. A search names the branches near the person.
   // A quote asks for every text field and does not invent a ticket price.
   registry.register(new CinemaAdapter());
-  // Hotels are Booking.com. A rate is quoted only when that page stated one,
-  // and the chat never gets a Booking.com link.
-  registry.register(new BookingAdapter());
-  // Flights are opencommerce until a Wakanow API key arrives.
+  // Hotels, flights and the rest of travel are opencommerce. Booking.com is not used.
+  // Flights stay there until a Wakanow API key arrives.
   // The page adapter is not registered: its search never returned a fare, and a
   // zero-price stub must not be offered as something Bailey can book.
 

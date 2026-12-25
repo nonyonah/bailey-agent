@@ -1,5 +1,5 @@
 /**
- * A flight is opencommerce. A hotel is Booking.com. A named shop is not rewritten,
+ * A flight and a hotel are opencommerce. A named shop is not rewritten,
  * and a field the person did not say is not added to the ask.
  */
 import { describe, it } from 'node:test';
@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { isFlightSearch, isHotelSearch, travelAsk } from '../src/merchants/travel.ts';
 
 describe('travel routing', () => {
-  it('sends a flight to opencommerce and a hotel to Booking.com', () => {
+  it('sends a flight and a hotel to opencommerce', () => {
     assert.equal(isFlightSearch('', 'a flight from Lagos to Abuja'), true);
     assert.equal(isHotelSearch('', 'a flight from Lagos to Abuja'), false);
     assert.equal(isHotelSearch('', 'hotel in Enugu for Friday'), true);
@@ -37,6 +37,6 @@ describe('travel routing', () => {
       travelAsk({ query: 'a flight from Lagos to Abuja on 2026-12-28', origin: 'Lagos', destination: 'Abuja', adults: 2 }),
       'a flight from Lagos to Abuja on 2026-12-28 2 adults',
     );
-    assert.equal(travelAsk({ query: 'hotel', city: 'Enugu' }), 'hotel in Enugu');
+    assert.equal(travelAsk({ query: 'hotel', city: 'Enugu', checkIn: '2026-12-28', checkOut: '2026-12-30', adults: 2 }), 'hotel check-in 2026-12-28 check-out 2026-12-30 in Enugu 2 adults');
   });
 });

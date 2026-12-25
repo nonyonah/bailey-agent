@@ -56,7 +56,7 @@ SCHEMA = {
         'After search, reply with the returned presentation text verbatim: its image lines render as product photos, '
         'each card carries a number and the price the store stated. Then ask which one they want. Never strip the images, '
         'and never add a store link. The only link you send is approval_url, when they are ready to pay. '
-        'A flight is opencommerce, not Wakanow. A hotel is Booking.com, not opencommerce. Ask the route, date and adults, or the city, check-in, check-out and guests, and pass only what they said.'
+        'A flight and a hotel are opencommerce, not Wakanow and not Booking.com. Ask the route, date and adults, or the city, check-in, check-out and guests, and pass only what they said.'
     ),
     'parameters': {'type': 'object', 'additionalProperties': False,
         'properties': {
@@ -70,7 +70,7 @@ SCHEMA = {
             'slippage_bps': {'type': 'integer', 'minimum': 10, 'maximum': 300},
             'session_id': {'type': 'string', 'maxLength': 40, 'description': 'Vault session id from vault_link.'},
             'query': {'type': 'string', 'maxLength': 200},
-            'merchant': {'type': 'string', 'maxLength': 40, 'description': 'Name a store only when the person names one. cinema is Filmhouse, Genesis and Viva, and needs city. A flight is opencommerce. A hotel is booking. Do not pass flights.'},
+            'merchant': {'type': 'string', 'maxLength': 40, 'description': 'Name a store only when the person names one. cinema is Filmhouse, Genesis and Viva, and needs city. A flight, a hotel and the rest of travel are opencommerce. Do not pass flights or booking.'},
             'check_in': {'type': 'string', 'maxLength': 10, 'description': 'The hotel check-in they named, as YYYY-MM-DD.'},
             'check_out': {'type': 'string', 'maxLength': 10, 'description': 'The hotel check-out they named, as YYYY-MM-DD.'},
             'origin': {'type': 'string', 'maxLength': 40, 'description': 'Where the flight leaves from, as they said it. Ask. Do not assume Lagos.'},
@@ -295,12 +295,9 @@ _TRAVEL_INSTRUCTION = (
     'The only link you send is approval_url, and only when they are ready to pay. Bailey books after they approve.'
 )
 _HOTEL_INSTRUCTION = (
-    'These are Booking.com rooms, not opencommerce and not a link. Show the numbered list with the rate stated. '
+    'These are opencommerce rooms, not a Booking.com page and not a link. Show the numbered list with the rate stated. '
     'Ask which room. Then ask their name, email and phone. A stay needs the city, check-in, check-out and guests they named. '
-    'Read whether that listing is pay now, pay later, or pay at the property, and ask which they want. '
-    'Pay at the property reserves the room: they show the confirmation email at check-in and pay the hotel. '
-    'Ask special requests. Ask about a car or a shuttle only when that listing offers one. '
-    'Do not invent any of those, and do not send a Booking.com link. '
+    'Ask special requests. Do not invent any of those, and do not send a store link. '
     'The only link you send is approval_url, and only when they are paying online. Bailey books after they approve.'
 )
 
@@ -322,7 +319,7 @@ def _flight(query, merchant=None, origin=None, destination=None):
 
 
 def _hotel(query, merchant=None):
-    """A hotel goes to Booking.com, even if the caller still says opencommerce."""
+    """A hotel goes to opencommerce, even if the caller still says booking."""
     name = (merchant or '').strip().lower()
     if name in _NAMED_SHOPS or name in _FLIGHT_ALIASES:
         return False
@@ -339,9 +336,7 @@ def _search(api, query, identity, merchant=None, city=None, origin=None, destina
     asked = merchant
     if _hotel(query, asked) and _flight(query, asked, origin, destination):
         raise CommerceError('invalid_input', 'that names both a flight and a hotel. Ask which one to book first.')
-    if _hotel(query, asked):
-        merchant = 'booking'
-    elif _flight(query, asked, origin, destination):
+    if _hotel(query, asked) or _flight(query, asked, origin, destination):
         merchant = 'opencommerce'
     result = api.search(query, user_ref=identity, merchant=merchant, city=city,
                         origin=origin, destination=destination, departure_date=departure_date, adults=adults,

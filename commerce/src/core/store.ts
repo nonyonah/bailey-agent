@@ -1190,9 +1190,9 @@ export class Store {
   }
 
   /** Remember the Nomba or Paystack page a cinema opened, even when a store page was already stored. */
-  async rememberPaymentPage(orderId: string, statusUrl: string, now = Date.now()): Promise<void> {
+  async rememberPaymentPage(developerId: string, orderId: string, statusUrl: string, now = Date.now()): Promise<void> {
     if (!paymentWatchUrl(statusUrl)) return;
-    await this.#all('UPDATE orders SET status_url=$2, updated_at=$3 WHERE id=$1', [orderId, statusUrl, now]);
+    await this.#all('UPDATE orders SET status_url=$3, updated_at=$4 WHERE id=$1 AND developer_id=$2', [orderId, developerId, statusUrl, now]);
   }
 
   /** One quote's terms, as the API persists them before an order exists. */

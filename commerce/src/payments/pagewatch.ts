@@ -47,7 +47,7 @@ async function readPaystack(parsed: URL, fetchImpl: typeof fetch): Promise<{ ver
   });
   const payload = await response.json().catch(() => null) as { status?: unknown; message?: unknown; data?: { status?: unknown } } | null;
   const status = text(payload?.data?.status) || text(payload?.message);
-  const verdict = status.toLowerCase() === 'success' ? 'paid' : paymentVerdict(status);
+  const verdict = paystackVerdict(status);
   return { verdict, evidence: `Paystack said ${status || 'nothing'}.`.slice(0, 400) };
 }
 
@@ -61,6 +61,15 @@ async function readNomba(parsed: URL, fetchImpl: typeof fetch): Promise<{ verdic
   const message = text(payload?.data?.message) || text(payload?.message) || text(payload?.description);
   if (/unable to find order/i.test(message)) return { verdict: 'pending', evidence: 'Nomba has no order for that checkout yet.' };
   return { verdict: paymentVerdict(message), evidence: `Nomba said ${message || 'nothing'}.`.slice(0, 400) };
+}
+
+const PAYSTACK_FAILED = new Set(['failed', 'abandoned', 'reversed', 'cancelled', 'canceled', 'declined', 'expired', 'error']);
+
+function paystackVerdict(status: string): PaymentVerdict {
+  const value = status.trim().toLowerCase();
+  if (value === 'success' || value === 'successful') return 'paid';
+  if (PAYSTACK_FAILED.has(value)) return 'failed';
+  return paymentVerdict(status);
 }
 
 function text(value: unknown): string {

@@ -175,41 +175,42 @@ describe('a plain search asks both shelves', async () => {
     });
   });
 
-  it('asks Booking.com for a hotel, and not opencommerce', async () => {
+  it('asks opencommerce for a hotel, and not the grocery shelf', async () => {
+    let seen = '';
     let localCalls = 0;
-    let farCalls = 0;
-    let hotelCalls = 0;
     const local = shelf('chowdeck', LOCAL);
     const searchLocal = local.search.bind(local);
     local.search = async (input, context) => {
       localCalls += 1;
       return searchLocal(input, context);
     };
-    const far = shelf('opencommerce', GLOBAL);
+    const far = shelf('opencommerce', [
+      { id: 'opencommerce:hilton', merchant: 'opencommerce', title: 'Transcorp Hilton', price: { currency: 'NGN', units: 8_500_000 }, image: '', url: '' },
+    ]);
     const searchFar = far.search.bind(far);
     far.search = async (input, context) => {
-      farCalls += 1;
+      seen = input.query;
       return searchFar(input, context);
     };
-    const hotels = shelf('booking', [
-      { id: 'booking:hilton:Enugu:2026-12-28:2026-12-30:2', merchant: 'booking', title: 'Transcorp Hilton', price: { currency: 'NGN', units: 8_500_000 }, image: '', url: '' },
-    ]);
-    const searchHotels = hotels.search.bind(hotels);
-    hotels.search = async (input, context) => {
-      hotelCalls += 1;
-      return searchHotels(input, context);
-    };
-    await withApi([local, far, hotels], async (base) => {
-      const response = await search(base, { query: 'a hotel in Enugu', merchant: 'opencommerce' });
+    await withApi([local, far], async (base) => {
+      const response = await search(base, {
+        query: 'a hotel in Enugu',
+        merchant: 'booking',
+        city: 'Enugu',
+        check_in: '2026-12-28',
+        check_out: '2026-12-30',
+        adults: 2,
+      });
       const body = (await response.json()) as Record<string, any>;
       assert.equal(response.status, 200, JSON.stringify(body));
-      assert.equal(localCalls, 0);
-      assert.equal(farCalls, 0, 'a hotel is not an opencommerce search');
-      assert.equal(hotelCalls, 1);
-      assert.equal(body.merchant, 'booking');
+      assert.equal(localCalls, 0, 'a hotel is not a grocery search');
+      assert.equal(body.merchant, 'opencommerce');
       assert.equal(body.hotel, true);
       assert.equal(body.travel, undefined);
-      assert.equal(body.items[0].merchant, 'booking');
+      assert.equal(body.items[0].merchant, 'opencommerce');
+      assert.equal(seen, 'a hotel in Enugu check-in 2026-12-28 check-out 2026-12-30 2 adults');
+      assert.match(body.note, /opencommerce/);
+      assert.doesNotMatch(body.note, /Booking.com rooms/);
     });
   });
 
