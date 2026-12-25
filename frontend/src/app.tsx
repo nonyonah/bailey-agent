@@ -1,7 +1,7 @@
 import { LandingPage } from "@/landing";
 import { ApprovePage } from "@/pages/approve";
 import { GrantApprovePage } from "@/pages/grant";
-import { KongaSigninPage } from "@/pages/konga-signin";
+import { StoreSigninPage } from "@/pages/store-signin";
 import { LimitsPage } from "@/pages/limits";
 import { OrderApprovePage } from "@/pages/order-approve";
 import { PasskeyPage } from "@/pages/passkey";
@@ -21,7 +21,7 @@ export function App() {
     return <ApprovePage />;
   }
   if (path === "/passkey") return <PasskeyPage />;
-  if (/^\/signin\/konga\/[a-f0-9]{32}$/.test(path)) return <KongaSigninPage />;
+  if (/^\/signin\/(konga|jumia)\/[a-f0-9]{32}$/.test(path)) return <StoreSigninPage />;
   if (path === "/vault") return <VaultPage />;
   return (
     <main className="mx-auto w-full max-w-[720px] px-6 py-20">

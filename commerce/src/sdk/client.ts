@@ -849,16 +849,16 @@ export class CommerceClient {
   }
 
   /**
-   * A Konga sign-in link: the person types their Konga email or phone and
+   * A store sign-in link: the person types their store email or phone and
    * password on our page, and the browser signs in and keeps the session.
    */
-  kongaSignin(input: { userRef: string; city?: string; device?: 'desktop' | 'mobile' }) {
+  storeSignin(merchant: 'konga' | 'jumia', input: { userRef: string; city?: string; device?: 'desktop' | 'mobile' }) {
     return this.#call<{
-      merchant: 'konga';
+      merchant: 'konga' | 'jumia';
       signin_url: string;
       expires_at: string;
       instruction: string;
-    }>('/v1/sessions/konga/signin', {
+    }>(`/v1/sessions/${merchant}/signin`, {
       method: 'POST',
       body: JSON.stringify({
         user_ref: input.userRef,
@@ -866,6 +866,11 @@ export class CommerceClient {
         ...(input.device ? { device: input.device } : {}),
       }),
     });
+  }
+
+  /** A Konga sign-in link. Kept for callers that named the store. */
+  kongaSignin(input: { userRef: string; city?: string; device?: 'desktop' | 'mobile' }) {
+    return this.storeSignin('konga', input);
   }
 
   linkSession(merchant: string, storageState: unknown, options: { userRef?: string; ttlSeconds?: number } = {}) {

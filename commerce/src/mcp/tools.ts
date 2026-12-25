@@ -116,12 +116,12 @@ export const schemas = {
   },
   store_login: {
     description:
-      'Send a link where the person signs in to Konga themselves. Konga needs their own session to check out, and the link is the only place the password is typed: Bailey signs in with it and keeps the session. Returns signin_url; send it as a message of its own. Never ask for the password, PIN or one-time code in chat.',
+      'Send a link where the person signs in to Konga or Jumia themselves. The store needs their own session to fill the cart and check out, and the link is the only place the password is typed: Bailey signs in with it and keeps the session. Returns signin_url; send it as a message of its own. Never ask for the password, PIN or one-time code in chat.',
     inputSchema: z.object({
-      store: z.enum(['konga']),
+      store: z.enum(['konga', 'jumia']),
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
       city: z.string().min(1).max(80).optional().describe('Where they are, as they said it. Ask once; do not assume Lagos.'),
-      device: z.enum(['desktop', 'mobile']).optional().describe('Which Konga site to sign in on. Defaults to desktop.'),
+      device: z.enum(['desktop', 'mobile']).optional().describe('Which store site to sign in on. Defaults to desktop.'),
     }),
   },
   quote: {
@@ -771,22 +771,23 @@ export function createToolHandlers(options: {
     },
 
     async storeLogin(input: {
-      store: 'konga';
+      store: 'konga' | 'jumia';
       user_ref?: string;
       city?: string;
       device?: 'desktop' | 'mobile';
     }): Promise<ToolResult> {
       try {
         const userRef = who(input.user_ref);
-        const started = await options.client.kongaSignin({
+        const started = await options.client.storeSignin(input.store, {
           userRef,
           ...(input.city ? { city: input.city } : {}),
           ...(input.device ? { device: input.device } : {}),
         });
+        const label = input.store === 'konga' ? 'Konga' : 'Jumia';
         return ok({
           ...started,
           next_step:
-            'Send signin_url to the person as a message of its own. They type their Konga email or phone and password there; Bailey signs in and keeps the session. Never ask for the password, PIN or one-time code in chat. When they say they are signed in, continue with what they asked for.',
+            `Send signin_url to the person as a message of its own. They type their ${label} email or phone and password there; Bailey signs in and keeps the session. Never ask for the password, PIN or one-time code in chat. When they say they are signed in, continue with what they asked for.`,
         });
       } catch (error) {
         return fail(error);

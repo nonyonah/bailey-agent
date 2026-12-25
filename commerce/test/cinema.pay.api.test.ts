@@ -690,6 +690,18 @@ describe('the cinema API pays on the cinema page with consent', () => {
     assert.equal(call_?.terms?.cinema?.showtimeId, SHOWTIME.id, 'the booking survives the quote expiring');
     assert.equal(call_?.terms?.cinema?.tickets[0]?.name, 'Ticket, Popcorn & Ice cream(BB)');
   });
+
+  it('refuses to pay or place an order that has already failed', async () => {
+    const { orderId } = await orderFor('card', 'cinema-card-failed');
+    await approve(orderId);
+    await db.recordEvent(developerId, orderId, { type: 'failed', actor: 'system' }, { now: Date.now() });
+    const card = await call(`/v1/orders/${orderId}/pay-card`, {});
+    assert.equal(card.status, 409, JSON.stringify(card.body));
+    assert.equal(card.body.error, 'conflict');
+    const transfer = await call(`/v1/orders/${orderId}/place-transfer`, {});
+    assert.equal(transfer.status, 409, JSON.stringify(transfer.body));
+    assert.equal(transfer.body.error, 'conflict');
+  });
 });
 
 describe('a vault with its own approval gate opens no approval page of ours', () => {
