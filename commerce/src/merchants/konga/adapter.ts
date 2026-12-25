@@ -659,6 +659,47 @@ export class KongaAdapter implements MerchantAdapter {
     };
   }
 
+  /**
+   * Sign the person in to Konga with the details they typed on our own link.
+   * The browser is ours; the password is typed straight into Konga's form and
+   * never stored. A one-time code Konga asks for is answered on the same link.
+   */
+  async signIn(
+    input: { readonly username: string; readonly password?: string; readonly code?: string; readonly resumeUrl?: string | null },
+    context: MerchantContext,
+  ): Promise<{ readonly signedIn: boolean; readonly needsCode: boolean; readonly resumeUrl: string | null }> {
+    if (!this.#provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to sign in with');
+    const resume = input.code !== undefined && input.resumeUrl ? input.resumeUrl : null;
+    return this.#provider.run(this.#scope(context, true), async (run) => {
+      await run.open(resume ?? `${this.#origin}/account/login`);
+      await run.page.waitForLoadState('domcontentloaded').catch(() => undefined);
+      const codeField = run.page.locator('input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[name*="code" i], input[id*="code" i], input[inputmode="numeric"][maxlength]').first();
+      if (input.code !== undefined) {
+        await codeField.waitFor({ state: 'visible', timeout: 20_000 }).catch(() => undefined);
+        if ((await codeField.count().catch(() => 0)) === 0) {
+          throw new CommerceError('invalid_input', 'Konga is not asking for a code on this page any more; open a fresh sign-in link');
+        }
+        await codeField.fill(input.code);
+        const submit = run.page.getByRole('button', { name: /verify|continue|submit|confirm|login/i }).first();
+        if ((await submit.count().catch(() => 0)) > 0) await submit.click({ timeout: 10_000 }).catch(() => undefined);
+      } else {
+        await run.page.locator('#username').waitFor({ state: 'visible', timeout: 30_000 });
+        await run.page.locator('#username').fill(input.username);
+        await run.page.locator('#password').fill(input.password ?? '');
+        const login = run.page.getByRole('button', { name: /^login$/i }).first();
+        await login.click({ timeout: 10_000 });
+      }
+      await run.page.waitForTimeout(6_000);
+      const stillPassword = await run.page.locator('input[type="password"]').count().catch(() => 0);
+      const codeVisible = await codeField.isVisible().catch(() => false);
+      const needsCode = stillPassword === 0 && codeVisible;
+      const signedIn = stillPassword === 0 && !needsCode && !/\/account\/login/i.test(run.page.url());
+      if (signedIn) await run.saveSession(this.#sessionTtl);
+      await run.audit('konga_signin', { signed_in: signedIn, needs_code: needsCode });
+      return { signedIn, needsCode, resumeUrl: needsCode ? run.page.url() : null };
+    });
+  }
+
   async linkSession(state: unknown, context: MerchantContext): Promise<LinkedSession> {
     if (!this.#provider.link) throw new CommerceError('merchant_unsupported', 'this browser provider cannot keep a linked login');
     return this.#provider.link(this.#scope(context, true), state, this.#sessionTtl);

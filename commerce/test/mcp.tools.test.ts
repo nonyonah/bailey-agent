@@ -106,6 +106,15 @@ function recorder() {
       seen.push({ tool: 'storeConnection', userRef });
       return { provider, connected: false, user_ref: userRef, connection_key: 'a1b2c3d4' };
     },
+    async kongaSignin(input: { userRef: string; city?: string; device?: string }) {
+      seen.push({ tool: 'kongaSignin', userRef: input.userRef, args: input });
+      return {
+        merchant: 'konga' as const,
+        signin_url: `https://bailey.test/signin/konga/${'a'.repeat(32)}`,
+        expires_at: '2026-12-19T00:00:00.000Z',
+        instruction: 'Send signin_url to the person as a message of its own.',
+      };
+    },
     async clearCart(merchant: string, input: { vendorId: number; userRef?: string }) {
       seen.push({ tool: 'clearCart', userRef: input.userRef, args: { merchant, vendorId: input.vendorId } });
       return { merchant, cleared: 2 };
@@ -832,6 +841,27 @@ describe('a store connection asked for over chat', async () => {
     assert.equal(body.disconnected, true);
     assert.deepEqual(seen, [{ tool: 'disconnectStoreConnection', userRef: 'person-7' }]);
     assert.match(body.next_step, /call store_connect start with the same user_ref/i);
+  });
+});
+
+describe('a Konga sign-in link asked for over chat', async () => {
+  it('makes the link for the signed-in person and says to send it as its own message', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    const result = await handlers.storeLogin({ store: 'konga', city: 'Abuja' });
+    assert.equal((result as { isError?: boolean }).isError, undefined);
+    assert.deepEqual(seen, [{ tool: 'kongaSignin', userRef: 'person-7', args: { userRef: 'person-7', city: 'Abuja' } }]);
+    const body = text(result) as { signin_url: string; next_step: string };
+    assert.match(body.signin_url, /\/signin\/konga\/[a-f0-9]{32}$/);
+    assert.match(body.next_step, /Never ask for the password, PIN or one-time code/);
+  });
+
+  it('refuses when there is nobody to sign in for', async () => {
+    const { seen, client } = recorder();
+    const handlers = createToolHandlers({ client });
+    const result = (await handlers.storeLogin({ store: 'konga' })) as { isError?: boolean };
+    assert.equal(result.isError, true);
+    assert.deepEqual(seen, [], 'nothing is asked of the API without a person');
   });
 });
 

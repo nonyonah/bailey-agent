@@ -345,11 +345,17 @@ export interface MerchantAdapter {
               item?: { id: string; quantity: number }, terms?: QuoteTerms):
     Promise<import('../payments/cardcheckout.ts').CardCheckoutResult>;
   /**
+   * Optional: true when the merchant's own payment page is handed to the person
+   * to pay on, rather than filled or read here.
+   */
+  handsOff?(terms: QuoteTerms): boolean;
+  /**
    * Optional: create the order and read the bank account details the merchant's
-   * own payment page states, for a merchant that takes payment on its page.
+   * own payment page states, for a merchant that takes payment on its page. A
+   * merchant that hands its page to the person returns the page instead.
    */
   placeTransfer?(order: import('./store.ts').StoredOrder, context: MerchantContext, terms: QuoteTerms): Promise<{
-    readonly instruction: {
+    readonly instruction?: {
       readonly kind: 'transfer';
       readonly method: string;
       readonly bank: string;
@@ -358,6 +364,7 @@ export interface MerchantAdapter {
       readonly amount: Money;
       readonly reference?: string;
     };
+    readonly handoff?: { readonly url: string; readonly amount: Money };
     readonly placed: { readonly orderNumber: string | null; readonly confirmed: boolean; readonly statusUrl: string | null };
   }>;
   linkSession?(state: unknown, context: MerchantContext): Promise<LinkedSession>;

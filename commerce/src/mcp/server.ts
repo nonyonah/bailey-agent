@@ -43,6 +43,7 @@ export interface McpToolRoute {
 export const MCP_TOOLS: readonly McpToolRoute[] = [
   { name: 'search', title: 'Bailey — search shops for products', schema: schemas.search, handler: 'search' },
   { name: 'store_connect', title: 'Bailey — connect a store account', schema: schemas.store_connect, handler: 'storeConnect' },
+  { name: 'store_login', title: 'Bailey — send a Konga sign-in link', schema: schemas.store_login, handler: 'storeLogin' },
   { name: 'quote', title: 'Bailey — price an item or basket (free)', schema: schemas.quote, handler: 'quote' },
   { name: 'buy', title: 'Bailey — start a purchase and get the approval link', schema: schemas.buy, handler: 'buy' },
   { name: 'status', title: 'Bailey — read an order', schema: schemas.status, handler: 'status' },

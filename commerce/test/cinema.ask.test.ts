@@ -565,12 +565,12 @@ describe('cinema booking and payment', () => {
     const terms = await vivaTerms(cinema);
     const order = { merchantOrderRef: null, statusUrl: null } as unknown as Parameters<CinemaAdapter['placeTransfer']>[0];
     const driven = await cinema.placeTransfer(order, context, terms);
-    assert.equal(driven.instruction.kind, 'transfer');
-    assert.equal(driven.instruction.bank, 'Nombank MFB');
-    assert.equal(driven.instruction.accountName, 'VIVA CINEMAS LTD');
-    assert.equal(driven.instruction.accountNumber, '7311061265');
-    assert.equal(driven.instruction.amount.units, 2_000_000);
-    assert.equal(driven.instruction.reference, 'ref-1');
+    assert.equal(driven.instruction?.kind, 'transfer');
+    assert.equal(driven.instruction?.bank, 'Nombank MFB');
+    assert.equal(driven.instruction?.accountName, 'VIVA CINEMAS LTD');
+    assert.equal(driven.instruction?.accountNumber, '7311061265');
+    assert.equal(driven.instruction?.amount.units, 2_000_000);
+    assert.equal(driven.instruction?.reference, 'ref-1');
     assert.equal(driven.placed.orderNumber, 'bk_1');
     assert.equal(driven.placed.statusUrl, 'https://checkout.nomba.com/pay/abc12345');
     assert.equal(JSON.stringify(driven.instruction).includes('http'), false);
@@ -598,7 +598,7 @@ describe('cinema booking and payment', () => {
     const order = { merchantOrderRef: 'bk_1', statusUrl: 'https://checkout.nomba.com/pay/abc12345' } as unknown as Parameters<CinemaAdapter['placeTransfer']>[0];
     const driven = await cinema.placeTransfer(order, context, terms);
     assert.equal(booked, 0);
-    assert.equal(driven.instruction.accountNumber, '7311061265');
+    assert.equal(driven.instruction?.accountNumber, '7311061265');
     assert.equal(driven.placed.orderNumber, 'bk_1');
   });
 

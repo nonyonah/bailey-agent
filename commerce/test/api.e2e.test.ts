@@ -1,6 +1,6 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -13,6 +13,7 @@ import { AdapterRegistry } from '../src/core/merchant.ts';
 import { Store } from '../src/core/store.ts';
 import { parseMoney } from '../src/core/money.ts';
 import { createApiServer } from '../src/api/server.ts';
+import { webAppAt } from '../src/api/web.ts';
 import { sign } from '../src/api/webhooks.ts';
 import { CommerceClient, ApiError } from '../src/sdk/client.ts';
 import { buyTool } from '../src/sdk/index.ts';
@@ -67,6 +68,9 @@ before(async () => {
   developerId = developer.id;
   apiKey = developer.apiKey;
 
+  const webDir = path.join(directory, 'web');
+  await mkdir(webDir, { recursive: true });
+  await writeFile(path.join(webDir, 'index.html'), '<!doctype html><html><body><div id="root"></div></body></html>');
   api = createApiServer({
     store: db,
     registry,
@@ -74,6 +78,7 @@ before(async () => {
     approvalSecret,
     reviewBaseUrl: 'https://review.bailey.test',
     caps: () => caps,
+    web: webAppAt(webDir),
   });
   await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
   baseUrl = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
@@ -157,8 +162,21 @@ describe('the quickstart, end to end', async () => {
     const page = await fetch(`${baseUrl}${link.pathname}${link.search}`);
     const html = await page.text();
     assert.equal(page.status, 200);
-    assert.match(html, /Approve this purchase/);
+    assert.match(html, /<div id="root">/);
     assert.doesNotMatch(html, /a transfer needs a chain/);
+    // The page reads the order it is approving from the signed link, with no
+    // sandbox wording and no test-mode restriction.
+    const data = await fetch(`${baseUrl}/approve/order/data${link.search}`);
+    assert.equal(data.status, 200);
+    const body = (await data.json()) as { order_id: string; title: string; merchant: string; total: { amount: string; currency: string }; approved: boolean; enrolled: boolean };
+    assert.equal(body.order_id, order.order_id);
+    assert.equal(body.merchant, 'jumia');
+    assert.equal(body.approved, false);
+    assert.equal(body.enrolled, false);
+    assert.doesNotMatch(JSON.stringify(body), /sandbox/i);
+    // A link whose signature does not match is refused.
+    const forged = await fetch(`${baseUrl}/approve/order/data?order=${order.order_id}&terms=${link.searchParams.get('terms')}&sig=${'0'.repeat(40)}`);
+    assert.equal(forged.status, 403);
   });
 
   it('records an approval only when the review site signs the exact terms', async () => {

@@ -76,6 +76,73 @@ export class SigninRelay {
   }
 }
 
+/**
+ * A Konga sign-in link: the person types their Konga email or phone and password
+ * on our page, and the browser signs in and keeps the session. The password is
+ * never stored and never reaches the chat.
+ */
+export type KongaSigninEntry = {
+  token: string;
+  userRefHash: string;
+  city: string;
+  device: 'desktop' | 'mobile';
+  createdAt: number;
+  expiresAt: number;
+  resumeUrl: string | null;
+};
+
+const KONGA_TTL_MS = 10 * 60 * 1000;
+
+export class KongaSigninRelay {
+  private entries = new Map<string, KongaSigninEntry>();
+  private readonly ttlMs: number;
+
+  constructor(ttlMs: number = KONGA_TTL_MS) {
+    this.ttlMs = ttlMs;
+  }
+
+  private prune(at: number) {
+    for (const [token, entry] of this.entries) {
+      if (entry.expiresAt <= at) this.entries.delete(token);
+    }
+    while (this.entries.size > MAX_ENTRIES) {
+      const oldest = [...this.entries.values()].sort((a, b) => a.createdAt - b.createdAt)[0];
+      if (!oldest) break;
+      this.entries.delete(oldest.token);
+    }
+  }
+
+  create(input: { token: string; userRefHash: string; city: string; device: 'desktop' | 'mobile'; at: number }): KongaSigninEntry {
+    this.prune(input.at);
+    const entry: KongaSigninEntry = {
+      token: input.token,
+      userRefHash: input.userRefHash,
+      city: input.city,
+      device: input.device,
+      createdAt: input.at,
+      expiresAt: input.at + this.ttlMs,
+      resumeUrl: null,
+    };
+    this.entries.set(entry.token, entry);
+    return entry;
+  }
+
+  open(token: string, at: number): KongaSigninEntry | null {
+    this.prune(at);
+    const entry = this.entries.get(token);
+    return entry && entry.expiresAt > at ? entry : null;
+  }
+
+  remember(token: string, resumeUrl: string | null): void {
+    const entry = this.entries.get(token);
+    if (entry) entry.resumeUrl = resumeUrl;
+  }
+
+  finish(token: string): void {
+    this.entries.delete(token);
+  }
+}
+
 const ESCAPES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
 export function escapeHtml(value: string): string {

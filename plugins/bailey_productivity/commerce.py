@@ -87,6 +87,7 @@ SCHEMA = {
                     'phone': {'type': 'string', 'maxLength': 30}},
                 'required': ['name', 'date_of_birth', 'gender', 'email', 'phone']},
             'city': {'type': 'string', 'maxLength': 80, 'description': 'Where they are. Ask once. Never assume Lagos.'},
+            'device': {'type': 'string', 'enum': ['desktop', 'mobile'], 'description': 'Which Konga site to sign in on. Defaults to desktop.'},
             'guest': {'type': 'object', 'additionalProperties': False,
                 'description': 'Guest text they just gave. A cinema needs first and last name. A hotel needs name. Ask each one. Never invent them.',
                 'properties': {
@@ -131,11 +132,11 @@ CAPABILITIES = {
     'market': 'Nigeria', 'merchants': ['jumia'], 'modes': ['handoff', 'browser'],
     'live_funds_moved': False, 'chat_approval': False, 'card_vault': 'agentcard vault sessions',
     'approval': 'A person approves each purchase with a passkey on the review site; the link is sent in chat and chat cannot approve.',
-    'login': 'Browser checkout needs the person\'s own Jumia session: send them the login link and have them sign in themselves. Chat never carries a password or one-time code.',
+    'login': 'Browser checkout needs the person\'s own store session. For Konga, login returns a sign-in link where they type their Konga email or phone and password; Bailey signs in and keeps the session. For Jumia, send the login link and have them sign in themselves. Chat never carries a password or one-time code.',
     'tool': 'search, quote, buy, status, cancel, login. Funding and merchant payouts live in a separate operator flow.',
 }
 
-ALLOWED_KEYS = {'action', 'query', 'merchant', 'city', 'guest', 'showing', 'traveler', 'payment_method', 'special_requests', 'origin', 'destination',
+ALLOWED_KEYS = {'action', 'query', 'merchant', 'city', 'device', 'guest', 'showing', 'traveler', 'payment_method', 'special_requests', 'origin', 'destination',
                 'departure_date', 'adults', 'check_in', 'check_out', 'item_id', 'quantity', 'mode', 'coordinates', 'address',
                 'max_spend', 'request_key', 'order_id', 'session_id', 'input_token', 'output_token',
                 'amount', 'wallet', 'slippage_bps', 'to', 'network'}
@@ -351,7 +352,7 @@ def _search(api, query, identity, merchant=None, city=None, origin=None, destina
     travel = _flight(query, asked, origin, destination)
     hotel = _hotel(query, asked)
     instruction = (
-        'These are cinemas near them, not links. If a line names a film and a time, state it; that is this week\'s schedule. Do not add a film or a time that is not listed, and say so when a cinema\'s schedule was not read. Then ask which one, which ticket type and which snack, then first name, last name, email and phone. Show that summary and wait for their yes. Then always ask whether they want to pay by card or by bank transfer — for Genesis and Viva both, never choose for them. card means the person approves the exact total with their passkey on the approval link, then Agentcard fills the card on the cinema\'s own payment page, including the CVV; never ask for a card in chat. account (bank transfer) means the bank details that payment page states, shown exactly as returned; no approval page is opened for a transfer. Watch until it is paid or unsuccessful and say which. Do not send a store or payment link. The only link is approval_url when they pay by card.'
+        'These are cinemas near them, not links. If a line names a film and a time, state it; that is this week\'s schedule. Do not add a film or a time that is not listed, and say so when a cinema\'s schedule was not read. Then ask which one, which ticket type and which snack, then first name, last name, email and phone. Show that summary and wait for their yes. Then always ask whether they want to pay by card or by bank transfer — for Genesis and Viva both, never choose for them. For Viva, card means the person approves the exact total with their passkey on the approval link, then Agentcard fills the card on the cinema\'s own payment page, including the CVV; never ask for a card in chat. account (bank transfer) means the bank details that payment page states, shown exactly as returned; no approval page is opened for a transfer. For Genesis, Bailey creates the booking and returns the cinema\'s review basket link: send that link as its own message and the person confirms and pays there by card or bank transfer. Watch until it is paid or unsuccessful and say which. Do not send a store or payment link except that review basket link when it is returned.'
         if cinema else
         _HOTEL_INSTRUCTION
         if hotel else
@@ -494,11 +495,18 @@ def dispatch(args, client=None):
                                         'Do not send a cinema or payment link.')}
             if args.get('payment_method') == 'account':
                 placed = api.place_transfer(order['order_id'], _delivery(args))
+                if placed.get('payment_url'):
+                    return {**order, **placed,
+                            'instruction': placed.get('next_step') or ('Send payment_url as its own message. The person confirms '
+                                                                        'and pays there by card or bank transfer; nothing is paid '
+                                                                        'until they do.')}
                 return {**order, **placed, 'bank_details': placed.get('instruction'),
                         'instruction': ('Show the bank, the account name, the account number and the amount exactly as returned. '
                                         'They pay it from their own bank app; never send the payment page link, and never say '
                                         'it is paid until the order says paid.')}
             card = api.pay_card(order['order_id'])
+            if card.get('approval_url') and card.get('next_step'):
+                return {**order, **card, 'instruction': card['next_step']}
             return {**order, **card,
                     'instruction': ('The card is paying the cinema on its own payment page. Call pay_card with this order id '
                                     'again in a few seconds to read the outcome; do not tell the person it is paid until it says '
@@ -533,7 +541,13 @@ def dispatch(args, client=None):
     if action == 'cancel':
         return api.cancel(args.get('order_id', ''))
     if action == 'login':
-        handoff = api.login(args.get('merchant') or 'jumia', user_ref=identity)
+        merchant = args.get('merchant') or 'jumia'
+        if merchant == 'konga':
+            handoff = api.konga_signin(identity, city=args.get('city'), device=args.get('device'))
+            return {**handoff, 'instruction': ('Send signin_url to the person as a message of its own. They type their Konga email or phone '
+                                               'and password there; Bailey signs in and keeps the session. Never ask for a password, PIN or '
+                                               'code in chat, and never invent the email or phone. When they say they are signed in, continue.')}
+        handoff = api.login(merchant, user_ref=identity)
         return {**handoff, 'instruction': ('Open the login link, ask which email or phone the store should use, and type only that. '
                                            'Send the sign-in link as its own message. They enter the password or code there, never in chat. '
                                            'When they say it is entered, finish the sign-in. Never ask for a password, PIN or code, and never invent the email or phone.')}
