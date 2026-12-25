@@ -45,6 +45,14 @@ export interface Order {
   readonly status: OrderStatus;
   readonly termsHash: string;
   readonly approval: Approval | null;
+  /**
+   * True when the person pays the merchant on the merchant's own page — a cinema
+   * booking paid by bank transfer, or a card the vault fills there. The person's
+   * own payment is the consent, so the merchant's page may confirm it without a
+   * passkey approval of ours; the card vault still asks for its own approval
+   * before it charges anything.
+   */
+  readonly selfPays?: boolean;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -111,7 +119,7 @@ export function transition<T extends Order>(order: T, event: OrderEvent, now = D
   if (event.termsHash !== undefined && event.termsHash !== order.termsHash) {
     throw new CommerceError('approval_changed', 'event terms do not match the order');
   }
-  if (rule.requiresApproval) {
+  if (rule.requiresApproval && order.selfPays !== true) {
     if (!order.approval || order.approval.termsHash !== order.termsHash) {
       throw new CommerceError('approval_required', 'payment cannot be confirmed before a verified approval');
     }

@@ -293,6 +293,54 @@ class CommerceToolTests(unittest.TestCase):
         self.assertEqual(quote_call['body']['payment_method'], 'card')
         self.assertEqual(quote_call['body']['showing']['ticket_type'], 'Ticket, Popcorn & Ice cream(BB)')
 
+    def test_cinema_buy_returns_the_approval_link_before_the_card_pays(self):
+        order_id = 'ord_' + '9' * 24
+        approval = f'https://review.bailey.test/approve?order={order_id}'
+        FakeCommerce.responses.update({
+            'POST /v1/quote': (200, {'quote_id': 'qte_' + '9' * 24, 'merchant': 'cinema',
+                                     'title': 'Viva Enugu. The Angry Birds Movie 3.',
+                                     'quantity': 1, 'unit_price': {'amount': '10000.00', 'currency': 'NGN'},
+                                     'subtotal': {'amount': '10000.00', 'currency': 'NGN'},
+                                     'fees': {'delivery': {'amount': '0.00', 'currency': 'NGN'},
+                                              'service': {'amount': '0.00', 'currency': 'NGN'}, 'other': []},
+                                     'delivery': 'Ada Okonkwo', 'total': {'amount': '10000.00', 'currency': 'NGN'},
+                                     'total_is_final': False, 'payment_method': 'card', 'mode': 'handoff',
+                                     'expires_at': '2026-12-04T12:00:00.000Z'}),
+            'POST /v1/orders': (201, {'order_id': order_id, 'status': 'awaiting_user', 'merchant': 'cinema',
+                                      'title': 'Viva Enugu. The Angry Birds Movie 3.', 'quantity': 1,
+                                      'total': {'amount': '10000.00', 'currency': 'NGN'},
+                                      'max_spend': {'amount': '10000.00', 'currency': 'NGN'},
+                                      'approval_required': True, 'approved': False, 'receipt': None,
+                                      'payment_method': 'card', 'approval_url': approval,
+                                      'created_at': '2026-12-04T12:00:00.000Z',
+                                      'updated_at': '2026-12-04T12:00:00.000Z',
+                                      'next_step': 'Send this approval link to the person as a message of its own.'}),
+        })
+        result = self.dispatch(
+            'buy', item_id='cinema:viva:enugu',
+            showing={'film': 'The Angry Birds Movie 3', 'date': '2026-12-26', 'time': '12:05', 'tickets': 1,
+                     'ticket_type': 'Ticket, Popcorn & Ice cream(BB)', 'snack': 'none'},
+            guest={'first_name': 'Ada', 'last_name': 'Okonkwo', 'email': 'ada@example.com', 'phone': '+2348012345678'},
+            payment_method='card',
+            address={'name': 'Ada', 'phone': '+2348000000000', 'street': '1 Marina', 'city': 'Enugu', 'state': 'Enugu'},
+            max_spend='10000.00', request_key='cinema-approval')
+        self.assertEqual(result['approval_url'], approval)
+        self.assertTrue(result['approval_required'])
+        self.assertIn('pay_card', result['instruction'])
+        paths = [call['path'] for call in FakeCommerce.calls]
+        self.assertNotIn(f'/v1/orders/{order_id}/pay-card', paths, 'nothing is charged before the person approves')
+
+    def test_cinema_pay_card_reports_the_cinema_outcome(self):
+        order_id = 'ord_' + '8' * 24
+        FakeCommerce.responses.update({
+            f'GET /v1/orders/{order_id}': (200, {'order_id': order_id, 'status': 'awaiting_user', 'merchant': 'cinema'}),
+            f'POST /v1/orders/{order_id}/pay-card': (200, {'order_id': order_id, 'status': 'paying'}),
+        })
+        result = self.dispatch('pay_card', order_id=order_id)
+        self.assertEqual(result['status'], 'paying')
+        self.assertIn('pay_card', result['instruction'])
+        self.assertNotIn('PIN', result['instruction'])
+
     def test_cinema_buy_returns_the_bank_account_details_for_account(self):
         order_id = 'ord_' + 'e' * 24
         FakeCommerce.responses.update({

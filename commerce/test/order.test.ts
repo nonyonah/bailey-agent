@@ -42,6 +42,14 @@ describe('order state machine', async () => {
     );
   });
 
+  it('lets a self-pays order confirm payment without a passkey approval of ours', async () => {
+    const awaiting = transition({ ...order('quoted'), selfPays: true }, { type: 'approval_opened', actor: 'system' });
+    const paid = transition(awaiting, { type: 'payment_confirmed', actor: 'merchant' }, 3_000);
+    assert.equal(paid.status, 'paid');
+    const placed = transition(paid, { type: 'merchant_confirmed', actor: 'merchant' }, 4_000);
+    assert.equal(placed.status, 'placed');
+  });
+
   it('refuses an approval that describes different terms', async () => {
     const awaiting = transition(order('quoted'), { type: 'approval_opened', actor: 'system' });
     assert.throws(

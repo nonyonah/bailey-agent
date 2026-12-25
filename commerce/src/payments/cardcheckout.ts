@@ -45,6 +45,8 @@ export type CardCheckoutResult =
       readonly merchantOrderRef?: string | null;
       /** The payment page the store opened, when it is one to watch. */
       readonly statusUrl?: string | null;
+      /** The final total the store's own page stated, when it differs from the quote. */
+      readonly amount?: Money;
     }
   | {
       readonly kind: 'pending';
@@ -52,8 +54,9 @@ export type CardCheckoutResult =
       readonly approvalUrl: string | null;
       readonly merchantOrderRef?: string | null;
       readonly statusUrl?: string | null;
+      readonly amount?: Money;
     }
-  | { readonly kind: 'failed'; readonly transactionId: string; readonly merchantOrderRef?: string | null; readonly statusUrl?: string | null };
+  | { readonly kind: 'failed'; readonly transactionId: string; readonly merchantOrderRef?: string | null; readonly statusUrl?: string | null; readonly amount?: Money };
 
 export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutResult> {
   const { run, vault, order } = deps;

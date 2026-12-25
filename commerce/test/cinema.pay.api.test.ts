@@ -14,6 +14,7 @@ import { createApiServer } from '../src/api/server.ts';
 import { AdapterRegistry, type MerchantAdapter, type QuoteTerms } from '../src/core/merchant.ts';
 import { Store } from '../src/core/store.ts';
 import { parseMoney } from '../src/core/money.ts';
+import { CommerceError } from '../src/core/errors.ts';
 import type { CardVault, PlaceholderCard } from '../src/payments/vault.ts';
 import type { BrowserProvider, Run } from '../src/browser/session.ts';
 import { CinemaAdapter } from '../src/merchants/cinema/adapter.ts';
@@ -185,9 +186,193 @@ describe('the cinema adapter pays on the cinema payment page', () => {
     assert.ok(clicked.some((entry) => entry.startsWith('button:/^pay\\b/i')));
     assert.ok(audits.includes('card_injected'));
   });
+  it('reuses the booking the order already carries instead of opening a second one', async () => {
+    const opened: string[] = [];
+    const fakeRun = {
+      page: {
+        url: () => 'https://checkout.nomba.com/pay/abc12345',
+        waitForLoadState: async () => undefined,
+        waitForTimeout: async () => undefined,
+        getByRole: () => ({ first: () => ({ count: async () => 1, click: async () => undefined }) }),
+        getByText: () => ({ first: () => ({ click: async () => undefined }) }),
+        locator: (selector: string) => ({
+          first: () => ({
+            count: async () => (/cc-name|cardholder/i.test(selector) ? 0 : 1),
+            isVisible: async () => !/cc-name|cardholder/i.test(selector),
+            waitFor: async () => undefined,
+            evaluate: async () => 'input',
+            fill: async () => undefined,
+          }),
+        }),
+        frames: () => [],
+      },
+      open: async (url: string) => {
+        opened.push(url);
+      },
+      audit: async () => undefined,
+    } as unknown as Run;
+    const provider: BrowserProvider = { run: async (_context, work) => work(fakeRun) };
+    let booked = 0;
+    const cinema = new CinemaAdapter({
+      provider,
+      showtime: async () => SHOWTIME,
+      booking: async () => {
+        booked += 1;
+        return { bookingId: 'bk_2', paymentUrl: 'https://checkout.nomba.com/pay/second123' };
+      },
+    });
+    const order = {
+      id: `ord_${'b'.repeat(24)}`,
+      merchant: 'cinema',
+      title: 'Viva Enugu. The Angry Birds Movie 3.',
+      quantity: 2,
+      total: naira('20000.00'),
+      maxSpend: naira('20000.00'),
+      approval: { challengeId: 'vault_ord', verifiedAt: Date.now(), termsHash: 'h'.repeat(43) },
+      merchantOrderRef: 'bk_1',
+      statusUrl: 'https://checkout.nomba.com/pay/abc12345',
+    } as unknown as Parameters<CinemaAdapter['payByCard']>[0];
+    const result = await cinema.payByCard(order, { userId: 'u', city: 'Enugu', device: 'desktop' }, vault, undefined, termsFor('card'));
+    assert.equal(booked, 0, 'no second booking is opened');
+    assert.deepEqual(opened, ['https://checkout.nomba.com/pay/abc12345']);
+    assert.equal(result.merchantOrderRef, 'bk_1');
+    assert.equal(result.statusUrl, 'https://checkout.nomba.com/pay/abc12345');
+  });
+
+  it('drives Genesis to its basket, reads the Paystack account it opens, and refuses a site that says no', async () => {
+    const BASKET = 'GC 3 TICKET ONLY\n\t1\t₦8000.00\tX\nBooking Fee\t₦200.00\nGrand Totals\n\t1\t₦8200.00\nTotal to pay by card\n\t\n₦8200.00\nBack\nConfirm';
+    const PAYSTACK = 'Pay with bank transfer\nAccount number\n0123456789\nBank name\nWema Bank\nAccount name\nPAYSTACK CHECKOUT\nAmount\n₦8,200.00\nReference\nref-9';
+    const genesisTerms = (): QuoteTerms => ({
+      ...termsFor('account'),
+      itemId: 'cinema:genesis:uyo',
+      title: 'Genesis Ibom Tropicana. AVENGERS: DOOMSDAY. 2026-12-25 19:40.',
+      cinema: {
+        branchId: 'cinema:genesis:uyo',
+        perfcode: '3340',
+        bookUrl: 'https://genesiscinemas.com/ibom-tropicana-mall-uyo/booknow/3340/',
+        film: 'AVENGERS: DOOMSDAY',
+        date: '2026-12-25',
+        time: '19:40',
+        tickets: [{ name: 'GC 3 TICKET ONLY', quantity: 1 }],
+        snacks: [],
+        guest: GUEST,
+      },
+    });
+    const makeRun = (phase: { step: 'actual_book' | 'enter_details' | 'show_basket' | 'paystack' | 'refused'; basket?: string; refuse?: boolean }) => {
+      const opened: string[] = [];
+      const filled: Array<[string, string]> = [];
+      const page = {
+        url: () => 'https://genesiscinemas.com/ibom-tropicana-mall-uyo/booknow/3340/',
+        waitForLoadState: async () => undefined,
+        waitForTimeout: async () => undefined,
+        getByRole: () => ({ first: () => ({ count: async () => 0, click: async () => undefined }) }),
+        getByText: () => ({ first: () => ({ count: async () => 0, click: async () => undefined }) }),
+        locator: () => ({ first: () => ({ count: async () => 0, isVisible: async () => false, waitFor: async () => undefined, click: async () => undefined, fill: async () => undefined, evaluate: async () => 'input' }) }),
+        frames: () => frames(),
+      };
+      const frame = (url: string, handlers: { click?: Record<string, () => void>; text?: () => string; evaluate?: (fn: unknown, arg?: unknown) => unknown }) => ({
+        url: () => url,
+        page: () => page,
+        waitForLoadState: async () => undefined,
+        getByText: () => ({ first: () => ({ count: async () => 0, click: async () => undefined }) }),
+        getByRole: () => ({ first: () => ({ count: async () => 0, click: async () => undefined }) }),
+        locator: (selector: string) => {
+          const locator = {
+            count: async () => 1,
+            isVisible: async () => true,
+            waitFor: async () => undefined,
+            fill: async (value: string) => {
+              filled.push([selector, value]);
+            },
+            click: async () => {
+              handlers.click?.[selector]?.();
+            },
+            evaluate: async () => 'input',
+            first: () => locator,
+          };
+          return locator;
+        },
+        evaluate: async (fn: unknown, arg?: unknown) => (handlers.evaluate ? handlers.evaluate(fn, arg) : (handlers.text?.() ?? '')),
+      });
+      const frames = () => {
+        if (phase.step === 'actual_book') {
+          return [frame('https://eu.internet-ticketing.com/sales/genuyo/actual_book?perfcode=3340&nodecorators=1', {
+            click: { '#post-book-form-button2': () => { phase.step = 'enter_details'; } },
+            evaluate: () => [],
+          })];
+        }
+        if (phase.step === 'enter_details') {
+          return [frame('https://eu.internet-ticketing.com/sales/genuyo/enter_details?perfcode=3340', {
+            click: { '#details-continue-button1': () => { phase.step = 'show_basket'; } },
+            evaluate: () => undefined,
+          })];
+        }
+        if (phase.step === 'show_basket' || phase.step === 'refused') {
+          return [frame('https://eu.internet-ticketing.com/sales/genuyo/show_basket?sessionid_websales=abc', {
+            click: { '#basket-continue-button1': () => { phase.step = phase.refuse === true ? 'refused' : 'paystack'; } },
+            evaluate: () => (phase.step === 'refused' ? 'Unable to Proceed Error verifying reCAPTCHA, please try again.' : (phase.basket ?? BASKET)),
+          })];
+        }
+        return [frame('https://checkout.paystack.com/nvxp04ejmkhew3i', { evaluate: () => PAYSTACK })];
+      };
+      const run = {
+        page,
+        open: async (url: string) => {
+          opened.push(url);
+        },
+        audit: async () => undefined,
+      } as unknown as Run;
+      return { run, opened, filled };
+    };
+    const providerFor = (run: Run): BrowserProvider => ({ run: async (_context, work) => work(run) });
+    const order = {
+      id: `ord_${'c'.repeat(24)}`,
+      merchant: 'cinema',
+      title: 'Genesis Ibom Tropicana. AVENGERS: DOOMSDAY.',
+      quantity: 1,
+      total: naira('8000.00'),
+      maxSpend: naira('8500.00'),
+      approval: null,
+    } as unknown as Parameters<CinemaAdapter['placeTransfer']>[0];
+
+    const paid = makeRun({ step: 'actual_book' });
+    const cinema = new CinemaAdapter({ provider: providerFor(paid.run) });
+    const placed = await cinema.placeTransfer(order, { userId: 'u', city: 'Uyo', device: 'desktop' }, genesisTerms());
+    assert.deepEqual(paid.opened, ['https://genesiscinemas.com/ibom-tropicana-mall-uyo/booknow/3340/']);
+    assert.equal(placed.instruction.bank, 'Wema Bank');
+    assert.equal(placed.instruction.accountName, 'PAYSTACK CHECKOUT');
+    assert.equal(placed.instruction.accountNumber, '0123456789');
+    assert.equal(placed.instruction.amount.units, 820_000);
+    assert.equal(placed.instruction.reference, 'ref-9');
+    assert.equal(placed.placed.orderNumber, 'nvxp04ejmkhew3i');
+    assert.equal(placed.placed.statusUrl, 'https://checkout.paystack.com/nvxp04ejmkhew3i');
+    assert.deepEqual(paid.filled.map(([selector]) => selector), ['#contact-name', '#contact-phone', '#contact-email', '#contact-email-check']);
+
+    const refused = makeRun({ step: 'actual_book', refuse: true });
+    const blocked = new CinemaAdapter({ provider: providerFor(refused.run) });
+    await assert.rejects(
+      blocked.placeTransfer(order, { userId: 'u', city: 'Uyo', device: 'desktop' }, genesisTerms()),
+      (error: CommerceError) => {
+        assert.equal(error.code, 'store_unavailable');
+        assert.match(String(error.message), /Error verifying reCAPTCHA/);
+        assert.match(String(error.details.say_this), /Nothing was paid/);
+        return true;
+      },
+    );
+
+    const over = makeRun({ step: 'actual_book', basket: BASKET.replace(/8200/g, '9000') });
+    const capped = new CinemaAdapter({ provider: providerFor(over.run) });
+    await assert.rejects(
+      capped.placeTransfer(order, { userId: 'u', city: 'Uyo', device: 'desktop' }, genesisTerms()),
+      (error: CommerceError) => {
+        assert.equal(error.code, 'spend_cap');
+        return true;
+      },
+    );
+  });
 });
 
-describe('the cinema API opens no approval page', () => {
+describe('the cinema API pays on the cinema page with consent', () => {
   let db: Store;
   let directory: string;
   let base: string;
@@ -195,6 +380,12 @@ describe('the cinema API opens no approval page', () => {
   let developerId: string;
   let server: ReturnType<typeof createApiServer>;
   const seen: Array<{ orderId: string; terms: QuoteTerms | undefined }> = [];
+  let transferFails = 0;
+  let transferCalls = 0;
+  let transferAmount = naira('20000.00');
+  let transferCurrency = 'NGN';
+  let cardAmount: ReturnType<typeof naira> | undefined;
+  let paymentVerdict: 'paid' | 'pending' | 'failed' = 'pending';
 
   const cinemaAdapter = (): MerchantAdapter => ({
     id: 'cinema',
@@ -215,10 +406,19 @@ describe('the cinema API opens no approval page', () => {
         injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true },
         merchantOrderRef: 'bk_1',
         statusUrl: 'https://checkout.nomba.com/pay/abc12345',
+        ...(cardAmount === undefined ? {} : { amount: cardAmount }),
       };
     },
     placeTransfer: async (order, _context, terms) => {
       seen.push({ orderId: order.id, terms });
+      transferCalls += 1;
+      if (transferFails > 0) {
+        transferFails -= 1;
+        throw new CommerceError('store_unavailable', 'the cinema payment page did not state its bank account just now', {
+          merchant_order_ref: 'bk_1',
+          status_url: 'https://checkout.nomba.com/pay/abc12345',
+        });
+      }
       return {
         instruction: {
           kind: 'transfer',
@@ -226,10 +426,10 @@ describe('the cinema API opens no approval page', () => {
           bank: 'Nombank MFB',
           accountName: 'VIVA CINEMAS LTD',
           accountNumber: '7311061265',
-          amount: naira('20000.00'),
+          amount: { currency: transferCurrency as 'NGN', units: transferAmount.units },
           reference: 'ref-1',
         },
-        placed: { orderNumber: 'bk_1', confirmed: false, statusUrl: 'https://checkout.nomba.com/pay/abc12345' },
+        placed: { orderNumber: order.merchantOrderRef ?? 'bk_1', confirmed: false, statusUrl: order.statusUrl ?? 'https://checkout.nomba.com/pay/abc12345' },
       };
     },
   });
@@ -250,6 +450,7 @@ describe('the cinema API opens no approval page', () => {
       reviewBaseUrl: 'https://review.bailey.test/approve',
       caps: () => caps,
       vault,
+      readPayment: async () => ({ verdict: paymentVerdict, evidence: `Nomba said ${paymentVerdict}.` }),
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -270,25 +471,41 @@ describe('the cinema API opens no approval page', () => {
     return { status: response.status, body: (await response.json()) as Record<string, any> };
   }
 
-  async function orderFor(paymentMethod: string, key: string): Promise<string> {
+  async function orderFor(paymentMethod: string, key: string, ceiling = '20000.00'): Promise<{ orderId: string; approvalUrl: string | undefined }> {
     const quoteId = `qte_${key.replace(/[^a-z0-9]/gi, '').padEnd(24, '0').slice(0, 24)}`;
     await db.rememberQuote(developerId, quoteId, termsFor(paymentMethod));
     const created = await call('/v1/orders', {
       quote_id: quoteId,
       idempotency_key: key,
-      max_spend: { amount: '20000.00', currency: 'NGN' },
+      max_spend: { amount: ceiling, currency: 'NGN' },
       user_ref: USER_REF,
     });
     assert.equal(created.status, 201, JSON.stringify(created.body));
-    assert.equal(created.body.approval_url, undefined, 'a cinema opens no approval page of ours');
     assert.equal(created.body.payment_method, paymentMethod);
-    return String(created.body.order_id);
+    if (paymentMethod === 'account') {
+      assert.equal(created.body.approval_url, undefined, 'a bank transfer opens no approval page of ours');
+    } else {
+      assert.match(String(created.body.approval_url), /\/approve\?order=/, 'the issued-card vault has no approval gate, so the person approves on our page');
+    }
+    return { orderId: String(created.body.order_id), approvalUrl: created.body.approval_url };
   }
 
-  it('asks for pay-card on a card order and places it once the vault card pays', async () => {
-    const orderId = await orderFor('card', 'cinema-card-1');
-    const created = await call(`/v1/orders/${orderId}`);
-    assert.equal(created.status, 200);
+  async function approve(orderId: string): Promise<void> {
+    const order = await db.order(developerId, orderId);
+    await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+      now: Date.now(),
+      approval: { challengeId: 'passkey_1', verifiedAt: Date.now(), termsHash: order.termsHash },
+    });
+  }
+
+  it('asks for the passkey approval before the card pays, then places the booking once the vault card pays', async () => {
+    const { orderId, approvalUrl } = await orderFor('card', 'cinema-card-1');
+    assert.ok(approvalUrl);
+    const refused = await call(`/v1/orders/${orderId}/pay-card`, {});
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error, 'approval_required');
+    assert.equal(refused.body.approval_url, approvalUrl);
+    await approve(orderId);
     const started = await call(`/v1/orders/${orderId}/pay-card`, {});
     assert.equal(started.status, 200, JSON.stringify(started.body));
     assert.equal(started.body.status, 'paying');
@@ -308,8 +525,25 @@ describe('the cinema API opens no approval page', () => {
     assert.equal(call_?.terms?.cinema?.tickets[0]?.name, 'Ticket, Popcorn & Ice cream(BB)');
   });
 
-  it('returns the bank account details for an account order, with no approval page', async () => {
-    const orderId = await orderFor('account', 'cinema-account-1');
+  it('keeps the stored total at the basket total the cinema page stated when the card pays', async () => {
+    const { orderId } = await orderFor('card', 'cinema-card-total-1', '25000.00');
+    await approve(orderId);
+    cardAmount = naira('20200.00');
+    const started = await call(`/v1/orders/${orderId}/pay-card`, {});
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    let read = started;
+    for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      read = await call(`/v1/orders/${orderId}/pay-card`);
+    }
+    assert.equal(read.body.status, 'paid');
+    cardAmount = undefined;
+    const order = await db.order(developerId, orderId);
+    assert.equal(order.total.units, 2_020_000);
+  });
+
+  it('returns the bank account details for an account order, with no approval page, and advances it when the page says paid', async () => {
+    const { orderId } = await orderFor('account', 'cinema-account-1');
     const placed = await call(`/v1/orders/${orderId}/place-transfer`, {});
     assert.equal(placed.status, 200, JSON.stringify(placed.body));
     assert.equal(placed.body.status, 'awaiting_payment');
@@ -322,21 +556,149 @@ describe('the cinema API opens no approval page', () => {
     assert.equal(placed.body.instruction.amount.currency, 'NGN');
     assert.equal(placed.body.instruction.reference, 'ref-1');
     assert.match(String(placed.body.next_step), /Never send the payment page link/);
-    const order = await db.order(developerId, orderId);
+    let order = await db.order(developerId, orderId);
     assert.equal(order.status, 'awaiting_user', 'nothing is paid until the person transfers');
     assert.equal(order.merchantOrderRef, 'bk_1');
     assert.equal(order.statusUrl, 'https://checkout.nomba.com/pay/abc12345');
+    assert.equal(order.selfPays, true);
+    // The person has not paid yet: the page says pending and nothing moves.
+    paymentVerdict = 'pending';
+    const waiting = await call(`/v1/orders/${orderId}/observe`, {});
+    assert.equal(waiting.status, 200, JSON.stringify(waiting.body));
+    assert.equal(waiting.body.status, 'awaiting_user');
+    assert.deepEqual(waiting.body.advanced, []);
+    // The person transfers: the cinema's own page says paid, and the order advances
+    // without any approval page of ours.
+    paymentVerdict = 'paid';
+    const observed = await call(`/v1/orders/${orderId}/observe`, {});
+    assert.equal(observed.status, 200, JSON.stringify(observed.body));
+    assert.equal(observed.body.status, 'placed');
+    assert.deepEqual(observed.body.advanced, ['paid', 'placed']);
+    order = await db.order(developerId, orderId);
+    assert.equal(order.status, 'placed');
   });
 
-  it('refuses pay-vault and place for a cinema order, pointing at the cinema payment page', async () => {
-    const orderId = await orderFor('card', 'cinema-refuse-1');
-    const vaultPay = await call(`/v1/orders/${orderId}/pay-vault`, {});
+  it('refuses pay-vault, place and pay-card on an account order, pointing at the cinema payment page', async () => {
+    const card = await orderFor('card', 'cinema-refuse-1');
+    const vaultPay = await call(`/v1/orders/${card.orderId}/pay-vault`, {});
     assert.equal(vaultPay.status, 422);
     assert.equal(vaultPay.body.error, 'merchant_unsupported');
     assert.match(String(vaultPay.body.message), /pay-card|place-transfer/);
-    const place = await call(`/v1/orders/${orderId}/place`, {});
+    const place = await call(`/v1/orders/${card.orderId}/place`, {});
     assert.equal(place.status, 422);
     assert.equal(place.body.error, 'merchant_unsupported');
     assert.match(String(place.body.message), /pay-card|place-transfer/);
+    const account = await orderFor('account', 'cinema-refuse-2');
+    const cardOnAccount = await call(`/v1/orders/${account.orderId}/pay-card`, {});
+    assert.equal(cardOnAccount.status, 422);
+    assert.equal(cardOnAccount.body.error, 'merchant_unsupported');
+    assert.match(String(cardOnAccount.body.message), /place-transfer/);
+  });
+
+  it('keeps the booking when the account could not be read, and reuses it on retry', async () => {
+    const { orderId } = await orderFor('account', 'cinema-retry-1');
+    transferFails = 1;
+    const before = transferCalls;
+    const failed = await call(`/v1/orders/${orderId}/place-transfer`, {});
+    assert.equal(failed.status, 503, JSON.stringify(failed.body));
+    assert.equal(failed.body.error, 'store_unavailable');
+    let order = await db.order(developerId, orderId);
+    assert.equal(order.merchantOrderRef, 'bk_1', 'the booking the cinema already numbered stays on the order');
+    assert.equal(order.statusUrl, 'https://checkout.nomba.com/pay/abc12345');
+    const retried = await call(`/v1/orders/${orderId}/place-transfer`, {});
+    assert.equal(retried.status, 200, JSON.stringify(retried.body));
+    assert.equal(transferCalls - before, 2);
+    order = await db.order(developerId, orderId);
+    assert.equal(order.merchantOrderRef, 'bk_1');
+  });
+
+  it('refuses a cinema checkout above the approved ceiling and keeps the stored total when the basket differs within it', async () => {
+    const { orderId } = await orderFor('account', 'cinema-cap-1', '25000.00');
+    transferAmount = naira('26000.00');
+    const over = await call(`/v1/orders/${orderId}/place-transfer`, {});
+    assert.equal(over.status, 402, JSON.stringify(over.body));
+    assert.equal(over.body.error, 'spend_cap');
+    let order = await db.order(developerId, orderId);
+    assert.equal(order.total.units, 2_000_000, 'the stored total is unchanged when the checkout is refused');
+    // A basket that adds a booking fee within the ceiling is what the person pays.
+    transferAmount = naira('20200.00');
+    const within = await call(`/v1/orders/${orderId}/place-transfer`, {});
+    assert.equal(within.status, 200, JSON.stringify(within.body));
+    order = await db.order(developerId, orderId);
+    assert.equal(order.total.units, 2_020_000);
+    transferAmount = naira('20000.00');
+  });
+});
+
+describe('a vault with its own approval gate opens no approval page of ours', () => {
+  let db: Store;
+  let directory: string;
+  let base: string;
+  let apiKey: string;
+  let developerId: string;
+  let server: ReturnType<typeof createApiServer>;
+
+  before(async () => {
+    directory = await mkdtemp(path.join(tmpdir(), 'commerce-cinema-sapiom-'));
+    db = new Store(path.join(directory, 'cinema.db'));
+    const developer = await db.registerDeveloper({ name: 'Cinema', testMode: true });
+    developerId = developer.id;
+    apiKey = developer.apiKey;
+    const registry = new AdapterRegistry();
+    registry.register({
+      id: 'cinema',
+      modes: ['handoff'],
+      rails: ['paystack', 'card_vault', 'bank_transfer'],
+      allowlist: ['web.vivacinemas.com'],
+      selfPays: true,
+      search: async () => ({ items: [], cached: false }),
+      item: async () => ({}) as never,
+      quote: async () => ({}) as never,
+      startOrder: async () => ({ merchantOrderId: 'bk_1' }),
+      getStatus: async () => null,
+      payByCard: async () => ({
+        kind: 'paid',
+        transactionId: 'card_1',
+        injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true },
+        merchantOrderRef: 'bk_1',
+        statusUrl: 'https://checkout.nomba.com/pay/abc12345',
+      }),
+    } as MerchantAdapter);
+    server = createApiServer({
+      store: db,
+      registry,
+      userSalt,
+      approvalSecret,
+      reviewBaseUrl: 'https://review.bailey.test/approve',
+      caps: () => caps,
+      vault: { ...vault, id: 'sapiom' },
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  it('opens no approval page and pays the card without one', async () => {
+    const quoteId = 'qte_sapiom0000000000000000';
+    await db.rememberQuote(developerId, quoteId, termsFor('card'));
+    const created = await fetch(`${base}/v1/orders`, {
+      method: 'POST',
+      headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ quote_id: quoteId, idempotency_key: 'sapiom-card-1', max_spend: { amount: '20000.00', currency: 'NGN' }, user_ref: USER_REF }),
+    });
+    const body = (await created.json()) as Record<string, any>;
+    assert.equal(created.status, 201, JSON.stringify(body));
+    assert.equal(body.approval_url, undefined, 'the vault asks for the passkey itself');
+    const started = await fetch(`${base}/v1/orders/${body.order_id}/pay-card`, {
+      method: 'POST',
+      headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(started.status, 200, await started.text());
   });
 });

@@ -29,6 +29,19 @@ describe('payment modes as a person reads them', async () => {
     }
   });
 
+  it('says a cinema is paid on its own page, never from a wallet or a PIN in an app', () => {
+    const statement = paymentModeStatement('cinema', 'handoff');
+    assert.match(statement, /cinema/);
+    assert.match(statement, /own payment page/);
+    assert.match(statement, /card in your vault/);
+    assert.match(statement, /bank transfer/);
+    assert.doesNotMatch(statement, /PIN|wallet in the app/);
+    const line = paymentModesLine('cinema', ['handoff']);
+    assert.match(line, /own payment page/);
+    assert.doesNotMatch(line, /PIN|wallet in the app/);
+    assert.equal(paymentModeChoices('cinema', ['handoff'])[0]?.name, "Pay on the cinema's own payment page");
+  });
+
   it('offers only what the store can actually do', () => {
     assert.deepEqual(paymentModeChoices('konga', ['handoff']).map((choice) => choice.mode), ['handoff']);
     assert.deepEqual(paymentModeChoices('konga', ['browser']).map((choice) => choice.name), ['Pay by card at checkout']);

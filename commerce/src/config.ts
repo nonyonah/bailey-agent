@@ -385,7 +385,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
       quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
     }),
   );
-  // Filmhouse, Genesis and Viva. A search names the branches near the person.
+  // Genesis and Viva. Filmhouse is off until its bot wall is solved. A search names the branches near the person.
   // A quote asks for every text field and does not invent a ticket price.
   registry.register(new CinemaAdapter({ provider }));
   // Hotels, flights and the rest of travel are opencommerce. Booking.com is not used.

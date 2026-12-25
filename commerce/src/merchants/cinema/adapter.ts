@@ -23,10 +23,11 @@ import type {
   StartOrderRequest,
 } from '../../core/merchant.ts';
 import type { StoredOrder } from '../../core/store.ts';
-import type { BrowserProvider } from '../../browser/session.ts';
+import type { Frame } from 'playwright';
+import type { BrowserProvider, Run } from '../../browser/session.ts';
 import type { CardCheckoutResult } from '../../payments/cardcheckout.ts';
 import { payByCard as payCheckoutByCard } from '../../payments/cardcheckout.ts';
-import { nombaCheckoutId, readNombaTransfer, type NombaTransferDetails } from '../../payments/pagewatch.ts';
+import { nombaCheckoutId, paystackCheckoutCode, paystackTransferFromText, readNombaTransfer, type NombaTransferDetails, type PaystackTransferDetails } from '../../payments/pagewatch.ts';
 import type { CardVault } from '../../payments/vault.ts';
 import { CommerceError } from '../../core/errors.ts';
 import { hashTerms } from '../../core/ids.ts';
@@ -34,7 +35,7 @@ import { formatMoney, parseMoney, type Money } from '../../core/money.ts';
 import { askFor, CINEMA_GUEST_FIELDS, CINEMA_PAY_FIELDS, SHOWING_FIELDS, type AskedField } from '../ask.ts';
 import { branchById, branchesNear, type CinemaBranch } from './branches.ts';
 import { filmhouseLocationId, readFilmhouseQuote, readFilmhouseWeek, type FilmhouseShow, type StatedLine } from './filmhouse.ts';
-import { genesisCinemaId, readGenesisQuote, readGenesisWeek, type GenesisTicket } from './genesis.ts';
+import { genesisBasketTotal, genesisCinemaId, readGenesisQuote, readGenesisWeek, type GenesisTicket } from './genesis.ts';
 import {
   createVivaBooking,
   lagosLabel,
@@ -67,6 +68,9 @@ export interface ShowingChoice {
 
 const ZERO = { currency: 'NGN' as const, units: 0 };
 
+/** Hosts the Genesis guest steps and the Paystack page they open need. */
+const GENESIS_PAY_HOSTS = ['taposapp.com', 'google.com', 'gstatic.com', 'paystack.com', 'paystack.co'];
+
 export class CinemaAdapter implements MerchantAdapter {
   readonly id = 'cinema';
   readonly modes: readonly OrderMode[] = ['handoff'];
@@ -78,8 +82,10 @@ export class CinemaAdapter implements MerchantAdapter {
   readonly #filmhouse: (branchId: string) => Promise<VivaShowing[]>;
   readonly #genesis: (branchId: string) => Promise<VivaShowing[]>;
   readonly #filmhouseQuote: (branchId: string, date: string) => Promise<{ shows: FilmhouseShow[]; tariffsFor: (show: FilmhouseShow) => Promise<{ tariffs: StatedLine[]; snacks: StatedLine[] }> } | null>;
-  readonly #genesisQuote: (branchId: string, date: string, film: string, time: string) => Promise<{ tickets: GenesisTicket[]; perfcode: string } | null>;
+  readonly #genesisQuote: (branchId: string, date: string, film: string, time: string) => Promise<{ tickets: GenesisTicket[]; perfcode: string; bookUrl: string } | null>;
   readonly #provider: BrowserProvider | null;
+  /** Filmhouse is off until its bot wall is solved; tests turn it on to read its page. */
+  readonly #filmhouseOn: boolean;
   readonly #showtime: (showtimeId: string) => Promise<VivaShowtime | null>;
   readonly #booking: (input: { showtime: VivaShowtime; picks: readonly { name: string; quantity: number }[]; guest: CinemaBooking['guest'] }) => Promise<VivaBooking>;
   readonly #transfer: (paymentUrl: string) => Promise<NombaTransferDetails | null>;
@@ -90,8 +96,9 @@ export class CinemaAdapter implements MerchantAdapter {
     filmhouse?: (branchId: string) => Promise<VivaShowing[]>;
     genesis?: (branchId: string) => Promise<VivaShowing[]>;
     filmhouseQuote?: (branchId: string, date: string) => Promise<{ shows: FilmhouseShow[]; tariffsFor: (show: FilmhouseShow) => Promise<{ tariffs: StatedLine[]; snacks: StatedLine[] }> } | null>;
-    genesisQuote?: (branchId: string, date: string, film: string, time: string) => Promise<{ tickets: GenesisTicket[]; perfcode: string } | null>;
+    genesisQuote?: (branchId: string, date: string, film: string, time: string) => Promise<{ tickets: GenesisTicket[]; perfcode: string; bookUrl: string } | null>;
     provider?: BrowserProvider;
+    filmhouseEnabled?: boolean;
     showtime?: (showtimeId: string) => Promise<VivaShowtime | null>;
     booking?: (input: { showtime: VivaShowtime; picks: readonly { name: string; quantity: number }[]; guest: CinemaBooking['guest'] }) => Promise<VivaBooking>;
     transfer?: (paymentUrl: string) => Promise<NombaTransferDetails | null>;
@@ -103,6 +110,7 @@ export class CinemaAdapter implements MerchantAdapter {
     this.#filmhouseQuote = options.filmhouseQuote ?? readFilmhouseQuote;
     this.#genesisQuote = options.genesisQuote ?? readGenesisQuote;
     this.#provider = options.provider ?? null;
+    this.#filmhouseOn = options.filmhouseEnabled === true;
     this.#showtime = options.showtime ?? readVivaShowtime;
     this.#booking = options.booking ?? createVivaBooking;
     this.#transfer = options.transfer ?? readNombaTransfer;
@@ -176,7 +184,7 @@ export class CinemaAdapter implements MerchantAdapter {
       return this.#unpriced(branch, showing, `${branch.name} has not stated a ticket price for that showing yet. Do not invent one, and do not say the store was silent.`);
     }
     const tickets = this.#ticketPicks(request, branch, showing, catalog);
-    const food = this.#snackPicks(request, branch, showing, []);
+    const food = this.#vivaSnacks(request, branch, showing, matched);
     return this.#priced(request, branch, showing, tickets, food, '', { showtimeId: matched?.showtimeId });
   }
 
@@ -206,11 +214,18 @@ export class CinemaAdapter implements MerchantAdapter {
     if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to pay a cinema with');
     const booking = terms?.cinema;
     if (!booking) throw new CommerceError('merchant_unsupported', 'the cinema quote is gone; quote the showing again');
-    const created = await this.#book(booking);
+    if (genesisCinemaId(booking.branchId)) return this.#genesisCard(order, context, vault, booking, provider);
+    // A booking already made for this order keeps its own payment page: a retry
+    // fills the card into that same page rather than opening a second booking.
+    const existing = order.merchantOrderRef !== null && order.statusUrl !== null && nombaCheckoutId(order.statusUrl) !== null
+      ? { bookingId: order.merchantOrderRef, paymentUrl: order.statusUrl }
+      : null;
+    const created = existing ?? await this.#book(booking);
     const paymentUrl = created.paymentUrl;
     if (paymentUrl === null || nombaCheckoutId(paymentUrl) === null) {
       throw new CommerceError('merchant_unsupported', 'the cinema did not open a payment page for this booking', {
         merchant_order_ref: created.bookingId,
+        ...(paymentUrl === null ? {} : { status_url: paymentUrl }),
       });
     }
     const ref = { merchantOrderRef: created.bookingId, statusUrl: paymentUrl };
@@ -247,12 +262,69 @@ export class CinemaAdapter implements MerchantAdapter {
   }
 
   /**
+   * Genesis takes the guest through its own booking steps and opens Paystack for
+   * the card. A retry on the same order reopens that same Paystack page rather
+   * than booking a second time.
+   */
+  async #genesisCard(
+    order: StoredOrder,
+    context: MerchantContext,
+    vault: CardVault,
+    booking: CinemaBooking,
+    provider: BrowserProvider,
+  ): Promise<CardCheckoutResult> {
+    return provider.run(
+      { userId: context.userId, city: context.city, device: context.device, allowlist: [...this.allowlist, ...GENESIS_PAY_HOSTS] },
+      async (run): Promise<CardCheckoutResult> => {
+        const existing = paystackCheckoutCode(order.statusUrl);
+        if (existing !== null && order.statusUrl !== null) {
+          await run.open(order.statusUrl);
+          const paystack = run.page.frames().find((row) => /paystack\.(com|co)/i.test(row.url())) ?? run.page.mainFrame();
+          const page = await this.#paystackPage(paystack);
+          return this.#paystackCard(run, paystack, page, order, order.total, vault);
+        }
+        const basket = await this.#genesisBasket(run, booking, order);
+        const paystack = await this.#genesisPaystack(run, basket.frame);
+        const page = await this.#paystackPage(paystack);
+        return this.#paystackCard(run, paystack, page, order, basket.total, vault);
+      },
+    );
+  }
+
+  async #paystackCard(
+    run: Run,
+    paystack: Frame,
+    page: { readonly url: string; readonly code: string | null },
+    order: StoredOrder,
+    total: Money,
+    vault: CardVault,
+  ): Promise<CardCheckoutResult> {
+    const ref = { merchantOrderRef: page.code, statusUrl: page.url, amount: total };
+    // Paystack's checkout opens on the card tab; the card fields are on it.
+    const cardTab = paystack.getByText(/^(card|pay with card|debit\/credit card)$/i).first();
+    if ((await cardTab.count().catch(() => 0)) > 0) await cardTab.click({ timeout: 5_000 }).catch(() => undefined);
+    await paystack.locator('input[autocomplete="cc-number"], input[name="cardnumber"], input[name="card-number"]').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined);
+    const result = await payCheckoutByCard({
+      run,
+      vault,
+      order: { ...order, total },
+      domain: new URL(page.url).hostname,
+      submit: async () => {
+        const pay = paystack.getByRole('button', { name: /^pay\b|pay now|make payment/i }).first();
+        if ((await pay.count().catch(() => 0)) > 0) await pay.click({ timeout: 10_000 }).catch(() => undefined);
+        await run.page.waitForTimeout(4_000);
+      },
+    });
+    return { ...result, ...ref };
+  }
+
+  /**
    * Create the booking and read the bank account the cinema's payment page states
    * for a transfer. Nothing is paid here: the person sends the money themselves.
    */
   async placeTransfer(
     order: StoredOrder,
-    _context: MerchantContext,
+    context: MerchantContext,
     terms: QuoteTerms,
   ): Promise<{
     readonly instruction: {
@@ -268,6 +340,7 @@ export class CinemaAdapter implements MerchantAdapter {
   }> {
     const booking = terms.cinema;
     if (!booking) throw new CommerceError('merchant_unsupported', 'the cinema quote is gone; quote the showing again');
+    if (genesisCinemaId(booking.branchId)) return this.#genesisTransfer(order, context, booking);
     // A booking already made for this order keeps its own payment page: the
     // account is read from that same page rather than opening a second booking.
     const existing = order.merchantOrderRef !== null && order.statusUrl !== null && nombaCheckoutId(order.statusUrl) !== null
@@ -277,6 +350,7 @@ export class CinemaAdapter implements MerchantAdapter {
     if (paymentUrl === null || nombaCheckoutId(paymentUrl) === null) {
       throw new CommerceError('merchant_unsupported', 'the cinema did not open a payment page for this booking', {
         merchant_order_ref: existing.bookingId,
+        ...(paymentUrl === null ? {} : { status_url: paymentUrl }),
       });
     }
     const details = await this.#transfer(paymentUrl).catch(() => null);
@@ -298,6 +372,188 @@ export class CinemaAdapter implements MerchantAdapter {
       },
       placed: { orderNumber: existing.bookingId, confirmed: false, statusUrl: paymentUrl },
     };
+  }
+
+  /** Genesis's guest steps, then the account Paystack states for a transfer. */
+  async #genesisTransfer(
+    order: StoredOrder,
+    context: MerchantContext,
+    booking: CinemaBooking,
+  ): Promise<{
+    readonly instruction: {
+      readonly kind: 'transfer';
+      readonly method: string;
+      readonly bank: string;
+      readonly accountName: string;
+      readonly accountNumber: string;
+      readonly amount: Money;
+      readonly reference?: string;
+    };
+    readonly placed: { readonly orderNumber: string | null; readonly confirmed: boolean; readonly statusUrl: string | null };
+  }> {
+    const provider = this.#provider;
+    if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to read the cinema payment page with');
+    return provider.run(
+      { userId: context.userId, city: context.city, device: context.device, allowlist: [...this.allowlist, ...GENESIS_PAY_HOSTS] },
+      async (run) => {
+        const existing = paystackCheckoutCode(order.statusUrl);
+        let paystack: Frame;
+        if (existing !== null && order.statusUrl !== null) {
+          await run.open(order.statusUrl);
+          paystack = run.page.frames().find((row) => /paystack\.(com|co)/i.test(row.url())) ?? run.page.mainFrame();
+        } else {
+          const basket = await this.#genesisBasket(run, booking, order);
+          paystack = await this.#genesisPaystack(run, basket.frame);
+        }
+        const page = await this.#paystackPage(paystack);
+        const details = await this.#paystackTransfer(paystack);
+        if (details === null) {
+          throw new CommerceError('store_unavailable', 'the Paystack page did not state its bank account just now; nothing was paid', {
+            merchant_order_ref: page.code,
+            status_url: page.url,
+          });
+        }
+        return {
+          instruction: {
+            kind: 'transfer' as const,
+            method: 'Bank transfer',
+            bank: details.bank,
+            accountName: details.accountName,
+            accountNumber: details.accountNumber,
+            amount: parseMoney(details.amount, 'NGN'),
+            ...(details.reference === '' ? {} : { reference: details.reference }),
+          },
+          placed: { orderNumber: page.code, confirmed: false, statusUrl: page.url },
+        };
+      },
+    );
+  }
+
+  /** Drive Genesis's guest booking to its review basket and read the total it states. */
+  async #genesisBasket(run: Run, booking: CinemaBooking, order: StoredOrder): Promise<{ frame: Frame; total: Money }> {
+    if (!booking.bookUrl) {
+      throw new CommerceError('merchant_unsupported', 'the Genesis booking page is gone; quote the showing again');
+    }
+    await run.open(booking.bookUrl);
+    const tickets = await this.#genesisFrame(run, 'actual_book');
+    await tickets.locator('#post-book-form-button2').waitFor({ state: 'visible', timeout: 30_000 });
+    const missing = await tickets.evaluate((picks) => {
+      const fold = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, '');
+      const data = (window as unknown as { ticket_data?: Array<{ uniqid?: string; description?: string }> }).ticket_data ?? [];
+      const gone: string[] = [];
+      for (const pick of picks) {
+        const found = data.find((row) => fold(String(row.description ?? '')) === fold(pick.name));
+        if (!found?.uniqid) {
+          gone.push(pick.name);
+          continue;
+        }
+        const select = document.querySelector(`#qty_${found.uniqid}`) as HTMLSelectElement | null;
+        if (select) select.value = String(pick.quantity);
+        const change = (window as unknown as { change_qty?: (id: string, qty: number) => void }).change_qty;
+        if (typeof change === 'function') change(found.uniqid, pick.quantity);
+      }
+      return gone;
+    }, booking.tickets.map((line) => ({ name: line.name, quantity: line.quantity })));
+    if (missing.length > 0) {
+      throw new CommerceError('merchant_unsupported', `Genesis no longer lists ${missing.join(', ')} for that showing; nothing was booked and nothing was paid`);
+    }
+    await tickets.locator('#post-book-form-button2').click({ timeout: 10_000 });
+    const details = await this.#genesisFrame(run, 'enter_details');
+    await details.locator('#contact-name').waitFor({ state: 'visible', timeout: 30_000 });
+    await details.locator('#contact-name').fill(`${booking.guest.firstName} ${booking.guest.lastName}`.trim());
+    await details.locator('#contact-phone').fill(booking.guest.phone);
+    await details.locator('#contact-email').fill(booking.guest.email);
+    await details.locator('#contact-email-check').fill(booking.guest.email);
+    await details.evaluate(() => {
+      const box = document.querySelector('#contact-tandc') as HTMLInputElement | null;
+      if (box && !box.checked) box.click();
+    });
+    await details.locator('#details-continue-button1').click({ timeout: 10_000 });
+    const basket = await this.#genesisFrame(run, 'show_basket');
+    await basket.locator('#basket-continue-button1').waitFor({ state: 'visible', timeout: 30_000 });
+    const text = await basket.evaluate(() => document.body?.innerText ?? '');
+    const total = genesisBasketTotal(text);
+    if (total === null) {
+      throw new CommerceError('store_unavailable', 'the Genesis basket did not state its total just now; nothing was paid');
+    }
+    if (total.units > order.maxSpend.units) {
+      throw new CommerceError('spend_cap', `the Genesis basket states ${formatMoney(total)}, above the ${formatMoney(order.maxSpend)} the person approved`, {
+        amount: formatMoney(total),
+        ceiling: formatMoney(order.maxSpend),
+      });
+    }
+    return { frame: basket, total };
+  }
+
+  async #genesisFrame(run: Run, marker: string): Promise<Frame> {
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const frame = run.page.frames().find((row) => row.url().includes('internet-ticketing') && row.url().includes(marker));
+      if (frame) return frame;
+      await run.page.waitForTimeout(500);
+    }
+    throw new CommerceError('store_unavailable', 'the Genesis booking page did not reach its next step; nothing was paid');
+  }
+
+  /** Press Confirm and wait for the Paystack page Genesis opens, or its own refusal. */
+  async #genesisPaystack(run: Run, basket: Frame): Promise<Frame> {
+    await basket.locator('#basket-continue-button1').click({ timeout: 10_000 });
+    for (let attempt = 0; attempt < 90; attempt += 1) {
+      const paystack = run.page.frames().find((row) => /paystack\.(com|co)/i.test(row.url()));
+      if (paystack) return paystack;
+      const refused = await basket.evaluate(() => {
+        const dialog = document.querySelector('#warning-dialog') as HTMLElement | null;
+        if (dialog && dialog.offsetParent !== null) {
+          return (document.querySelector('#warning-dialog-message')?.textContent ?? dialog.textContent ?? '').replace(/\s+/g, ' ').trim();
+        }
+        const modal = Array.from(document.querySelectorAll('.bootbox-body, .modal-body, .bootbox')).find((el) => (el as HTMLElement).offsetParent !== null);
+        const text = (modal?.textContent ?? '').replace(/\s+/g, ' ').trim();
+        return /error|unable|problem|try again/i.test(text) ? text : '';
+      }).catch(() => '');
+      if (refused !== '') {
+        const said = refused.slice(0, 200);
+        throw new CommerceError('store_unavailable', `Genesis refused the payment step: ${said}. Nothing was paid and no seat was held.`, {
+          say_this: `Genesis refused the payment step: ${said}. Nothing was paid and no seat was held.`,
+        });
+      }
+      await run.page.waitForTimeout(500);
+    }
+    throw new CommerceError('store_unavailable', 'Genesis did not open its payment page; nothing was paid');
+  }
+
+  /** Wait for the Paystack page to settle and refuse a bot check it does not pass. */
+  async #paystackPage(frame: Frame): Promise<{ url: string; code: string | null }> {
+    await frame.waitForLoadState('domcontentloaded').catch(() => undefined);
+    const challenge = /just a moment|performing security verification|verify you are human|checking your browser/i;
+    let text = '';
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      text = await frame.evaluate(() => document.body?.innerText ?? '').catch(() => '');
+      if (!challenge.test(text)) break;
+      await frame.page().waitForTimeout(1_000);
+    }
+    if (challenge.test(text)) {
+      throw new CommerceError('store_unavailable', 'Paystack stopped the payment page at its bot check; nothing was paid', {
+        say_this: 'Paystack stopped the payment page at its bot check, so nothing was paid. This is not a silence.',
+      });
+    }
+    const url = frame.url();
+    return { url, code: paystackCheckoutCode(url) };
+  }
+
+  /** Read the transfer account off the Paystack page's own text. */
+  async #paystackTransfer(frame: Frame): Promise<PaystackTransferDetails | null> {
+    const tab = frame.getByText(/^(transfer|bank transfer|pay with transfer)$/i).first();
+    if ((await tab.count().catch(() => 0)) > 0) await tab.click({ timeout: 5_000 }).catch(() => undefined);
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const text = await frame.evaluate(() => document.body?.innerText ?? '').catch(() => '');
+      const parsed = paystackTransferFromText(text);
+      if (parsed !== null) return parsed;
+      if (attempt === 2) {
+        const button = frame.getByRole('button', { name: /transfer|bank/i }).first();
+        if ((await button.count().catch(() => 0)) > 0) await button.click({ timeout: 5_000 }).catch(() => undefined);
+      }
+      await frame.page().waitForTimeout(500);
+    }
+    return null;
   }
 
   async #book(booking: CinemaBooking): Promise<VivaBooking> {
@@ -423,7 +679,7 @@ export class CinemaAdapter implements MerchantAdapter {
       tickets,
       [],
       'Continue as guest. They accept the cinema terms on that step. The review basket states the final total before Paystack, for card or transfer. After a transfer, when they say they have sent the money, press I\'ve sent the money and watch until Paystack confirms or fails, then tell them which.',
-      { perfcode: read.perfcode },
+      { perfcode: read.perfcode, bookUrl: read.bookUrl },
     );
   }
 
@@ -495,6 +751,52 @@ export class CinemaAdapter implements MerchantAdapter {
     return matched.priced;
   }
 
+  /**
+   * Viva sells snacks only inside its ticket packages: a snack that names a
+   * package (with or without the "Ticket, " prefix) is already paid for by that
+   * ticket, so it adds no line of its own. Anything else is asked, not priced.
+   */
+  #vivaSnacks(
+    request: QuoteRequest,
+    branch: CinemaBranch,
+    showing: ShowingChoice & { snack: string },
+    matched: VivaShowing | undefined,
+  ): PricedPick[] {
+    // The package names are the only snack words Viva lists, so the whole text is
+    // matched against them before it is split on its own commas.
+    const packageCatalog: CatalogLine[] = (matched?.tickets ?? []).map((line) => {
+      const bare = line.name.replace(/^\s*ticket\s*,\s*/i, '');
+      return { keys: [line.name, bare], naira: `${line.naira}.00`, label: line.name };
+    });
+    const choice = snackCounts(request.showing, packageCatalog);
+    const packages = (matched?.tickets ?? []).slice(0, 8).map((line) => line.name);
+    if (choice === 'blank') {
+      const ask = packages.length > 0
+        ? `${branch.name} sells snacks only inside its ticket packages: ${packages.join('; ')}. Ask which package, and set snack to none. Do not invent a snack price.`
+        : 'Ask which snacks they want, and how many of each. None is an answer. Do not invent a snack.';
+      throw askFor([{ field: SHOWING_FIELDS[5]!.field, ask }], ask);
+    }
+    if (choice === 'none') return [];
+    if (!choice) {
+      const ask = 'Ask which snacks and how many of each, from the food list. None is an answer. Do not invent a snack.';
+      throw askFor([{ field: SHOWING_FIELDS[5]!.field, ask }], ask);
+    }
+    const included = (pick: Counted): boolean => (matched?.tickets ?? []).some((line) => {
+      const name = foldName(line.name);
+      const bare = name.startsWith('ticket') ? name.slice('ticket'.length) : name;
+      const asked = foldName(pick.name);
+      return asked !== '' && (asked === name || asked === bare);
+    });
+    const missing = choice.filter((pick) => !included(pick));
+    if (missing.length > 0) {
+      const ask = packages.length > 0
+        ? `${branch.name} does not sell ${missing.map((pick) => pick.name).join(', ')} on its own; its snacks come inside the ticket packages: ${packages.join('; ')}. Ask which package, and set snack to none. Do not invent a snack price.`
+        : `${branch.name} did not list ${missing.map((pick) => pick.name).join(', ')}. None is an answer. Do not invent a snack price.`;
+      throw askFor([{ field: SHOWING_FIELDS[5]!.field, ask }], ask);
+    }
+    return [];
+  }
+
   #priced(
     request: QuoteRequest,
     branch: CinemaBranch,
@@ -502,7 +804,7 @@ export class CinemaAdapter implements MerchantAdapter {
     tickets: readonly PricedPick[],
     snacks: readonly PricedPick[],
     afterYes = '',
-    source: { showtimeId?: string; perfcode?: string } = {},
+    source: { showtimeId?: string; perfcode?: string; bookUrl?: string } = {},
   ): QuoteTerms {
     const guest = this.#missingGuest(request.guest);
     const ticketMoney = sumPriced(tickets);
@@ -531,7 +833,7 @@ export class CinemaAdapter implements MerchantAdapter {
     showing: ShowingChoice,
     tickets: readonly PricedPick[],
     snacks: readonly PricedPick[],
-    source: { showtimeId?: string; perfcode?: string } = {},
+    source: { showtimeId?: string; perfcode?: string; bookUrl?: string } = {},
   ): QuoteTerms {
     const unit = parseMoney(tickets[0]!.naira, 'NGN');
     const subtotal = sumPriced(tickets);
@@ -548,6 +850,7 @@ export class CinemaAdapter implements MerchantAdapter {
       branchId: branch.id,
       ...(source.showtimeId === undefined || source.showtimeId === '' ? {} : { showtimeId: source.showtimeId }),
       ...(source.perfcode === undefined || source.perfcode === '' ? {} : { perfcode: source.perfcode }),
+      ...(source.bookUrl === undefined || source.bookUrl === '' ? {} : { bookUrl: source.bookUrl }),
       film: showing.film,
       date: showing.date,
       time: showing.time,
@@ -595,7 +898,9 @@ export class CinemaAdapter implements MerchantAdapter {
 
   #branch(id: string): CinemaBranch {
     const branch = branchById(id);
-    if (!branch) throw new CommerceError('not_found', 'that is not a cinema branch on the list');
+    if (!branch || (branch.chain === 'filmhouse' && !this.#filmhouseOn)) {
+      throw new CommerceError('not_found', 'that is not a cinema branch on the list');
+    }
     return branch;
   }
 
@@ -627,9 +932,12 @@ export class CinemaAdapter implements MerchantAdapter {
   }
 }
 
+function foldName(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
 function sameFilm(left: string, right: string): boolean {
-  const fold = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, '');
-  return fold(left) !== '' && fold(left) === fold(right);
+  return foldName(left) !== '' && foldName(left) === foldName(right);
 }
 
 function zeroMoney(): Money {
