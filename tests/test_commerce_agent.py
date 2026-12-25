@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -516,6 +517,58 @@ class SwapToolTests(unittest.TestCase):
                                              'output_token': 'USDC', 'amount': '0.05'}, client=FakeApi()))
         self.assertTrue(result['success'])
         self.assertNotIn('swapTransaction', json.dumps(result))
+
+
+class KongaLoginToolTests(unittest.TestCase):
+    def test_konga_login_returns_the_sign_in_link_and_never_asks_for_the_password(self):
+        seen = []
+
+        class FakeApi:
+            def konga_signin(self, user_ref, city=None, device=None):
+                seen.append((user_ref, city, device))
+                return {'merchant': 'konga', 'signin_url': 'https://review.bailey.test/signin/konga/' + 'a' * 32,
+                        'expires_at': '2026-12-25T12:10:00.000Z'}
+
+        with patch.object(commerce, 'tester_identity', return_value='photon:+2348000000000'):
+            result = json.loads(commerce.handle({'action': 'login', 'merchant': 'konga', 'city': 'Abuja'}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertEqual(seen, [('photon:+2348000000000', 'Abuja', None)])
+        self.assertIn('/signin/konga/', result['result']['signin_url'])
+        instruction = result['result']['instruction'].lower()
+        self.assertIn('never ask for a password', instruction)
+        self.assertIn('signin_url', instruction)
+
+    def test_jumia_login_still_uses_the_store_handoff(self):
+        seen = []
+
+        class FakeApi:
+            def login(self, merchant='jumia', user_ref=None):
+                seen.append((merchant, user_ref))
+                return {'merchant': merchant, 'login_url': 'https://www.jumia.com.ng/customer/account/login/'}
+
+        with patch.object(commerce, 'tester_identity', return_value='photon:+2348000000000'):
+            result = json.loads(commerce.handle({'action': 'login'}, client=FakeApi()))
+        self.assertTrue(result['success'])
+        self.assertEqual(seen, [('jumia', 'photon:+2348000000000')])
+
+
+class KongaSigninClientTests(unittest.TestCase):
+    def test_konga_signin_posts_the_person_and_city(self):
+        seen = []
+
+        class Opener:
+            def open(self, request, timeout=None):
+                seen.append((request.get_method(), request.full_url, request.data))
+                return io.BytesIO(json.dumps({'merchant': 'konga',
+                                              'signin_url': 'https://review.bailey.test/signin/konga/' + 'a' * 32}).encode())
+
+        client = CommerceClient('https://commerce.bailey.test', KEY, opener=Opener())
+        result = client.konga_signin('photon:+2348000000000', city='Abuja', device='mobile')
+        self.assertEqual(result['merchant'], 'konga')
+        method, url, data = seen[0]
+        self.assertEqual(method, 'POST')
+        self.assertEqual(url, 'https://commerce.bailey.test/v1/sessions/konga/signin')
+        self.assertEqual(json.loads(data), {'user_ref': 'photon:+2348000000000', 'city': 'Abuja', 'device': 'mobile'})
 
 
 class ClientTransportTests(unittest.TestCase):

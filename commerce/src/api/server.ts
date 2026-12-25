@@ -83,7 +83,7 @@ import type { OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
 import type { RepeatGrant, Store, StoredOrder, StoredPayment } from '../core/store.ts';
 import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
-import { SigninRelay, signinPage } from './signin.ts';
+import { KongaSigninRelay, SigninRelay, signinPage } from './signin.ts';
 import { swapPage } from './swap-page.ts';
 import { JupiterSwaps, SWAP_MINTS, formatUnits, fromSymbol, SOL, USDC } from '../swaps/jupiter.ts';
 import { privySolanaFromEnv } from '../payments/privysolana.ts';
@@ -91,7 +91,6 @@ import { randomBytes } from 'node:crypto';
 import {
   CONSOLE_COOKIE,
   CONSOLE_TTL_SECONDS,
-  approvalPage,
   approvalSignature,
   consoleCookie,
   consoleData,
@@ -721,6 +720,7 @@ export function createApiServer(options: ApiOptions) {
 
   // One-time password relay for browser sign-ins: memory only, five minutes, one claim.
   const signin = new SigninRelay();
+  const kongaSignin = new KongaSigninRelay();
   // Swaps wait here between quote and signature: a base64 transaction and ten minutes.
   const swaps = new JupiterSwaps();
   // When a Privy Solana wallet is configured the agent signs; otherwise the person's own wallet does.
@@ -966,6 +966,68 @@ export function createApiServer(options: ApiOptions) {
     // never be rewritten by the JSON API's error shape.
     if (options.mcpHttp && await options.mcpHttp.handle(request, response)) return;
 
+    // A Konga sign-in link: the person types their Konga email or phone and
+    // password on our page, and the browser signs in and keeps the session.
+    if (method === 'POST' && path === '/v1/sessions/konga/signin') {
+      const body = await readBody(request);
+      const ref = userRefOf(body, true) as string;
+      const userRefHash = store.userRefHash(ref, options.userSalt);
+      const city = typeof body.city === 'string' && body.city.trim() !== '' ? body.city.trim().slice(0, 80) : 'Lagos';
+      const device = body.device === 'mobile' ? 'mobile' : 'desktop';
+      const entry = kongaSignin.create({ token: randomBytes(16).toString('hex'), userRefHash, city, device, at });
+      send(response, 200, {
+        merchant: 'konga',
+        signin_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/signin/konga/${entry.token}`,
+        expires_at: new Date(entry.expiresAt).toISOString(),
+        instruction: 'Send signin_url to the person as a message of its own. They type their Konga email or phone and password there; Bailey signs in and keeps the session. Never ask for the password in chat.',
+      });
+      return;
+    }
+    const kongaSigninMatch = /^\/signin\/konga\/([a-f0-9]{32})(\/data)?$/.exec(path);
+    if (kongaSigninMatch) {
+      const token = kongaSigninMatch[1] as string;
+      // The page itself is the React app; it reads the link's state from /data.
+      if (method === 'GET' && kongaSigninMatch[2] !== '/data') return sendShell(response);
+      const entry = kongaSignin.open(token, at);
+      if (!entry) {
+        if (method === 'GET') {
+          send(response, 410, { error: 'not_found', message: 'This sign-in link has expired or was already used. Ask Bailey for a new one.', status: 410 });
+          return;
+        }
+        throw new CommerceError('not_found', 'This sign-in link has expired or was already used. Ask Bailey for a new one.');
+      }
+      if (method === 'GET' && kongaSigninMatch[2] === '/data') {
+        send(response, 200, { valid: true, merchant: 'konga', expires_at: new Date(entry.expiresAt).toISOString() });
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readBody(request);
+        const adapter = options.registry.get('konga') as { signIn?: (input: { username: string; password?: string; code?: string; resumeUrl?: string | null }, context: MerchantContext) => Promise<{ signedIn: boolean; needsCode: boolean; resumeUrl: string | null }> };
+        if (typeof adapter.signIn !== 'function') throw new CommerceError('merchant_unsupported', 'this deployment cannot sign in to Konga');
+        const context: MerchantContext = { userId: entry.userRefHash, city: entry.city, device: entry.device };
+        const code = typeof body.code === 'string' ? body.code.trim() : '';
+        const username = typeof body.username === 'string' ? body.username.trim() : '';
+        const password = typeof body.password === 'string' ? body.password : '';
+        if (code === '' && (username === '' || password === '')) {
+          throw new CommerceError('invalid_input', 'Enter your Konga email or phone and your password.');
+        }
+        const result = await adapter.signIn(code === '' ? { username, password } : { username: '', code, resumeUrl: entry.resumeUrl }, context);
+        if (result.needsCode) {
+          kongaSignin.remember(token, result.resumeUrl);
+          send(response, 200, { signed_in: false, needs_code: true, message: 'Konga sent a one-time code. Enter it here to finish signing in.' });
+          return;
+        }
+        if (!result.signedIn) {
+          throw new CommerceError('approval_required', 'Konga did not sign in with those details. Check them and try again.');
+        }
+        kongaSignin.finish(token);
+        send(response, 200, { signed_in: true, merchant: 'konga', expires_at: new Date(entry.expiresAt).toISOString() });
+        return;
+      }
+      send(response, 405, { error: 'invalid_input', message: 'method not allowed', status: 405 });
+      return;
+    }
+
     // Sign-in relay: the person types the password, the browser claims it and nothing is stored.
     const signinMatch = /^\/signin\/([a-f0-9]{32})$/.exec(path);
     if (signinMatch) {
@@ -1002,12 +1064,11 @@ export function createApiServer(options: ApiOptions) {
     // the person by hash and nothing else, and it expires after a week.
     // The limits page is the React app; these two routes are everything it
     // needs. The link is the credential, so neither asks for an API key.
-    if ((path === '/' || path === '/limits' || path === '/approve' || path === '/passkey' || path === '/vault') && method === 'GET') {
-      // An order's approval link is the server-rendered page further down; the
-      // shell is for the passkey flows, which read their own terms out of the
-      // query. Serving the shell for an order is what answered a card payment
-      // with "a transfer needs a chain of base or solana".
-      if (path !== '/approve' || url.searchParams.get('order') === null) return sendShell(response);
+    if ((path === '/' || path === '/limits' || path === '/approve' || path === '/passkey' || path === '/vault' || /^\/signin\/konga\/[a-f0-9]{32}$/.test(path)) && method === 'GET') {
+      // Every approval page is the React app: an order link, a transfer link, a
+      // repeat-buy grant and a passkey setup all read their own terms out of the
+      // query and render the same flow card.
+      return sendShell(response);
     }
 
     // A repeat-buy grant: the person's explicit permission for their agent to buy
@@ -1095,6 +1156,86 @@ export function createApiServer(options: ApiOptions) {
           at,
         });
         send(response, 200, { approved: true, grant: grantView(approved, at) });
+        return;
+      }
+      send(response, 404, { error: 'not_found', message: 'no such route', status: 404 });
+      return;
+    }
+
+    // An order's approval page: the person approves this exact order with their
+    // own passkey on the page the signed link opens. The link is signed over the
+    // order and its terms, so nothing a model writes can approve a purchase, and
+    // it works for a live order as well as a test one.
+    if (path === '/approve/order/data' || path === '/approve/order/passkey/options' || path === '/approve/order/passkey/verify') {
+      const body = method === 'POST' ? await readBody(request) : {};
+      const pick = (name: 'order' | 'terms' | 'sig'): string => {
+        const fromQuery = url.searchParams.get(name);
+        if (fromQuery !== null) return fromQuery;
+        const fromBody = body[name];
+        return typeof fromBody === 'string' ? fromBody : '';
+      };
+      const orderId = pick('order');
+      const termsHash = pick('terms');
+      const signature = pick('sig');
+      const expected = approvalSignature(options.approvalSecret, orderId, termsHash);
+      if (!orderId || !termsHash || signature !== expected) {
+        send(response, 403, { error: 'not_found', message: 'This approval link is not valid. Ask for a fresh one.', status: 403 });
+        return;
+      }
+      const order = await store.orderByAnyDeveloper(orderId).catch(() => null);
+      if (!order || order.termsHash !== termsHash) {
+        send(response, 404, { error: 'not_found', message: 'This order is not open for approval here.', status: 404 });
+        return;
+      }
+      let keys: Passkeys;
+      try {
+        keys = new Passkeys({ store, origin: passkeyOrigin(originOf(request)) });
+      } catch (error) {
+        throw new CommerceError('rail_unavailable', (error as Error).message);
+      }
+      if (method === 'GET' && path === '/approve/order/data') {
+        const passkey = await store.stockPasskey(order.userRefHash);
+        send(response, 200, {
+          order_id: order.id,
+          title: order.title,
+          merchant: order.merchant,
+          total: asAmount(order.total),
+          status: order.status,
+          approved: order.approval !== null,
+          approved_at: order.approval?.verifiedAt ?? null,
+          enrolled: passkey !== null,
+          enrolled_at: passkey?.createdAt ?? null,
+        });
+        return;
+      }
+      if (method === 'POST' && path === '/approve/order/passkey/options') {
+        const kind = body.kind === 'register' ? 'register' : 'approve';
+        const options = kind === 'register'
+          ? await keys.registrationOptions(order.userRefHash)
+          : await keys.approvalOptionsFor(order.userRefHash, order.termsHash);
+        send(response, 200, { kind, ...options });
+        return;
+      }
+      if (method === 'POST' && path === '/approve/order/passkey/verify') {
+        const challengeId = String(body.challenge_id ?? '');
+        const answer = body.response as Record<string, unknown> | undefined;
+        if (!challengeId || !answer) throw new CommerceError('invalid_input', 'a challenge and its answer are required');
+        const kind = body.kind === 'register' ? 'register' : 'approve';
+        if (kind === 'register') {
+          await keys.verifyRegistration(order.userRefHash, challengeId, answer as never);
+          send(response, 201, { enrolled: true });
+          return;
+        }
+        await keys.verifyApprovalFor(order.userRefHash, challengeId, answer as never, order.termsHash, 'the order changed since the page was opened; nothing was approved');
+        let current = order;
+        if (current.approval === null) {
+          current = await store.recordEvent(order.developerId, order.id, { type: 'approval_verified', actor: 'human' }, {
+            now: at,
+            approval: { challengeId: `passkey_${challengeId}`, verifiedAt: at, termsHash: order.termsHash },
+          });
+          notify(current);
+        }
+        send(response, 200, { approved: true, status: current.status, terms_hash: order.termsHash });
         return;
       }
       send(response, 404, { error: 'not_found', message: 'no such route', status: 404 });
@@ -1540,50 +1681,6 @@ export function createApiServer(options: ApiOptions) {
       }
       send(response, 200, { signature: result.signature, transaction_id: result.transactionId, summary: pending.summary });
       return;
-    }
-
-    if (path === '/approve') {
-      const orderId = url.searchParams.get('order') ?? '';
-      const termsHash = url.searchParams.get('terms') ?? '';
-      const signature = url.searchParams.get('sig') ?? '';
-      const expected = approvalSignature(options.approvalSecret, orderId, termsHash);
-      if (!orderId || !termsHash || signature !== expected) {
-        return sendHtml(response, 403, approvalPage({
-          orderId, termsHash, signature, title: '', merchant: '', total: '',
-          problem: 'This approval link is not valid. Ask for a fresh one.',
-        }));
-      }
-      const order = await (async () => {
-        try {
-          return await store.orderByAnyDeveloper(orderId);
-        } catch {
-          return null;
-        }
-      })();
-      const developer = order ? await store.tryDeveloperById(order.developerId) : null;
-      if (!order || !developer || !developer.testMode) {
-        return sendHtml(response, 404, approvalPage({
-          orderId, termsHash, signature, title: '', merchant: '', total: '',
-          problem: 'This order is not open for approval here.',
-        }));
-      }
-      const amount = formatMoney(order.total);
-      if (method === 'POST') {
-        const form = await readForm(request);
-        if (String(form.sig ?? '') !== expected || String(form.order ?? '') !== orderId) {
-          return sendHtml(response, 403, approvalPage({ orderId, termsHash, signature, title: order.title, merchant: order.merchant, total: amount, problem: 'That approval did not match this order.' }));
-        }
-        if (order.approval === null) {
-          await store.recordEvent(developer.id, order.id, { type: 'approval_verified', actor: 'human' }, {
-            now: at,
-            approval: { challengeId: `link_${signature.slice(0, 12)}`, verifiedAt: at, termsHash: order.termsHash },
-          });
-        }
-        return sendHtml(response, 200, approvalPage({ orderId, termsHash, signature, title: order.title, merchant: order.merchant, total: amount, done: true }));
-      }
-      return sendHtml(response, 200, approvalPage({
-        orderId, termsHash, signature, title: order.title, merchant: order.merchant, total: amount,
-      }));
     }
 
     if (path === '/console' || path.startsWith('/console/')) {
@@ -3318,6 +3415,9 @@ export function createApiServer(options: ApiOptions) {
       // The vault's own passkey approval is the consent when it has one; the
       // issued-card vault has none, so a cinema card order is approved on our page.
       const vaultOwnApproval = options.vault?.enabled === true && options.vault.id === 'sapiom';
+      // A cinema that hands its own payment page to the person opens no approval
+      // page of ours: the person pays on the cinema's page, not with the vault.
+      const handsOff = selfPays && options.registry.get(terms.merchant).handsOff?.(terms) === true;
       report(developer.id, client, ref, 'order_created', stored.merchant, stored.total, stored.id);
       report(developer.id, client, ref, 'approval_opened', stored.merchant, stored.total, stored.id);
       notify(stored);
@@ -3336,7 +3436,13 @@ export function createApiServer(options: ApiOptions) {
         // page to open, so the person approves the ceiling here first, and only then
         // is Konga's own checkout driven to its card step.
         ...(selfPays
-          ? terms.paymentMethod === 'account'
+          ? handsOff
+            ? {
+                next_step: terms.paymentMethod === 'account'
+                  ? 'No approval page is opened for this cinema: call POST /v1/orders/:id/place-transfer to create the booking and get the cinema\'s review basket link. Send that link to the person as a message of its own; they confirm and pay there by card or bank transfer. Nothing is paid until they do.'
+                  : 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to create the booking and get the cinema\'s review basket link. Send that link to the person as a message of its own; they confirm and pay there by card or bank transfer. Nothing is paid until they do.',
+              }
+            : terms.paymentMethod === 'account'
             ? {
                 next_step: 'No approval page is opened for this cinema: the person pays the bank account the cinema payment page states. Call POST /v1/orders/:id/place-transfer: it creates the booking and returns those bank details. Send those to the person; never send the payment page link.',
               }
@@ -3548,7 +3654,7 @@ export function createApiServer(options: ApiOptions) {
           order_id: id,
           ...running,
           ...(typeof running.approval_url === 'string'
-            ? { next_step: 'Send this payment page to the person as a message of its own. They finish the card payment there; nothing is paid until they do.' }
+            ? { next_step: typeof running.next_step === 'string' ? running.next_step : 'Send this payment page to the person as a message of its own. They finish the card payment there; nothing is paid until they do.' }
             : {}),
         });
         return;
@@ -3572,7 +3678,10 @@ export function createApiServer(options: ApiOptions) {
       const vaultOwnApproval = vault?.enabled === true && vault.id === 'sapiom';
       const cardOrder = terms?.paymentMethod === 'vaulted_card' || (selfPays && vaultOwnApproval);
       const kongaCeiling = order.merchant === 'konga' && cardOrder && terms?.mode === 'browser';
-      if (order.approval === null && (!cardOrder || kongaCeiling)) {
+      // A cinema that hands its own payment page to the person opens no approval
+      // page of ours: the person pays on the cinema's page, not with the vault.
+      const handsOff = selfPays && terms !== null && adapter.handsOff?.(terms) === true;
+      if (order.approval === null && (!cardOrder || kongaCeiling) && !handsOff) {
         throw new CommerceError('approval_required', 'the person has not approved this order yet', kongaCeiling || selfPays
           ? { approval_url: approvalLink(options, id, order.termsHash) }
           : {});
@@ -3682,7 +3791,11 @@ export function createApiServer(options: ApiOptions) {
             ...(result.kind === 'paid' && result.orderPin ? { order_pin: result.orderPin } : {}),
             ...(result.merchantOrderRef ? { merchant_order_ref: result.merchantOrderRef } : {}),
             ...(selfPays && result.kind === 'pending'
-              ? { next_step: 'The cinema payment page has not confirmed the card yet. Call observe_order with this order id to read the payment page; never send the payment page link to the person.' }
+              ? {
+                  next_step: handsOff
+                    ? 'Send this payment page link to the person as a message of its own. They confirm and pay there by card or bank transfer; nothing is paid until they do. Do not say it is paid until the order says paid.'
+                    : 'The cinema payment page has not confirmed the card yet. Call observe_order with this order id to read the payment page; never send the payment page link to the person.',
+                }
               : {}),
             settled_at: Date.now(),
           });
@@ -4243,9 +4356,39 @@ export function createApiServer(options: ApiOptions) {
           throw error;
         }
         await store.setMerchantPlaced(id, { ref: driven.placed.orderNumber, statusUrl: driven.placed.statusUrl }, at);
+        // A cinema that hands its own payment page to the person: the booking is
+        // made and the review basket link is sent to them to pay on.
+        if (driven.handoff) {
+          const amount = driven.handoff.amount;
+          if (amount.currency !== order.total.currency) {
+            throw new CommerceError('approval_changed', `the cinema checkout states ${amount.currency}, not the ${order.total.currency} quoted`, {
+              approved: order.total,
+              observed: amount,
+            });
+          }
+          if (amount.units > order.maxSpend.units) {
+            throw new CommerceError('spend_cap', `the cinema checkout wants ${formatMoney(amount)}, above the ${formatMoney(order.maxSpend)} the person approved`, {
+              amount: formatMoney(amount),
+              ceiling: formatMoney(order.maxSpend),
+            });
+          }
+          if (amount.units !== order.total.units) {
+            await store.updateOrderTotal(developer.id, id, amount, at);
+          }
+          send(response, 200, {
+            order_id: id,
+            status: 'awaiting_payment',
+            merchant_order_ref: driven.placed.orderNumber,
+            status_url: driven.placed.statusUrl,
+            payment_url: driven.handoff.url,
+            confirmed: driven.placed.confirmed,
+            next_step: 'Send this payment page link to the person as a message of its own. They confirm and pay there by card or bank transfer; nothing is paid until they do. Do not say it is paid until the order says paid.',
+          });
+          return;
+        }
         // The approved ceiling is the person's number: a checkout that grew past it
         // is refused before any instruction is handed out.
-        const amount = driven.instruction.amount;
+        const amount = driven.instruction!.amount;
         if (amount.currency !== order.total.currency) {
           throw new CommerceError('approval_changed', `the cinema checkout states ${amount.currency}, not the ${order.total.currency} quoted`, {
             approved: order.total,

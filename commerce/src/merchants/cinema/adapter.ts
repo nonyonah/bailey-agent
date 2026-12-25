@@ -27,7 +27,7 @@ import type { Frame } from 'playwright';
 import type { BrowserProvider, Run } from '../../browser/session.ts';
 import type { CardCheckoutResult } from '../../payments/cardcheckout.ts';
 import { payByCard as payCheckoutByCard } from '../../payments/cardcheckout.ts';
-import { nombaCheckoutId, paystackCheckoutCode, paystackTransferFromText, readNombaTransfer, type NombaTransferDetails, type PaystackTransferDetails } from '../../payments/pagewatch.ts';
+import { nombaCheckoutId, readNombaTransfer, type NombaTransferDetails } from '../../payments/pagewatch.ts';
 import type { CardVault } from '../../payments/vault.ts';
 import { CommerceError } from '../../core/errors.ts';
 import { hashTerms } from '../../core/ids.ts';
@@ -35,7 +35,7 @@ import { formatMoney, parseMoney, type Money } from '../../core/money.ts';
 import { askFor, CINEMA_GUEST_FIELDS, CINEMA_PAY_FIELDS, SHOWING_FIELDS, type AskedField } from '../ask.ts';
 import { branchById, branchesNear, type CinemaBranch } from './branches.ts';
 import { filmhouseLocationId, readFilmhouseQuote, readFilmhouseWeek, type FilmhouseShow, type StatedLine } from './filmhouse.ts';
-import { genesisBasketTotal, genesisCinemaId, readGenesisQuote, readGenesisWeek, type GenesisTicket } from './genesis.ts';
+import { genesisBasketTotal, genesisCinemaId, genesisSessionId, readGenesisQuote, readGenesisWeek, type GenesisTicket } from './genesis.ts';
 import {
   createVivaBooking,
   lagosLabel,
@@ -68,8 +68,8 @@ export interface ShowingChoice {
 
 const ZERO = { currency: 'NGN' as const, units: 0 };
 
-/** Hosts the Genesis guest steps and the Paystack page they open need. */
-const GENESIS_PAY_HOSTS = ['taposapp.com', 'google.com', 'gstatic.com', 'paystack.com', 'paystack.co'];
+/** Hosts the Genesis guest steps need: the page's own assets and its reCAPTCHA script. */
+const GENESIS_PAGE_HOSTS = ['taposapp.com', 'google.com', 'gstatic.com'];
 
 export class CinemaAdapter implements MerchantAdapter {
   readonly id = 'cinema';
@@ -77,6 +77,10 @@ export class CinemaAdapter implements MerchantAdapter {
   readonly rails: readonly MerchantRailId[] = ['paystack', 'card_vault', 'bank_transfer'];
   /** The cinema's own payment page takes the card or states the account; no approval page of ours. */
   readonly selfPays = true;
+  /** Genesis hands its review basket to the person to pay on; Viva's card is filled here. */
+  handsOff(terms: QuoteTerms): boolean {
+    return terms.cinema !== undefined && genesisCinemaId(terms.cinema.branchId) !== null;
+  }
   readonly allowlist = ['www.filmhouseng.com', 'filmhouseng.com', 'genesiscinemas.com', 'www.genesiscinemas.com', 'eu.internet-ticketing.com', 'web.vivacinemas.com', 'vivacinemas.com'];
   readonly #week: (branchId: string) => Promise<VivaShowing[]>;
   readonly #filmhouse: (branchId: string) => Promise<VivaShowing[]>;
@@ -214,7 +218,7 @@ export class CinemaAdapter implements MerchantAdapter {
     if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to pay a cinema with');
     const booking = terms?.cinema;
     if (!booking) throw new CommerceError('merchant_unsupported', 'the cinema quote is gone; quote the showing again');
-    if (genesisCinemaId(booking.branchId)) return this.#genesisCard(order, context, vault, booking, provider);
+    if (genesisCinemaId(booking.branchId)) return this.#genesisCard(order, context, booking, provider);
     // A booking already made for this order keeps its own payment page: a retry
     // fills the card into that same page rather than opening a second booking.
     const existing = order.merchantOrderRef !== null && order.statusUrl !== null && nombaCheckoutId(order.statusUrl) !== null
@@ -262,60 +266,30 @@ export class CinemaAdapter implements MerchantAdapter {
   }
 
   /**
-   * Genesis takes the guest through its own booking steps and opens Paystack for
-   * the card. A retry on the same order reopens that same Paystack page rather
-   * than booking a second time.
+   * Genesis takes the guest through its own booking steps to the review basket
+   * and hands the person that page to pay on. Nothing is charged here: the
+   * cinema's page is where the card or the transfer happens.
    */
   async #genesisCard(
     order: StoredOrder,
     context: MerchantContext,
-    vault: CardVault,
     booking: CinemaBooking,
     provider: BrowserProvider,
   ): Promise<CardCheckoutResult> {
     return provider.run(
-      { userId: context.userId, city: context.city, device: context.device, allowlist: [...this.allowlist, ...GENESIS_PAY_HOSTS] },
+      { userId: context.userId, city: context.city, device: context.device, allowlist: [...this.allowlist, ...GENESIS_PAGE_HOSTS] },
       async (run): Promise<CardCheckoutResult> => {
-        const existing = paystackCheckoutCode(order.statusUrl);
-        if (existing !== null && order.statusUrl !== null) {
-          await run.open(order.statusUrl);
-          const paystack = run.page.frames().find((row) => /paystack\.(com|co)/i.test(row.url())) ?? run.page.mainFrame();
-          const page = await this.#paystackPage(paystack);
-          return this.#paystackCard(run, paystack, page, order, order.total, vault);
-        }
         const basket = await this.#genesisBasket(run, booking, order);
-        const paystack = await this.#genesisPaystack(run, basket.frame);
-        const page = await this.#paystackPage(paystack);
-        return this.#paystackCard(run, paystack, page, order, basket.total, vault);
+        return {
+          kind: 'pending',
+          transactionId: `handoff_${basket.session ?? 'genesis'}`,
+          approvalUrl: basket.url,
+          merchantOrderRef: basket.session,
+          statusUrl: basket.url,
+          amount: basket.total,
+        };
       },
     );
-  }
-
-  async #paystackCard(
-    run: Run,
-    paystack: Frame,
-    page: { readonly url: string; readonly code: string | null },
-    order: StoredOrder,
-    total: Money,
-    vault: CardVault,
-  ): Promise<CardCheckoutResult> {
-    const ref = { merchantOrderRef: page.code, statusUrl: page.url, amount: total };
-    // Paystack's checkout opens on the card tab; the card fields are on it.
-    const cardTab = paystack.getByText(/^(card|pay with card|debit\/credit card)$/i).first();
-    if ((await cardTab.count().catch(() => 0)) > 0) await cardTab.click({ timeout: 5_000 }).catch(() => undefined);
-    await paystack.locator('input[autocomplete="cc-number"], input[name="cardnumber"], input[name="card-number"]').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined);
-    const result = await payCheckoutByCard({
-      run,
-      vault,
-      order: { ...order, total },
-      domain: new URL(page.url).hostname,
-      submit: async () => {
-        const pay = paystack.getByRole('button', { name: /^pay\b|pay now|make payment/i }).first();
-        if ((await pay.count().catch(() => 0)) > 0) await pay.click({ timeout: 10_000 }).catch(() => undefined);
-        await run.page.waitForTimeout(4_000);
-      },
-    });
-    return { ...result, ...ref };
   }
 
   /**
@@ -327,7 +301,7 @@ export class CinemaAdapter implements MerchantAdapter {
     context: MerchantContext,
     terms: QuoteTerms,
   ): Promise<{
-    readonly instruction: {
+    readonly instruction?: {
       readonly kind: 'transfer';
       readonly method: string;
       readonly bank: string;
@@ -336,6 +310,7 @@ export class CinemaAdapter implements MerchantAdapter {
       readonly amount: Money;
       readonly reference?: string;
     };
+    readonly handoff?: { readonly url: string; readonly amount: Money };
     readonly placed: { readonly orderNumber: string | null; readonly confirmed: boolean; readonly statusUrl: string | null };
   }> {
     const booking = terms.cinema;
@@ -374,63 +349,31 @@ export class CinemaAdapter implements MerchantAdapter {
     };
   }
 
-  /** Genesis's guest steps, then the account Paystack states for a transfer. */
+  /** Genesis's guest steps, then the review basket the person pays on. */
   async #genesisTransfer(
     order: StoredOrder,
     context: MerchantContext,
     booking: CinemaBooking,
   ): Promise<{
-    readonly instruction: {
-      readonly kind: 'transfer';
-      readonly method: string;
-      readonly bank: string;
-      readonly accountName: string;
-      readonly accountNumber: string;
-      readonly amount: Money;
-      readonly reference?: string;
-    };
+    readonly handoff: { readonly url: string; readonly amount: Money };
     readonly placed: { readonly orderNumber: string | null; readonly confirmed: boolean; readonly statusUrl: string | null };
   }> {
     const provider = this.#provider;
-    if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to read the cinema payment page with');
+    if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to create the cinema booking with');
     return provider.run(
-      { userId: context.userId, city: context.city, device: context.device, allowlist: [...this.allowlist, ...GENESIS_PAY_HOSTS] },
+      { userId: context.userId, city: context.city, device: context.device, allowlist: [...this.allowlist, ...GENESIS_PAGE_HOSTS] },
       async (run) => {
-        const existing = paystackCheckoutCode(order.statusUrl);
-        let paystack: Frame;
-        if (existing !== null && order.statusUrl !== null) {
-          await run.open(order.statusUrl);
-          paystack = run.page.frames().find((row) => /paystack\.(com|co)/i.test(row.url())) ?? run.page.mainFrame();
-        } else {
-          const basket = await this.#genesisBasket(run, booking, order);
-          paystack = await this.#genesisPaystack(run, basket.frame);
-        }
-        const page = await this.#paystackPage(paystack);
-        const details = await this.#paystackTransfer(paystack);
-        if (details === null) {
-          throw new CommerceError('store_unavailable', 'the Paystack page did not state its bank account just now; nothing was paid', {
-            merchant_order_ref: page.code,
-            status_url: page.url,
-          });
-        }
+        const basket = await this.#genesisBasket(run, booking, order);
         return {
-          instruction: {
-            kind: 'transfer' as const,
-            method: 'Bank transfer',
-            bank: details.bank,
-            accountName: details.accountName,
-            accountNumber: details.accountNumber,
-            amount: parseMoney(details.amount, 'NGN'),
-            ...(details.reference === '' ? {} : { reference: details.reference }),
-          },
-          placed: { orderNumber: page.code, confirmed: false, statusUrl: page.url },
+          handoff: { url: basket.url, amount: basket.total },
+          placed: { orderNumber: basket.session, confirmed: false, statusUrl: basket.url },
         };
       },
     );
   }
 
   /** Drive Genesis's guest booking to its review basket and read the total it states. */
-  async #genesisBasket(run: Run, booking: CinemaBooking, order: StoredOrder): Promise<{ frame: Frame; total: Money }> {
+  async #genesisBasket(run: Run, booking: CinemaBooking, order: StoredOrder): Promise<{ frame: Frame; total: Money; url: string; session: string | null }> {
     if (!booking.bookUrl) {
       throw new CommerceError('merchant_unsupported', 'the Genesis booking page is gone; quote the showing again');
     }
@@ -482,7 +425,8 @@ export class CinemaAdapter implements MerchantAdapter {
         ceiling: formatMoney(order.maxSpend),
       });
     }
-    return { frame: basket, total };
+    const url = basket.url();
+    return { frame: basket, total, url, session: genesisSessionId(url) };
   }
 
   async #genesisFrame(run: Run, marker: string): Promise<Frame> {
@@ -492,68 +436,6 @@ export class CinemaAdapter implements MerchantAdapter {
       await run.page.waitForTimeout(500);
     }
     throw new CommerceError('store_unavailable', 'the Genesis booking page did not reach its next step; nothing was paid');
-  }
-
-  /** Press Confirm and wait for the Paystack page Genesis opens, or its own refusal. */
-  async #genesisPaystack(run: Run, basket: Frame): Promise<Frame> {
-    await basket.locator('#basket-continue-button1').click({ timeout: 10_000 });
-    for (let attempt = 0; attempt < 90; attempt += 1) {
-      const paystack = run.page.frames().find((row) => /paystack\.(com|co)/i.test(row.url()));
-      if (paystack) return paystack;
-      const refused = await basket.evaluate(() => {
-        const dialog = document.querySelector('#warning-dialog') as HTMLElement | null;
-        if (dialog && dialog.offsetParent !== null) {
-          return (document.querySelector('#warning-dialog-message')?.textContent ?? dialog.textContent ?? '').replace(/\s+/g, ' ').trim();
-        }
-        const modal = Array.from(document.querySelectorAll('.bootbox-body, .modal-body, .bootbox')).find((el) => (el as HTMLElement).offsetParent !== null);
-        const text = (modal?.textContent ?? '').replace(/\s+/g, ' ').trim();
-        return /error|unable|problem|try again/i.test(text) ? text : '';
-      }).catch(() => '');
-      if (refused !== '') {
-        const said = refused.slice(0, 200);
-        throw new CommerceError('store_unavailable', `Genesis refused the payment step: ${said}. Nothing was paid and no seat was held.`, {
-          say_this: `Genesis refused the payment step: ${said}. Nothing was paid and no seat was held.`,
-        });
-      }
-      await run.page.waitForTimeout(500);
-    }
-    throw new CommerceError('store_unavailable', 'Genesis did not open its payment page; nothing was paid');
-  }
-
-  /** Wait for the Paystack page to settle and refuse a bot check it does not pass. */
-  async #paystackPage(frame: Frame): Promise<{ url: string; code: string | null }> {
-    await frame.waitForLoadState('domcontentloaded').catch(() => undefined);
-    const challenge = /just a moment|performing security verification|verify you are human|checking your browser/i;
-    let text = '';
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      text = await frame.evaluate(() => document.body?.innerText ?? '').catch(() => '');
-      if (!challenge.test(text)) break;
-      await frame.page().waitForTimeout(1_000);
-    }
-    if (challenge.test(text)) {
-      throw new CommerceError('store_unavailable', 'Paystack stopped the payment page at its bot check; nothing was paid', {
-        say_this: 'Paystack stopped the payment page at its bot check, so nothing was paid. This is not a silence.',
-      });
-    }
-    const url = frame.url();
-    return { url, code: paystackCheckoutCode(url) };
-  }
-
-  /** Read the transfer account off the Paystack page's own text. */
-  async #paystackTransfer(frame: Frame): Promise<PaystackTransferDetails | null> {
-    const tab = frame.getByText(/^(transfer|bank transfer|pay with transfer)$/i).first();
-    if ((await tab.count().catch(() => 0)) > 0) await tab.click({ timeout: 5_000 }).catch(() => undefined);
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      const text = await frame.evaluate(() => document.body?.innerText ?? '').catch(() => '');
-      const parsed = paystackTransferFromText(text);
-      if (parsed !== null) return parsed;
-      if (attempt === 2) {
-        const button = frame.getByRole('button', { name: /transfer|bank/i }).first();
-        if ((await button.count().catch(() => 0)) > 0) await button.click({ timeout: 5_000 }).catch(() => undefined);
-      }
-      await frame.page().waitForTimeout(500);
-    }
-    return null;
   }
 
   async #book(booking: CinemaBooking): Promise<VivaBooking> {
@@ -678,7 +560,7 @@ export class CinemaAdapter implements MerchantAdapter {
       showing,
       tickets,
       [],
-      'Continue as guest. They accept the cinema terms on that step. The review basket states the final total before Paystack, for card or transfer. After a transfer, when they say they have sent the money, press I\'ve sent the money and watch until Paystack confirms or fails, then tell them which.',
+      'Continue as guest. They accept the cinema terms on that step. The review basket states the final total before Paystack, for card or transfer. After the booking, the cinema\'s review basket link is sent to the person, who confirms and pays there by card or bank transfer. Nothing is paid until they do.',
       { perfcode: read.perfcode, bookUrl: read.bookUrl },
     );
   }

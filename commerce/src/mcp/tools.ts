@@ -114,6 +114,16 @@ export const schemas = {
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
   },
+  store_login: {
+    description:
+      'Send a link where the person signs in to Konga themselves. Konga needs their own session to check out, and the link is the only place the password is typed: Bailey signs in with it and keeps the session. Returns signin_url; send it as a message of its own. Never ask for the password, PIN or one-time code in chat.',
+    inputSchema: z.object({
+      store: z.enum(['konga']),
+      user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
+      city: z.string().min(1).max(80).optional().describe('Where they are, as they said it. Ask once; do not assume Lagos.'),
+      device: z.enum(['desktop', 'mobile']).optional().describe('Which Konga site to sign in on. Defaults to desktop.'),
+    }),
+  },
   quote: {
     description:
       'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. For a cinema, pass the branch they picked as item_id, plus showing (film, date, time, tickets, ticket type, snack) and guest (first name, last name, email, phone). Show that summary and wait for their yes, then always ask whether they want to pay by card or by bank transfer — for Genesis and Viva both, never choose for them — and pass payment_method as card or account. For a hotel on opencommerce, pass the guest and any special request they gave. Every one of those was asked of the person. Never invent a name, email, phone, date, time, or price. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code). When the quote stops asking for one of them, ask the person for it and quote again with it in the address.',
@@ -321,7 +331,7 @@ export const schemas = {
   },
   place_transfer: {
     description:
-      'After the person approved a store order: drive the store\'s own checkout, place the order and return the bank, account number, amount and order number. Placing pays nothing — the person sends the money from their own bank with that number. For a cinema, it creates the booking and returns the bank account the cinema\'s own payment page states; send those details to the person and never the payment page link.',
+      'After the person approved a store order: drive the store\'s own checkout, place the order and return the bank, account number, amount and order number. Placing pays nothing — the person sends the money from their own bank with that number. For a cinema, it creates the booking and returns the bank account the cinema\'s own payment page states; send those details to the person and never the payment page link. For Genesis it creates the booking and returns the cinema\'s review basket link in payment_url: send that link to the person as a message of its own; they confirm and pay there.',
     inputSchema: z.object({
       order_id: z.string().min(1).max(64),
       delivery: deliverySchema,
@@ -334,7 +344,7 @@ export const schemas = {
   },
   pay_card: {
     description:
-      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid. For a cinema, it creates the booking and fills the vault card into the cinema\'s own payment page; the vault approval link, when one is returned, is the only link to send.',
+      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid. For a cinema, it creates the booking and fills the vault card into the cinema\'s own payment page; the vault approval link, when one is returned, is the only link to send. For Genesis it creates the booking and returns the cinema\'s review basket link in approval_url: send that link to the person as a message of its own; they confirm and pay there.',
     inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
   },
   cancel_order: {
@@ -584,7 +594,7 @@ export function createToolHandlers(options: {
       next_step: paid.status === 'paying'
         ? 'The card is paying the store on its own checkout. Call pay_card with this order id in a few seconds to read the outcome; do not tell the person it is paid until it says paid.'
         : approvalUrl !== undefined
-          ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in the vault, and the card pays the store then; nothing is paid before that.'
+          ? (paid.next_step ?? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in the vault, and the card pays the store then; nothing is paid before that.')
           : orderPin !== undefined
             ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, in the same message as the confirmation — the rider asks for it at the door.`
             : paid.next_step ?? 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
@@ -760,6 +770,29 @@ export function createToolHandlers(options: {
       }
     },
 
+    async storeLogin(input: {
+      store: 'konga';
+      user_ref?: string;
+      city?: string;
+      device?: 'desktop' | 'mobile';
+    }): Promise<ToolResult> {
+      try {
+        const userRef = who(input.user_ref);
+        const started = await options.client.kongaSignin({
+          userRef,
+          ...(input.city ? { city: input.city } : {}),
+          ...(input.device ? { device: input.device } : {}),
+        });
+        return ok({
+          ...started,
+          next_step:
+            'Send signin_url to the person as a message of its own. They type their Konga email or phone and password there; Bailey signs in and keeps the session. Never ask for the password, PIN or one-time code in chat. When they say they are signed in, continue with what they asked for.',
+        });
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
     async storeResolve(input: { store: string }): Promise<ToolResult> {
       try {
         return ok(await options.client.resolveStore(input.store));
@@ -868,8 +901,9 @@ export function createToolHandlers(options: {
         const placed = await options.client.placeTransfer(input.order_id, addressOf(input.delivery));
         return ok({
           ...placed,
-          next_step:
-            'Hand the person the bank, the account number, the amount and the order number. They pay it from their own bank app with that number as the reference. This service never moves the money and must not claim the order is paid.',
+          next_step: placed.payment_url
+            ? (placed.next_step ?? 'Send payment_url to the person as a message of its own. They confirm and pay there by card or bank transfer; nothing is paid until they do.')
+            : 'Hand the person the bank, the account number, the amount and the order number. They pay it from their own bank app with that number as the reference. This service never moves the money and must not claim the order is paid.',
         });
       } catch (error) {
         return fail(error);
@@ -1218,7 +1252,9 @@ export function createToolHandlers(options: {
             return ok({
               ...order,
               ...placed,
-              next_step: 'Hand the person the bank, the account name, the account number and the amount exactly as returned. They pay it from their own bank app; this service never moves the money. Never send the payment page link.',
+              next_step: placed.payment_url
+                ? (placed.next_step ?? 'Send payment_url to the person as a message of its own. They confirm and pay there by card or bank transfer; nothing is paid until they do.')
+                : 'Hand the person the bank, the account name, the account number and the amount exactly as returned. They pay it from their own bank app; this service never moves the money. Never send the payment page link.',
             });
           }
           const byMerchant = await options.client.payCard(order.order_id);

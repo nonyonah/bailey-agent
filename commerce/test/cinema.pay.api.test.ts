@@ -239,9 +239,10 @@ describe('the cinema adapter pays on the cinema payment page', () => {
     assert.equal(result.statusUrl, 'https://checkout.nomba.com/pay/abc12345');
   });
 
-  it('drives Genesis to its basket, reads the Paystack account it opens, and refuses a site that says no', async () => {
+  it('drives Genesis to its review basket and hands the person that page to pay on', async () => {
     const BASKET = 'GC 3 TICKET ONLY\n\t1\t₦8000.00\tX\nBooking Fee\t₦200.00\nGrand Totals\n\t1\t₦8200.00\nTotal to pay by card\n\t\n₦8200.00\nBack\nConfirm';
-    const PAYSTACK = 'Pay with bank transfer\nAccount number\n0123456789\nBank name\nWema Bank\nAccount name\nPAYSTACK CHECKOUT\nAmount\n₦8,200.00\nReference\nref-9';
+    const SESSION = 'hjc03iafmk7llqkpa2jvs1lnaopeufcn';
+    const BASKET_URL = `https://eu.internet-ticketing.com/sales/genuyo/show_basket?sessionid_websales=${SESSION}&nodecorators=true&`;
     const genesisTerms = (): QuoteTerms => ({
       ...termsFor('account'),
       itemId: 'cinema:genesis:uyo',
@@ -258,7 +259,7 @@ describe('the cinema adapter pays on the cinema payment page', () => {
         guest: GUEST,
       },
     });
-    const makeRun = (phase: { step: 'actual_book' | 'enter_details' | 'show_basket' | 'paystack' | 'refused'; basket?: string; refuse?: boolean }) => {
+    const makeRun = (phase: { step: 'actual_book' | 'enter_details' | 'show_basket'; basket?: string }) => {
       const opened: string[] = [];
       const filled: Array<[string, string]> = [];
       const page = {
@@ -270,7 +271,7 @@ describe('the cinema adapter pays on the cinema payment page', () => {
         locator: () => ({ first: () => ({ count: async () => 0, isVisible: async () => false, waitFor: async () => undefined, click: async () => undefined, fill: async () => undefined, evaluate: async () => 'input' }) }),
         frames: () => frames(),
       };
-      const frame = (url: string, handlers: { click?: Record<string, () => void>; text?: () => string; evaluate?: (fn: unknown, arg?: unknown) => unknown }) => ({
+      const frame = (url: string, handlers: { click?: Record<string, () => void>; evaluate?: (fn: unknown, arg?: unknown) => unknown }) => ({
         url: () => url,
         page: () => page,
         waitForLoadState: async () => undefined,
@@ -292,7 +293,7 @@ describe('the cinema adapter pays on the cinema payment page', () => {
           };
           return locator;
         },
-        evaluate: async (fn: unknown, arg?: unknown) => (handlers.evaluate ? handlers.evaluate(fn, arg) : (handlers.text?.() ?? '')),
+        evaluate: async (fn: unknown, arg?: unknown) => (handlers.evaluate ? handlers.evaluate(fn, arg) : ''),
       });
       const frames = () => {
         if (phase.step === 'actual_book') {
@@ -307,13 +308,7 @@ describe('the cinema adapter pays on the cinema payment page', () => {
             evaluate: () => undefined,
           })];
         }
-        if (phase.step === 'show_basket' || phase.step === 'refused') {
-          return [frame('https://eu.internet-ticketing.com/sales/genuyo/show_basket?sessionid_websales=abc', {
-            click: { '#basket-continue-button1': () => { phase.step = phase.refuse === true ? 'refused' : 'paystack'; } },
-            evaluate: () => (phase.step === 'refused' ? 'Unable to Proceed Error verifying reCAPTCHA, please try again.' : (phase.basket ?? BASKET)),
-          })];
-        }
-        return [frame('https://checkout.paystack.com/nvxp04ejmkhew3i', { evaluate: () => PAYSTACK })];
+        return [frame(BASKET_URL, { evaluate: () => (phase.basket ?? BASKET) })];
       };
       const run = {
         page,
@@ -339,27 +334,25 @@ describe('the cinema adapter pays on the cinema payment page', () => {
     const cinema = new CinemaAdapter({ provider: providerFor(paid.run) });
     const placed = await cinema.placeTransfer(order, { userId: 'u', city: 'Uyo', device: 'desktop' }, genesisTerms());
     assert.deepEqual(paid.opened, ['https://genesiscinemas.com/ibom-tropicana-mall-uyo/booknow/3340/']);
-    assert.equal(placed.instruction.bank, 'Wema Bank');
-    assert.equal(placed.instruction.accountName, 'PAYSTACK CHECKOUT');
-    assert.equal(placed.instruction.accountNumber, '0123456789');
-    assert.equal(placed.instruction.amount.units, 820_000);
-    assert.equal(placed.instruction.reference, 'ref-9');
-    assert.equal(placed.placed.orderNumber, 'nvxp04ejmkhew3i');
-    assert.equal(placed.placed.statusUrl, 'https://checkout.paystack.com/nvxp04ejmkhew3i');
+    assert.equal(placed.handoff?.url, BASKET_URL);
+    assert.equal(placed.handoff?.amount.units, 820_000);
+    assert.equal(placed.placed.orderNumber, SESSION);
+    assert.equal(placed.placed.statusUrl, BASKET_URL);
+    assert.equal(placed.instruction, undefined);
     assert.deepEqual(paid.filled.map(([selector]) => selector), ['#contact-name', '#contact-phone', '#contact-email', '#contact-email-check']);
 
-    const refused = makeRun({ step: 'actual_book', refuse: true });
-    const blocked = new CinemaAdapter({ provider: providerFor(refused.run) });
-    await assert.rejects(
-      blocked.placeTransfer(order, { userId: 'u', city: 'Uyo', device: 'desktop' }, genesisTerms()),
-      (error: CommerceError) => {
-        assert.equal(error.code, 'store_unavailable');
-        assert.match(String(error.message), /Error verifying reCAPTCHA/);
-        assert.match(String(error.details.say_this), /Nothing was paid/);
-        return true;
-      },
-    );
+    // The card path hands the same review basket back as the link to send.
+    const cardRun = makeRun({ step: 'actual_book' });
+    const cardCinema = new CinemaAdapter({ provider: providerFor(cardRun.run) });
+    const cardOrder = { ...order, approval: { challengeId: 'passkey_1', verifiedAt: Date.now(), termsHash: 'h'.repeat(43) } };
+    const card = await cardCinema.payByCard(cardOrder, { userId: 'u', city: 'Uyo', device: 'desktop' }, vault, undefined, genesisTerms());
+    assert.equal(card.kind, 'pending');
+    assert.equal(card.kind === 'pending' ? card.approvalUrl : null, BASKET_URL);
+    assert.equal(card.merchantOrderRef, SESSION);
+    assert.equal(card.statusUrl, BASKET_URL);
+    assert.equal(card.amount?.units, 820_000);
 
+    // A basket above the approved ceiling is refused before anything is handed out.
     const over = makeRun({ step: 'actual_book', basket: BASKET.replace(/8200/g, '9000') });
     const capped = new CinemaAdapter({ provider: providerFor(over.run) });
     await assert.rejects(
@@ -385,6 +378,8 @@ describe('the cinema API pays on the cinema page with consent', () => {
   let transferAmount = naira('20000.00');
   let transferCurrency = 'NGN';
   let cardAmount: ReturnType<typeof naira> | undefined;
+  let handsOff = false;
+  const BASKET_URL = 'https://eu.internet-ticketing.com/sales/genuyo/show_basket?sessionid_websales=abc12345&nodecorators=true&';
   let paymentVerdict: 'paid' | 'pending' | 'failed' = 'pending';
 
   const cinemaAdapter = (): MerchantAdapter => ({
@@ -393,6 +388,7 @@ describe('the cinema API pays on the cinema page with consent', () => {
     rails: ['paystack', 'card_vault', 'bank_transfer'],
     allowlist: ['web.vivacinemas.com'],
     selfPays: true,
+    handsOff: () => handsOff,
     search: async () => ({ items: [], cached: false }),
     item: async () => ({}) as never,
     quote: async () => ({}) as never,
@@ -400,6 +396,16 @@ describe('the cinema API pays on the cinema page with consent', () => {
     getStatus: async () => null,
     payByCard: async (order, _context, _vault, _item, terms) => {
       seen.push({ orderId: order.id, terms });
+      if (handsOff) {
+        return {
+          kind: 'pending',
+          transactionId: 'handoff_abc12345',
+          approvalUrl: BASKET_URL,
+          merchantOrderRef: 'abc12345',
+          statusUrl: BASKET_URL,
+          amount: naira('20200.00'),
+        };
+      }
       return {
         kind: 'paid',
         transactionId: 'card_1',
@@ -412,6 +418,12 @@ describe('the cinema API pays on the cinema page with consent', () => {
     placeTransfer: async (order, _context, terms) => {
       seen.push({ orderId: order.id, terms });
       transferCalls += 1;
+      if (handsOff) {
+        return {
+          handoff: { url: BASKET_URL, amount: naira('20200.00') },
+          placed: { orderNumber: 'abc12345', confirmed: false, statusUrl: BASKET_URL },
+        };
+      }
       if (transferFails > 0) {
         transferFails -= 1;
         throw new CommerceError('store_unavailable', 'the cinema payment page did not state its bank account just now', {
@@ -482,8 +494,8 @@ describe('the cinema API pays on the cinema page with consent', () => {
     });
     assert.equal(created.status, 201, JSON.stringify(created.body));
     assert.equal(created.body.payment_method, paymentMethod);
-    if (paymentMethod === 'account') {
-      assert.equal(created.body.approval_url, undefined, 'a bank transfer opens no approval page of ours');
+    if (paymentMethod === 'account' || handsOff) {
+      assert.equal(created.body.approval_url, undefined, 'a bank transfer or a handoff cinema opens no approval page of ours');
     } else {
       assert.match(String(created.body.approval_url), /\/approve\?order=/, 'the issued-card vault has no approval gate, so the person approves on our page');
     }
@@ -523,6 +535,37 @@ describe('the cinema API pays on the cinema page with consent', () => {
     const call_ = seen.find((entry) => entry.orderId === orderId);
     assert.equal(call_?.terms?.cinema?.showtimeId, SHOWTIME.id);
     assert.equal(call_?.terms?.cinema?.tickets[0]?.name, 'Ticket, Popcorn & Ice cream(BB)');
+  });
+
+  it('hands a Genesis order the review basket link to send, with no approval page of ours', async () => {
+    handsOff = true;
+    try {
+      const { orderId, approvalUrl } = await orderFor('card', 'cinema-handoff-1', '25000.00');
+      assert.equal(approvalUrl, undefined, 'a handoff cinema opens no approval page of ours');
+      const started = await call(`/v1/orders/${orderId}/pay-card`, {});
+      assert.equal(started.status, 200, JSON.stringify(started.body));
+      let read = started;
+      for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        read = await call(`/v1/orders/${orderId}/pay-card`);
+      }
+      assert.equal(read.body.status, 'pending');
+      assert.equal(read.body.approval_url, BASKET_URL);
+      assert.match(String(read.body.next_step), /Send this payment page link to the person/);
+      const order = await db.order(developerId, orderId);
+      assert.equal(order.total.units, 2_020_000, 'the stored total follows the basket total');
+      assert.equal(order.merchantOrderRef, 'abc12345');
+      assert.equal(order.statusUrl, BASKET_URL);
+
+      const account = await orderFor('account', 'cinema-handoff-2', '25000.00');
+      const placed = await call(`/v1/orders/${account.orderId}/place-transfer`, {});
+      assert.equal(placed.status, 200, JSON.stringify(placed.body));
+      assert.equal(placed.body.payment_url, BASKET_URL);
+      assert.equal(placed.body.instruction, undefined);
+      assert.match(String(placed.body.next_step), /Send this payment page link to the person/);
+    } finally {
+      handsOff = false;
+    }
   });
 
   it('keeps the stored total at the basket total the cinema page stated when the card pays', async () => {

@@ -149,6 +149,18 @@ export async function readGenesisQuote(
   return { tickets: genesisTickets(await tickets.text()), perfcode: showing.perfcode, bookUrl: showing.bookUrl };
 }
 
+/** The booking session a Genesis basket link carries, or null when it carries none. */
+export function genesisSessionId(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (!parsed.hostname.toLowerCase().endsWith('internet-ticketing.com')) return null;
+    const id = parsed.searchParams.get('sessionid_websales') ?? '';
+    return /^[A-Za-z0-9]{8,64}$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The final total the Genesis review basket states before Paystack. The basket
  * adds its own booking fee, so this is the number the person is asked to pay.

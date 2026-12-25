@@ -656,6 +656,8 @@ export class CommerceClient {
       status: string;
       merchant_order_ref: string | null;
       status_url?: string | null;
+      /** The cinema's own review basket link, when the person pays on its page. */
+      payment_url?: string;
       confirmed: boolean;
       already?: boolean;
       instruction?: {
@@ -844,6 +846,26 @@ export class CommerceClient {
   login(merchant: string, options: { userRef?: string } = {}) {
     const query = options.userRef ? `?user_ref=${encodeURIComponent(options.userRef)}` : '';
     return this.#call<LoginHandoffView>(`/v1/sessions/${encodeURIComponent(merchant)}${query}`);
+  }
+
+  /**
+   * A Konga sign-in link: the person types their Konga email or phone and
+   * password on our page, and the browser signs in and keeps the session.
+   */
+  kongaSignin(input: { userRef: string; city?: string; device?: 'desktop' | 'mobile' }) {
+    return this.#call<{
+      merchant: 'konga';
+      signin_url: string;
+      expires_at: string;
+      instruction: string;
+    }>('/v1/sessions/konga/signin', {
+      method: 'POST',
+      body: JSON.stringify({
+        user_ref: input.userRef,
+        ...(input.city ? { city: input.city } : {}),
+        ...(input.device ? { device: input.device } : {}),
+      }),
+    });
   }
 
   linkSession(merchant: string, storageState: unknown, options: { userRef?: string; ttlSeconds?: number } = {}) {
