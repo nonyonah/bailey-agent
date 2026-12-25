@@ -70,7 +70,7 @@ SCHEMA = {
             'slippage_bps': {'type': 'integer', 'minimum': 10, 'maximum': 300},
             'session_id': {'type': 'string', 'maxLength': 40, 'description': 'Vault session id from vault_link.'},
             'query': {'type': 'string', 'maxLength': 200},
-            'merchant': {'type': 'string', 'maxLength': 40, 'description': 'Name a store only when the person names one. cinema is Filmhouse, Genesis and Viva, and needs city. A flight, a hotel and the rest of travel are opencommerce. Do not pass flights or booking.'},
+            'merchant': {'type': 'string', 'maxLength': 40, 'description': 'Name a store only when the person names one. cinema is Genesis and Viva, and needs city. A flight, a hotel and the rest of travel are opencommerce. Do not pass flights or booking.'},
             'check_in': {'type': 'string', 'maxLength': 10, 'description': 'The hotel check-in they named, as YYYY-MM-DD.'},
             'check_out': {'type': 'string', 'maxLength': 10, 'description': 'The hotel check-out they named, as YYYY-MM-DD.'},
             'origin': {'type': 'string', 'maxLength': 40, 'description': 'Where the flight leaves from, as they said it. Ask. Do not assume Lagos.'},
@@ -351,7 +351,7 @@ def _search(api, query, identity, merchant=None, city=None, origin=None, destina
     travel = _flight(query, asked, origin, destination)
     hotel = _hotel(query, asked)
     instruction = (
-        'These are cinemas near them, not links. If a line names a film and a time, state it; that is this week\'s schedule. Do not add a film or a time that is not listed, and say so when a cinema\'s schedule was not read. Then ask which one, which ticket type and which snack, then first name, last name, email and phone. Show that summary and wait for their yes. Then offer card or account. No approval page is opened for a cinema: card is filled by Agentcard on the cinema\'s own payment page, including the CVV; never ask for a card in chat. account means the bank details that payment page states, shown exactly as returned. Watch until it is paid or unsuccessful and say which. Do not send a store or payment link. The only link is approval_url when they pay by card.'
+        'These are cinemas near them, not links. If a line names a film and a time, state it; that is this week\'s schedule. Do not add a film or a time that is not listed, and say so when a cinema\'s schedule was not read. Then ask which one, which ticket type and which snack, then first name, last name, email and phone. Show that summary and wait for their yes. Then always ask whether they want to pay by card or by bank transfer — for Genesis and Viva both, never choose for them. card means the person approves the exact total with their passkey on the approval link, then Agentcard fills the card on the cinema\'s own payment page, including the CVV; never ask for a card in chat. account (bank transfer) means the bank details that payment page states, shown exactly as returned; no approval page is opened for a transfer. Watch until it is paid or unsuccessful and say which. Do not send a store or payment link. The only link is approval_url when they pay by card.'
         if cinema else
         _HOTEL_INSTRUCTION
         if hotel else
@@ -480,11 +480,18 @@ def dispatch(args, client=None):
                           quantity=args.get('quantity', 1), mode=args.get('mode', 'handoff'), user_ref=identity,
                           guest=args.get('guest'), showing=args.get('showing'), traveler=args.get('traveler'),
                           payment_method=args.get('payment_method'), special_requests=args.get('special_requests'))
-        order = api.buy(quote['quote_id'], args.get('mode', 'handoff'), request_key,
+        order = api.buy(quote['quote_id'], args.get('mode'), request_key,
                         _ceiling(args.get('max_spend')), identity)
-        # A cinema takes payment on its own page: no approval page of ours. Card is
-        # filled there by Agentcard; account is the bank details that page states.
-        if order.get('merchant') == 'cinema' and not order.get('approval_url'):
+        # A cinema takes payment on its own page. Card is approved with a passkey
+        # first, then filled there by Agentcard; account is the bank details that
+        # page states, with no approval page.
+        if order.get('merchant') == 'cinema':
+            if order.get('approval_url'):
+                return {**order, 'approval_required': True,
+                        'instruction': ('Send approval_url as its own message and wait. Once they approve this exact total with '
+                                        'their passkey, call pay_card with this order id: it creates the booking and fills the card '
+                                        'in the vault into the cinema\'s own payment page. Nothing is ordered before they approve. '
+                                        'Do not send a cinema or payment link.')}
             if args.get('payment_method') == 'account':
                 placed = api.place_transfer(order['order_id'], _delivery(args))
                 return {**order, **placed, 'bank_details': placed.get('instruction'),
@@ -502,7 +509,25 @@ def dispatch(args, client=None):
                                 'Bailey finishes the booking after they approve. Do not send a store link, '
                                 'and do not tell them to check out on the store themselves. Chat cannot approve it.')}
     if action == 'pay_card':
-        return api.pay_card(args.get('order_id', ''))
+        order_id = args.get('order_id', '')
+        order = api.order(order_id)
+        result = api.pay_card(order_id)
+        if order.get('merchant') != 'cinema':
+            return result
+        status = result.get('status')
+        if status == 'paying':
+            instruction = ('The card is paying the cinema on its own payment page. Call pay_card with this order id again in a '
+                           'few seconds to read the outcome; do not tell the person it is paid until it says paid.')
+        elif status == 'paid':
+            instruction = ('The vault card paid the cinema and the booking is placed. Give the person the booking number and '
+                           'say the cinema will send the tickets; do not promise a time the cinema did not give.')
+        elif status == 'pending':
+            instruction = result.get('next_step') or ('The cinema payment page has not confirmed the card yet. Call status with '
+                                                       'this order id to read the payment page; never send the payment page link '
+                                                       'to the person.')
+        else:
+            instruction = 'The card payment failed. Say so plainly, name the reason, and do not claim the booking is placed.'
+        return {**result, 'instruction': instruction}
     if action == 'status':
         return api.order(args.get('order_id', ''))
     if action == 'cancel':

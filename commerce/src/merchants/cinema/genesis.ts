@@ -4,6 +4,7 @@
  * A cinema id that is not on the live location list is not invented. A time
  * is taken from the page. A price is not, because that page does not state one.
  */
+import { parseMoney, type Money } from '../../core/money.ts';
 import { lagosLabel, weekDates, type VivaShowing } from './viva.ts';
 
 const GENESIS_CINEMA: Readonly<Record<string, string>> = {
@@ -117,7 +118,7 @@ export async function readGenesisQuote(
   film: string,
   time: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<{ tickets: GenesisTicket[]; perfcode: string } | null> {
+): Promise<{ tickets: GenesisTicket[]; perfcode: string; bookUrl: string } | null> {
   const cinemaId = genesisCinemaId(branchId);
   if (!cinemaId || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) return null;
   const body = new URLSearchParams({
@@ -139,13 +140,30 @@ export async function readGenesisQuote(
   const book = await fetchImpl(showing.bookUrl, { headers: { accept: 'text/html' } });
   if (!book.ok) throw new Error(`genesis book ${book.status}`);
   const site = genesisSiteCode(await book.text());
-  if (!site) return { tickets: [], perfcode: showing.perfcode };
+  if (!site) return { tickets: [], perfcode: showing.perfcode, bookUrl: showing.bookUrl };
   const tickets = await fetchImpl(
     `https://eu.internet-ticketing.com/sales/${site}/actual_book?perfcode=${showing.perfcode}&nodecorators=1`,
     { headers: { accept: 'text/html' } },
   );
   if (!tickets.ok) throw new Error(`genesis tickets ${tickets.status}`);
-  return { tickets: genesisTickets(await tickets.text()), perfcode: showing.perfcode };
+  return { tickets: genesisTickets(await tickets.text()), perfcode: showing.perfcode, bookUrl: showing.bookUrl };
+}
+
+/**
+ * The final total the Genesis review basket states before Paystack. The basket
+ * adds its own booking fee, so this is the number the person is asked to pay.
+ */
+export function genesisBasketTotal(text: string): Money | null {
+  const flat = text.replace(/\s+/g, ' ');
+  const match = /Total to pay by (?:card|transfer)\s*₦?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i.exec(flat)
+    ?? /Grand Totals\s*(?:\d+\s*)?₦\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i.exec(flat);
+  if (!match) return null;
+  const naira = match[1]!.replace(/,/g, '');
+  try {
+    return parseMoney(naira, 'NGN');
+  } catch {
+    return null;
+  }
 }
 
 function sameName(left: string, right: string): boolean {

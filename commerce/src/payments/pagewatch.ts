@@ -77,6 +77,19 @@ export function nombaCheckoutId(url: string | null | undefined): string | null {
   }
 }
 
+/** The checkout code a Paystack hosted checkout link carries, or null when it carries none. */
+export function paystackCheckoutCode(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname.toLowerCase() !== 'checkout.paystack.com') return null;
+    const code = parsed.pathname.split('/').filter(Boolean).at(-1) ?? '';
+    return /^[A-Za-z0-9]{6,64}$/.test(code) ? code : null;
+  } catch {
+    return null;
+  }
+}
+
 /** What a Nomba checkout order states about itself. */
 export interface NombaCheckout {
   readonly orderId: string;
@@ -157,6 +170,48 @@ export async function readNombaTransfer(url: string, fetchImpl: typeof fetch = f
     reference: checkout.orderReference,
     businessName: checkout.businessName,
   };
+}
+
+/** The bank account a Paystack checkout page states for a transfer. */
+export interface PaystackTransferDetails {
+  readonly bank: string;
+  readonly accountName: string;
+  readonly accountNumber: string;
+  readonly amount: string;
+  readonly reference: string;
+}
+
+/**
+ * Read the transfer account off a Paystack checkout page's own text. Only what
+ * the page states is returned: a page that does not state all of it gives null,
+ * never a guessed bank or account.
+ */
+export function paystackTransferFromText(text: string): PaystackTransferDetails | null {
+  const lines = text.split(/\r?\n/).map((line) => line.replace(/\s+/g, ' ').trim()).filter((line) => line !== '');
+  const after = (label: RegExp): string => {
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index]!;
+      const match = label.exec(line);
+      if (!match) continue;
+      const rest = line.slice(match.index + match[0].length).replace(/^[:\-–\s]+/, '').trim();
+      if (rest !== '' && !label.test(rest)) return rest;
+      const next = lines[index + 1] ?? '';
+      if (next !== '' && !label.test(next)) return next;
+    }
+    return '';
+  };
+  const accountNumber = after(/(?:account\s*(?:number|no\.?)|acct\s*(?:number|no\.?))/i).replace(/\D+/g, '');
+  if (!/^\d{10}$/.test(accountNumber)) return null;
+  const bank = [after(/bank\s*name/i), after(/^bank$/i), after(/^bank\b/i)]
+    .find((value) => value !== '' && !/transfer|account|card|pay|number|name/i.test(value)) ?? '';
+  const accountName = after(/account\s*name|account\s*holder|beneficiary/i);
+  const amountText = after(/amount|total/i);
+  const amountMatch = /₦?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/.exec(amountText)
+    ?? /₦\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/.exec(text);
+  const amount = amountMatch ? amountMatch[1]!.replace(/,/g, '') : '';
+  if (bank === '' || accountName === '' || amount === '') return null;
+  const reference = after(/reference|narration/i);
+  return { bank, accountName, accountNumber, amount, reference };
 }
 
 const PAYSTACK_FAILED = new Set(['failed', 'abandoned', 'reversed', 'cancelled', 'canceled', 'declined', 'expired', 'error']);

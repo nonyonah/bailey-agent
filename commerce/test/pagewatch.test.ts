@@ -3,7 +3,7 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { nombaCheckoutId, paymentVerdict, paymentWatchUrl, readNombaTransfer, readPaymentPage } from '../src/payments/pagewatch.ts';
+import { nombaCheckoutId, paystackCheckoutCode, paystackTransferFromText, paymentVerdict, paymentWatchUrl, readNombaTransfer, readPaymentPage } from '../src/payments/pagewatch.ts';
 
 describe('which pages are watched', () => {
   it('accepts only a Nomba or Paystack checkout', () => {
@@ -82,5 +82,39 @@ describe('reading the account a Nomba checkout states for a transfer', () => {
     assert.equal(await readNombaTransfer('https://www.filmhouseng.com/checkout', fakeFetch), null);
     assert.equal(nombaCheckoutId('https://checkout.nomba.com/pay/abc12345'), 'abc12345');
     assert.equal(nombaCheckoutId('https://checkout.paystack.com/abc12345'), null);
+  });
+});
+
+
+describe('reading a Paystack checkout link and the account its page states', () => {
+  it('reads the checkout code a Paystack link carries', () => {
+    assert.equal(paystackCheckoutCode('https://checkout.paystack.com/nvxp04ejmkhew3i'), 'nvxp04ejmkhew3i');
+    assert.equal(paystackCheckoutCode('https://checkout.nomba.com/checkout/abc'), null);
+    assert.equal(paystackCheckoutCode(null), null);
+  });
+
+  it('reads the account the Paystack page states, and refuses a page that does not state all of it', () => {
+    const text = [
+      'Pay with bank transfer',
+      'Account number',
+      '0123456789',
+      'Bank name',
+      'Wema Bank',
+      'Account name',
+      'PAYSTACK CHECKOUT',
+      'Amount',
+      '₦8,200.00',
+      'Reference',
+      'probe-123',
+    ].join('\n');
+    assert.deepEqual(paystackTransferFromText(text), {
+      bank: 'Wema Bank',
+      accountName: 'PAYSTACK CHECKOUT',
+      accountNumber: '0123456789',
+      amount: '8200.00',
+      reference: 'probe-123',
+    });
+    assert.equal(paystackTransferFromText('Pay with bank transfer\nAccount number\n12345\nBank name\nWema Bank'), null);
+    assert.equal(paystackTransferFromText('Just a moment...'), null);
   });
 });

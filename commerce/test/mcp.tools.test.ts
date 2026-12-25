@@ -1078,8 +1078,45 @@ describe('repeat buys granted by the person', async () => {
     assert.match(String(bought.next_step), /pay_card/);
     const created = seen.find((entry) => entry.tool === 'createOrder')?.args as Record<string, unknown>;
     assert.equal(created.quoteId, 'qte_000000000000000000000009');
+    assert.equal(created.mode, undefined, 'a saved quote keeps its own mode');
     assert.equal(seen.some((entry) => entry.tool === 'quote'), false);
     assert.equal(seen.some((entry) => entry.tool === 'payCard'), true);
+  });
+
+  it('buys a cinema from its quote_id and returns the approval link before the card pays', async () => {
+    const seen: Array<{ tool: string; args: unknown }> = [];
+    const client = {
+      async quote() {
+        throw new Error('buy with a quote_id must not quote again');
+      },
+      async createOrder(input: Record<string, unknown>) {
+        seen.push({ tool: 'createOrder', args: input });
+        return {
+          order_id: 'ord_000000000000000000000006', status: 'awaiting_user', merchant: 'cinema',
+          title: 'Viva Enugu. The Angry Birds Movie 3.', quantity: 2,
+          total: { amount: '20000.00', currency: 'NGN' },
+          approval_required: true, approved: false, receipt: null, updated_at: '2026-12-25T00:00:00.000Z',
+          payment_method: 'card',
+          approval_url: 'https://review.bailey.test/approve?order=ord_000000000000000000000006',
+          next_step: 'Send this approval link to the person as a message of its own.',
+        };
+      },
+      async payCard() {
+        seen.push({ tool: 'payCard', args: null });
+        throw new Error('nothing is charged before the person approves');
+      },
+    } as unknown as Parameters<typeof createToolHandlers>[0]['client'];
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-9' });
+    const bought = text(await handlers.buy({
+      quote_id: 'qte_000000000000000000000011',
+      delivery: { address: ADDRESS },
+      max_spend: { amount: '20000.00', currency: 'NGN' },
+      idempotency_key: 'k-cinema-card-approval',
+    })) as { approval_url?: string; next_step?: string };
+    assert.match(String(bought.approval_url), /\/approve\?order=/);
+    assert.match(String(bought.next_step), /passkey/);
+    assert.match(String(bought.next_step), /pay_card/);
+    assert.equal(seen.some((entry) => entry.tool === 'payCard'), false);
   });
 
   it('buys a cinema from its quote_id and hands back the bank account for a transfer', async () => {

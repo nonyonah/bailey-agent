@@ -764,7 +764,8 @@ export class CommerceClient {
 
   createOrder(input: {
     quoteId: string;
-    mode: 'handoff' | 'browser';
+    /** Omit to follow the mode the saved quote was priced in. */
+    mode?: 'handoff' | 'browser';
     idempotencyKey: string;
     maxSpend: Money;
     userRef: string;
@@ -775,7 +776,7 @@ export class CommerceClient {
       method: 'POST',
       body: JSON.stringify({
         quote_id: input.quoteId,
-        mode: input.mode,
+        ...(input.mode === undefined ? {} : { mode: input.mode }),
         idempotency_key: input.idempotencyKey,
         max_spend: input.maxSpend,
         user_ref: input.userRef,

@@ -66,6 +66,8 @@ export interface CreateOrderInput {
   /** The city and device the person shopped from, so a later run matches their session. */
   readonly city?: string;
   readonly device?: 'desktop' | 'mobile';
+  /** True when the person pays the merchant on the merchant's own page. */
+  readonly selfPays?: boolean;
 }
 
 const SCHEMA = `
@@ -81,6 +83,7 @@ CREATE TABLE IF NOT EXISTS orders (
   user_ref_hash TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
   payment TEXT, city TEXT NOT NULL DEFAULT 'Lagos', device TEXT NOT NULL DEFAULT 'desktop',
   checkout_url TEXT, merchant_order_ref TEXT, status_url TEXT, observed_at BIGINT,
+  self_pays BOOLEAN NOT NULL DEFAULT FALSE,
   UNIQUE(developer_id, idempotency_key));
 CREATE TABLE IF NOT EXISTS reservations (
   order_id TEXT PRIMARY KEY REFERENCES orders(id), developer_id TEXT NOT NULL, currency TEXT NOT NULL,
@@ -170,12 +173,13 @@ CREATE INDEX IF NOT EXISTS repeat_grants_user ON repeat_grants(user_ref_hash, cr
 const ROW_ORDER =
   'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,' +
   'approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at,payment,city,device,checkout_url,' +
-  'merchant_order_ref,status_url,observed_at';
+  'merchant_order_ref,status_url,observed_at,self_pays';
 
 interface OrderRow {
   checkout_url: string | null;
   merchant_order_ref: string | null;
   status_url: string | null;
+  self_pays: boolean | number;
   id: string;
   developer_id: string;
   merchant: string;
@@ -510,6 +514,7 @@ function toOrder(row: OrderRow): StoredOrder {
     merchantOrderRef: row.merchant_order_ref ?? null,
     statusUrl: row.status_url ?? null,
     observedAt: row.observed_at === null ? null : num(row.observed_at),
+    selfPays: Boolean(row.self_pays),
   };
 }
 
@@ -540,6 +545,7 @@ export class Store {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS merchant_order_ref TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS status_url TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS observed_at BIGINT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS self_pays BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS rule TEXT NOT NULL DEFAULT '{"kind":"always"}';
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
       ALTER TABLE stock_attempts ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
@@ -763,7 +769,7 @@ export class Store {
       await this.#all(
         `INSERT INTO orders(id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,
            max_spend_units,status,approval_challenge,approval_verified_at,receipt,user_ref_hash,idempotency_key,
-           created_at,updated_at,city,device) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'quoted',NULL,NULL,NULL,$11,$12,$13,$14,$15,$16)`,
+           created_at,updated_at,city,device,self_pays) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'quoted',NULL,NULL,NULL,$11,$12,$13,$14,$15,$16,$17)`,
         [
           id,
           input.developerId,
@@ -781,6 +787,7 @@ export class Store {
           now,
           input.city ?? 'Lagos',
           input.device ?? 'desktop',
+          input.selfPays === true,
         ],
       );
       await this.#all(
@@ -1187,6 +1194,16 @@ export class Store {
     await this.#all('UPDATE orders SET merchant_order_ref=COALESCE($2, merchant_order_ref), status_url=COALESCE($3, status_url), updated_at=$4 WHERE id=$1', [
       orderId, placed.ref, placed.statusUrl, now,
     ]);
+  }
+
+  /**
+   * The total the merchant's own checkout states, when it differs from the quote
+   * (a cinema's booking fee, for one). The order and its hold follow it, so what
+   * is settled is what the person was asked to pay.
+   */
+  async updateOrderTotal(developerId: string, orderId: string, total: Money, now = Date.now()): Promise<void> {
+    await this.#all('UPDATE orders SET total_units=$3, updated_at=$4 WHERE id=$1 AND developer_id=$2', [orderId, developerId, total.units, now]);
+    await this.#all("UPDATE reservations SET units=$2 WHERE order_id=$1 AND status='held'", [orderId, total.units]);
   }
 
   /** Remember the Nomba or Paystack page a cinema opened, even when a store page was already stored. */

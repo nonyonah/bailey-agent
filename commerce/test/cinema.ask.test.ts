@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { describe, it } from 'node:test';
 import { CinemaAdapter } from '../src/merchants/cinema/adapter.ts';
 import { filmhouseSnacks, filmhouseTariffs, passphraseFromScript } from '../src/merchants/cinema/filmhouse.ts';
-import { formatGenesisDay, genesisTickets } from '../src/merchants/cinema/genesis.ts';
+import { formatGenesisDay, genesisBasketTotal, genesisTickets } from '../src/merchants/cinema/genesis.ts';
 import { branchesNear } from '../src/merchants/cinema/branches.ts';
 import { buildVivaBookingPayload, createVivaBooking, lagosLabel, type VivaShowtime } from '../src/merchants/cinema/viva.ts';
 import { CommerceError } from '../src/core/errors.ts';
@@ -77,6 +77,11 @@ describe('cinema branches', () => {
       { name: 'GC DELUXE', naira: '12000.00', code: '7YJ' },
     ]);
     assert.equal(formatGenesisDay('cinema:genesis:lekki-purple', '<h3>HEXED</h3><a href="https://genesiscinemas.com/lekki-purple/booknow/16406">09:30 </a>', '2026-12-25')[0]?.perfcode, '16406');
+    assert.deepEqual(
+      genesisBasketTotal('GC 3 TICKET ONLY\n\t1\t₦8000.00\tX\nBooking Fee\t₦200.00\nGrand Totals\n\t1\t₦8200.00\nTotal to pay by card\n\t\n₦8200.00\nBack\nConfirm'),
+      { currency: 'NGN', units: 820_000 },
+    );
+    assert.equal(genesisBasketTotal('Please check your order and press "Confirm"'), null);
     assert.deepEqual(filmhouseTariffs({ data: { tariffs: [{ tariff_name: 'Premium Blockbuster', ticket_type_name: 'Non Member', display_price: '15000.00', price: '13333.3333' }] } }), [
       { name: 'Premium Blockbuster', ticketType: 'Non Member', naira: '15000.00' },
     ]);
@@ -122,6 +127,7 @@ describe('cinema quote', () => {
 
   it('asks for a Filmhouse ticket type the page listed, and does not treat Adult as one', async () => {
     const cinema = new CinemaAdapter({
+      filmhouseEnabled: true,
       filmhouseQuote: async () => ({
         shows: [{ film: 'Avengers: Doomsday', time: '14:00', movieId: '175', showTimeId: '107788' }],
         tariffsFor: async () => ({
@@ -153,6 +159,7 @@ describe('cinema quote', () => {
 
   it('prices several ticket types and several snacks at the amounts the page stated', async () => {
     const cinema = new CinemaAdapter({
+      filmhouseEnabled: true,
       now: () => 1_700_000_000_000,
       filmhouseQuote: async () => ({
         shows: [{ film: 'Avengers: Doomsday', time: '14:00', movieId: '175', showTimeId: '107788' }],
@@ -201,6 +208,7 @@ describe('cinema quote', () => {
 
   it('asks again when the ticket types do not add up to the ticket count', async () => {
     const cinema = new CinemaAdapter({
+      filmhouseEnabled: true,
       filmhouseQuote: async () => ({
         shows: [{ film: 'Avengers: Doomsday', time: '14:00', movieId: '175', showTimeId: '107788' }],
         tariffsFor: async () => ({
@@ -231,6 +239,7 @@ describe('cinema quote', () => {
 
   it('quotes the Filmhouse ticket and snack the page stated', async () => {
     const cinema = new CinemaAdapter({
+      filmhouseEnabled: true,
       now: () => 1_700_000_000_000,
       filmhouseQuote: async () => ({
         shows: [{ film: 'Avengers: Doomsday', time: '14:00', movieId: '175', showTimeId: '107788' }],
@@ -257,10 +266,81 @@ describe('cinema quote', () => {
     assert.equal(JSON.stringify(terms).includes('http'), false);
   });
 
+  it('accepts a Viva snack that is already inside the ticket package, and asks for one that is not', async () => {
+    const cinema = new CinemaAdapter({
+      week: async (branchId) => [{
+        branchId,
+        film: 'The Angry Birds Movie 3',
+        when: 'Sat 26 Dec 12:05',
+        screen: 'Screen 1',
+        tickets: [
+          { name: 'Ticket, Peanut, Ice cream & Drink(BB)', naira: 11000 },
+          { name: 'Ticket, Popcorn & Ice cream(BB)', naira: 10000 },
+        ],
+      }],
+    });
+    const terms = await cinema.quote(
+      {
+        itemId: 'cinema:viva:enugu',
+        quantity: 1,
+        mode: 'handoff',
+        delivery,
+        paymentMethod: 'card',
+        showing: { film: 'The Angry Birds Movie 3', date: '2026-12-26', time: '12:05', tickets: 1, ticketType: 'Ticket, Peanut, Ice cream & Drink(BB)', snack: 'Peanut, Ice cream & Drink(BB)' },
+        guest: { name: 'Ada Okonkwo', firstName: 'Ada', lastName: 'Okonkwo', email: 'ada@example.com', phone: '+2348012345678' },
+      },
+      context,
+    );
+    assert.equal(terms.total.units, 1_100_000, 'the snack is inside the package price, not charged twice');
+    assert.match(terms.title, /no food/);
+    await assert.rejects(
+      cinema.quote(
+        {
+          itemId: 'cinema:viva:enugu',
+          quantity: 1,
+          mode: 'handoff',
+          delivery,
+          paymentMethod: 'card',
+          showing: { film: 'The Angry Birds Movie 3', date: '2026-12-26', time: '12:05', tickets: 1, ticketType: 'Ticket, Popcorn & Ice cream(BB)', snack: 'Chicken Shawarma' },
+          guest: { name: 'Ada Okonkwo', firstName: 'Ada', lastName: 'Okonkwo', email: 'ada@example.com', phone: '+2348012345678' },
+        },
+        context,
+      ),
+      (error: CommerceError) => {
+        assert.equal(error.details.needs, 'answer');
+        assert.match(String(error.details.ask), /ticket packages/);
+        return true;
+      },
+    );
+  });
+
+  it('refuses a Filmhouse branch while Filmhouse is disabled', async () => {
+    const cinema = new CinemaAdapter({ filmhouseQuote: async () => null });
+    await assert.rejects(
+      cinema.quote(
+        {
+          itemId: 'cinema:filmhouse:lekki-imax',
+          quantity: 1,
+          mode: 'handoff',
+          delivery,
+          paymentMethod: 'card',
+          showing: { film: 'Avengers: Doomsday', date: '2026-12-25', time: '14:00', tickets: 1, ticketType: 'Non Member', snack: 'none' },
+          guest: { name: 'Ada Okonkwo', firstName: 'Ada', lastName: 'Okonkwo', email: 'ada@example.com', phone: '+2348012345678' },
+        },
+        context,
+      ),
+      (error: CommerceError) => {
+        assert.equal(error.code, 'not_found');
+        return true;
+      },
+    );
+  });
+
   it('asks for a Genesis ticket the guest step listed, and does not treat Adult as one', async () => {
     const cinema = new CinemaAdapter({
       genesisQuote: async () => ({
         perfcode: '16406',
+        bookUrl: 'https://genesiscinemas.com/lekki-purple/booknow/16406/',
         tickets: [
           { name: 'GC DELUXE', naira: '12000.00', code: '7YJ' },
           { name: 'KIDS MOVIES TICKET 1', naira: '5000.00', code: '44RT' },
@@ -293,6 +373,7 @@ describe('cinema quote', () => {
       now: () => 1_700_000_000_000,
       genesisQuote: async () => ({
         perfcode: '16406',
+        bookUrl: 'https://genesiscinemas.com/lekki-purple/booknow/16406/',
         tickets: [{ name: 'GC DELUXE', naira: '12000.00', code: '7YJ' }],
       }),
     });
@@ -309,7 +390,8 @@ describe('cinema quote', () => {
       context,
     );
     assert.equal(terms.total.units, 2_400_000);
-    assert.equal(JSON.stringify(terms).includes('http'), false);
+    const { cinema: _booking, ...publicTerms } = terms;
+    assert.equal(JSON.stringify(publicTerms).includes('http'), false);
   });
 
   it('still refuses to invent a price after they have answered', async () => {

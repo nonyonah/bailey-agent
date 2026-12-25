@@ -209,6 +209,8 @@ export interface CinemaBooking {
   readonly showtimeId?: string;
   /** The cinema's own performance code, when its schedule stated one instead. */
   readonly perfcode?: string;
+  /** The cinema's own booking page, when its schedule stated one. */
+  readonly bookUrl?: string;
   readonly film: string;
   readonly date: string;
   readonly time: string;

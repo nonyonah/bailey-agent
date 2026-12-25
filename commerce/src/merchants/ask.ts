@@ -48,6 +48,6 @@ export const SHOWING_FIELDS: readonly AskedField[] = [
 export const CINEMA_PAY_FIELDS: readonly AskedField[] = [
   {
     field: 'payment_method',
-    ask: 'Show the summary first: film, date, time, ticket type, snack, first name, last name, email, phone, and the total the cinema page stated. Wait for their yes. Then offer card or the account on the payment page. card means Agentcard fills the card on the Nomba or Paystack page the cinema opened, including the CVV; never ask for a card number or CVV in chat. account means read the account details on that same page and show those, and do not invent an account. Pass card or account, whichever they pick. After they pay either way, watch until it is paid or unsuccessful, and tell them which.',
+    ask: 'Show the summary first: film, date, time, ticket type, snack, first name, last name, email, phone, and the total the cinema page stated. Wait for their yes. Then always ask whether they want to pay by card or by bank transfer — for Genesis and Viva both, never choose for them. card means the person approves the exact total with their passkey on the approval link, then Agentcard fills the card on the cinema\'s own Nomba or Paystack page, including the CVV; never ask for a card number or CVV in chat. account (bank transfer) means read the bank details on that same page and show those exactly as returned, and do not invent an account. Pass card or account, whichever they pick. After they pay either way, watch until it is paid or unsuccessful, and tell them which.',
   },
 ];

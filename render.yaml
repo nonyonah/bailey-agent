@@ -35,6 +35,18 @@ services:
       # out of the rotation; Konga covers the same ground and serves plain HTML.
       - key: JUMIA_ENABLED
         value: 'false'
+      # The card vault: Agentcard issues a single-use Visa sized to the order and
+      # the browser fills it into the merchant's own checkout (Paystack, Nomba and
+      # the rest). The credentials are the platform's; the user id is the Agentcard
+      # user the cards are issued for.
+      - key: COMMERCE_CARD_VAULT
+        value: agentcard
+      - key: AGENTCARD_CLIENT_ID
+        sync: false
+      - key: AGENTCARD_CLIENT_SECRET
+        sync: false
+      - key: AGENTCARD_USER_ID
+        sync: false
       - key: STOCKS_ENABLED
         value: 'true'
       - key: NETWORK

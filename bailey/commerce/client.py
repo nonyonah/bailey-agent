@@ -157,9 +157,11 @@ class CommerceClient:
     def buy(self, quote_id, mode, idempotency_key, max_spend, user_ref):
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', idempotency_key or ''):
             raise CommerceError('invalid_input', 'idempotency key must be 1 to 100 url-safe characters')
-        return self._call('POST', '/v1/orders', {
-            'quote_id': quote_id, 'mode': mode, 'idempotency_key': idempotency_key,
-            'max_spend': max_spend, 'user_ref': user_ref})
+        payload = {'quote_id': quote_id, 'idempotency_key': idempotency_key,
+                   'max_spend': max_spend, 'user_ref': user_ref}
+        if mode:
+            payload['mode'] = mode
+        return self._call('POST', '/v1/orders', payload)
 
     def order(self, order_id):
         if not re.fullmatch(r'ord_[0-9a-f]{24}', order_id or ''):

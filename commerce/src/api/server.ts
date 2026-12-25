@@ -137,6 +137,8 @@ export interface ApiOptions {
   readonly payments?: UcpPurchases;
   /** The rail that pays a merchant's transfer instruction, when the operator set one. */
   readonly payout?: PayoutRail;
+  /** How a Nomba or Paystack checkout page is read; tests stand in for the network. */
+  readonly readPayment?: typeof import('../payments/pagewatch.ts').readPaymentPage;
   /** Overrides the env-built Privy Solana signer; tests pass a fake, production leaves it unset. */
   readonly privy?: { address(): Promise<string>; signAndSend(transaction: string, caip2?: string): Promise<{ signature: string; transactionId: string | null }> } | null;
   /** The Solana RPC, when a test needs to answer for the chain instead of reaching it. */
@@ -242,7 +244,7 @@ function orderView(order: StoredOrder) {
     quantity: order.quantity,
     total: asAmount(order.total),
     max_spend: asAmount(order.maxSpend),
-    approval_required: order.status === 'awaiting_user' && order.approval === null,
+    approval_required: order.status === 'awaiting_user' && order.approval === null && order.selfPays !== true,
     approved: order.approval !== null,
     receipt: order.receipt,
     created_at: new Date(order.createdAt).toISOString(),
@@ -3271,6 +3273,9 @@ export function createApiServer(options: ApiOptions) {
         body.device === 'mobile' ? 'mobile' : 'desktop',
       );
       const orderCaps = await capsFor(userRefHash);
+      // A cinema takes payment on its own page: the card is filled there by the
+      // vault, or the account details that page states are handed to the person.
+      const selfPays = options.registry.has(terms.merchant) && options.registry.get(terms.merchant).selfPays === true;
       const created = await store.createOrder(
         {
           developerId: developer.id,
@@ -3285,6 +3290,7 @@ export function createApiServer(options: ApiOptions) {
           idempotencyKey,
           city: placeContext.city,
           device: placeContext.device,
+          selfPays,
         },
         orderCaps,
         at,
@@ -3309,10 +3315,9 @@ export function createApiServer(options: ApiOptions) {
         });
       }
       const usedGrant = grant === null ? null : await store.repeatGrant(grant.id);
-      // A cinema takes payment on its own page: the card is filled there by the
-      // vault, or the account details that page states are handed to the person.
-      // No approval page of ours is opened for it.
-      const selfPays = options.registry.has(terms.merchant) && options.registry.get(terms.merchant).selfPays === true;
+      // The vault's own passkey approval is the consent when it has one; the
+      // issued-card vault has none, so a cinema card order is approved on our page.
+      const vaultOwnApproval = options.vault?.enabled === true && options.vault.id === 'sapiom';
       report(developer.id, client, ref, 'order_created', stored.merchant, stored.total, stored.id);
       report(developer.id, client, ref, 'approval_opened', stored.merchant, stored.total, stored.id);
       notify(stored);
@@ -3331,11 +3336,18 @@ export function createApiServer(options: ApiOptions) {
         // page to open, so the person approves the ceiling here first, and only then
         // is Konga's own checkout driven to its card step.
         ...(selfPays
-          ? {
-              next_step: terms.paymentMethod === 'account'
-                ? 'No approval page is opened for this cinema. Call POST /v1/orders/:id/place-transfer: it creates the booking and returns the bank account details the cinema payment page states. Send those to the person; never send the payment page link.'
-                : 'No approval page is opened for this cinema. Call POST /v1/orders/:id/pay-card: it creates the booking and fills the vault card into the cinema payment page. The vault approval link, when there is one, is the only link to send.',
-            }
+          ? terms.paymentMethod === 'account'
+            ? {
+                next_step: 'No approval page is opened for this cinema: the person pays the bank account the cinema payment page states. Call POST /v1/orders/:id/place-transfer: it creates the booking and returns those bank details. Send those to the person; never send the payment page link.',
+              }
+            : vaultOwnApproval
+              ? {
+                  next_step: 'No approval page of ours is opened for this cinema: the vault asks the person for their passkey over this exact total. Call POST /v1/orders/:id/pay-card: it creates the booking and fills the vault card into the cinema payment page. The vault approval link, when there is one, is the only link to send.',
+                }
+              : {
+                  approval_url: approvalLink(options, stored.id, termsHash),
+                  next_step: 'Send this approval link to the person as a message of its own. Once they approve this ceiling with their passkey, call POST /v1/orders/:id/pay-card: it creates the booking and fills the vault card into the cinema payment page; nothing is ordered before that.',
+                }
           : usedGrant !== null
             ? {
                 next_step: terms.paymentMethod === 'vaulted_card'
@@ -3548,13 +3560,20 @@ export function createApiServer(options: ApiOptions) {
       // open, so the person approves the ceiling here before the checkout is driven.
       const terms = await store.quote(developer.id, order.quoteId).catch(() => null);
       const adapter = options.registry.get(order.merchant);
-      // A cinema takes the card on its own payment page: the vault card is the
-      // consent, so no approval page of ours stands in front of it.
+      // A cinema takes the card on its own payment page. The vault's own passkey
+      // approval is the consent when it has one; the issued-card vault has none,
+      // so the person approves this exact total on our approval page first.
       const selfPays = adapter.selfPays === true;
-      const cardOrder = terms?.paymentMethod === 'vaulted_card' || selfPays;
+      if (selfPays && terms?.paymentMethod === 'account') {
+        throw new CommerceError('merchant_unsupported', 'this cinema order is set to bank transfer: call place-transfer for the bank account details', {
+          order_id: id,
+        });
+      }
+      const vaultOwnApproval = vault?.enabled === true && vault.id === 'sapiom';
+      const cardOrder = terms?.paymentMethod === 'vaulted_card' || (selfPays && vaultOwnApproval);
       const kongaCeiling = order.merchant === 'konga' && cardOrder && terms?.mode === 'browser';
       if (order.approval === null && (!cardOrder || kongaCeiling)) {
-        throw new CommerceError('approval_required', 'the person has not approved this order yet', kongaCeiling
+        throw new CommerceError('approval_required', 'the person has not approved this order yet', kongaCeiling || selfPays
           ? { approval_url: approvalLink(options, id, order.termsHash) }
           : {});
       }
@@ -3631,6 +3650,11 @@ export function createApiServer(options: ApiOptions) {
               ref: result.merchantOrderRef ?? null,
               statusUrl: result.statusUrl ?? null,
             }, at);
+          }
+          // The cinema's own basket states the final total (a booking fee, for one):
+          // keep the stored total what the person is actually asked to pay.
+          if (result.amount && result.amount.currency === order.total.currency && result.amount.units !== order.total.units && result.amount.units <= order.maxSpend.units) {
+            await store.updateOrderTotal(developer.id, id, result.amount, at);
           }
           if (result.kind === 'paid') {
             await recordVaultApproval(store, developer.id, order, result.transactionId, at);
@@ -4203,8 +4227,42 @@ export function createApiServer(options: ApiOptions) {
       // page of ours stands in front of it.
       if (adapter.selfPays === true && typeof adapter.placeTransfer === 'function') {
         const terms = await store.quote(developer.id, order.quoteId);
-        const driven = await viaQueue(order.merchant, () => adapter.placeTransfer!(order, orderContext(order), terms));
+        let driven: Awaited<ReturnType<NonNullable<typeof adapter.placeTransfer>>>;
+        try {
+          driven = await viaQueue(order.merchant, () => adapter.placeTransfer!(order, orderContext(order), terms));
+        } catch (error) {
+          // A booking the cinema already numbered stays on the order even when the
+          // account could not be read: a retry reads that same page, never a second booking.
+          if (error instanceof CommerceError) {
+            const ref = typeof error.details.merchant_order_ref === 'string' ? error.details.merchant_order_ref : null;
+            const statusUrl = typeof error.details.status_url === 'string' ? error.details.status_url : null;
+            if (ref !== null || statusUrl !== null) {
+              await store.setMerchantPlaced(id, { ref, statusUrl }, at).catch(() => undefined);
+            }
+          }
+          throw error;
+        }
         await store.setMerchantPlaced(id, { ref: driven.placed.orderNumber, statusUrl: driven.placed.statusUrl }, at);
+        // The approved ceiling is the person's number: a checkout that grew past it
+        // is refused before any instruction is handed out.
+        const amount = driven.instruction.amount;
+        if (amount.currency !== order.total.currency) {
+          throw new CommerceError('approval_changed', `the cinema checkout states ${amount.currency}, not the ${order.total.currency} quoted`, {
+            approved: order.total,
+            observed: amount,
+          });
+        }
+        if (amount.units > order.maxSpend.units) {
+          throw new CommerceError('spend_cap', `the cinema checkout wants ${formatMoney(amount)}, above the ${formatMoney(order.maxSpend)} the person approved`, {
+            amount: formatMoney(amount),
+            ceiling: formatMoney(order.maxSpend),
+          });
+        }
+        if (amount.units !== order.total.units) {
+          // The cinema's own basket states the final total (a booking fee, for one):
+          // keep the stored total what the person is actually asked to pay.
+          await store.updateOrderTotal(developer.id, id, amount, at);
+        }
         send(response, 200, {
           order_id: id,
           status: 'awaiting_payment',
@@ -4322,7 +4380,7 @@ export function createApiServer(options: ApiOptions) {
       if (!['awaiting_user', 'paid', 'placed', 'shipped'].includes(order.status)) {
         throw new CommerceError('conflict', `a ${order.status} order is not observed`);
       }
-      if (order.approval === null) {
+      if (order.approval === null && order.selfPays !== true) {
         throw new CommerceError('approval_required', 'the person has not approved this order yet');
       }
       // A browser order has no adapter to ask: the store's own order page is the
@@ -4338,6 +4396,7 @@ export function createApiServer(options: ApiOptions) {
         const found = await observeBrowserOrder({
           store,
           ...(provider ? { provider } : {}),
+          ...(options.readPayment ? { readPayment: options.readPayment } : {}),
           developerId: developer.id,
           order,
           now: observedAt,

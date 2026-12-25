@@ -66,7 +66,7 @@ export const schemas = {
         .min(1)
         .max(40)
         .optional()
-        .describe('Which store to ask — chowdeck, supermart, jumia, konga, cinema or opencommerce. Omit it for a product: the local shops and the global shelf are searched together. Name one only when the person names one. cinema is Filmhouse, Genesis and Viva, picked from their city. A flight, a hotel, a rental car, an event ticket, a class or a restaurant table is opencommerce. Do not pass flights or booking: Wakanow is not connected, and Booking.com is not used. Ask the route, date and adults, or the city, check-in, check-out and guests, and pass only what they said.'),
+        .describe('Which store to ask — chowdeck, supermart, jumia, konga, cinema or opencommerce. Omit it for a product: the local shops and the global shelf are searched together. Name one only when the person names one. cinema is Genesis and Viva, picked from their city. A flight, a hotel, a rental car, an event ticket, a class or a restaurant table is opencommerce. Do not pass flights or booking: Wakanow is not connected, and Booking.com is not used. Ask the route, date and adults, or the city, check-in, check-out and guests, and pass only what they said.'),
       city: z
         .string()
         .min(1)
@@ -116,7 +116,7 @@ export const schemas = {
   },
   quote: {
     description:
-      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. For a cinema, pass the branch they picked as item_id, plus showing (film, date, time, tickets, ticket type, snack) and guest (first name, last name, email, phone). Show that summary and wait for their yes, then pass payment_method as card or account. For a hotel on opencommerce, pass the guest and any special request they gave. Every one of those was asked of the person. Never invent a name, email, phone, date, time, or price. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code). When the quote stops asking for one of them, ask the person for it and quote again with it in the address.',
+      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. For a cinema, pass the branch they picked as item_id, plus showing (film, date, time, tickets, ticket type, snack) and guest (first name, last name, email, phone). Show that summary and wait for their yes, then always ask whether they want to pay by card or by bank transfer — for Genesis and Viva both, never choose for them — and pass payment_method as card or account. For a hotel on opencommerce, pass the guest and any special request they gave. Every one of those was asked of the person. Never invent a name, email, phone, date, time, or price. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code). When the quote stops asking for one of them, ask the person for it and quote again with it in the address.',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to quote, unless items names a basket.'),
       items: z
@@ -183,7 +183,7 @@ export const schemas = {
   },
   buy: {
     description:
-      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat. A flight needs the same traveler the airline asks for on the quote; pass it here as well so the seat prices and books for that person. A cinema needs the same showing and guest the quote used, or the quote_id from quote so nothing is asked again: a cinema opens no approval page of ours — card fills the vault card into the cinema payment page and returns the vault approval link when there is one, and account returns the bank account details that page states. A hotel needs the same guest and special request. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code).',
+      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat. A flight needs the same traveler the airline asks for on the quote; pass it here as well so the seat prices and books for that person. A cinema needs the same showing and guest the quote used, or the quote_id from quote so nothing is asked again: card is approved with a passkey on the approval link first, then the vault card is filled into the cinema\'s own payment page; account (bank transfer) opens no approval page and returns the bank account details that page states. A hotel needs the same guest and special request. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code).',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to buy, unless items names a basket.'),
       quote_id: z
@@ -1186,7 +1186,8 @@ export function createToolHandlers(options: {
         }
         const order = await options.client.createOrder({
           quoteId: input.quote_id ?? quote!.quote_id,
-          mode: input.mode ?? 'handoff',
+          // A saved quote keeps its own mode: only a mode the caller named is sent.
+          ...(input.mode === undefined ? {} : { mode: input.mode }),
           idempotencyKey: input.idempotency_key,
           maxSpend: input.max_spend,
           userRef: who(input.user_ref),
@@ -1199,9 +1200,18 @@ export function createToolHandlers(options: {
         // the person gets. Any other rail keeps the order's own approval page.
         let approvalUrl = order.approval_url;
         let vault: Awaited<ReturnType<typeof options.client.payVault>> | null = null;
-        // A cinema takes payment on its own page: no approval page of ours. The card
-        // is filled there by the vault; the account details that page states are
-        // handed to the person.
+        // A cinema card order is approved with a passkey first when the vault has no
+        // approval gate of its own; after that the card is filled on the cinema page.
+        if (approvalUrl !== undefined && merchant === 'cinema') {
+          await options.deliverLink?.({ orderId: order.order_id, url: approvalUrl });
+          return ok({
+            ...order,
+            approval_url: approvalUrl,
+            next_step: 'Send this approval link to the person as a message of its own. Once they approve this exact total with their passkey, call pay_card with this order id: it creates the booking and fills the card in the vault into the cinema\'s own payment page. Nothing is ordered before they approve. Do not send a cinema or payment link.',
+          });
+        }
+        // A cinema takes payment on its own page: the card is filled there by the
+        // vault; the account details that page states are handed to the person.
         if (approvalUrl === undefined && merchant === 'cinema') {
           if (paymentMethod === 'account') {
             const placed = await options.client.placeTransfer(order.order_id, addressOf(input.delivery));

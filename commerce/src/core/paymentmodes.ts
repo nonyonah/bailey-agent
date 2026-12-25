@@ -26,7 +26,15 @@ const LABELS: Record<string, string> = {
   konga: 'Konga',
   opencommerce: 'OpenCommerce',
   supermart: 'Supermart',
+  cinema: 'the cinema',
 };
+
+/**
+ * A cinema takes payment on its own page: the card in the vault is filled there,
+ * or the person transfers to the bank account that page states. It is not the
+ * person's store wallet and there is no PIN in an app.
+ */
+const CINEMA_STORES = new Set(['cinema']);
 
 /**
  * Stores whose one way to pay is the card in the vault, approved with a passkey:
@@ -66,6 +74,17 @@ function cardVault(): PaymentModeChoice {
   };
 }
 
+function cinema(): PaymentModeChoice {
+  return {
+    mode: 'handoff',
+    name: 'Pay on the cinema\'s own payment page',
+    who_pays: 'you',
+    one_liner: 'Bailey creates the booking at the cinema and opens its own payment page: card is filled there with the card in your vault, or you transfer to the bank account that page states.',
+    you_need: 'a card in your vault, or your bank app for the transfer',
+    how_it_ends: 'The cinema confirms the booking and sends the tickets; a transfer is confirmed on the cinema\'s own page.',
+  };
+}
+
 function browser(store: string): PaymentModeChoice {
   return {
     mode: 'browser',
@@ -83,7 +102,7 @@ export function paymentModeChoices(merchant: string, modes: readonly OrderMode[]
   const wanted = new Set(modes);
   const choices: PaymentModeChoice[] = [];
   // Paying yourself first: it is the one that always exists, and the cheaper ask.
-  if (wanted.has('handoff')) choices.push(CARD_VAULT_STORES.has(merchant) ? cardVault() : handoff(store));
+  if (wanted.has('handoff')) choices.push(CINEMA_STORES.has(merchant) ? cinema() : CARD_VAULT_STORES.has(merchant) ? cardVault() : handoff(store));
   if (wanted.has('browser')) choices.push(browser(store));
   return choices;
 }
@@ -99,6 +118,9 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
   if (choices.length === 0) return `There is no way to pay ${store} right now.`;
   if (choices.length === 1) {
     const only = choices[0] as PaymentModeChoice;
+    if (CINEMA_STORES.has(merchant)) {
+      return 'At the cinema you pay on its own payment page — by card with the card in your vault, or by bank transfer to the account that page states.';
+    }
     if (CARD_VAULT_STORES.has(merchant)) {
       return 'Bailey pays by card from your vault: it places the order at the store and pays with the card in your vault — you approve the payment once with your passkey.';
     }
@@ -120,6 +142,9 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
  * so nobody has to remember the earlier message to know who is paying.
  */
 export function paymentModeStatement(merchant: string, mode: OrderMode): string {
+  if (CINEMA_STORES.has(merchant)) {
+    return 'You are paying the cinema on its own payment page — by card with the card in your vault, or by bank transfer to the account that page states.';
+  }
   if (CARD_VAULT_STORES.has(merchant)) {
     return 'Bailey is paying the store with the card in your vault: you approve the payment once with your passkey on the link Bailey sends, and the order is placed then.';
   }
