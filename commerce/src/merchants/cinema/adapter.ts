@@ -188,7 +188,7 @@ export class CinemaAdapter implements MerchantAdapter {
       return this.#unpriced(branch, showing, `${branch.name} has not stated a ticket price for that showing yet. Do not invent one, and do not say the store was silent.`);
     }
     const tickets = this.#ticketPicks(request, branch, showing, catalog);
-    const food = this.#vivaSnacks(request, branch, showing, matched);
+    const food = this.#vivaSnacks(request, branch, showing, matched, tickets);
     return this.#priced(request, branch, showing, tickets, food, '', { showtimeId: matched?.showtimeId });
   }
 
@@ -643,6 +643,7 @@ export class CinemaAdapter implements MerchantAdapter {
     branch: CinemaBranch,
     showing: ShowingChoice & { snack: string },
     matched: VivaShowing | undefined,
+    selected: readonly PricedPick[],
   ): PricedPick[] {
     // The package names are the only snack words Viva lists, so the whole text is
     // matched against them before it is split on its own commas.
@@ -663,8 +664,10 @@ export class CinemaAdapter implements MerchantAdapter {
       const ask = 'Ask which snacks and how many of each, from the food list. None is an answer. Do not invent a snack.';
       throw askFor([{ field: SHOWING_FIELDS[5]!.field, ask }], ask);
     }
-    const included = (pick: Counted): boolean => (matched?.tickets ?? []).some((line) => {
-      const name = foldName(line.name);
+    // Only the packages this order actually selected pay for a snack: a package
+    // the showing advertises but nobody chose does not cover it.
+    const included = (pick: Counted): boolean => selected.some((line) => {
+      const name = foldName(line.label);
       const bare = name.startsWith('ticket') ? name.slice('ticket'.length) : name;
       const asked = foldName(pick.name);
       return asked !== '' && (asked === name || asked === bare);

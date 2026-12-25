@@ -388,22 +388,21 @@ export class PlaywrightProvider implements BrowserProvider {
       });
       if (this.#options.stealth) await browserContext.addInitScript(STEALTH_INIT);
       const page = await browserContext.newPage();
-      let blocked = false;
+      await mkdir(this.#options.auditDir, { recursive: true, mode: 0o700 });
+      const auditFile = path.join(this.#options.auditDir, `${new Date().toISOString().slice(0, 10)}.jsonl`);
+      const run = new Run(page, browserContext, context, this.#options.store ?? null, auditFile, this.#options.allowLocalhttp === true);
       await browserContext.route('**/*', async (route) => {
         const request = route.request();
         const url = request.url();
         if (!/^https?:/i.test(url)) return route.continue();
         const isFixture = this.#options.allowLocalhttp === true && /^http:\/\/127\.0\.0\.1(:|\/)/.test(url);
-        if (!isFixture && !isAllowlisted(url, context.allowlist)) {
-          blocked = true;
-          return route.abort('blockedbyclient');
-        }
-        if (blocked && ['image', 'font', 'media'].includes(request.resourceType())) return route.abort('blockedbyclient');
+        if (!isFixture && !isAllowlisted(url, context.allowlist)) return route.abort('blockedbyclient');
+        // Heavy assets are dropped only when the step says it does not need them.
+        // Aborting a merchant's own images breaks its layout, and a broken header
+        // can cover the very button the run is about to click.
+        if (run.heavyBlocked && ['image', 'font', 'media'].includes(request.resourceType())) return route.abort('blockedbyclient');
         return route.continue();
       });
-      await mkdir(this.#options.auditDir, { recursive: true, mode: 0o700 });
-      const auditFile = path.join(this.#options.auditDir, `${new Date().toISOString().slice(0, 10)}.jsonl`);
-      const run = new Run(page, browserContext, context, this.#options.store ?? null, auditFile, this.#options.allowLocalhttp === true);
       await run.audit('run_started', { city: context.city, device: context.device, resumed: Boolean(usable) });
       return await work(run);
     } finally {

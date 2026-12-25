@@ -3664,7 +3664,10 @@ export function createApiServer(options: ApiOptions) {
       // their passkey over this exact total, and that approval is the consent. Konga's
       // browser checkout is the exception: there is no page for that vault path to
       // open, so the person approves the ceiling here before the checkout is driven.
-      const terms = await store.quote(developer.id, order.quoteId).catch(() => null);
+      // The order's own terms outlive the quote's ninety seconds: the person may
+      // take longer than that to approve the link, and the card step still needs
+      // the item and the cinema booking the order was made from.
+      const terms = await store.quoteForOrder(developer.id, order.quoteId);
       const adapter = options.registry.get(order.merchant);
       // A cinema takes the card on its own payment page. The vault's own passkey
       // approval is the consent when it has one; the issued-card vault has none,
@@ -3900,7 +3903,14 @@ export function createApiServer(options: ApiOptions) {
           throw error;
         });
       } else {
-        terms = await store.quote(developer.id, order.quoteId);
+        terms = await store.quoteForOrder(developer.id, order.quoteId);
+        if (terms === null) {
+          if (order.status === 'awaiting_user') {
+            const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'system' }, { now: at }).catch(() => null);
+            if (failed) notify(failed);
+          }
+          throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
+        }
         // A card order is approved where the card is, except a browser-mode one: its
         // checkout is driven after the person approves the ceiling on Bailey's own
         // link, the same as any other browser order.
@@ -4289,7 +4299,8 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
-      const terms = await store.quote(developer.id, order.quoteId);
+      const terms = await store.quoteForOrder(developer.id, order.quoteId);
+      if (terms === null) throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
       if (terms.mode !== 'handoff') {
         throw new CommerceError('merchant_unsupported', 'this order is not one the store pays from the person own account');
       }
@@ -4339,7 +4350,8 @@ export function createApiServer(options: ApiOptions) {
       // the account details that page states are handed to the person. No approval
       // page of ours stands in front of it.
       if (adapter.selfPays === true && typeof adapter.placeTransfer === 'function') {
-        const terms = await store.quote(developer.id, order.quoteId);
+        const terms = await store.quoteForOrder(developer.id, order.quoteId);
+        if (terms === null) throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
         let driven: Awaited<ReturnType<NonNullable<typeof adapter.placeTransfer>>>;
         try {
           driven = await viaQueue(order.merchant, () => adapter.placeTransfer!(order, orderContext(order), terms));
@@ -4430,7 +4442,8 @@ export function createApiServer(options: ApiOptions) {
       const provider = options.provider;
       if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to drive a store with');
       if (!order.checkoutUrl) throw new CommerceError('merchant_unsupported', 'this order has no store page to drive');
-      const terms = await store.quote(developer.id, order.quoteId);
+      const terms = await store.quoteForOrder(developer.id, order.quoteId);
+      if (terms === null) throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
       if (terms.mode !== 'browser') throw new CommerceError('merchant_unsupported', 'this order is not a browser order');
       const address = readDeliveryAddress(body.address);
       const origin = new URL(order.checkoutUrl).origin;
