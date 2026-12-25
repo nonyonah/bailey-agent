@@ -27,7 +27,7 @@ const USER_REF = 'photon:+2348000000000';
 
 const caps = {
   perOrder: naira('50000.00'),
-  daily: naira('200000.00'),
+  daily: naira('300000.00'),
   weekly: naira('500000.00'),
   monthly: naira('2000000.00'),
 };
@@ -670,6 +670,37 @@ describe('the cinema API pays on the cinema page with consent', () => {
     order = await db.order(developerId, orderId);
     assert.equal(order.total.units, 2_020_000);
     transferAmount = naira('20000.00');
+  });
+
+  it('pays a card order after its quote expired while the person was approving', async () => {
+    const { orderId } = await orderFor('card', 'cinema-card-expired');
+    await approve(orderId);
+    // The quote's ninety seconds pass while the person is on the approval page.
+    const quoteId = `qte_${'cinemacardexpired'.padEnd(24, '0').slice(0, 24)}`;
+    await db.rememberQuote(developerId, quoteId, { ...termsFor('card'), expiresAt: Date.now() - 1_000 });
+    const started = await call(`/v1/orders/${orderId}/pay-card`, {});
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    let read = started;
+    for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      read = await call(`/v1/orders/${orderId}/pay-card`);
+    }
+    assert.equal(read.body.status, 'paid');
+    const call_ = seen.find((entry) => entry.orderId === orderId);
+    assert.equal(call_?.terms?.cinema?.showtimeId, SHOWTIME.id, 'the booking survives the quote expiring');
+    assert.equal(call_?.terms?.cinema?.tickets[0]?.name, 'Ticket, Popcorn & Ice cream(BB)');
+  });
+
+  it('refuses to pay or place an order that has already failed', async () => {
+    const { orderId } = await orderFor('card', 'cinema-card-failed');
+    await approve(orderId);
+    await db.recordEvent(developerId, orderId, { type: 'failed', actor: 'system' }, { now: Date.now() });
+    const card = await call(`/v1/orders/${orderId}/pay-card`, {});
+    assert.equal(card.status, 409, JSON.stringify(card.body));
+    assert.equal(card.body.error, 'conflict');
+    const transfer = await call(`/v1/orders/${orderId}/place-transfer`, {});
+    assert.equal(transfer.status, 409, JSON.stringify(transfer.body));
+    assert.equal(transfer.body.error, 'conflict');
   });
 });
 

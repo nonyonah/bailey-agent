@@ -314,6 +314,41 @@ describe('cinema quote', () => {
     );
   });
 
+  it('refuses a Viva snack that belongs to a package the order did not select', async () => {
+    const cinema = new CinemaAdapter({
+      week: async (branchId) => [{
+        branchId,
+        film: 'The Angry Birds Movie 3',
+        when: 'Sat 26 Dec 12:05',
+        screen: 'Screen 1',
+        tickets: [
+          { name: 'Ticket, Peanut, Ice cream & Drink(BB)', naira: 11000 },
+          { name: 'Ticket, Popcorn & Ice cream(BB)', naira: 10000 },
+        ],
+      }],
+    });
+    await assert.rejects(
+      cinema.quote(
+        {
+          itemId: 'cinema:viva:enugu',
+          quantity: 1,
+          mode: 'handoff',
+          delivery,
+          paymentMethod: 'card',
+          showing: { film: 'The Angry Birds Movie 3', date: '2026-12-26', time: '12:05', tickets: 1, ticketType: 'Ticket, Peanut, Ice cream & Drink(BB)', snack: 'Popcorn & Ice cream(BB)' },
+          guest: { name: 'Ada Okonkwo', firstName: 'Ada', lastName: 'Okonkwo', email: 'ada@example.com', phone: '+2348012345678' },
+        },
+        context,
+      ),
+      (error: CommerceError) => {
+        assert.equal(error.details.needs, 'answer');
+        assert.match(String(error.details.ask), /ticket packages/);
+        assert.match(String(error.details.ask), /Popcorn & Ice cream\(BB\)/);
+        return true;
+      },
+    );
+  });
+
   it('refuses a Filmhouse branch while Filmhouse is disabled', async () => {
     const cinema = new CinemaAdapter({ filmhouseQuote: async () => null });
     await assert.rejects(

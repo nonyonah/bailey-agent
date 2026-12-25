@@ -76,12 +76,16 @@ export class SigninRelay {
   }
 }
 
+/** The stores whose sign-in link signs the person in with the details they type. */
+export type StoreSigninMerchant = 'konga' | 'jumia';
+
 /**
- * A Konga sign-in link: the person types their Konga email or phone and password
+ * A store sign-in link: the person types their store email or phone and password
  * on our page, and the browser signs in and keeps the session. The password is
  * never stored and never reaches the chat.
  */
-export type KongaSigninEntry = {
+export type StoreSigninEntry = {
+  merchant: StoreSigninMerchant;
   token: string;
   userRefHash: string;
   city: string;
@@ -91,13 +95,13 @@ export type KongaSigninEntry = {
   resumeUrl: string | null;
 };
 
-const KONGA_TTL_MS = 10 * 60 * 1000;
+const STORE_SIGNIN_TTL_MS = 10 * 60 * 1000;
 
-export class KongaSigninRelay {
-  private entries = new Map<string, KongaSigninEntry>();
+export class StoreSigninRelay {
+  private entries = new Map<string, StoreSigninEntry>();
   private readonly ttlMs: number;
 
-  constructor(ttlMs: number = KONGA_TTL_MS) {
+  constructor(ttlMs: number = STORE_SIGNIN_TTL_MS) {
     this.ttlMs = ttlMs;
   }
 
@@ -112,9 +116,10 @@ export class KongaSigninRelay {
     }
   }
 
-  create(input: { token: string; userRefHash: string; city: string; device: 'desktop' | 'mobile'; at: number }): KongaSigninEntry {
+  create(input: { merchant: StoreSigninMerchant; token: string; userRefHash: string; city: string; device: 'desktop' | 'mobile'; at: number }): StoreSigninEntry {
     this.prune(input.at);
-    const entry: KongaSigninEntry = {
+    const entry: StoreSigninEntry = {
+      merchant: input.merchant,
       token: input.token,
       userRefHash: input.userRefHash,
       city: input.city,
@@ -127,7 +132,7 @@ export class KongaSigninRelay {
     return entry;
   }
 
-  open(token: string, at: number): KongaSigninEntry | null {
+  open(token: string, at: number): StoreSigninEntry | null {
     this.prune(at);
     const entry = this.entries.get(token);
     return entry && entry.expiresAt > at ? entry : null;

@@ -192,16 +192,22 @@ class CommerceClient:
         query = f'?user_ref={quote(user_ref)}' if user_ref else ''
         return self._call('GET', f'/v1/sessions/{merchant}{query}')
 
-    def konga_signin(self, user_ref, city=None, device=None):
-        """A link where the person signs in to Konga themselves; the browser keeps the session."""
+    def store_signin(self, merchant, user_ref, city=None, device=None):
+        """A link where the person signs in to a store themselves; the browser keeps the session."""
+        if merchant not in ('konga', 'jumia'):
+            raise CommerceError('invalid_input', 'store_signin is for konga or jumia')
         if not user_ref:
-            raise CommerceError('invalid_input', 'a user_ref is required for konga_signin')
+            raise CommerceError('invalid_input', 'a user_ref is required for store_signin')
         payload = {'user_ref': user_ref}
         if city:
             payload['city'] = str(city)[:80]
         if device in ('desktop', 'mobile'):
             payload['device'] = device
-        return self._call('POST', '/v1/sessions/konga/signin', payload)
+        return self._call('POST', f'/v1/sessions/{merchant}/signin', payload)
+
+    def konga_signin(self, user_ref, city=None, device=None):
+        """A Konga sign-in link. Kept for callers that named the store."""
+        return self.store_signin('konga', user_ref, city=city, device=device)
 
     def link_session(self, storage_state, merchant='jumia', user_ref=None, ttl_seconds=None):
         if not isinstance(storage_state, dict):

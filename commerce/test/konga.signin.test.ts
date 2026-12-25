@@ -204,6 +204,20 @@ describe('the Konga sign-in link over the API', async () => {
       },
     } as unknown as MerchantAdapter;
     registry.register(konga);
+    const jumia = {
+      id: 'jumia',
+      modes: ['browser'],
+      rails: ['card'],
+      allowlist: ['jumia.com.ng'],
+      async signIn(input: Record<string, unknown>, ctx: MerchantContext) {
+        calls.push({ input, context: ctx });
+        if (input.username === 'ada@example.com' && input.password === 'secret') {
+          return { signedIn: true, needsCode: false, resumeUrl: null };
+        }
+        return { signedIn: false, needsCode: false, resumeUrl: null };
+      },
+    } as unknown as MerchantAdapter;
+    registry.register(jumia);
 
     db = new Store(path.join(directory, 'commerce', 'signin.db'));
     const developer = await db.registerDeveloper({ name: 'Konga', testMode: true });
@@ -295,6 +309,29 @@ describe('the Konga sign-in link over the API', async () => {
     const last = calls.at(-1);
     assert.equal(last?.input.code, '123456');
     assert.equal(last?.input.resumeUrl, 'https://www.konga.com/account/login/otp');
+  });
+
+  it('makes a Jumia sign-in link on the same page and signs in with it', async () => {
+    const made = await post('/v1/sessions/jumia/signin', { user_ref: 'photon:+2348000000000' });
+    assert.equal(made.status, 200);
+    const link = (await made.json()) as { merchant: string; signin_url: string; instruction: string };
+    assert.equal(link.merchant, 'jumia');
+    assert.match(link.signin_url, /^https:\/\/review\.bailey\.test\/signin\/jumia\/[a-f0-9]{32}$/);
+    assert.match(link.instruction, /Jumia/);
+    const token = link.signin_url.split('/').pop() as string;
+
+    const page = await fetch(`${baseUrl}/signin/jumia/${token}`);
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /<div id="root">/);
+
+    const signed = await post(`/signin/jumia/${token}`, { username: 'ada@example.com', password: 'secret' });
+    assert.equal(signed.status, 200);
+    const body = (await signed.json()) as { signed_in: boolean; merchant: string };
+    assert.equal(body.signed_in, true);
+    assert.equal(body.merchant, 'jumia');
+    const last = calls.at(-1);
+    assert.equal(last?.input.username, 'ada@example.com');
+    assert.equal(last?.context.city, 'Lagos');
   });
 
   it('refuses wrong details and expired links', async () => {

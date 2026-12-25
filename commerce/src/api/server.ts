@@ -79,11 +79,11 @@ import { normaliseTerms, termsHash, type SendTerms } from '../stocks/sendterms.t
 import { webAppAt, type WebApp } from './web.ts';
 import { buildSolTransfer } from '../swaps/transfer.ts';
 import { SOLANA_USDC, associatedTokenAddress } from '../swaps/spl.ts';
-import type { OrderStatus } from '../core/order.ts';
+import { TERMINAL_STATUSES, type OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
 import type { RepeatGrant, Store, StoredOrder, StoredPayment } from '../core/store.ts';
 import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
-import { KongaSigninRelay, SigninRelay, signinPage } from './signin.ts';
+import { StoreSigninRelay, SigninRelay, signinPage, type StoreSigninMerchant } from './signin.ts';
 import { swapPage } from './swap-page.ts';
 import { JupiterSwaps, SWAP_MINTS, formatUnits, fromSymbol, SOL, USDC } from '../swaps/jupiter.ts';
 import { privySolanaFromEnv } from '../payments/privysolana.ts';
@@ -358,6 +358,16 @@ export function createApiServer(options: ApiOptions) {
     const payload = canonicalJson({ action, user_ref_hash: userRefHash, terms: body });
     if (!verify(options.approvalSecret, payload, header, now(), APPROVAL_WINDOW_SECONDS)) {
       throw new CommerceError('approval_required', `this needs the person's passkey approval first (${action}); nothing was changed`);
+    }
+  };
+
+  /**
+   * A closed order cannot be charged or placed again: its hold is already
+   * released, and an approval left on it is not permission to spend after that.
+   */
+  const assertOpen = (order: StoredOrder, action: string) => {
+    if (TERMINAL_STATUSES.includes(order.status)) {
+      throw new CommerceError('conflict', `this order is ${order.status} and cannot ${action}`);
     }
   };
 
@@ -720,7 +730,7 @@ export function createApiServer(options: ApiOptions) {
 
   // One-time password relay for browser sign-ins: memory only, five minutes, one claim.
   const signin = new SigninRelay();
-  const kongaSignin = new KongaSigninRelay();
+  const storeSignin = new StoreSigninRelay();
   // Swaps wait here between quote and signature: a base64 transaction and ten minutes.
   const swaps = new JupiterSwaps();
   // When a Privy Solana wallet is configured the agent signs; otherwise the person's own wallet does.
@@ -966,62 +976,67 @@ export function createApiServer(options: ApiOptions) {
     // never be rewritten by the JSON API's error shape.
     if (options.mcpHttp && await options.mcpHttp.handle(request, response)) return;
 
-    // A Konga sign-in link: the person types their Konga email or phone and
+    // A store sign-in link: the person types their store email or phone and
     // password on our page, and the browser signs in and keeps the session.
-    if (method === 'POST' && path === '/v1/sessions/konga/signin') {
+    const storeSigninCreate = /^\/v1\/sessions\/(konga|jumia)\/signin$/.exec(path);
+    if (method === 'POST' && storeSigninCreate) {
+      const merchant = storeSigninCreate[1] as StoreSigninMerchant;
+      const label = merchant === 'konga' ? 'Konga' : 'Jumia';
       const body = await readBody(request);
       const ref = userRefOf(body, true) as string;
       const userRefHash = store.userRefHash(ref, options.userSalt);
       const city = typeof body.city === 'string' && body.city.trim() !== '' ? body.city.trim().slice(0, 80) : 'Lagos';
       const device = body.device === 'mobile' ? 'mobile' : 'desktop';
-      const entry = kongaSignin.create({ token: randomBytes(16).toString('hex'), userRefHash, city, device, at });
+      const entry = storeSignin.create({ merchant, token: randomBytes(16).toString('hex'), userRefHash, city, device, at });
       send(response, 200, {
-        merchant: 'konga',
-        signin_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/signin/konga/${entry.token}`,
+        merchant,
+        signin_url: `${options.reviewBaseUrl.replace(/\/$/, '')}/signin/${merchant}/${entry.token}`,
         expires_at: new Date(entry.expiresAt).toISOString(),
-        instruction: 'Send signin_url to the person as a message of its own. They type their Konga email or phone and password there; Bailey signs in and keeps the session. Never ask for the password in chat.',
+        instruction: `Send signin_url to the person as a message of its own. They type their ${label} email or phone and password there; Bailey signs in and keeps the session. Never ask for the password in chat.`,
       });
       return;
     }
-    const kongaSigninMatch = /^\/signin\/konga\/([a-f0-9]{32})(\/data)?$/.exec(path);
-    if (kongaSigninMatch) {
-      const token = kongaSigninMatch[1] as string;
+    const storeSigninMatch = /^\/signin\/(konga|jumia)\/([a-f0-9]{32})(\/data)?$/.exec(path);
+    if (storeSigninMatch) {
+      const merchant = storeSigninMatch[1] as StoreSigninMerchant;
+      const label = merchant === 'konga' ? 'Konga' : 'Jumia';
+      const token = storeSigninMatch[2] as string;
       // The page itself is the React app; it reads the link's state from /data.
-      if (method === 'GET' && kongaSigninMatch[2] !== '/data') return sendShell(response);
-      const entry = kongaSignin.open(token, at);
-      if (!entry) {
+      if (method === 'GET' && storeSigninMatch[3] !== '/data') return sendShell(response);
+      const entry = storeSignin.open(token, at);
+      if (!entry || entry.merchant !== merchant) {
         if (method === 'GET') {
           send(response, 410, { error: 'not_found', message: 'This sign-in link has expired or was already used. Ask Bailey for a new one.', status: 410 });
           return;
         }
         throw new CommerceError('not_found', 'This sign-in link has expired or was already used. Ask Bailey for a new one.');
       }
-      if (method === 'GET' && kongaSigninMatch[2] === '/data') {
-        send(response, 200, { valid: true, merchant: 'konga', expires_at: new Date(entry.expiresAt).toISOString() });
+      if (method === 'GET' && storeSigninMatch[3] === '/data') {
+        send(response, 200, { valid: true, merchant, expires_at: new Date(entry.expiresAt).toISOString() });
         return;
       }
       if (method === 'POST') {
         const body = await readBody(request);
-        const adapter = options.registry.get('konga') as { signIn?: (input: { username: string; password?: string; code?: string; resumeUrl?: string | null }, context: MerchantContext) => Promise<{ signedIn: boolean; needsCode: boolean; resumeUrl: string | null }> };
-        if (typeof adapter.signIn !== 'function') throw new CommerceError('merchant_unsupported', 'this deployment cannot sign in to Konga');
+        const adapter = options.registry.get(merchant) as { signIn?: (input: { username: string; password?: string; code?: string; resumeUrl?: string | null }, context: MerchantContext) => Promise<{ signedIn: boolean; needsCode: boolean; resumeUrl: string | null }> };
+        if (typeof adapter.signIn !== 'function') throw new CommerceError('merchant_unsupported', `this deployment cannot sign in to ${label}`);
         const context: MerchantContext = { userId: entry.userRefHash, city: entry.city, device: entry.device };
         const code = typeof body.code === 'string' ? body.code.trim() : '';
         const username = typeof body.username === 'string' ? body.username.trim() : '';
         const password = typeof body.password === 'string' ? body.password : '';
         if (code === '' && (username === '' || password === '')) {
-          throw new CommerceError('invalid_input', 'Enter your Konga email or phone and your password.');
+          throw new CommerceError('invalid_input', `Enter your ${label} email or phone and your password.`);
         }
         const result = await adapter.signIn(code === '' ? { username, password } : { username: '', code, resumeUrl: entry.resumeUrl }, context);
         if (result.needsCode) {
-          kongaSignin.remember(token, result.resumeUrl);
-          send(response, 200, { signed_in: false, needs_code: true, message: 'Konga sent a one-time code. Enter it here to finish signing in.' });
+          storeSignin.remember(token, result.resumeUrl);
+          send(response, 200, { signed_in: false, needs_code: true, message: `${label} sent a one-time code. Enter it here to finish signing in.` });
           return;
         }
         if (!result.signedIn) {
-          throw new CommerceError('approval_required', 'Konga did not sign in with those details. Check them and try again.');
+          throw new CommerceError('approval_required', `${label} did not sign in with those details. Check them and try again.`);
         }
-        kongaSignin.finish(token);
-        send(response, 200, { signed_in: true, merchant: 'konga', expires_at: new Date(entry.expiresAt).toISOString() });
+        storeSignin.finish(token);
+        send(response, 200, { signed_in: true, merchant, expires_at: new Date(entry.expiresAt).toISOString() });
         return;
       }
       send(response, 405, { error: 'invalid_input', message: 'method not allowed', status: 405 });
@@ -1064,7 +1079,7 @@ export function createApiServer(options: ApiOptions) {
     // the person by hash and nothing else, and it expires after a week.
     // The limits page is the React app; these two routes are everything it
     // needs. The link is the credential, so neither asks for an API key.
-    if ((path === '/' || path === '/limits' || path === '/approve' || path === '/passkey' || path === '/vault' || /^\/signin\/konga\/[a-f0-9]{32}$/.test(path)) && method === 'GET') {
+    if ((path === '/' || path === '/limits' || path === '/approve' || path === '/passkey' || path === '/vault' || /^\/signin\/(konga|jumia)\/[a-f0-9]{32}$/.test(path)) && method === 'GET') {
       // Every approval page is the React app: an order link, a transfer link, a
       // repeat-buy grant and a passkey setup all read their own terms out of the
       // query and render the same flow card.
@@ -3639,6 +3654,7 @@ export function createApiServer(options: ApiOptions) {
     if (payCardMatch && method === 'POST') {
       const id = payCardMatch[1] as string;
       const order = await store.order(developer.id, id);
+      assertOpen(order, 'be paid');
       // Asking again answers the run already in flight rather than paying twice.
       const running = cardPayments.get(id);
       if (running && running.status === 'paying') {
@@ -3664,7 +3680,10 @@ export function createApiServer(options: ApiOptions) {
       // their passkey over this exact total, and that approval is the consent. Konga's
       // browser checkout is the exception: there is no page for that vault path to
       // open, so the person approves the ceiling here before the checkout is driven.
-      const terms = await store.quote(developer.id, order.quoteId).catch(() => null);
+      // The order's own terms outlive the quote's ninety seconds: the person may
+      // take longer than that to approve the link, and the card step still needs
+      // the item and the cinema booking the order was made from.
+      const terms = await store.quoteForOrder(developer.id, order.quoteId);
       const adapter = options.registry.get(order.merchant);
       // A cinema takes the card on its own payment page. The vault's own passkey
       // approval is the consent when it has one; the issued-card vault has none,
@@ -3885,6 +3904,7 @@ export function createApiServer(options: ApiOptions) {
       }
 
       const body = await readBody(request);
+      if (method === 'POST') assertOpen(order, 'be paid');
       // A card order is approved where the card is: the vault asks the person for
       // their passkey over this exact amount, and that approval is the consent. The
       // ceiling still holds, because the order's total was priced against max_spend
@@ -3900,7 +3920,14 @@ export function createApiServer(options: ApiOptions) {
           throw error;
         });
       } else {
-        terms = await store.quote(developer.id, order.quoteId);
+        terms = await store.quoteForOrder(developer.id, order.quoteId);
+        if (terms === null) {
+          if (order.status === 'awaiting_user') {
+            const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'system' }, { now: at }).catch(() => null);
+            if (failed) notify(failed);
+          }
+          throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
+        }
         // A card order is approved where the card is, except a browser-mode one: its
         // checkout is driven after the person approves the ceiling on Bailey's own
         // link, the same as any other browser order.
@@ -4270,6 +4297,7 @@ export function createApiServer(options: ApiOptions) {
       const id = placeOrderMatch[1] as string;
       await readBody(request);
       const order = await store.order(developer.id, id);
+      assertOpen(order, 'be placed');
       const placeAdapter = options.registry.get(order.merchant);
       if (placeAdapter.selfPays === true) {
         throw new CommerceError('merchant_unsupported', 'this cinema takes payment on its own page: call pay-card for the vault card or place-transfer for the bank account details', {
@@ -4289,7 +4317,8 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
-      const terms = await store.quote(developer.id, order.quoteId);
+      const terms = await store.quoteForOrder(developer.id, order.quoteId);
+      if (terms === null) throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
       if (terms.mode !== 'handoff') {
         throw new CommerceError('merchant_unsupported', 'this order is not one the store pays from the person own account');
       }
@@ -4334,12 +4363,14 @@ export function createApiServer(options: ApiOptions) {
       const id = placeTransferMatch[1] as string;
       const body = await readBody(request);
       const order = await store.order(developer.id, id);
+      assertOpen(order, 'be placed');
       const adapter = options.registry.get(order.merchant);
       // A cinema takes payment on its own page: the booking is created there and
       // the account details that page states are handed to the person. No approval
       // page of ours stands in front of it.
       if (adapter.selfPays === true && typeof adapter.placeTransfer === 'function') {
-        const terms = await store.quote(developer.id, order.quoteId);
+        const terms = await store.quoteForOrder(developer.id, order.quoteId);
+        if (terms === null) throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
         let driven: Awaited<ReturnType<NonNullable<typeof adapter.placeTransfer>>>;
         try {
           driven = await viaQueue(order.merchant, () => adapter.placeTransfer!(order, orderContext(order), terms));
@@ -4430,7 +4461,8 @@ export function createApiServer(options: ApiOptions) {
       const provider = options.provider;
       if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to drive a store with');
       if (!order.checkoutUrl) throw new CommerceError('merchant_unsupported', 'this order has no store page to drive');
-      const terms = await store.quote(developer.id, order.quoteId);
+      const terms = await store.quoteForOrder(developer.id, order.quoteId);
+      if (terms === null) throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
       if (terms.mode !== 'browser') throw new CommerceError('merchant_unsupported', 'this order is not a browser order');
       const address = readDeliveryAddress(body.address);
       const origin = new URL(order.checkoutUrl).origin;

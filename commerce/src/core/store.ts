@@ -1231,6 +1231,23 @@ export class Store {
     return parsed.terms;
   }
 
+  /**
+   * The terms an order was created from, readable after the quote's own expiry.
+   *
+   * A quote lives ninety seconds for pricing, but an order's approval link can
+   * take longer than that to be answered: the card step still needs the item and
+   * the cinema booking the order was made from. Reading it here never deletes it.
+   */
+  async quoteForOrder(developerId: string, quoteId: string): Promise<QuoteTerms | null> {
+    const row = await this.#one<{ value: string }>('SELECT value FROM meta WHERE key=$1', [`quote:${developerId}:${quoteId}`]);
+    if (!row) return null;
+    try {
+      return (JSON.parse(row.value) as { terms: QuoteTerms }).terms;
+    } catch {
+      return null;
+    }
+  }
+
   /** Salted consumer hash, so a caller's user_ref never lands in storage. */
   userRefHash(userRef: string, salt: string): string {
     return hashUserRef(userRef, salt);

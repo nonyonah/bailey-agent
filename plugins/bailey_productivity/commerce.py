@@ -132,7 +132,7 @@ CAPABILITIES = {
     'market': 'Nigeria', 'merchants': ['jumia'], 'modes': ['handoff', 'browser'],
     'live_funds_moved': False, 'chat_approval': False, 'card_vault': 'agentcard vault sessions',
     'approval': 'A person approves each purchase with a passkey on the review site; the link is sent in chat and chat cannot approve.',
-    'login': 'Browser checkout needs the person\'s own store session. For Konga, login returns a sign-in link where they type their Konga email or phone and password; Bailey signs in and keeps the session. For Jumia, send the login link and have them sign in themselves. Chat never carries a password or one-time code.',
+    'login': 'Browser checkout needs the person\'s own store session. For Konga and Jumia, login returns a sign-in link where they type their store email or phone and password; Bailey signs in and keeps the session. Chat never carries a password or one-time code.',
     'tool': 'search, quote, buy, status, cancel, login. Funding and merchant payouts live in a separate operator flow.',
 }
 
@@ -542,9 +542,10 @@ def dispatch(args, client=None):
         return api.cancel(args.get('order_id', ''))
     if action == 'login':
         merchant = args.get('merchant') or 'jumia'
-        if merchant == 'konga':
-            handoff = api.konga_signin(identity, city=args.get('city'), device=args.get('device'))
-            return {**handoff, 'instruction': ('Send signin_url to the person as a message of its own. They type their Konga email or phone '
+        if merchant in ('konga', 'jumia'):
+            label = 'Konga' if merchant == 'konga' else 'Jumia'
+            handoff = api.store_signin(merchant, identity, city=args.get('city'), device=args.get('device'))
+            return {**handoff, 'instruction': (f'Send signin_url to the person as a message of its own. They type their {label} email or phone '
                                                'and password there; Bailey signs in and keeps the session. Never ask for a password, PIN or '
                                                'code in chat, and never invent the email or phone. When they say they are signed in, continue.')}
         handoff = api.login(merchant, user_ref=identity)
