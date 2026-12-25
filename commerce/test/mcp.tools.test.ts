@@ -1042,4 +1042,88 @@ describe('repeat buys granted by the person', async () => {
     const created = seen.find((entry) => entry.tool === 'createOrder')?.args as Record<string, unknown>;
     assert.equal(created.repeatGrantId, grant.grant_id);
   });
+
+  it('buys a cinema from its quote_id and pays the cinema payment page with the vault card', async () => {
+    const seen: Array<{ tool: string; args: unknown }> = [];
+    const client = {
+      async quote() {
+        seen.push({ tool: 'quote', args: null });
+        throw new Error('buy with a quote_id must not quote again');
+      },
+      async createOrder(input: Record<string, unknown>) {
+        seen.push({ tool: 'createOrder', args: input });
+        return {
+          order_id: 'ord_000000000000000000000004', status: 'awaiting_user', merchant: 'cinema',
+          title: 'Viva Enugu. The Angry Birds Movie 3.', quantity: 2,
+          total: { amount: '20000.00', currency: 'NGN' },
+          approval_required: true, approved: false, receipt: null, updated_at: '2026-12-25T00:00:00.000Z',
+          payment_method: 'card',
+          next_step: 'No approval page is opened for this cinema. Call POST /v1/orders/:id/pay-card.',
+        };
+      },
+      async payCard(orderId: string) {
+        seen.push({ tool: 'payCard', args: orderId });
+        return { order_id: orderId, status: 'paying' as const };
+      },
+    } as unknown as Parameters<typeof createToolHandlers>[0]['client'];
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-9' });
+    const bought = text(await handlers.buy({
+      quote_id: 'qte_000000000000000000000009',
+      delivery: { address: ADDRESS },
+      max_spend: { amount: '20000.00', currency: 'NGN' },
+      idempotency_key: 'k-cinema-card',
+    })) as { approval_url?: string; status?: string; next_step?: string };
+    assert.equal(bought.approval_url, undefined);
+    assert.equal(bought.status, 'paying');
+    assert.match(String(bought.next_step), /pay_card/);
+    const created = seen.find((entry) => entry.tool === 'createOrder')?.args as Record<string, unknown>;
+    assert.equal(created.quoteId, 'qte_000000000000000000000009');
+    assert.equal(seen.some((entry) => entry.tool === 'quote'), false);
+    assert.equal(seen.some((entry) => entry.tool === 'payCard'), true);
+  });
+
+  it('buys a cinema from its quote_id and hands back the bank account for a transfer', async () => {
+    const seen: Array<{ tool: string; args: unknown }> = [];
+    const client = {
+      async quote() {
+        throw new Error('buy with a quote_id must not quote again');
+      },
+      async createOrder(input: Record<string, unknown>) {
+        seen.push({ tool: 'createOrder', args: input });
+        return {
+          order_id: 'ord_000000000000000000000005', status: 'awaiting_user', merchant: 'cinema',
+          title: 'Viva Enugu. The Angry Birds Movie 3.', quantity: 2,
+          total: { amount: '20000.00', currency: 'NGN' },
+          approval_required: true, approved: false, receipt: null, updated_at: '2026-12-25T00:00:00.000Z',
+          payment_method: 'account',
+          next_step: 'No approval page is opened for this cinema. Call POST /v1/orders/:id/place-transfer.',
+        };
+      },
+      async placeTransfer(orderId: string, delivery: unknown) {
+        seen.push({ tool: 'placeTransfer', args: { orderId, delivery } });
+        return {
+          order_id: orderId, status: 'awaiting_payment', merchant_order_ref: 'bk_1',
+          status_url: 'https://checkout.nomba.com/pay/abc12345', confirmed: false,
+          instruction: {
+            kind: 'transfer' as const, method: 'Bank transfer', bank: 'Nombank MFB',
+            accountName: 'VIVA CINEMAS LTD', accountNumber: '7311061265',
+            amount: { units: 2000000, currency: 'NGN' },
+          },
+          next_step: 'Hand the person the bank, the account name, the account number and the amount.',
+        };
+      },
+    } as unknown as Parameters<typeof createToolHandlers>[0]['client'];
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-9' });
+    const bought = text(await handlers.buy({
+      quote_id: 'qte_000000000000000000000010',
+      delivery: { address: ADDRESS },
+      max_spend: { amount: '20000.00', currency: 'NGN' },
+      idempotency_key: 'k-cinema-account',
+    })) as { approval_url?: string; instruction?: { accountNumber: string; bank: string }; next_step?: string };
+    assert.equal(bought.approval_url, undefined);
+    assert.equal(bought.instruction?.accountNumber, '7311061265');
+    assert.equal(bought.instruction?.bank, 'Nombank MFB');
+    assert.match(String(bought.next_step), /Never send the payment page link/);
+    assert.equal(seen.some((entry) => entry.tool === 'placeTransfer'), true);
+  });
 });

@@ -3,7 +3,7 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { paymentVerdict, paymentWatchUrl, readPaymentPage } from '../src/payments/pagewatch.ts';
+import { nombaCheckoutId, paymentVerdict, paymentWatchUrl, readNombaTransfer, readPaymentPage } from '../src/payments/pagewatch.ts';
 
 describe('which pages are watched', () => {
   it('accepts only a Nomba or Paystack checkout', () => {
@@ -43,5 +43,44 @@ describe('reading the status the page polls', () => {
     assert.equal(paymentVerdict('PAYMENT SUCCESSFUL'), 'paid');
     assert.equal(paymentVerdict('Transaction abandoned'), 'failed');
     assert.equal(paymentVerdict(''), 'pending');
+  });
+});
+
+describe('reading the account a Nomba checkout states for a transfer', () => {
+  it('reads the order and the account it gives, and refuses a link that is not a Nomba checkout', async () => {
+    const seen: string[] = [];
+    const fakeFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      seen.push(url);
+      if (url.endsWith('/v1/checkout/order/abc12345')) {
+        return Response.json({
+          data: {
+            order: { orderId: 'abc12345', orderReference: 'ref-1', amount: '20000.00', currency: 'NGN', businessName: 'VIVA CINEMAS' },
+            allowedPaymentModes: ['Transfer', 'Card'],
+          },
+        });
+      }
+      if (url.endsWith('/v1/checkout/get-checkout-kta/abc12345')) {
+        return Response.json({ data: { accountNumber: '7311061265', accountName: 'VIVA CINEMAS LTD', bankName: 'Nombank MFB' } });
+      }
+      return Response.json({}, { status: 404 });
+    }) as typeof fetch;
+    const details = await readNombaTransfer('https://checkout.nomba.com/pay/abc12345', fakeFetch);
+    assert.deepEqual(details, {
+      bank: 'Nombank MFB',
+      accountName: 'VIVA CINEMAS LTD',
+      accountNumber: '7311061265',
+      amount: '20000.00',
+      currency: 'NGN',
+      reference: 'ref-1',
+      businessName: 'VIVA CINEMAS',
+    });
+    assert.deepEqual(seen, [
+      'https://api.nomba.com/v1/checkout/order/abc12345',
+      'https://api.nomba.com/v1/checkout/get-checkout-kta/abc12345',
+    ]);
+    assert.equal(await readNombaTransfer('https://www.filmhouseng.com/checkout', fakeFetch), null);
+    assert.equal(nombaCheckoutId('https://checkout.nomba.com/pay/abc12345'), 'abc12345');
+    assert.equal(nombaCheckoutId('https://checkout.paystack.com/abc12345'), null);
   });
 });

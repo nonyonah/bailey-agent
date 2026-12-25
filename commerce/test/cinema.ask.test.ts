@@ -5,6 +5,7 @@ import { CinemaAdapter } from '../src/merchants/cinema/adapter.ts';
 import { filmhouseSnacks, filmhouseTariffs, passphraseFromScript } from '../src/merchants/cinema/filmhouse.ts';
 import { formatGenesisDay, genesisTickets } from '../src/merchants/cinema/genesis.ts';
 import { branchesNear } from '../src/merchants/cinema/branches.ts';
+import { buildVivaBookingPayload, createVivaBooking, lagosLabel, type VivaShowtime } from '../src/merchants/cinema/viva.ts';
 import { CommerceError } from '../src/core/errors.ts';
 
 const context = { userId: 'cinema-test', city: 'Enugu', device: 'desktop' as const };
@@ -19,10 +20,11 @@ describe('cinema branches', () => {
     assert.deepEqual(names.sort(), ['Genesis Polo Park', 'Viva Enugu']);
   });
 
-  it('prefers the area they named over every other screen in the city', () => {
+  it('prefers the area they named over every other screen in the city, and leaves Filmhouse off while it is disabled', () => {
     const names = branchesNear('Lekki').map((branch) => branch.name);
-    assert.ok(names.includes('Filmhouse Lekki IMAX'));
-    assert.equal(names.includes('Filmhouse Surulere'), false);
+    assert.ok(names.includes('Genesis Lekki Purple'));
+    assert.equal(names.includes('Genesis Maryland Mall'), false);
+    assert.equal(names.some((name) => name.startsWith('Filmhouse')), false);
   });
 
   it('states this week\'s Viva films and does not invent a chain whose schedule was not read', async () => {
@@ -50,7 +52,7 @@ describe('cinema branches', () => {
     assert.doesNotMatch(JSON.stringify(result), /https?:/);
   });
 
-  it('states Filmhouse and Genesis times beside Viva when those schedules were read', async () => {
+  it('states Genesis times beside Viva, and leaves Filmhouse off while it is disabled', async () => {
     const cinema = new CinemaAdapter({
       week: async () => [],
       filmhouse: async (branchId) => branchId === 'cinema:filmhouse:lekki-imax'
@@ -62,9 +64,7 @@ describe('cinema branches', () => {
     });
     const result = await cinema.search({ query: 'what is showing this week', limit: 10 }, { ...context, city: 'Lekki' });
     const titles = result.items.map((item) => item.title).join('\n');
-    assert.match(titles, /Filmhouse Lekki IMAX/);
-    assert.match(titles, /Jumanji: Open World/);
-    assert.match(titles, /Wed 24 Dec 22:30/);
+    assert.doesNotMatch(titles, /Filmhouse/);
     assert.match(titles, /Genesis Lekki Purple/);
     assert.match(titles, /Avengers: Doomsday/);
     assert.match(titles, /21:50/);
@@ -332,6 +332,205 @@ describe('cinema quote', () => {
         assert.equal(error.details.needs, 'price');
         assert.match(String(error.details.say_this), /has not stated a ticket price/);
         assert.doesNotMatch(String(error.details.say_this), /did not answer in time|https?:/);
+        return true;
+      },
+    );
+  });
+});
+
+const VIVA_SHOWTIME: VivaShowtime = {
+  id: '3dcf836f-b48d-43dc-a273-c38cc3915472',
+  cinemaId: 'viv-a3972994',
+  cinema: 'Viva Enugu',
+  film: 'The Angry Birds Movie 3',
+  startTime: '2026-12-26T11:05:00Z',
+  tickets: [
+    {
+      id: '269043fd-ec9f-4646-9738-5696c6305471',
+      ticketId: 'aa6145b4-35e8-4cba-8c37-324ea5c450dc',
+      ticketName: 'Ticket, Popcorn & Ice cream(BB)',
+      shortName: 'T, Popcorn & Ice(BB)',
+      price: 10000,
+      ticketPackage: {
+        items: [
+          { itemId: '320df913-f2a4-4e93-9b58-31839ee897fb', name: ' Ice Cream ', price: 1500, quantity: 1 },
+          { itemId: '5512c60a-56c5-44e8-9237-dc38d768f8a4', name: 'Large Popcorn', price: 3500, quantity: 1 },
+        ],
+        itemParents: [],
+        tickets: [{ ticketId: 'b5f333cf-7c83-4b4d-a163-7722541797a1', ticketName: ' Ticket only', quantity: 1, price: 5000 }],
+      },
+    },
+  ],
+};
+
+const VIVA_GUEST = { firstName: 'Ada', lastName: 'Okonkwo', email: 'ada@example.com', phone: '+2348012345678' };
+
+function vivaAdapter(overrides: Partial<ConstructorParameters<typeof CinemaAdapter>[0]> = {}): CinemaAdapter {
+  return new CinemaAdapter({
+    now: () => 1_700_000_000_000,
+    week: async (branchId) => [{
+      branchId,
+      film: 'The Angry Birds Movie 3',
+      when: lagosLabel('2026-12-26', '12:05'),
+      screen: 'Screen 1',
+      tickets: [{ name: 'Ticket, Popcorn & Ice cream(BB)', naira: 10000 }],
+      showtimeId: '3dcf836f-b48d-43dc-a273-c38cc3915472',
+      startTime: '2026-12-26T11:05:00Z',
+    }],
+    ...overrides,
+  });
+}
+
+async function vivaTerms(cinema: CinemaAdapter) {
+  return cinema.quote(
+    {
+      itemId: 'cinema:viva:enugu',
+      quantity: 2,
+      mode: 'handoff',
+      delivery,
+      paymentMethod: 'card',
+      showing: { film: 'The Angry Birds Movie 3', date: '2026-12-26', time: '12:05', tickets: 2, ticketType: 'Ticket, Popcorn & Ice cream(BB)', snack: 'none' },
+      guest: { name: 'Ada Okonkwo', ...VIVA_GUEST },
+    },
+    context,
+  );
+}
+
+describe('cinema booking and payment', () => {
+  it('prices a Viva ticket whose own name carries commas as one pick, and keeps the showtime for the booking', async () => {
+    const terms = await vivaTerms(vivaAdapter());
+    assert.equal(terms.total.units, 2_000_000);
+    assert.equal(terms.paymentMethod, 'card');
+    assert.equal(terms.cinema?.showtimeId, '3dcf836f-b48d-43dc-a273-c38cc3915472');
+    assert.deepEqual(terms.cinema?.tickets, [{ name: 'Ticket, Popcorn & Ice cream(BB)', quantity: 2 }]);
+    assert.equal(terms.cinema?.guest.firstName, 'Ada');
+    assert.equal(terms.cinema?.guest.lastName, 'Okonkwo');
+    assert.equal(JSON.stringify(terms).includes('http'), false);
+  });
+
+  it('builds the booking the cinema page sends, with the package lines and the guest', () => {
+    const payload = buildVivaBookingPayload(VIVA_SHOWTIME, [{ name: 'Ticket, Popcorn & Ice cream(BB)', quantity: 2 }], VIVA_GUEST);
+    assert.equal(payload.name, 'Ada Okonkwo');
+    assert.equal(payload.email, 'ada@example.com');
+    assert.equal(payload.phoneNumber, '+2348012345678');
+    assert.equal(payload.cinemaId, 'viv-a3972994');
+    assert.equal(payload.loyaltyBooking, false);
+    assert.equal(payload.order.amount, 20000);
+    assert.equal(payload.order.channelId, 'channel-1ced71');
+    assert.equal(payload.order.sourceId, 'source-68fe65');
+    assert.equal(payload.order.dateTimeReserved, '2026-12-26T11:05:00Z');
+    assert.deepEqual(payload.order.ticketSales, [{
+      ticketId: 'b5f333cf-7c83-4b4d-a163-7722541797a1',
+      quantity: 2,
+      packageTicketId: 'aa6145b4-35e8-4cba-8c37-324ea5c450dc',
+      ticketName: ' Ticket only',
+      showtimeId: '3dcf836f-b48d-43dc-a273-c38cc3915472',
+      ticketPrice: 5000,
+      priceCardTicketId: '269043fd-ec9f-4646-9738-5696c6305471',
+      amount: 10000,
+      seats: [],
+    }]);
+    assert.deepEqual(payload.order.itemSales.map((item) => [item.itemId, item.quantity, item.amount]), [
+      ['320df913-f2a4-4e93-9b58-31839ee897fb', 2, 3000],
+      ['5512c60a-56c5-44e8-9237-dc38d768f8a4', 2, 7000],
+    ]);
+  });
+
+  it('creates the booking at the cinema and reads the payment page it opened', async () => {
+    const seen: Array<{ url: string; auth: string; body: Record<string, unknown> }> = [];
+    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      seen.push({ url: String(input), auth: headers.get('authorization') ?? '', body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> });
+      return Response.json({ data: { data: { bookingId: 'bk_1', paymentUrl: 'https://checkout.nomba.com/pay/abc12345' } } });
+    }) as typeof fetch;
+    const booking = await createVivaBooking(
+      { showtime: VIVA_SHOWTIME, picks: [{ name: 'Ticket, Popcorn & Ice cream(BB)', quantity: 2 }], guest: VIVA_GUEST },
+      fakeFetch,
+      async () => 'token-from-their-script',
+    );
+    assert.deepEqual(booking, { bookingId: 'bk_1', paymentUrl: 'https://checkout.nomba.com/pay/abc12345' });
+    assert.equal(seen[0]?.url, 'https://max-api.fusionintel.io/api/v1/Bookings/create-booking-with-nomba');
+    assert.equal(seen[0]?.auth, 'Bearer token-from-their-script');
+    assert.equal(seen[0]?.body.cinemaId, 'viv-a3972994');
+    assert.equal((seen[0]?.body.order as Record<string, unknown>).amount, 20000);
+  });
+
+  it('creates the booking and returns the payment page it opened, with no approval page of ours', async () => {
+    const cinema = vivaAdapter({
+      showtime: async () => VIVA_SHOWTIME,
+      booking: async () => ({ bookingId: 'bk_1', paymentUrl: 'https://checkout.nomba.com/pay/abc12345' }),
+    });
+    const terms = await vivaTerms(cinema);
+    const ref = await cinema.startOrder({ terms, approvalUrl: 'https://review.test/approve', maxSpend: terms.total, userRefHash: 'u' }, context);
+    assert.equal(ref.merchantOrderId, 'bk_1');
+    assert.equal(ref.url, 'https://checkout.nomba.com/pay/abc12345');
+  });
+
+  it('hands back the bank account the cinema payment page states for a transfer', async () => {
+    const cinema = vivaAdapter({
+      showtime: async () => VIVA_SHOWTIME,
+      booking: async () => ({ bookingId: 'bk_1', paymentUrl: 'https://checkout.nomba.com/pay/abc12345' }),
+      transfer: async () => ({
+        bank: 'Nombank MFB',
+        accountName: 'VIVA CINEMAS LTD',
+        accountNumber: '7311061265',
+        amount: '20000.00',
+        currency: 'NGN',
+        reference: 'ref-1',
+        businessName: 'VIVA CINEMAS',
+      }),
+    });
+    const terms = await vivaTerms(cinema);
+    const order = { merchantOrderRef: null, statusUrl: null } as unknown as Parameters<CinemaAdapter['placeTransfer']>[0];
+    const driven = await cinema.placeTransfer(order, context, terms);
+    assert.equal(driven.instruction.kind, 'transfer');
+    assert.equal(driven.instruction.bank, 'Nombank MFB');
+    assert.equal(driven.instruction.accountName, 'VIVA CINEMAS LTD');
+    assert.equal(driven.instruction.accountNumber, '7311061265');
+    assert.equal(driven.instruction.amount.units, 2_000_000);
+    assert.equal(driven.instruction.reference, 'ref-1');
+    assert.equal(driven.placed.orderNumber, 'bk_1');
+    assert.equal(driven.placed.statusUrl, 'https://checkout.nomba.com/pay/abc12345');
+    assert.equal(JSON.stringify(driven.instruction).includes('http'), false);
+  });
+
+  it('reads the account again from the same payment page when the booking already exists', async () => {
+    let booked = 0;
+    const cinema = vivaAdapter({
+      showtime: async () => VIVA_SHOWTIME,
+      booking: async () => {
+        booked += 1;
+        return { bookingId: 'bk_1', paymentUrl: 'https://checkout.nomba.com/pay/abc12345' };
+      },
+      transfer: async () => ({
+        bank: 'Nombank MFB',
+        accountName: 'VIVA CINEMAS LTD',
+        accountNumber: '7311061265',
+        amount: '20000.00',
+        currency: 'NGN',
+        reference: 'ref-1',
+        businessName: 'VIVA CINEMAS',
+      }),
+    });
+    const terms = await vivaTerms(cinema);
+    const order = { merchantOrderRef: 'bk_1', statusUrl: 'https://checkout.nomba.com/pay/abc12345' } as unknown as Parameters<CinemaAdapter['placeTransfer']>[0];
+    const driven = await cinema.placeTransfer(order, context, terms);
+    assert.equal(booked, 0);
+    assert.equal(driven.instruction.accountNumber, '7311061265');
+    assert.equal(driven.placed.orderNumber, 'bk_1');
+  });
+
+  it('refuses to book a cinema whose payment page is not a Nomba checkout', async () => {
+    const cinema = vivaAdapter({
+      showtime: async () => VIVA_SHOWTIME,
+      booking: async () => ({ bookingId: 'bk_1', paymentUrl: 'https://www.filmhouseng.com/pay/abc' }),
+    });
+    const terms = await vivaTerms(cinema);
+    const order = { merchantOrderRef: null, statusUrl: null } as unknown as Parameters<CinemaAdapter['placeTransfer']>[0];
+    await assert.rejects(
+      cinema.placeTransfer(order, context, terms),
+      (error: CommerceError) => {
+        assert.equal(error.code, 'merchant_unsupported');
         return true;
       },
     );

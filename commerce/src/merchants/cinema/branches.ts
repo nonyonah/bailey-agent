@@ -64,6 +64,16 @@ function fold(value: string): string {
 }
 
 /**
+ * Filmhouse is switched off until its bot wall is solved. Its branches stay
+ * here so the page reader and its tests are ready when it comes back.
+ */
+const FILMHOUSE_ENABLED = false;
+
+function listed(): readonly CinemaBranch[] {
+  return FILMHOUSE_ENABLED ? CINEMA_BRANCHES : CINEMA_BRANCHES.filter((branch) => branch.chain !== 'filmhouse');
+}
+
+/**
  * Branches a person can reach from the place they named.
  *
  * An area beats a whole city: "Lekki" is the Lekki screens, not every Lagos
@@ -73,9 +83,10 @@ function fold(value: string): string {
 export function branchesNear(place: string): CinemaBranch[] {
   const asked = fold(place);
   if (asked === '') return [];
-  const area = CINEMA_BRANCHES.filter((branch) => fold(branch.area) === asked);
+  const available = listed();
+  const area = available.filter((branch) => fold(branch.area) === asked);
   if (area.length > 0) return area;
-  return CINEMA_BRANCHES.filter((branch) => fold(branch.city) === asked);
+  return available.filter((branch) => fold(branch.city) === asked);
 }
 
 export function branchById(id: string): CinemaBranch | null {

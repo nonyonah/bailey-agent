@@ -119,6 +119,8 @@ export interface OrderView {
   readonly receipt: string | null;
   readonly updated_at: string;
   readonly approval_url?: string;
+  /** The store's own payment option this order is being paid with. */
+  readonly payment_method?: string;
   /** Present when a person's repeat grant covered this order's approval. */
   readonly repeat_grant?: RepeatGrantView;
   readonly next_step?: string;
@@ -663,6 +665,7 @@ export class CommerceClient {
         accountName: string;
         accountNumber: string;
         amount: { units: number; currency: string };
+        reference?: string;
       };
       next_step: string;
     }>(`/v1/orders/${encodeURIComponent(orderId)}/place-transfer`, {
@@ -693,6 +696,9 @@ export class CommerceClient {
       readonly filled?: readonly string[];
       /** The store's own delivery PIN, when it states one after taking the money. */
       readonly order_pin?: string;
+      /** The store's own order number, when the payment created one. */
+      readonly merchant_order_ref?: string;
+      readonly next_step?: string;
       readonly reason?: string;
     }>(`/v1/orders/${encodeURIComponent(orderId)}/pay-card`, { method: 'POST', body: JSON.stringify({}) });
   }

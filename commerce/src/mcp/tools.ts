@@ -183,9 +183,15 @@ export const schemas = {
   },
   buy: {
     description:
-      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat. A flight needs the same traveler the airline asks for on the quote; pass it here as well so the seat prices and books for that person. A cinema needs the same showing and guest the quote used. A hotel needs the same guest and special request. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code).',
+      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat. A flight needs the same traveler the airline asks for on the quote; pass it here as well so the seat prices and books for that person. A cinema needs the same showing and guest the quote used, or the quote_id from quote so nothing is asked again: a cinema opens no approval page of ours — card fills the vault card into the cinema payment page and returns the vault approval link when there is one, and account returns the bank account details that page states. A hotel needs the same guest and special request. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code).',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to buy, unless items names a basket.'),
+      quote_id: z
+        .string()
+        .min(1)
+        .max(80)
+        .optional()
+        .describe('A quote_id from quote. When given, buy uses that exact quote instead of quoting again, so the showing, guest and traveler the quote used are kept.'),
       traveler: travelerSchema.optional(),
       guest: z
         .object({
@@ -315,7 +321,7 @@ export const schemas = {
   },
   place_transfer: {
     description:
-      'After the person approved a store order: drive the store\'s own checkout, place the order and return the bank, account number, amount and order number. Placing pays nothing — the person sends the money from their own bank with that number.',
+      'After the person approved a store order: drive the store\'s own checkout, place the order and return the bank, account number, amount and order number. Placing pays nothing — the person sends the money from their own bank with that number. For a cinema, it creates the booking and returns the bank account the cinema\'s own payment page states; send those details to the person and never the payment page link.',
     inputSchema: z.object({
       order_id: z.string().min(1).max(64),
       delivery: deliverySchema,
@@ -328,7 +334,7 @@ export const schemas = {
   },
   pay_card: {
     description:
-      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid.',
+      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid. For a cinema, it creates the booking and fills the vault card into the cinema\'s own payment page; the vault approval link, when one is returned, is the only link to send.',
     inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
   },
   cancel_order: {
@@ -581,7 +587,7 @@ export function createToolHandlers(options: {
           ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in the vault, and the card pays the store then; nothing is paid before that.'
           : orderPin !== undefined
             ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, in the same message as the confirmation — the rider asks for it at the door.`
-            : 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+            : paid.next_step ?? 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
     });
   };
   return {
@@ -887,7 +893,7 @@ export function createToolHandlers(options: {
                 ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, with the confirmation — the rider asks for it at the door.`
                 : 'The vault card paid the store. Read the order to see it placed, and do not say the money moved until the order says paid.'
               : paid.status === 'pending'
-                ? 'Send this payment page to the person as a message of its own. They finish the card payment there; nothing is paid until they do.'
+                ? (paid.next_step ?? 'Send this payment page to the person as a message of its own. They finish the card payment there; nothing is paid until they do.')
                 : 'The card payment failed. Say so plainly, name the reason, and do not claim the order is placed.',
         });
       } catch (error) {
@@ -1104,6 +1110,7 @@ export function createToolHandlers(options: {
 
     async buy(input: {
       item_id?: string;
+      quote_id?: string;
       items?: Array<{ item_id: string; quantity: number }>;
       delivery: DeliveryInput;
       traveler?: { name: string; date_of_birth: string; gender: 'm' | 'f'; email: string; phone: string };
@@ -1130,35 +1137,39 @@ export function createToolHandlers(options: {
       try {
         const basket = (input.items ?? []).map((line) => ({ itemId: line.item_id, quantity: line.quantity }));
         const itemId = input.item_id ?? basket[0]?.itemId;
-        if (!itemId) throw new CommerceError('invalid_input', 'buy needs item_id, or items for a basket');
-        const quote = await options.client.quote(itemId, toDelivery(input.delivery), {
-          quantity: input.quantity,
-          mode: input.mode,
-          ...(basket.length > 0 ? { items: basket } : {}),
-          ...(input.payment_method ? { paymentMethod: input.payment_method } : {}),
-          // A seat will not price without the traveler, the same as on quote: the
-          // airline asks who is flying before it builds the cart.
-          ...(input.traveler
-            ? {
-                traveler: {
-                  name: input.traveler.name,
-                  dateOfBirth: input.traveler.date_of_birth,
-                  gender: input.traveler.gender,
-                  email: input.traveler.email,
-                  phone: input.traveler.phone,
-                },
-              }
-            : {}),
-          ...(input.guest ? { guest: input.guest } : {}),
-          ...(input.showing ? { showing: input.showing } : {}),
-          ...(input.special_requests !== undefined ? { specialRequests: input.special_requests } : {}),
-          userRef: who(input.user_ref),
-        });
+        if (!itemId && !input.quote_id) throw new CommerceError('invalid_input', 'buy needs item_id, or items for a basket, or a quote_id');
+        // A quote_id is the quote the caller already priced: the showing, guest and
+        // traveler it used are kept with it, so buy does not ask for them again.
+        const quote = input.quote_id
+          ? null
+          : await options.client.quote(itemId!, toDelivery(input.delivery), {
+              quantity: input.quantity,
+              mode: input.mode,
+              ...(basket.length > 0 ? { items: basket } : {}),
+              ...(input.payment_method ? { paymentMethod: input.payment_method } : {}),
+              // A seat will not price without the traveler, the same as on quote: the
+              // airline asks who is flying before it builds the cart.
+              ...(input.traveler
+                ? {
+                    traveler: {
+                      name: input.traveler.name,
+                      dateOfBirth: input.traveler.date_of_birth,
+                      gender: input.traveler.gender,
+                      email: input.traveler.email,
+                      phone: input.traveler.phone,
+                    },
+                  }
+                : {}),
+              ...(input.guest ? { guest: input.guest } : {}),
+              ...(input.showing ? { showing: input.showing } : {}),
+              ...(input.special_requests !== undefined ? { specialRequests: input.special_requests } : {}),
+              userRef: who(input.user_ref),
+            });
         // A flight, and any opencommerce checkout, pays with a card in the person's
         // name. If the provider already has a page or a decision, stop here and say
         // why — do not open an order nothing can pay. A check that has not started
         // is left alone, because that is how the card account, and then the page, appears.
-        if (quote.merchant === 'opencommerce' && typeof options.client.identity === 'function') {
+        if (quote !== null && quote.merchant === 'opencommerce' && typeof options.client.identity === 'function') {
           const read = await options.client.identity(who(input.user_ref)).catch(() => null);
           if (read && identityBlocksCheckout(read.status, read.verification_url !== null)) {
             if (read.verification_url) await options.deliverLink?.({ orderId: 'identity', url: read.verification_url });
@@ -1174,19 +1185,51 @@ export function createToolHandlers(options: {
           }
         }
         const order = await options.client.createOrder({
-          quoteId: quote.quote_id,
+          quoteId: input.quote_id ?? quote!.quote_id,
           mode: input.mode ?? 'handoff',
           idempotencyKey: input.idempotency_key,
           maxSpend: input.max_spend,
           userRef: who(input.user_ref),
           ...(input.repeat_grant_id ? { repeatGrantId: input.repeat_grant_id } : {}),
         });
+        const paymentMethod = order.payment_method ?? quote?.payment_method;
+        const merchant = order.merchant ?? quote?.merchant;
         // A card order is approved where the card is, so the order carries no link of
         // its own: paying it starts the vault's authorization, and that is the link
         // the person gets. Any other rail keeps the order's own approval page.
         let approvalUrl = order.approval_url;
         let vault: Awaited<ReturnType<typeof options.client.payVault>> | null = null;
-        if (approvalUrl === undefined && quote.payment_method === 'vaulted_card') {
+        // A cinema takes payment on its own page: no approval page of ours. The card
+        // is filled there by the vault; the account details that page states are
+        // handed to the person.
+        if (approvalUrl === undefined && merchant === 'cinema') {
+          if (paymentMethod === 'account') {
+            const placed = await options.client.placeTransfer(order.order_id, addressOf(input.delivery));
+            return ok({
+              ...order,
+              ...placed,
+              next_step: 'Hand the person the bank, the account name, the account number and the amount exactly as returned. They pay it from their own bank app; this service never moves the money. Never send the payment page link.',
+            });
+          }
+          const byMerchant = await options.client.payCard(order.order_id);
+          const cardApproval = byMerchant.approval_url ?? undefined;
+          if (cardApproval !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: cardApproval });
+          const orderPin = byMerchant.order_pin ?? undefined;
+          return ok({
+            ...order,
+            ...byMerchant,
+            ...(cardApproval === undefined ? {} : { approval_url: cardApproval }),
+            ...(orderPin === undefined ? {} : { order_pin: orderPin }),
+            next_step: byMerchant.status === 'paying'
+              ? 'The card is paying the cinema on its own payment page. Call pay_card with this order id in a few seconds to read the outcome; do not tell the person it is paid until it says paid.'
+              : byMerchant.status === 'paid'
+                ? 'The vault card paid the cinema and the booking is placed. Give the person the booking number and say the cinema will send the tickets; do not promise a time the cinema did not give.'
+                : byMerchant.status === 'pending'
+                  ? (byMerchant.next_step ?? 'The cinema payment page has not confirmed the card yet. Call observe_order with this order id to read the payment page; never send the payment page link to the person.')
+                  : 'The card payment failed. Say so plainly, name the reason, and do not claim the booking is placed.',
+          });
+        }
+        if (approvalUrl === undefined && paymentMethod === 'vaulted_card') {
           try {
             vault = await options.client.payVault(order.order_id, addressOf(input.delivery));
             approvalUrl = vault.approval_url ?? undefined;
@@ -1226,7 +1269,7 @@ export function createToolHandlers(options: {
             await options.client.cancelOrder(order.order_id).catch(() => undefined);
             throw new CommerceError(
               'merchant_unsupported',
-              `the basket is built and priced at ${quote.merchant}, but its checkout is not one the card path can drive, so nothing was paid and nothing was ordered; send the person to ${quote.merchant}'s own app to pay it there`,
+              `the basket is built and priced at ${merchant ?? order.merchant}, but its checkout is not one the card path can drive, so nothing was paid and nothing was ordered; send the person to ${merchant ?? order.merchant}'s own app to pay it there`,
               { order_id: order.order_id },
             );
           }

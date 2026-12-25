@@ -41,9 +41,19 @@ export type CardCheckoutResult =
        * store that hands out a delivery PIN is only useful to the person with it.
        */
       readonly orderPin?: string | null;
+      /** The store's own order number, when the payment created one. */
+      readonly merchantOrderRef?: string | null;
+      /** The payment page the store opened, when it is one to watch. */
+      readonly statusUrl?: string | null;
     }
-  | { readonly kind: 'pending'; readonly transactionId: string; readonly approvalUrl: string | null }
-  | { readonly kind: 'failed'; readonly transactionId: string };
+  | {
+      readonly kind: 'pending';
+      readonly transactionId: string;
+      readonly approvalUrl: string | null;
+      readonly merchantOrderRef?: string | null;
+      readonly statusUrl?: string | null;
+    }
+  | { readonly kind: 'failed'; readonly transactionId: string; readonly merchantOrderRef?: string | null; readonly statusUrl?: string | null };
 
 export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutResult> {
   const { run, vault, order } = deps;

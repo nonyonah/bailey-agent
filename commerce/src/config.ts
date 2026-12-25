@@ -387,7 +387,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   );
   // Filmhouse, Genesis and Viva. A search names the branches near the person.
   // A quote asks for every text field and does not invent a ticket price.
-  registry.register(new CinemaAdapter());
+  registry.register(new CinemaAdapter({ provider }));
   // Hotels, flights and the rest of travel are opencommerce. Booking.com is not used.
   // Flights stay there until a Wakanow API key arrives.
   // The page adapter is not registered: its search never returned a fare, and a

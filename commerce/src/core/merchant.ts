@@ -198,6 +198,31 @@ export interface QuoteFees {
 }
 
 /**
+ * The cinema booking the person confirmed: the branch, the showing and the guest.
+ *
+ * The order is created from these, so the adapter never has to guess them back
+ * from a title. The ticket names are the ones the cinema's own page listed.
+ */
+export interface CinemaBooking {
+  readonly branchId: string;
+  /** The cinema's own showtime id, when its schedule stated one. */
+  readonly showtimeId?: string;
+  /** The cinema's own performance code, when its schedule stated one instead. */
+  readonly perfcode?: string;
+  readonly film: string;
+  readonly date: string;
+  readonly time: string;
+  readonly tickets: readonly { readonly name: string; readonly quantity: number }[];
+  readonly snacks: readonly { readonly name: string; readonly quantity: number }[];
+  readonly guest: {
+    readonly firstName: string;
+    readonly lastName: string;
+    readonly email: string;
+    readonly phone: string;
+  };
+}
+
+/**
  * Everything a person decides on. Built by code from the merchant's own page,
  * never composed by a model, and hashed into the approval the human signs.
  */
@@ -224,6 +249,11 @@ export interface QuoteTerms {
    * even after the quote priced, and the confirm has to answer with the same person.
    */
   readonly traveler?: Traveler;
+  /**
+   * The cinema booking this quote priced. The order is created from it, so the
+   * showing and the guest travel with the terms instead of being asked again.
+   */
+  readonly cinema?: CinemaBooking;
   readonly createdAt: number;
   readonly expiresAt: number;
   /**
@@ -287,6 +317,12 @@ export interface MerchantAdapter {
   readonly allowlist: readonly string[];
   /** True when the store's cart holds several lines and a basket can be quoted. */
   readonly baskets?: boolean;
+  /**
+   * True when the adapter creates the order and takes payment on the merchant's
+   * own payment page — card through the vault, or the bank account details that
+   * page states — so no approval page of ours is opened for it.
+   */
+  readonly selfPays?: boolean;
   search(input: SearchInput, context: MerchantContext): Promise<SearchResult>;
   item(id: string, context: MerchantContext): Promise<ItemDetail>;
   quote(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms>;
@@ -304,8 +340,24 @@ export interface MerchantAdapter {
    */
   payByCard?(order: import('./store.ts').StoredOrder, context: MerchantContext,
               vault: import('../payments/vault.ts').CardVault,
-              item?: { id: string; quantity: number }):
+              item?: { id: string; quantity: number }, terms?: QuoteTerms):
     Promise<import('../payments/cardcheckout.ts').CardCheckoutResult>;
+  /**
+   * Optional: create the order and read the bank account details the merchant's
+   * own payment page states, for a merchant that takes payment on its page.
+   */
+  placeTransfer?(order: import('./store.ts').StoredOrder, context: MerchantContext, terms: QuoteTerms): Promise<{
+    readonly instruction: {
+      readonly kind: 'transfer';
+      readonly method: string;
+      readonly bank: string;
+      readonly accountName: string;
+      readonly accountNumber: string;
+      readonly amount: Money;
+      readonly reference?: string;
+    };
+    readonly placed: { readonly orderNumber: string | null; readonly confirmed: boolean; readonly statusUrl: string | null };
+  }>;
   linkSession?(state: unknown, context: MerchantContext): Promise<LinkedSession>;
   unlinkSession?(context: MerchantContext): Promise<boolean>;
   /**
