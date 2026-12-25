@@ -172,7 +172,7 @@ describe('jumia adapter over a local store', async () => {
     assert.equal(await jumia.unlinkSession(user), true);
   });
 
-  it('hands off with the merchant url and refuses browser checkout without a session', async () => {
+  it('fills the cart and hands the cart url over, and refuses browser checkout without a session', async () => {
     const jumia = adapter();
     const itemId = jumiaItemId(`${store.origin}/generic-notebook-a5-123456789.html`);
     const terms = await jumia.quote(
@@ -183,8 +183,8 @@ describe('jumia adapter over a local store', async () => {
       { terms, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: terms.total, userRefHash: 'u_hash' },
       context,
     );
-    assert.match(ref.merchantOrderId, /^handoff_/);
-    assert.equal(ref.url, `${store.origin}/generic-notebook-a5-123456789.html`);
+    assert.match(ref.merchantOrderId, /^cart_/);
+    assert.equal(ref.url, `${store.origin}/cart/`);
 
     // A browser quote keeps the cart and login for the next run, under its own key.
     const browserTerms = await jumia.quote(

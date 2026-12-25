@@ -193,43 +193,23 @@ const placeTransfer = (id: string, body: Record<string, unknown> = { address: AD
     body: JSON.stringify(body),
   });
 
-/**
- * The person's approval, as the review page would record it: the order's own
- * terms hash, so the approval is for exactly what the order says.
- */
-async function approve(orderId: string, challengeId: string): Promise<void> {
-  const developer = (await apiStore.developerByKey(api.key))!;
-  const order = await apiStore.order(developer.id, orderId);
-  await apiStore.recordEvent(developer.id, orderId, { type: 'approval_verified', actor: 'human' }, {
-    approval: { challengeId, verifiedAt: Date.now(), termsHash: order.termsHash },
-  });
-}
-
 describe('a transfer order the person pays themselves', () => {
   let orderId: string;
 
-  it('creates an order with a ceiling and an approval link, before touching the store', async () => {
+  it('creates an order with a ceiling and no approval page of ours, before touching the store', async () => {
     const answered = await createOrder({});
     const body = (await answered.json()) as Record<string, any>;
     assert.equal(answered.status, 201, JSON.stringify(body));
     orderId = String(body.order_id);
     assert.match(orderId, /^ord_/);
     assert.equal(body.total?.currency ?? body.total_currency ?? 'NGN', 'NGN');
-    assert.match(String(body.approval_url), /\/approve\?order=ord_/);
+    assert.equal(body.approval_url, undefined, 'no approval page of ours is opened for a transfer order');
     // Nothing at the store has been touched yet.
     assert.equal(placedRequests, 0);
     assert.equal(paidRequests, 0);
   });
 
-  it('refuses to drive the store before the person approved the order', async () => {
-    const answered = await placeTransfer(orderId);
-    assert.equal(answered.status, 409);
-    assert.equal(((await answered.json()) as Record<string, unknown>).error, 'approval_required');
-    assert.equal(placedRequests, 0);
-  });
-
-  it('places the order once approved and hands back the account and its number', async () => {
-    await approve(orderId, 'challenge-1');
+  it('places the order and hands back the account and its number', async () => {
     const answered = await placeTransfer(orderId);
     const body = (await answered.json()) as Record<string, any>;
     assert.equal(answered.status, 200, JSON.stringify(body));
@@ -261,7 +241,6 @@ describe('a transfer order the person pays themselves', () => {
       max_spend: { amount: '13000.00', currency: 'NGN' },
     });
     const body = (await created.json()) as Record<string, any>;
-    await approve(String(body.order_id), 'challenge-2');
     const refused = await placeTransfer(String(body.order_id));
     const answered = (await refused.json()) as Record<string, any>;
     assert.equal(refused.status, 402, JSON.stringify(answered));
@@ -291,7 +270,6 @@ describe("reading a store's own order page", () => {
   it('keeps the link the confirmation offered when the order was placed', async () => {
     const created = (await (await createOrder({})).json()) as Record<string, any>;
     orderId = String(created.order_id);
-    await approve(orderId, 'challenge-observe-1');
     const placed = (await (await placeTransfer(orderId)).json()) as Record<string, any>;
     assert.equal(placed.status, 'awaiting_payment');
     assert.match(String(placed.status_url), /\/orders\/token123$/);
@@ -327,7 +305,6 @@ describe("reading a store's own order page", () => {
   it('answers a developer who has only their API key', async () => {
     const created = (await (await createOrder({})).json()) as Record<string, any>;
     const id = String(created.order_id);
-    await approve(id, 'challenge-observe-2');
     await placeTransfer(id);
     statusPage = 'paid';
 
@@ -345,7 +322,6 @@ describe("reading a store's own order page", () => {
   it('still refuses a worker signature that does not verify', async () => {
     const created = (await (await createOrder({})).json()) as Record<string, any>;
     const id = String(created.order_id);
-    await approve(id, 'challenge-observe-3');
     await placeTransfer(id);
 
     const answered = await fetch(`${api.base}/v1/orders/${id}/observe`, {
@@ -359,7 +335,6 @@ describe("reading a store's own order page", () => {
   it('stamps the look, so the schedule does not read the page again for free', async () => {
     const created = (await (await createOrder({})).json()) as Record<string, any>;
     const id = String(created.order_id);
-    await approve(id, 'challenge-observe-4');
     await placeTransfer(id);
     statusPage = 'quiet';
 

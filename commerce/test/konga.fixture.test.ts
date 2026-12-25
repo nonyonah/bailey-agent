@@ -390,7 +390,7 @@ describe('konga adapter over a local store', async () => {
     );
   });
 
-  it('hands off with the product page and reads no status of its own', async () => {
+  it('fills the cart and hands the cart page over, and reads no status of its own', async () => {
     const konga = adapter();
     const terms = await konga.quote(
       {
@@ -405,8 +405,8 @@ describe('konga adapter over a local store', async () => {
       { terms, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: terms.total, userRefHash: 'u_hash' },
       context,
     );
-    assert.match(ref.merchantOrderId, /^handoff_/);
-    assert.equal(ref.url, `${origin}/product/qasa-high-power-blender-and-grinder-2l-6665365`);
+    assert.match(ref.merchantOrderId, /^cart_/);
+    assert.equal(ref.url, `${origin}/cart`);
     assert.equal(await konga.getStatus(ref, context), null);
   });
 

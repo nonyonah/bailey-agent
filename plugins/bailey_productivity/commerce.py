@@ -483,16 +483,10 @@ def dispatch(args, client=None):
                           payment_method=args.get('payment_method'), special_requests=args.get('special_requests'))
         order = api.buy(quote['quote_id'], args.get('mode'), request_key,
                         _ceiling(args.get('max_spend')), identity)
-        # A cinema takes payment on its own page. Card is approved with a passkey
-        # first, then filled there by Agentcard; account is the bank details that
-        # page states, with no approval page.
+        # A cinema takes payment on its own page: card is filled there by the vault
+        # when it has its own approval gate, otherwise the person pays on that page;
+        # account is the bank details that page states. No approval page of ours.
         if order.get('merchant') == 'cinema':
-            if order.get('approval_url'):
-                return {**order, 'approval_required': True,
-                        'instruction': ('Send approval_url as its own message and wait. Once they approve this exact total with '
-                                        'their passkey, call pay_card with this order id: it creates the booking and fills the card '
-                                        'in the vault into the cinema\'s own payment page. Nothing is ordered before they approve. '
-                                        'Do not send a cinema or payment link.')}
             if args.get('payment_method') == 'account':
                 placed = api.place_transfer(order['order_id'], _delivery(args))
                 if placed.get('payment_url'):
@@ -511,11 +505,17 @@ def dispatch(args, client=None):
                     'instruction': ('The card is paying the cinema on its own payment page. Call pay_card with this order id '
                                     'again in a few seconds to read the outcome; do not tell the person it is paid until it says '
                                     'paid. The only link you send is approval_url when it is returned.')}
+        if order.get('merchant') in ('jumia', 'konga'):
+            placed = api.place_order(order['order_id'])
+            label = 'Konga' if order.get('merchant') == 'konga' else 'Jumia'
+            cart_url = placed.get('cart_url')
+            return {**order, **placed,
+                    'instruction': (f'The cart is filled at {label}. Send cart_url as its own message: they log in to {label} '
+                                    'and pay there. Nothing is paid until they do; do not say it is paid until the order says paid.')
+                    if cart_url else (placed.get('next_step') or f'The cart is filled at {label}; tell them to log in and pay there.')}
         return {**order,
-                'approval_required': True,
-                'instruction': ('Send approval_url as its own message and wait. That is the only link. '
-                                'Bailey finishes the booking after they approve. Do not send a store link, '
-                                'and do not tell them to check out on the store themselves. Chat cannot approve it.')}
+                'instruction': (order.get('next_step') or 'Call place_order with this order id to place it. The person pays '
+                                'from their own account or on the provider\'s own page; nothing is charged before they do.')}
     if action == 'pay_card':
         order_id = args.get('order_id', '')
         order = api.order(order_id)

@@ -4,7 +4,6 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { randomBytes } from 'node:crypto';
 import { Store, type StoredOrder } from '../src/core/store.ts';
 import { AdapterRegistry, type MerchantAdapter, type MerchantContext } from '../src/core/merchant.ts';
 import { parseMoney, type Money } from '../src/core/money.ts';
@@ -13,7 +12,6 @@ import { Worker } from '../src/jobs/worker.ts';
 import { reconcileOrder } from '../src/jobs/reconcile.ts';
 import type { PaymentOutcome, ProcessorRail } from '../src/payments/rails.ts';
 import { createApiServer } from '../src/api/server.ts';
-import { sign } from '../src/api/webhooks.ts';
 import type { WebhookAttempt } from '../src/api/webhooks.ts';
 
 const approvalSecret = 'w'.repeat(40);
@@ -411,21 +409,11 @@ describe('the transfer route', async () => {
       user_ref: 'user-transfers',
     });
     assert.equal(created.status, 201, JSON.stringify(created.body));
-    const termsHash = new URL(created.body.approval_url).searchParams.get('terms') ?? '';
-    const approval = {
-      order_id: created.body.order_id,
-      terms_hash: termsHash,
-      challenge_id: 'apt_' + randomBytes(12).toString('hex'),
-      verified_at: Date.now(),
-    };
-    const approved = await post(`/v1/orders/${created.body.order_id}/approval`, approval, {
-      'x-approval-signature': sign(approvalSecret, JSON.stringify(approval)),
-    });
-    assert.equal(approved.status, 200, JSON.stringify(approved.body));
+    assert.equal(created.body.approval_url, undefined, 'no approval page of ours is opened for a transfer order');
     return await store.order(developer.id, created.body.order_id);
   }
 
-  it('states an instruction only for an approved order, and keeps it', async () => {
+  it('states an instruction for an order and keeps it', async () => {
     const order = await placedOrder();
     const first = await post(`/v1/orders/${order.id}/transfer`, { rail: 'paystack', customer: { email: 'buyer@example.com' } });
     assert.equal(first.status, 201, JSON.stringify(first.body));
@@ -454,23 +442,4 @@ describe('the transfer route', async () => {
     assert.equal(pageRail.status, 422);
   });
 
-  it('refuses an instruction before the person has approved', async () => {
-    const developer = await store.developerByKey(key);
-    assert.ok(developer);
-    const quote = await post('/v1/quote', {
-      item_id: `fixture:item-2`,
-      quantity: 1,
-      delivery: { type: 'coordinates', latitude: 6.5244, longitude: 3.3792 },
-      user_ref: 'user-unapproved',
-    });
-    const created = await post('/v1/orders', {
-      quote_id: quote.body.quote_id,
-      max_spend: { amount: '5000.00', currency: 'NGN' },
-      idempotency_key: `tk-${Math.random().toString(36).slice(2)}`,
-      user_ref: 'user-unapproved',
-    });
-    const refused = await post(`/v1/orders/${created.body.order_id}/transfer`, { rail: 'paystack', customer: { email: 'buyer@example.com' } });
-    assert.equal(refused.status, 409);
-    assert.equal(refused.body.error, 'approval_required');
-  });
 });

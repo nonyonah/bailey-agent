@@ -64,15 +64,34 @@ export function buyTool(options: BuyToolOptions) {
         maxSpend: request.maxSpend,
         userRef: request.userRef,
       });
-      if (!order.approval_url) throw new Error('the API did not return an approval link');
-      await options.sendLink({
-        orderId: order.order_id,
-        url: order.approval_url,
-        merchant: order.merchant,
-        title: order.title,
-        total: order.total,
-      });
-      return order;
+      if (order.approval_url) {
+        await options.sendLink({
+          orderId: order.order_id,
+          url: order.approval_url,
+          merchant: order.merchant,
+          title: order.title,
+          total: order.total,
+        });
+        return order;
+      }
+      // Jumia and Konga are paid by the person on the store's own page: the cart
+      // is filled in their session and the cart link is what they open.
+      if (order.merchant === 'jumia' || order.merchant === 'konga') {
+        const placed = await client.placeOrder(order.order_id);
+        const cartUrl = placed.cart_url ?? undefined;
+        if (cartUrl !== undefined) {
+          await options.sendLink({
+            orderId: order.order_id,
+            url: cartUrl,
+            merchant: order.merchant,
+            title: order.title,
+            total: order.total,
+          });
+        }
+        const { cart_url: _cart, ...placedRest } = placed;
+        return { ...order, ...placedRest, ...(cartUrl === undefined ? {} : { cart_url: cartUrl }) };
+      }
+      throw new Error('the API did not return an approval link');
     },
 
     status(orderId: string) {

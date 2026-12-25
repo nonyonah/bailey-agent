@@ -103,7 +103,7 @@ export function jumiaUrlFromItemId(id: string, host: string): string {
 
 export class JumiaAdapter implements MerchantAdapter {
   readonly id = 'jumia';
-  readonly modes: readonly OrderMode[] = ['handoff', 'browser'];
+  readonly modes: readonly OrderMode[] = ['handoff'];
   /** Jumia takes the payment on its own checkout; no processor holds a charge for it. */
   readonly rails: readonly MerchantRailId[] = ['bank_transfer'];
   readonly allowlist: readonly string[];
@@ -341,8 +341,26 @@ export class JumiaAdapter implements MerchantAdapter {
   async startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
     const url = jumiaUrlFromItemId(request.terms.itemId, this.#host);
     if (request.terms.mode === 'handoff') {
-      // The person completes on Jumia's own page: we open the item, they pay.
-      return { merchantOrderId: `handoff_${hashTerms(request.terms).slice(0, 20)}`, url };
+      // The person completes on Jumia's own page: the cart is filled in their
+      // session and they log in and pay there.
+      return this.#provider.run(this.#scope(context, true), async (run) => {
+        await run.open(url);
+        await dismissConsent(run);
+        await run.page.waitForLoadState('load').catch(() => undefined);
+        await run.page.waitForTimeout(800);
+        const addToCart = run.page
+          .locator('button[data-cy="add-to-cart"], a[data-cy="add-to-cart"], button:has-text("Add to cart"), button:has-text("Buy Now")')
+          .first();
+        if ((await addToCart.count()) === 0) {
+          throw new CommerceError('merchant_unsupported', 'this product has no add-to-cart control');
+        }
+        await addToCart.click();
+        // Jumia adds to the cart over XHR; navigating immediately can beat the write.
+        await run.page.waitForTimeout(2_500);
+        await run.audit('cart_item_added', { sku: jumiaProductId(url, this.#host), quantity: request.terms.quantity });
+        await run.saveSession(this.#sessionTtl);
+        return { merchantOrderId: `cart_${hashTerms(request.terms).slice(0, 20)}`, url: `${this.#origin}/cart/` };
+      });
     }
     return this.#provider.run(this.#scope(context, true), async (run) => {
       const url = await this.#reachCheckout(run);

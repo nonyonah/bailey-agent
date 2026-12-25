@@ -97,7 +97,7 @@ after(async () => {
 });
 
 describe('the quickstart, end to end', async () => {
-  it('searches, quotes, starts an order and hands the person an approval link', async () => {
+  it('searches, quotes, starts an order and fills the cart for the person to pay on Jumia', async () => {
     const links: Array<{ orderId: string; url: string }> = [];
     const tool = buyTool({ baseUrl, apiKey, sendLink: (link) => void links.push({ orderId: link.orderId, url: link.url }) });
 
@@ -115,116 +115,23 @@ describe('the quickstart, end to end', async () => {
       maxSpend: { amount: '7000.00', currency: 'NGN' },
       idempotencyKey: 'quickstart-1',
     });
-    assert.equal(order.status, 'awaiting_user');
-    assert.equal(order.approval_required, true);
+    assert.equal(order.status, 'awaiting_payment');
     assert.equal(order.total.amount, '6700.00');
+    assert.equal(order.approval_url, undefined, 'no approval page of ours is opened for Jumia');
+    assert.match(String(order.cart_url), /\/cart\/$/);
     assert.equal(links.length, 1);
-    assert.ok(order.approval_url);
-    assert.equal(links[0]?.url, order.approval_url);
-    assert.match(order.approval_url, /\/approve\?order=ord_[0-9a-f]{24}&terms=[^&]+&sig=[0-9a-f]{40}$/);
+    assert.equal(links[0]?.url, order.cart_url);
   });
 
-  it('hands a card order the vault to approve, with no second approval page', async () => {
+  it('refuses a browser card quote for Jumia: the store is paid on its own page', async () => {
     const client = new CommerceClient({ baseUrl, apiKey, client: 'sdk' });
     const found = await client.search('notebook');
     const item = found.items[0];
     assert.ok(item);
-    const quote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 }, { mode: 'browser' });
-    assert.equal(quote.payment_method, 'vaulted_card');
-    const order = await client.createOrder({
-      quoteId: quote.quote_id,
-      mode: 'browser',
-      idempotencyKey: 'card-order-1',
-      maxSpend: { amount: '7000.00', currency: 'NGN' },
-      userRef: 'buyer-card',
-    });
-
-    // The card is approved where the card is, so there is no approval page here.
-    assert.equal(order.approval_url, undefined);
-    assert.match(String((order as unknown as { next_step?: string }).next_step), /pay-vault/);
-  });
-
-  it('opens an order approval link as the order page, not the passkey shell', async () => {
-    const client = new CommerceClient({ baseUrl, apiKey, client: 'sdk' });
-    const found = await client.search('notebook');
-    const item = found.items[0];
-    assert.ok(item);
-    const quote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 });
-    const order = await client.createOrder({
-      quoteId: quote.quote_id,
-      mode: 'handoff',
-      idempotencyKey: 'approval-page-1',
-      maxSpend: { amount: '7000.00', currency: 'NGN' },
-      userRef: 'buyer-1',
-    });
-
-    const link = new URL(String(order.approval_url));
-    const page = await fetch(`${baseUrl}${link.pathname}${link.search}`);
-    const html = await page.text();
-    assert.equal(page.status, 200);
-    assert.match(html, /<div id="root">/);
-    assert.doesNotMatch(html, /a transfer needs a chain/);
-    // The page reads the order it is approving from the signed link, with no
-    // sandbox wording and no test-mode restriction.
-    const data = await fetch(`${baseUrl}/approve/order/data${link.search}`);
-    assert.equal(data.status, 200);
-    const body = (await data.json()) as { order_id: string; title: string; merchant: string; total: { amount: string; currency: string }; approved: boolean; enrolled: boolean };
-    assert.equal(body.order_id, order.order_id);
-    assert.equal(body.merchant, 'jumia');
-    assert.equal(body.approved, false);
-    assert.equal(body.enrolled, false);
-    assert.doesNotMatch(JSON.stringify(body), /sandbox/i);
-    // A link whose signature does not match is refused.
-    const forged = await fetch(`${baseUrl}/approve/order/data?order=${order.order_id}&terms=${link.searchParams.get('terms')}&sig=${'0'.repeat(40)}`);
-    assert.equal(forged.status, 403);
-  });
-
-  it('records an approval only when the review site signs the exact terms', async () => {
-    const client = new CommerceClient({ baseUrl, apiKey, client: 'sdk' });
-    const found = await client.search('notebook');
-    const item = found.items[0];
-    assert.ok(item);
-    const quote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 });
-    const order = await client.createOrder({
-      quoteId: quote.quote_id,
-      mode: 'handoff',
-      idempotencyKey: 'approval-1',
-      maxSpend: { amount: '7000.00', currency: 'NGN' },
-      userRef: 'buyer-1',
-    });
-    const termsHash = new URL(order.approval_url ?? '').searchParams.get('terms') ?? '';
-    assert.ok(termsHash.length > 0);
-
-    const body = {
-      order_id: order.order_id,
-      terms_hash: decodeURIComponent(termsHash),
-      challenge_id: 'apt_' + 'b'.repeat(24),
-      verified_at: Date.now(),
-    };
-    const forged = await fetch(`${baseUrl}/v1/orders/${order.order_id}/approval`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'x-approval-signature': sign('wrong'.repeat(8), JSON.stringify(body)) },
-      body: JSON.stringify(body),
-    });
-    assert.equal(forged.status, 401);
-
-    const signed = await fetch(`${baseUrl}/v1/orders/${order.order_id}/approval`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'x-approval-signature': sign(approvalSecret, JSON.stringify(body)) },
-      body: JSON.stringify(body),
-    });
-    assert.equal(signed.status, 200);
-    const approved = (await signed.json()) as { status: string; approved: boolean };
-    assert.equal(approved.approved, true);
-    // Approval is consent, not payment: the merchant still owns the paid state.
-    assert.equal(approved.status, 'awaiting_user');
-
-    const replay = await fetch(`${baseUrl}/v1/orders/${order.order_id}/approval`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'x-approval-signature': sign(approvalSecret, JSON.stringify(body)) },
-      body: JSON.stringify(body),
-    });
-    assert.equal(replay.status, 409);
+    await assert.rejects(
+      () => client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 }, { mode: 'browser' }),
+      (error: Error & { code?: string }) => error instanceof ApiError && error.code === 'merchant_unsupported',
+    );
   });
 
   it('reuses the order for a repeated idempotency key and refuses another developer’s order', async () => {
@@ -265,8 +172,10 @@ describe('the quickstart, end to end', async () => {
       });
     assert.equal((await call({ item_id: item.id })).status, 400);
     assert.equal((await call({ item_id: item.id, delivery: { type: 'address', address_id: 'addr_1' } })).status, 400);
-    const browserQuote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 }, { mode: 'browser' });
-    assert.equal(browserQuote.mode, 'browser');
+    await assert.rejects(
+      () => client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 }, { mode: 'browser' }),
+      (error: Error & { code?: string }) => error instanceof ApiError && error.code === 'merchant_unsupported',
+    );
   });
 
   it('tells the person how the store can be paid, naming who pays rather than the code path', async () => {
@@ -275,12 +184,12 @@ describe('the quickstart, end to end', async () => {
     const item = found.items[0];
     assert.ok(item);
     const quote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 });
-    assert.deepEqual(quote.payment_modes?.map((mode) => mode.name), ['Pay from your wallet in the app', 'Pay by card at checkout']);
-    assert.deepEqual(quote.payment_modes?.map((mode) => mode.who_pays), ['you', 'Bailey']);
-    assert.match(quote.say_this ?? '', /Jumia takes payment two ways/);
-    assert.match(quote.say_this ?? '', /Which one\?$/);
+    assert.deepEqual(quote.payment_modes?.map((mode) => mode.name), ["Pay on Jumia's own page"]);
+    assert.deepEqual(quote.payment_modes?.map((mode) => mode.who_pays), ['you']);
+    assert.match(quote.say_this ?? '', /At Jumia, Bailey fills your cart/);
+    assert.ok(!(quote.say_this ?? '').includes('Which one?'));
     // The mode in force, not the mode code: this quote is a handoff.
-    assert.match(quote.paying ?? '', /^You are paying Jumia from your own account in its app/);
+    assert.match(quote.paying ?? '', /^You are paying Jumia on its own page/);
   });
 
   it('reports the funnel, consumers and per-merchant success', async () => {
@@ -300,7 +209,7 @@ describe('the quickstart, end to end', async () => {
     assert.ok(!/cvv|pan|password/i.test(serialized));
   });
 
-  it('advances an approved order only from what the merchant page shows', async () => {
+  it('advances a handed-off order only from what the merchant page shows', async () => {
     const client = new CommerceClient({ baseUrl, apiKey });
     const found = await client.search('notebook');
     const item = found.items[0];
@@ -313,6 +222,9 @@ describe('the quickstart, end to end', async () => {
       maxSpend: { amount: '7000.00', currency: 'NGN' },
       userRef: 'buyer-observe',
     });
+    const placed = await client.placeOrder(order.order_id);
+    assert.equal(placed.status, 'awaiting_payment');
+    assert.match(String(placed.cart_url), /\/cart\/$/);
 
     const observe = (signature: string, observedAt: number) =>
       fetch(`${baseUrl}/v1/orders/${order.order_id}/observe`, {
@@ -321,20 +233,8 @@ describe('the quickstart, end to end', async () => {
         body: JSON.stringify({ observed_at: observedAt }),
       });
 
-    // Nothing to observe before the person approves.
+    // The cart is filled, but the merchant still shows no order.
     let at = Date.now();
-    assert.equal((await observe(sign(approvalSecret, JSON.stringify({ order_id: order.order_id, scope: 'observe', observed_at: at }), at), at)).status, 409);
-
-    const termsHash = new URL(order.approval_url ?? '').searchParams.get('terms') ?? '';
-    const approvalBody = { order_id: order.order_id, terms_hash: termsHash, challenge_id: 'apt_' + 'c'.repeat(24), verified_at: Date.now() };
-    await fetch(`${baseUrl}/v1/orders/${order.order_id}/approval`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'x-approval-signature': sign(approvalSecret, JSON.stringify(approvalBody)) },
-      body: JSON.stringify(approvalBody),
-    });
-
-    // Approved, but the merchant still shows no order.
-    at = Date.now();
     assert.equal((await observe(sign(approvalSecret, JSON.stringify({ order_id: order.order_id, scope: 'observe', observed_at: at }), at), at)).status, 404);
 
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -357,7 +257,7 @@ describe('the quickstart, end to end', async () => {
     assert.ok(types.includes('placed'));
   });
 
-  it('refuses to advance when the merchant total disagrees with the approval', async () => {
+  it('refuses to advance when the merchant total disagrees with the order', async () => {
     const client = new CommerceClient({ baseUrl, apiKey });
     const found = await client.search('notebook');
     const item = found.items[0];
@@ -370,13 +270,7 @@ describe('the quickstart, end to end', async () => {
       maxSpend: { amount: '7000.00', currency: 'NGN' },
       userRef: 'buyer-mismatch',
     });
-    const termsHash = new URL(order.approval_url ?? '').searchParams.get('terms') ?? '';
-    const approvalBody = { order_id: order.order_id, terms_hash: termsHash, challenge_id: 'apt_' + 'd'.repeat(24), verified_at: Date.now() };
-    await fetch(`${baseUrl}/v1/orders/${order.order_id}/approval`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'x-approval-signature': sign(approvalSecret, JSON.stringify(approvalBody)) },
-      body: JSON.stringify(approvalBody),
-    });
+    await client.placeOrder(order.order_id);
     store.placeOrder({ title: 'Generic Notebook A5', total: '7,200.00', status: 'Processing', reference: 'JM-9002' });
     const at = Date.now();
     const response = await fetch(`${baseUrl}/v1/orders/${order.order_id}/observe`, {
@@ -409,11 +303,11 @@ describe('the quickstart, end to end', async () => {
       max_spend: { amount: '7000.00', currency: 'NGN' },
       idempotency_key: 'mcp-1',
     });
-    const order = JSON.parse(buy.content[0]?.text ?? '{}') as { order_id: string; approval_url: string; next_step: string };
-    assert.match(order.approval_url, /\/approve\?order=ord_[0-9a-f]{24}&terms=/);
-    assert.match(order.next_step, /Do not approve/);
+    const order = JSON.parse(buy.content[0]?.text ?? '{}') as { order_id: string; cart_url?: string; next_step: string };
+    assert.match(String(order.cart_url), /\/cart\/$/);
+    assert.match(order.next_step, /log in and pay/);
     const status = await tools.status({ order_id: order.order_id });
-    assert.equal((JSON.parse(status.content[0]?.text ?? '{}') as { status: string }).status, 'awaiting_user');
+    assert.equal((JSON.parse(status.content[0]?.text ?? '{}') as { status: string }).status, 'awaiting_payment');
   });
 });
 
