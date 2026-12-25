@@ -351,7 +351,7 @@ def _search(api, query, identity, merchant=None, city=None, origin=None, destina
     travel = _flight(query, asked, origin, destination)
     hotel = _hotel(query, asked)
     instruction = (
-        'These are cinemas near them, not links. If a line names a film and a time, state it; that is this week\'s schedule. Do not add a film or a time that is not listed, and say so when a cinema\'s schedule was not read. Then ask which one, which ticket type and which snack, then first name, last name, email and phone. Show that summary and wait for their yes. Then offer card or the account on the Nomba or Paystack page. card is filled by Agentcard, including the CVV; never ask for a card in chat. Watch until it is paid or unsuccessful and say which. Do not send a store link. The only link is approval_url when they pay by card.'
+        'These are cinemas near them, not links. If a line names a film and a time, state it; that is this week\'s schedule. Do not add a film or a time that is not listed, and say so when a cinema\'s schedule was not read. Then ask which one, which ticket type and which snack, then first name, last name, email and phone. Show that summary and wait for their yes. Then offer card or account. No approval page is opened for a cinema: card is filled by Agentcard on the cinema\'s own payment page, including the CVV; never ask for a card in chat. account means the bank details that payment page states, shown exactly as returned. Watch until it is paid or unsuccessful and say which. Do not send a store or payment link. The only link is approval_url when they pay by card.'
         if cinema else
         _HOTEL_INSTRUCTION
         if hotel else
@@ -482,6 +482,20 @@ def dispatch(args, client=None):
                           payment_method=args.get('payment_method'), special_requests=args.get('special_requests'))
         order = api.buy(quote['quote_id'], args.get('mode', 'handoff'), request_key,
                         _ceiling(args.get('max_spend')), identity)
+        # A cinema takes payment on its own page: no approval page of ours. Card is
+        # filled there by Agentcard; account is the bank details that page states.
+        if order.get('merchant') == 'cinema' and not order.get('approval_url'):
+            if args.get('payment_method') == 'account':
+                placed = api.place_transfer(order['order_id'], _delivery(args))
+                return {**order, **placed, 'bank_details': placed.get('instruction'),
+                        'instruction': ('Show the bank, the account name, the account number and the amount exactly as returned. '
+                                        'They pay it from their own bank app; never send the payment page link, and never say '
+                                        'it is paid until the order says paid.')}
+            card = api.pay_card(order['order_id'])
+            return {**order, **card,
+                    'instruction': ('The card is paying the cinema on its own payment page. Call pay_card with this order id '
+                                    'again in a few seconds to read the outcome; do not tell the person it is paid until it says '
+                                    'paid. The only link you send is approval_url when it is returned.')}
         return {**order,
                 'approval_required': True,
                 'instruction': ('Send approval_url as its own message and wait. That is the only link. '

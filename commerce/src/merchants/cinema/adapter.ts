@@ -7,6 +7,7 @@
  * page states that, and a quote without it is refused.
  */
 import type {
+  CinemaBooking,
   ItemDetail,
   MerchantAdapter,
   MerchantContext,
@@ -21,6 +22,12 @@ import type {
   SearchResult,
   StartOrderRequest,
 } from '../../core/merchant.ts';
+import type { StoredOrder } from '../../core/store.ts';
+import type { BrowserProvider } from '../../browser/session.ts';
+import type { CardCheckoutResult } from '../../payments/cardcheckout.ts';
+import { payByCard as payCheckoutByCard } from '../../payments/cardcheckout.ts';
+import { nombaCheckoutId, readNombaTransfer, type NombaTransferDetails } from '../../payments/pagewatch.ts';
+import type { CardVault } from '../../payments/vault.ts';
 import { CommerceError } from '../../core/errors.ts';
 import { hashTerms } from '../../core/ids.ts';
 import { formatMoney, parseMoney, type Money } from '../../core/money.ts';
@@ -28,7 +35,16 @@ import { askFor, CINEMA_GUEST_FIELDS, CINEMA_PAY_FIELDS, SHOWING_FIELDS, type As
 import { branchById, branchesNear, type CinemaBranch } from './branches.ts';
 import { filmhouseLocationId, readFilmhouseQuote, readFilmhouseWeek, type FilmhouseShow, type StatedLine } from './filmhouse.ts';
 import { genesisCinemaId, readGenesisQuote, readGenesisWeek, type GenesisTicket } from './genesis.ts';
-import { lagosLabel, readVivaWeek, vivaCinemaId, type VivaShowing } from './viva.ts';
+import {
+  createVivaBooking,
+  lagosLabel,
+  readVivaShowtime,
+  readVivaWeek,
+  vivaCinemaId,
+  type VivaBooking,
+  type VivaShowing,
+  type VivaShowtime,
+} from './viva.ts';
 
 function ticketLines(tickets: VivaShowing['tickets']): string {
   if (tickets.length === 0) return '';
@@ -55,12 +71,18 @@ export class CinemaAdapter implements MerchantAdapter {
   readonly id = 'cinema';
   readonly modes: readonly OrderMode[] = ['handoff'];
   readonly rails: readonly MerchantRailId[] = ['paystack', 'card_vault', 'bank_transfer'];
+  /** The cinema's own payment page takes the card or states the account; no approval page of ours. */
+  readonly selfPays = true;
   readonly allowlist = ['www.filmhouseng.com', 'filmhouseng.com', 'genesiscinemas.com', 'www.genesiscinemas.com', 'eu.internet-ticketing.com', 'web.vivacinemas.com', 'vivacinemas.com'];
   readonly #week: (branchId: string) => Promise<VivaShowing[]>;
   readonly #filmhouse: (branchId: string) => Promise<VivaShowing[]>;
   readonly #genesis: (branchId: string) => Promise<VivaShowing[]>;
   readonly #filmhouseQuote: (branchId: string, date: string) => Promise<{ shows: FilmhouseShow[]; tariffsFor: (show: FilmhouseShow) => Promise<{ tariffs: StatedLine[]; snacks: StatedLine[] }> } | null>;
   readonly #genesisQuote: (branchId: string, date: string, film: string, time: string) => Promise<{ tickets: GenesisTicket[]; perfcode: string } | null>;
+  readonly #provider: BrowserProvider | null;
+  readonly #showtime: (showtimeId: string) => Promise<VivaShowtime | null>;
+  readonly #booking: (input: { showtime: VivaShowtime; picks: readonly { name: string; quantity: number }[]; guest: CinemaBooking['guest'] }) => Promise<VivaBooking>;
+  readonly #transfer: (paymentUrl: string) => Promise<NombaTransferDetails | null>;
   readonly #now: () => number;
 
   constructor(options: {
@@ -69,6 +91,10 @@ export class CinemaAdapter implements MerchantAdapter {
     genesis?: (branchId: string) => Promise<VivaShowing[]>;
     filmhouseQuote?: (branchId: string, date: string) => Promise<{ shows: FilmhouseShow[]; tariffsFor: (show: FilmhouseShow) => Promise<{ tariffs: StatedLine[]; snacks: StatedLine[] }> } | null>;
     genesisQuote?: (branchId: string, date: string, film: string, time: string) => Promise<{ tickets: GenesisTicket[]; perfcode: string } | null>;
+    provider?: BrowserProvider;
+    showtime?: (showtimeId: string) => Promise<VivaShowtime | null>;
+    booking?: (input: { showtime: VivaShowtime; picks: readonly { name: string; quantity: number }[]; guest: CinemaBooking['guest'] }) => Promise<VivaBooking>;
+    transfer?: (paymentUrl: string) => Promise<NombaTransferDetails | null>;
     now?: () => number;
   } = {}) {
     this.#week = options.week ?? readVivaWeek;
@@ -76,6 +102,10 @@ export class CinemaAdapter implements MerchantAdapter {
     this.#genesis = options.genesis ?? readGenesisWeek;
     this.#filmhouseQuote = options.filmhouseQuote ?? readFilmhouseQuote;
     this.#genesisQuote = options.genesisQuote ?? readGenesisQuote;
+    this.#provider = options.provider ?? null;
+    this.#showtime = options.showtime ?? readVivaShowtime;
+    this.#booking = options.booking ?? createVivaBooking;
+    this.#transfer = options.transfer ?? readNombaTransfer;
     this.#now = options.now ?? Date.now;
   }
 
@@ -89,7 +119,7 @@ export class CinemaAdapter implements MerchantAdapter {
     }
     const branches = branchesNear(place);
     if (branches.length === 0) {
-      throw new CommerceError('not_found', `no Filmhouse, Genesis or Viva branch is listed for ${place}`, {
+      throw new CommerceError('not_found', `no Genesis or Viva cinema is listed for ${place}`, {
         ask: 'Tell them that city is not in the cinema list, and ask which city to try.',
       });
     }
@@ -147,11 +177,145 @@ export class CinemaAdapter implements MerchantAdapter {
     }
     const tickets = this.#ticketPicks(request, branch, showing, catalog);
     const food = this.#snackPicks(request, branch, showing, []);
-    return this.#priced(request, branch, showing, tickets, food);
+    return this.#priced(request, branch, showing, tickets, food, '', { showtimeId: matched?.showtimeId });
   }
 
-  async startOrder(_request: StartOrderRequest, _context: MerchantContext): Promise<MerchantOrderRef> {
-    throw new CommerceError(
+  /**
+   * Create the booking at the cinema and hand back the payment page it opened.
+   * The booking is not paid yet: the card or the transfer happens on that page.
+   */
+  async startOrder(request: StartOrderRequest, _context: MerchantContext): Promise<MerchantOrderRef> {
+    const booking = request.terms.cinema;
+    if (!booking) throw this.#notBooked();
+    const created = await this.#book(booking);
+    return { merchantOrderId: created.bookingId, ...(created.paymentUrl === null ? {} : { url: created.paymentUrl }) };
+  }
+
+  /**
+   * Pay the cinema's own payment page with the card in the vault. The booking is
+   * created first, then the card is filled into the page the cinema opened.
+   */
+  async payByCard(
+    order: StoredOrder,
+    context: MerchantContext,
+    vault: CardVault,
+    _item?: { id: string; quantity: number },
+    terms?: QuoteTerms,
+  ): Promise<CardCheckoutResult> {
+    const provider = this.#provider;
+    if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to pay a cinema with');
+    const booking = terms?.cinema;
+    if (!booking) throw new CommerceError('merchant_unsupported', 'the cinema quote is gone; quote the showing again');
+    const created = await this.#book(booking);
+    const paymentUrl = created.paymentUrl;
+    if (paymentUrl === null || nombaCheckoutId(paymentUrl) === null) {
+      throw new CommerceError('merchant_unsupported', 'the cinema did not open a payment page for this booking', {
+        merchant_order_ref: created.bookingId,
+      });
+    }
+    const ref = { merchantOrderRef: created.bookingId, statusUrl: paymentUrl };
+    return provider.run(
+      {
+        userId: context.userId,
+        city: context.city,
+        device: context.device,
+        allowlist: [...this.allowlist, 'nomba.com', 'usenomba.com'],
+      },
+      async (run): Promise<CardCheckoutResult> => {
+        await run.open(paymentUrl);
+        await run.page.waitForLoadState('domcontentloaded').catch(() => undefined);
+        await run.page.waitForTimeout(2_500);
+        // The checkout opens on the transfer tab; the card form is behind its own tab.
+        const cardTab = run.page.getByRole('button', { name: /^card$/i }).first();
+        if ((await cardTab.count().catch(() => 0)) > 0) await cardTab.click({ timeout: 5_000 }).catch(() => undefined);
+        else await run.page.getByText(/^card$/i).first().click({ timeout: 5_000 }).catch(() => undefined);
+        await run.page.locator('#cardNumberField').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined);
+        const result = await payCheckoutByCard({
+          run,
+          vault,
+          order,
+          domain: new URL(paymentUrl).hostname,
+          submit: async () => {
+            const pay = run.page.getByRole('button', { name: /^pay\b/i }).first();
+            if ((await pay.count().catch(() => 0)) > 0) await pay.click({ timeout: 10_000 }).catch(() => undefined);
+            await run.page.waitForTimeout(4_000);
+          },
+        });
+        return { ...result, ...ref };
+      },
+    );
+  }
+
+  /**
+   * Create the booking and read the bank account the cinema's payment page states
+   * for a transfer. Nothing is paid here: the person sends the money themselves.
+   */
+  async placeTransfer(
+    order: StoredOrder,
+    _context: MerchantContext,
+    terms: QuoteTerms,
+  ): Promise<{
+    readonly instruction: {
+      readonly kind: 'transfer';
+      readonly method: string;
+      readonly bank: string;
+      readonly accountName: string;
+      readonly accountNumber: string;
+      readonly amount: Money;
+      readonly reference?: string;
+    };
+    readonly placed: { readonly orderNumber: string | null; readonly confirmed: boolean; readonly statusUrl: string | null };
+  }> {
+    const booking = terms.cinema;
+    if (!booking) throw new CommerceError('merchant_unsupported', 'the cinema quote is gone; quote the showing again');
+    // A booking already made for this order keeps its own payment page: the
+    // account is read from that same page rather than opening a second booking.
+    const existing = order.merchantOrderRef !== null && order.statusUrl !== null && nombaCheckoutId(order.statusUrl) !== null
+      ? { bookingId: order.merchantOrderRef, paymentUrl: order.statusUrl }
+      : await this.#book(booking);
+    const paymentUrl = existing.paymentUrl;
+    if (paymentUrl === null || nombaCheckoutId(paymentUrl) === null) {
+      throw new CommerceError('merchant_unsupported', 'the cinema did not open a payment page for this booking', {
+        merchant_order_ref: existing.bookingId,
+      });
+    }
+    const details = await this.#transfer(paymentUrl).catch(() => null);
+    if (details === null) {
+      throw new CommerceError('store_unavailable', 'the cinema payment page did not state its bank account just now; the booking is made and the account can be read again', {
+        merchant_order_ref: existing.bookingId,
+        status_url: paymentUrl,
+      });
+    }
+    return {
+      instruction: {
+        kind: 'transfer',
+        method: 'Bank transfer',
+        bank: details.bank,
+        accountName: details.accountName,
+        accountNumber: details.accountNumber,
+        amount: parseMoney(details.amount, 'NGN'),
+        ...(details.reference === '' ? {} : { reference: details.reference }),
+      },
+      placed: { orderNumber: existing.bookingId, confirmed: false, statusUrl: paymentUrl },
+    };
+  }
+
+  async #book(booking: CinemaBooking): Promise<VivaBooking> {
+    if (!vivaCinemaId(booking.branchId) || !booking.showtimeId) throw this.#notBooked();
+    const showtime = await this.#showtime(booking.showtimeId).catch(() => null);
+    if (showtime === null) {
+      throw new CommerceError('store_unavailable', 'the cinema did not state that showtime just now; nothing was booked and nothing was paid');
+    }
+    try {
+      return await this.#booking({ showtime, picks: booking.tickets, guest: booking.guest });
+    } catch (error) {
+      if (error instanceof CommerceError) throw error;
+      throw new CommerceError('store_unavailable', `the cinema did not create the booking: ${error instanceof Error ? error.message : 'no answer'}`);
+    }
+  }
+
+  #notBooked(): CommerceError {
+    return new CommerceError(
       'merchant_unsupported',
       'this cinema is not booked from here yet. The quote is the price the page stated. Nothing was paid and no seat was held.',
       {
@@ -235,7 +399,7 @@ export class CinemaAdapter implements MerchantAdapter {
     const tickets = this.#ticketPicks(request, branch, showing, ticketCatalog);
     const snackCatalog = snacks.map((line) => ({ keys: [line.name], naira: line.naira, label: line.name }));
     const food = this.#snackPicks(request, branch, showing, snackCatalog);
-    return this.#priced(request, branch, showing, tickets, food, 'Filmhouse then asks how they collect the tickets, and a bot wall sits in front of card and transfer.');
+    return this.#priced(request, branch, showing, tickets, food, 'Filmhouse then asks how they collect the tickets, and a bot wall sits in front of card and transfer.', { showtimeId: show.showTimeId });
   }
 
   async #genesisTerms(request: QuoteRequest, branch: CinemaBranch, showing: ShowingChoice & { ticketType: string; snack: string }): Promise<QuoteTerms> {
@@ -259,6 +423,7 @@ export class CinemaAdapter implements MerchantAdapter {
       tickets,
       [],
       'Continue as guest. They accept the cinema terms on that step. The review basket states the final total before Paystack, for card or transfer. After a transfer, when they say they have sent the money, press I\'ve sent the money and watch until Paystack confirms or fails, then tell them which.',
+      { perfcode: read.perfcode },
     );
   }
 
@@ -282,7 +447,7 @@ export class CinemaAdapter implements MerchantAdapter {
     note = '',
   ): PricedPick[] {
     const listed = catalog.map((line) => `${line.label} ${line.naira}`);
-    const picks = ticketCounts(request.showing, showing.tickets);
+    const picks = ticketCounts(request.showing, showing.tickets, catalog);
     if (!picks) {
       const ask = `${branch.name} listed ${listed.join('; ')}. Ask which of those, and how many of each. One type is fine. The quantities must add up to ${showing.tickets}. Do not invent a type such as Adult. ${note}`.trim();
       throw askFor([{ field: SHOWING_FIELDS[4]!.field, ask }], ask);
@@ -306,7 +471,7 @@ export class CinemaAdapter implements MerchantAdapter {
     showing: ShowingChoice & { snack: string },
     catalog: readonly CatalogLine[],
   ): PricedPick[] {
-    const choice = snackCounts(request.showing);
+    const choice = snackCounts(request.showing, catalog);
     if (choice === 'blank') {
       const listed = catalog.slice(0, 8).map((line) => `${line.label} ${line.naira}`);
       const ask = listed.length > 0
@@ -337,6 +502,7 @@ export class CinemaAdapter implements MerchantAdapter {
     tickets: readonly PricedPick[],
     snacks: readonly PricedPick[],
     afterYes = '',
+    source: { showtimeId?: string; perfcode?: string } = {},
   ): QuoteTerms {
     const guest = this.#missingGuest(request.guest);
     const ticketMoney = sumPriced(tickets);
@@ -356,7 +522,7 @@ export class CinemaAdapter implements MerchantAdapter {
         `Summary: ${showing.film}, ${showing.date} ${showing.time}, ${lines}, ${request.guest?.firstName ?? ''} ${request.guest?.lastName ?? ''}, total ${formatMoney(total)} as the page stated. Wait for their yes. ${afterYes} Do not send a cinema or payment link. card means Agentcard fills the card, including the CVV. account means the account on that page, not one you invent.`.replace(/\s+/g, ' '),
       );
     }
-    return this.#terms(request, branch, showing, tickets, snacks);
+    return this.#terms(request, branch, showing, tickets, snacks, source);
   }
 
   #terms(
@@ -365,6 +531,7 @@ export class CinemaAdapter implements MerchantAdapter {
     showing: ShowingChoice,
     tickets: readonly PricedPick[],
     snacks: readonly PricedPick[],
+    source: { showtimeId?: string; perfcode?: string } = {},
   ): QuoteTerms {
     const unit = parseMoney(tickets[0]!.naira, 'NGN');
     const subtotal = sumPriced(tickets);
@@ -377,6 +544,22 @@ export class CinemaAdapter implements MerchantAdapter {
       quantity: line.quantity,
       unitPrice: parseMoney(line.naira, 'NGN'),
     }));
+    const cinema: CinemaBooking = {
+      branchId: branch.id,
+      ...(source.showtimeId === undefined || source.showtimeId === '' ? {} : { showtimeId: source.showtimeId }),
+      ...(source.perfcode === undefined || source.perfcode === '' ? {} : { perfcode: source.perfcode }),
+      film: showing.film,
+      date: showing.date,
+      time: showing.time,
+      tickets: tickets.map((line) => ({ name: line.label, quantity: line.quantity })),
+      snacks: snacks.map((line) => ({ name: line.label, quantity: line.quantity })),
+      guest: {
+        firstName: (request.guest?.firstName ?? '').trim(),
+        lastName: (request.guest?.lastName ?? '').trim(),
+        email: (request.guest?.email ?? '').trim(),
+        phone: (request.guest?.phone ?? '').trim(),
+      },
+    };
     return {
       merchant: this.id,
       itemId: branch.id,
@@ -390,6 +573,7 @@ export class CinemaAdapter implements MerchantAdapter {
       totalIsFinal: false,
       paymentMethod: request.paymentMethod ?? 'card',
       mode: 'handoff',
+      cinema,
       delivery: {
         summary: `${request.guest?.firstName ?? ''} ${request.guest?.lastName ?? ''}`.trim(),
         targetHash: hashTerms({ showing, tickets, snacks, guest: request.guest }),
@@ -477,20 +661,29 @@ interface PricedPick {
   readonly quantity: number;
 }
 
-function ticketCounts(showing: QuoteRequest['showing'], tickets: number): Counted[] | null {
+function ticketCounts(showing: QuoteRequest['showing'], tickets: number, catalog: readonly CatalogLine[] = []): Counted[] | null {
   if (showing?.ticketLines && showing.ticketLines.length > 0) {
     return validCounts(showing.ticketLines.map((line) => ({ name: line.type, quantity: line.quantity })));
   }
-  return orderLines(showing?.ticketType ?? '', tickets);
+  const whole = (showing?.ticketType ?? '').trim();
+  // A Viva ticket name carries commas of its own ("Ticket, Popcorn & Ice cream(BB)").
+  // When the whole text is one line the page listed, it is one pick, not a list.
+  if (whole !== '' && catalog.some((line) => line.keys.some((key) => sameFilm(key, whole)))) {
+    return validCounts([{ name: whole, quantity: tickets }]);
+  }
+  return orderLines(whole, tickets);
 }
 
-function snackCounts(showing: QuoteRequest['showing']): Counted[] | null | 'blank' | 'none' {
+function snackCounts(showing: QuoteRequest['showing'], catalog: readonly CatalogLine[] = []): Counted[] | null | 'blank' | 'none' {
   if (showing?.snacks && showing.snacks.length > 0) {
     return validCounts(showing.snacks.map((line) => ({ name: line.name, quantity: line.quantity })));
   }
   const text = (showing?.snack ?? '').trim();
   if (text === '') return 'blank';
   if (/^none$/i.test(text)) return 'none';
+  if (catalog.some((line) => line.keys.some((key) => sameFilm(key, text)))) {
+    return validCounts([{ name: text, quantity: 1 }]);
+  }
   return orderLines(text, 1);
 }
 

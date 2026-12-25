@@ -50,7 +50,9 @@ export async function observeBrowserOrder(input: {
     current = await input.store.recordEvent(input.developerId, current.id, { type: 'payment_confirmed', actor: 'merchant' }, { now: at });
     advanced.push('paid');
   }
-  if ((observed.placed || observed.shipped || observed.delivered) && current.status === 'paid') {
+  // A booking the store already numbered is placed once its payment page says
+  // paid: the number was the store's, and the money is what was outstanding.
+  if ((observed.placed || observed.shipped || observed.delivered || (observed.paid && current.merchantOrderRef !== null)) && current.status === 'paid') {
     current = await input.store.recordEvent(input.developerId, current.id, { type: 'merchant_confirmed', actor: 'merchant' }, { now: at });
     advanced.push('placed');
   }

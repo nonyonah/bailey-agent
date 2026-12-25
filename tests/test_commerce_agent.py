@@ -253,6 +253,90 @@ class CommerceToolTests(unittest.TestCase):
         self.assertFalse(payload['live_funds_moved'])
         self.assertIn('Traceback', logged.output[0])
 
+    def test_cinema_buy_pays_with_the_vault_card_and_opens_no_approval_page(self):
+        order_id = 'ord_' + 'd' * 24
+        FakeCommerce.responses.update({
+            'POST /v1/quote': (200, {'quote_id': 'qte_' + 'c' * 24, 'merchant': 'cinema',
+                                     'title': 'Viva Enugu. The Angry Birds Movie 3.',
+                                     'quantity': 2, 'unit_price': {'amount': '10000.00', 'currency': 'NGN'},
+                                     'subtotal': {'amount': '20000.00', 'currency': 'NGN'},
+                                     'fees': {'delivery': {'amount': '0.00', 'currency': 'NGN'},
+                                              'service': {'amount': '0.00', 'currency': 'NGN'}, 'other': []},
+                                     'delivery': 'Ada Okonkwo', 'total': {'amount': '20000.00', 'currency': 'NGN'},
+                                     'total_is_final': False, 'payment_method': 'card', 'mode': 'handoff',
+                                     'expires_at': '2026-12-04T12:00:00.000Z'}),
+            'POST /v1/orders': (201, {'order_id': order_id, 'status': 'awaiting_user', 'merchant': 'cinema',
+                                      'title': 'Viva Enugu. The Angry Birds Movie 3.', 'quantity': 2,
+                                      'total': {'amount': '20000.00', 'currency': 'NGN'},
+                                      'max_spend': {'amount': '20000.00', 'currency': 'NGN'},
+                                      'approval_required': True, 'approved': False, 'receipt': None,
+                                      'payment_method': 'card',
+                                      'created_at': '2026-12-04T12:00:00.000Z',
+                                      'updated_at': '2026-12-04T12:00:00.000Z',
+                                      'next_step': 'No approval page is opened for this cinema. Call POST /v1/orders/:id/pay-card.'}),
+            f'POST /v1/orders/{order_id}/pay-card': (200, {'order_id': order_id, 'status': 'paying'}),
+        })
+        result = self.dispatch(
+            'buy', item_id='cinema:viva:enugu',
+            showing={'film': 'The Angry Birds Movie 3', 'date': '2026-12-26', 'time': '12:05', 'tickets': 2,
+                     'ticket_type': 'Ticket, Popcorn & Ice cream(BB)', 'snack': 'none'},
+            guest={'first_name': 'Ada', 'last_name': 'Okonkwo', 'email': 'ada@example.com', 'phone': '+2348012345678'},
+            payment_method='card',
+            address={'name': 'Ada', 'phone': '+2348000000000', 'street': '1 Marina', 'city': 'Enugu', 'state': 'Enugu'},
+            max_spend='20000.00', request_key='cinema-1')
+        self.assertEqual(result['status'], 'paying')
+        self.assertNotIn('approval_url', result)
+        self.assertIn('pay_card', result['instruction'])
+        paths = [call['path'] for call in FakeCommerce.calls]
+        self.assertIn(f'/v1/orders/{order_id}/pay-card', paths)
+        quote_call = [call for call in FakeCommerce.calls if call['path'] == '/v1/quote'][0]
+        self.assertEqual(quote_call['body']['payment_method'], 'card')
+        self.assertEqual(quote_call['body']['showing']['ticket_type'], 'Ticket, Popcorn & Ice cream(BB)')
+
+    def test_cinema_buy_returns_the_bank_account_details_for_account(self):
+        order_id = 'ord_' + 'e' * 24
+        FakeCommerce.responses.update({
+            'POST /v1/quote': (200, {'quote_id': 'qte_' + 'f' * 24, 'merchant': 'cinema',
+                                     'title': 'Viva Enugu. The Angry Birds Movie 3.',
+                                     'quantity': 2, 'unit_price': {'amount': '10000.00', 'currency': 'NGN'},
+                                     'subtotal': {'amount': '20000.00', 'currency': 'NGN'},
+                                     'fees': {'delivery': {'amount': '0.00', 'currency': 'NGN'},
+                                              'service': {'amount': '0.00', 'currency': 'NGN'}, 'other': []},
+                                     'delivery': 'Ada Okonkwo', 'total': {'amount': '20000.00', 'currency': 'NGN'},
+                                     'total_is_final': False, 'payment_method': 'account', 'mode': 'handoff',
+                                     'expires_at': '2026-12-04T12:00:00.000Z'}),
+            'POST /v1/orders': (201, {'order_id': order_id, 'status': 'awaiting_user', 'merchant': 'cinema',
+                                      'title': 'Viva Enugu. The Angry Birds Movie 3.', 'quantity': 2,
+                                      'total': {'amount': '20000.00', 'currency': 'NGN'},
+                                      'max_spend': {'amount': '20000.00', 'currency': 'NGN'},
+                                      'approval_required': True, 'approved': False, 'receipt': None,
+                                      'payment_method': 'account',
+                                      'created_at': '2026-12-04T12:00:00.000Z',
+                                      'updated_at': '2026-12-04T12:00:00.000Z',
+                                      'next_step': 'No approval page is opened for this cinema. Call POST /v1/orders/:id/place-transfer.'}),
+            f'POST /v1/orders/{order_id}/place-transfer': (200, {
+                'order_id': order_id, 'status': 'awaiting_payment', 'merchant_order_ref': 'bk_1',
+                'status_url': 'https://checkout.nomba.com/pay/abc12345', 'confirmed': False,
+                'instruction': {'kind': 'transfer', 'method': 'Bank transfer', 'bank': 'Nombank MFB',
+                                'accountName': 'VIVA CINEMAS LTD', 'accountNumber': '7311061265',
+                                'amount': {'units': 2000000, 'currency': 'NGN'}},
+                'next_step': 'Hand the person the bank, the account name, the account number and the amount.'}),
+        })
+        result = self.dispatch(
+            'buy', item_id='cinema:viva:enugu',
+            showing={'film': 'The Angry Birds Movie 3', 'date': '2026-12-26', 'time': '12:05', 'tickets': 2,
+                     'ticket_type': 'Ticket, Popcorn & Ice cream(BB)', 'snack': 'none'},
+            guest={'first_name': 'Ada', 'last_name': 'Okonkwo', 'email': 'ada@example.com', 'phone': '+2348012345678'},
+            payment_method='account',
+            address={'name': 'Ada', 'phone': '+2348000000000', 'street': '1 Marina', 'city': 'Enugu', 'state': 'Enugu'},
+            max_spend='20000.00', request_key='cinema-2')
+        self.assertNotIn('approval_url', result)
+        self.assertEqual(result['bank_details']['accountNumber'], '7311061265')
+        self.assertEqual(result['bank_details']['bank'], 'Nombank MFB')
+        self.assertEqual(result['merchant_order_ref'], 'bk_1')
+        self.assertIn('bank', result['instruction'])
+        self.assertNotIn('https://checkout.nomba.com', json.dumps(result['instruction']))
+
     def test_buy_warms_a_sleeping_instance_before_the_purchase(self):
         with patch.dict('os.environ', self.env), patch.object(commerce, 'tester_identity', return_value=IDENTITY):
             result = commerce.dispatch({'action': 'buy', 'item_id': 'jumia:abc', 'max_spend': '7000.00',

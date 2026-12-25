@@ -63,6 +63,102 @@ async function readNomba(parsed: URL, fetchImpl: typeof fetch): Promise<{ verdic
   return { verdict: paymentVerdict(message), evidence: `Nomba said ${message || 'nothing'}.`.slice(0, 400) };
 }
 
+/** The order id a Nomba checkout link carries, or null when it carries none. */
+export function nombaCheckoutId(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'checkout.nomba.com' && host !== 'pay.nomba.com') return null;
+    const id = parsed.pathname.split('/').filter(Boolean).at(-1) ?? '';
+    return /^[A-Za-z0-9-]{8,64}$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What a Nomba checkout order states about itself. */
+export interface NombaCheckout {
+  readonly orderId: string;
+  readonly orderReference: string;
+  readonly amount: string;
+  readonly currency: string;
+  readonly businessName: string;
+  readonly allowedPaymentModes: readonly string[];
+}
+
+/** The bank account a Nomba checkout gives the person to transfer to. */
+export interface NombaTransferDetails {
+  readonly bank: string;
+  readonly accountName: string;
+  readonly accountNumber: string;
+  readonly amount: string;
+  readonly currency: string;
+  readonly reference: string;
+  readonly businessName: string;
+}
+
+/**
+ * Read the order a Nomba checkout link names. The checkout page itself reads
+ * this same public endpoint; nothing here needs a merchant secret or a card.
+ */
+export async function readNombaCheckout(url: string, fetchImpl: typeof fetch = fetch): Promise<NombaCheckout | null> {
+  const id = nombaCheckoutId(url);
+  if (id === null) return null;
+  const response = await fetchImpl(`https://api.nomba.com/v1/checkout/order/${encodeURIComponent(id)}`, {
+    headers: { accept: 'application/json' },
+  });
+  if (!response.ok) return null;
+  const payload = await response.json().catch(() => null) as {
+    data?: {
+      order?: { orderId?: unknown; orderReference?: unknown; amount?: unknown; currency?: unknown; businessName?: unknown };
+      allowedPaymentModes?: unknown;
+    };
+  } | null;
+  const order = payload?.data?.order;
+  if (!order || typeof order.orderId !== 'string') return null;
+  const modes = Array.isArray(payload?.data?.allowedPaymentModes)
+    ? payload.data.allowedPaymentModes.filter((mode): mode is string => typeof mode === 'string')
+    : [];
+  return {
+    orderId: order.orderId,
+    orderReference: text(order.orderReference),
+    amount: text(order.amount),
+    currency: text(order.currency) || 'NGN',
+    businessName: text(order.businessName),
+    allowedPaymentModes: modes,
+  };
+}
+
+/**
+ * Read the account details the Nomba checkout page shows for a transfer. The
+ * account is Nomba's own temporary one for this checkout, never invented here.
+ */
+export async function readNombaTransfer(url: string, fetchImpl: typeof fetch = fetch): Promise<NombaTransferDetails | null> {
+  const checkout = await readNombaCheckout(url, fetchImpl);
+  if (checkout === null) return null;
+  const response = await fetchImpl(`https://api.nomba.com/v1/checkout/get-checkout-kta/${encodeURIComponent(checkout.orderId)}`, {
+    headers: { accept: 'application/json' },
+  });
+  if (!response.ok) return null;
+  const payload = await response.json().catch(() => null) as {
+    data?: { accountNumber?: unknown; accountName?: unknown; bankName?: unknown };
+  } | null;
+  const accountNumber = text(payload?.data?.accountNumber).replace(/\s+/g, '');
+  const accountName = text(payload?.data?.accountName);
+  const bank = text(payload?.data?.bankName);
+  if (!/^\d{6,14}$/.test(accountNumber) || accountName === '' || bank === '') return null;
+  return {
+    bank,
+    accountName,
+    accountNumber,
+    amount: checkout.amount,
+    currency: checkout.currency,
+    reference: checkout.orderReference,
+    businessName: checkout.businessName,
+  };
+}
+
 const PAYSTACK_FAILED = new Set(['failed', 'abandoned', 'reversed', 'cancelled', 'canceled', 'declined', 'expired', 'error']);
 
 function paystackVerdict(status: string): PaymentVerdict {

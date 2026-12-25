@@ -177,6 +177,12 @@ class CommerceClient:
             raise CommerceError('invalid_input', 'order id is not a commerce order')
         return self._call('POST', f'/v1/orders/{order_id}/pay-card', {})
 
+    def place_transfer(self, order_id, delivery):
+        """Create the order at the merchant and read the bank account its payment page states."""
+        if not re.fullmatch(r'ord_[0-9a-f]{24}', order_id or ''):
+            raise CommerceError('invalid_input', 'order id is not a commerce order')
+        return self._call('POST', f'/v1/orders/{order_id}/place-transfer', {'address': delivery})
+
     def login(self, merchant='jumia', user_ref=None):
         """Where the person signs in themselves; we never take a password or code."""
         if not re.fullmatch(r'[a-z0-9_-]{1,40}', merchant or ''):

@@ -3309,11 +3309,16 @@ export function createApiServer(options: ApiOptions) {
         });
       }
       const usedGrant = grant === null ? null : await store.repeatGrant(grant.id);
+      // A cinema takes payment on its own page: the card is filled there by the
+      // vault, or the account details that page states are handed to the person.
+      // No approval page of ours is opened for it.
+      const selfPays = options.registry.has(terms.merchant) && options.registry.get(terms.merchant).selfPays === true;
       report(developer.id, client, ref, 'order_created', stored.merchant, stored.total, stored.id);
       report(developer.id, client, ref, 'approval_opened', stored.merchant, stored.total, stored.id);
       notify(stored);
       send(response, 201, {
         ...orderView(stored),
+        payment_method: terms.paymentMethod,
         paying: paymentModeStatement(stored.merchant, mode),
         ...(usedGrant === null
           ? {}
@@ -3325,26 +3330,32 @@ export function createApiServer(options: ApiOptions) {
         // Konga's browser checkout is the exception. The generic vault path has no
         // page to open, so the person approves the ceiling here first, and only then
         // is Konga's own checkout driven to its card step.
-        ...(usedGrant !== null
+        ...(selfPays
           ? {
-              next_step: terms.paymentMethod === 'vaulted_card'
-                ? kongaBrowserCard(terms)
-                  ? 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/pay-card to drive Konga\'s checkout to its card step.'
-                  : 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/pay-vault to pay it with the vault card.'
-                : 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/place to place it.',
+              next_step: terms.paymentMethod === 'account'
+                ? 'No approval page is opened for this cinema. Call POST /v1/orders/:id/place-transfer: it creates the booking and returns the bank account details the cinema payment page states. Send those to the person; never send the payment page link.'
+                : 'No approval page is opened for this cinema. Call POST /v1/orders/:id/pay-card: it creates the booking and fills the vault card into the cinema payment page. The vault approval link, when there is one, is the only link to send.',
             }
-          : terms.paymentMethod === 'vaulted_card'
-            ? kongaBrowserCard(terms)
-              ? {
-                  approval_url: approvalLink(options, stored.id, termsHash),
-                  next_step: 'Send this approval link to the person as a message of its own. Once they approve this ceiling with their passkey, call POST /v1/orders/:id/pay-card to drive Konga\'s checkout to its card step; nothing is ordered before that.',
-                }
+          : usedGrant !== null
+            ? {
+                next_step: terms.paymentMethod === 'vaulted_card'
+                  ? kongaBrowserCard(terms)
+                    ? 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/pay-card to drive Konga\'s checkout to its card step.'
+                    : 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/pay-vault to pay it with the vault card.'
+                  : 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/place to place it.',
+              }
+            : terms.paymentMethod === 'vaulted_card'
+              ? kongaBrowserCard(terms)
+                ? {
+                    approval_url: approvalLink(options, stored.id, termsHash),
+                    next_step: 'Send this approval link to the person as a message of its own. Once they approve this ceiling with their passkey, call POST /v1/orders/:id/pay-card to drive Konga\'s checkout to its card step; nothing is ordered before that.',
+                  }
+                : {
+                    next_step: 'The vault card pays this order and the vault approves it: call POST /v1/orders/:id/pay-vault, which drives the store and returns the vault\'s own approval link. Send that link to the person; nothing is charged before they approve it there.',
+                  }
               : {
-                  next_step: 'The vault card pays this order and the vault approves it: call POST /v1/orders/:id/pay-vault, which drives the store and returns the vault\'s own approval link. Send that link to the person; nothing is charged before they approve it there.',
-                }
-            : {
-                approval_url: approvalLink(options, stored.id, termsHash),
-              }),
+                  approval_url: approvalLink(options, stored.id, termsHash),
+                }),
       });
       return;
     }
@@ -3536,7 +3547,11 @@ export function createApiServer(options: ApiOptions) {
       // browser checkout is the exception: there is no page for that vault path to
       // open, so the person approves the ceiling here before the checkout is driven.
       const terms = await store.quote(developer.id, order.quoteId).catch(() => null);
-      const cardOrder = terms?.paymentMethod === 'vaulted_card';
+      const adapter = options.registry.get(order.merchant);
+      // A cinema takes the card on its own payment page: the vault card is the
+      // consent, so no approval page of ours stands in front of it.
+      const selfPays = adapter.selfPays === true;
+      const cardOrder = terms?.paymentMethod === 'vaulted_card' || selfPays;
       const kongaCeiling = order.merchant === 'konga' && cardOrder && terms?.mode === 'browser';
       if (order.approval === null && (!cardOrder || kongaCeiling)) {
         throw new CommerceError('approval_required', 'the person has not approved this order yet', kongaCeiling
@@ -3544,7 +3559,6 @@ export function createApiServer(options: ApiOptions) {
           : {});
       }
       const item = terms === null ? undefined : { id: terms.itemId, quantity: order.quantity };
-      const adapter = options.registry.get(order.merchant);
       const handPayment = (adapter as {
         handPayment?(
           placed: typeof order,
@@ -3607,7 +3621,17 @@ export function createApiServer(options: ApiOptions) {
             { userId: order.userRefHash, city: order.city, device: order.device },
             vault,
             item,
+            terms ?? undefined,
           );
+          // A cinema booking is created before its payment page is paid: the
+          // booking number and the page to watch are kept on the order even when
+          // the card has not settled yet.
+          if (result.merchantOrderRef || result.statusUrl) {
+            await store.setMerchantPlaced(id, {
+              ref: result.merchantOrderRef ?? null,
+              statusUrl: result.statusUrl ?? null,
+            }, at);
+          }
           if (result.kind === 'paid') {
             await recordVaultApproval(store, developer.id, order, result.transactionId, at);
             const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
@@ -3615,6 +3639,10 @@ export function createApiServer(options: ApiOptions) {
               receipt: `card:${result.transactionId}`,
             });
             notify(next);
+            if (result.merchantOrderRef) {
+              const placed = await store.recordEvent(developer.id, id, { type: 'merchant_confirmed', actor: 'merchant' }, { now: at });
+              notify(placed);
+            }
           }
           if (result.kind === 'failed') {
             const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
@@ -3628,6 +3656,10 @@ export function createApiServer(options: ApiOptions) {
             // A store that hands out a delivery PIN states it after payment; it
             // belongs to the person, so it travels with the answer.
             ...(result.kind === 'paid' && result.orderPin ? { order_pin: result.orderPin } : {}),
+            ...(result.merchantOrderRef ? { merchant_order_ref: result.merchantOrderRef } : {}),
+            ...(selfPays && result.kind === 'pending'
+              ? { next_step: 'The cinema payment page has not confirmed the card yet. Call observe_order with this order id to read the payment page; never send the payment page link to the person.' }
+              : {}),
             settled_at: Date.now(),
           });
         } catch (error) {
@@ -3777,6 +3809,11 @@ export function createApiServer(options: ApiOptions) {
       }
       if (cardThroughStore) {
         const adapter = options.registry.get(order.merchant);
+        if (adapter.selfPays) {
+          throw new CommerceError('merchant_unsupported', 'this cinema takes payment on its own page: call pay-card for the vault card or place-transfer for the bank account details', {
+            order_id: id,
+          });
+        }
         if (order.merchantOrderRef) {
           send(response, 200, {
             order_id: id,
@@ -4096,6 +4133,12 @@ export function createApiServer(options: ApiOptions) {
       const id = placeOrderMatch[1] as string;
       await readBody(request);
       const order = await store.order(developer.id, id);
+      const placeAdapter = options.registry.get(order.merchant);
+      if (placeAdapter.selfPays === true) {
+        throw new CommerceError('merchant_unsupported', 'this cinema takes payment on its own page: call pay-card for the vault card or place-transfer for the bank account details', {
+          order_id: id,
+        });
+      }
       if (order.approval === null) {
         throw new CommerceError('approval_required', 'the person has not approved this order yet');
       }
@@ -4154,6 +4197,25 @@ export function createApiServer(options: ApiOptions) {
       const id = placeTransferMatch[1] as string;
       const body = await readBody(request);
       const order = await store.order(developer.id, id);
+      const adapter = options.registry.get(order.merchant);
+      // A cinema takes payment on its own page: the booking is created there and
+      // the account details that page states are handed to the person. No approval
+      // page of ours stands in front of it.
+      if (adapter.selfPays === true && typeof adapter.placeTransfer === 'function') {
+        const terms = await store.quote(developer.id, order.quoteId);
+        const driven = await viaQueue(order.merchant, () => adapter.placeTransfer!(order, orderContext(order), terms));
+        await store.setMerchantPlaced(id, { ref: driven.placed.orderNumber, statusUrl: driven.placed.statusUrl }, at);
+        send(response, 200, {
+          order_id: id,
+          status: 'awaiting_payment',
+          merchant_order_ref: driven.placed.orderNumber,
+          status_url: driven.placed.statusUrl,
+          confirmed: driven.placed.confirmed,
+          instruction: driven.instruction,
+          next_step: 'Hand the person the bank, the account name, the account number and the amount exactly as returned. They pay it from their own bank app; this service never moves the money. Never send the payment page link.',
+        });
+        return;
+      }
       if (order.approval === null) {
         throw new CommerceError('approval_required', 'the person has not approved this order yet');
       }
