@@ -28,7 +28,7 @@ import { askFor, CINEMA_GUEST_FIELDS, CINEMA_PAY_FIELDS, SHOWING_FIELDS, type As
 import { branchById, branchesNear, type CinemaBranch } from './branches.ts';
 import { filmhouseLocationId, readFilmhouseQuote, readFilmhouseWeek, type FilmhouseShow, type StatedLine } from './filmhouse.ts';
 import { genesisCinemaId, readGenesisQuote, readGenesisWeek, type GenesisTicket } from './genesis.ts';
-import { readVivaWeek, vivaCinemaId, type VivaShowing } from './viva.ts';
+import { lagosLabel, readVivaWeek, vivaCinemaId, type VivaShowing } from './viva.ts';
 
 function ticketLines(tickets: VivaShowing['tickets']): string {
   if (tickets.length === 0) return '';
@@ -139,18 +139,25 @@ export class CinemaAdapter implements MerchantAdapter {
     if (filmhouseLocationId(branch.id)) return this.#filmhouseTerms(request, branch, showing);
     if (genesisCinemaId(branch.id)) return this.#genesisTerms(request, branch, showing);
     const week = await this.#week(branch.id).catch(() => []);
-    const matched = week.find((row) => sameFilm(row.film, showing.film) && row.when.includes(showing.time));
+    const wanted = lagosLabel(showing.date, showing.time);
+    const matched = wanted === '' ? undefined : week.find((row) => sameFilm(row.film, showing.film) && row.when === wanted);
     const catalog = (matched?.tickets ?? []).map((line) => ({ keys: [line.name], naira: `${line.naira}.00`, label: line.name }));
     if (catalog.length === 0) {
       return this.#unpriced(branch, showing, `${branch.name} has not stated a ticket price for that showing yet. Do not invent one, and do not say the store was silent.`);
     }
     const tickets = this.#ticketPicks(request, branch, showing, catalog);
-    return this.#priced(request, branch, showing, tickets, []);
+    const food = this.#snackPicks(request, branch, showing, []);
+    return this.#priced(request, branch, showing, tickets, food);
   }
 
-  async startOrder(request: StartOrderRequest, _context: MerchantContext): Promise<MerchantOrderRef> {
-    const branch = this.#branch(request.terms.itemId);
-    return { merchantOrderId: `handoff_${branch.id}` };
+  async startOrder(_request: StartOrderRequest, _context: MerchantContext): Promise<MerchantOrderRef> {
+    throw new CommerceError(
+      'merchant_unsupported',
+      'this cinema is not booked from here yet. The quote is the price the page stated. Nothing was paid and no seat was held.',
+      {
+        say_this: 'This cinema is not booked from here yet. The quote is the price the page stated. Nothing was paid and no seat was held. This is not a silence.',
+      },
+    );
   }
 
   async getStatus(_ref: MerchantOrderRef, _context: MerchantContext): Promise<MerchantStatus | null> {

@@ -195,15 +195,15 @@ class CommerceToolTests(unittest.TestCase):
         self.assertEqual(FakeCommerce.calls[-1]['body']['merchant'], 'chowdeck')
         self.assertNotIn('Wakanow', shop['instruction'])
 
-    def test_a_hotel_search_asks_booking_not_opencommerce(self):
+    def test_a_hotel_search_asks_opencommerce_not_booking(self):
         with patch.object(commerce, '_card_image', return_value='/tmp/card.jpg'):
-            result = self.dispatch('search', query='a hotel in Enugu', merchant='opencommerce', city='Enugu', check_in='2026-12-28', check_out='2026-12-30', adults=2)
+            result = self.dispatch('search', query='a hotel in Enugu', merchant='booking', city='Enugu', check_in='2026-12-28', check_out='2026-12-30', adults=2)
         body = FakeCommerce.calls[0]['body']
-        self.assertEqual(body['merchant'], 'booking')
+        self.assertEqual(body['merchant'], 'opencommerce')
         self.assertEqual(body['check_in'], '2026-12-28')
         self.assertEqual(body['adults'], 2)
-        self.assertIn('Booking.com', result['instruction'])
-        self.assertIn('not opencommerce', result['instruction'])
+        self.assertIn('opencommerce', result['instruction'])
+        self.assertNotIn('Booking.com rooms', result['instruction'])
         self.assertIn('approval_url', result['instruction'])
 
     def test_buy_requires_a_request_key_and_returns_a_link_for_the_person(self):

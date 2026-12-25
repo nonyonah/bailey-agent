@@ -2922,28 +2922,27 @@ export function createApiServer(options: ApiOptions) {
       if (checkIn.length > 10 || checkOut.length > 10) {
         throw new CommerceError('invalid_input', 'check-in and check-out must be dates');
       }
-      // A flight is opencommerce. A hotel is Booking.com. Neither is mixed into
-      // the grocery shelf, and neither is the Wakanow page.
+      // A flight, a hotel, and the rest of travel are opencommerce. None of them
+      // is mixed into the grocery shelf, and none of them is a Wakanow or Booking.com page.
       const flight = isFlightSearch(asked, query, { origin, destination });
       const hotel = isHotelSearch(asked, query);
       if (flight && hotel) {
         throw new CommerceError('invalid_input', 'that names both a flight and a hotel. Ask which one to book first.');
       }
-      if (flight && !options.registry.has('opencommerce')) {
+      if ((flight || hotel) && !options.registry.has('opencommerce')) {
         throw new CommerceError(
           'merchant_blocked',
-          'flights are booked through opencommerce, and that account is not configured on this deployment',
+          flight
+            ? 'flights are booked through opencommerce, and that account is not configured on this deployment'
+            : 'hotels are booked through opencommerce, and that account is not configured on this deployment',
         );
-      }
-      if (hotel && !options.registry.has('booking')) {
-        throw new CommerceError('merchant_blocked', 'hotels are booked on Booking.com, and that adapter is not configured on this deployment');
       }
       // Which shop answers a plain search. Chowdeck is the default: its website API
       // answers a guest and its catalogue is priced against the place the person
       // names. Supermart still answers when asked by name, and still ignores the
       // city, which is why it is no longer what an unqualified search means.
       const preferred = (process.env.SEARCH_MERCHANT ?? '').trim() || 'chowdeck';
-      const merchant = flight ? 'opencommerce' : hotel ? 'booking' : asked || preferred;
+      const merchant = flight || hotel ? 'opencommerce' : asked || preferred;
       // Jumia stays out of the rotation until its bot wall is solved: every browser
       // profile we have is challenged, so it answers with a wall rather than a shelf.
       // Set JUMIA_ENABLED=true to put it back in.
@@ -2977,10 +2976,12 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
-      const context = contextOf(developer.id, ref, city === '' ? undefined : city);
+      // A missing city stays missing for a cinema. Filling Lagos here would list
+      // Lagos branches before the adapter can ask which city they meant.
+      const context = contextOf(developer.id, ref, city === '' ? (merchant === 'cinema' ? '' : undefined) : city);
       const searchInput = {
-        query: flight
-          ? travelAsk({ query, origin, destination, departureDate, adults, city })
+        query: flight || hotel
+          ? travelAsk({ query, origin, destination, departureDate, adults, city, checkIn, checkOut })
           : query,
         category: typeof body.category === 'string' ? body.category : undefined,
         limit: typeof body.limit === 'number' ? body.limit : 10,
@@ -4243,11 +4244,15 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('unauthorized', 'worker assertion is not valid');
       }
       const paymentUrl = typeof body.payment_url === 'string' ? body.payment_url.trim() : '';
+      // The order has to belong to this developer before any page is written.
+      // A write by id alone would let one developer point another's order at a
+      // payment page, and the worker would then treat that page as theirs.
+      await store.order(developer.id, id);
       if (paymentUrl !== '') {
         if (!paymentWatchUrl(paymentUrl)) {
           throw new CommerceError('invalid_input', 'a payment watch only reads a Nomba or Paystack checkout page');
         }
-        await store.rememberPaymentPage(id, paymentUrl, observedAt);
+        await store.rememberPaymentPage(developer.id, id, paymentUrl, observedAt);
       }
       const order = await store.order(developer.id, id);
       // A placed or shipped order stays observable: watching it is how the store's

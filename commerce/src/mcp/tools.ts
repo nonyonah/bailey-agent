@@ -58,7 +58,7 @@ const MODE_DESCRIPTION =
 export const schemas = {
   search: {
     description:
-      'Search for what the person wants to buy, with prices read from the stores themselves. An unqualified product search asks both shelves at once: the local shops that deliver to the person (Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu) and the global stores opencommerce reaches (Amazon, Walmart, Target, Best Buy). Both come back in one list, each item tagged with its merchant, and the global prices are converted into the money the person spends with the store’s own price beside them. The local shelf answers first; the global one gets a short budget, so a search is never held up by a slow store. A flight is not mixed into that list: it is opencommerce alone, and it waits for the fare. Wakanow is not the flight path until its API key is configured. A hotel is Booking.com, not opencommerce. Ask the city, check-in, check-out and how many guests, and pass only what they said. Do not assume Lagos. Search matches what a shop sells, so give a product search a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category. Pass city whenever you know where they are. Name a store only when the person names one. Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty. Rental cars, event tickets, fitness classes and restaurant tables that are not a cinema or a hotel stay on opencommerce: pass merchant: "opencommerce" and put the whole request in the query.',
+      'Search for what the person wants to buy, with prices read from the stores themselves. An unqualified product search asks both shelves at once: the local shops that deliver to the person (Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu) and the global stores opencommerce reaches (Amazon, Walmart, Target, Best Buy). Both come back in one list, each item tagged with its merchant, and the global prices are converted into the money the person spends with the store’s own price beside them. The local shelf answers first; the global one gets a short budget, so a search is never held up by a slow store. A flight is not mixed into that list: it is opencommerce alone, and it waits for the fare. Wakanow is not the flight path until its API key is configured. A hotel is opencommerce too, not Booking.com. Ask the city, check-in, check-out and how many guests, and pass only what they said. Do not assume Lagos. Search matches what a shop sells, so give a product search a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category. Pass city whenever you know where they are. Name a store only when the person names one. Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty. Rental cars, event tickets, fitness classes and restaurant tables that are not a cinema or a hotel stay on opencommerce: pass merchant: "opencommerce" and put the whole request in the query.',
     inputSchema: z.object({
       query: z.string().min(1).max(200).describe('What the person wants. A shop matches a product word ("rice", "milk", "tomatoes"), not a category. A hotel, rental car, event ticket, class or restaurant table is the exception: pass the whole request, including the city and the dates.'),
       merchant: z
@@ -66,7 +66,7 @@ export const schemas = {
         .min(1)
         .max(40)
         .optional()
-        .describe('Which store to ask — chowdeck, supermart, jumia, konga, cinema, booking or opencommerce. Omit it for a product: the local shops and the global shelf are searched together. Name one only when the person names one. cinema is Filmhouse, Genesis and Viva, picked from their city. A flight is opencommerce. Do not pass flights: Wakanow is not connected. A hotel is booking. Ask the route, date and adults, or the city, check-in, check-out and guests, and pass only what they said. A rental car, event ticket, class or restaurant table that is not a cinema stays on opencommerce.'),
+        .describe('Which store to ask — chowdeck, supermart, jumia, konga, cinema or opencommerce. Omit it for a product: the local shops and the global shelf are searched together. Name one only when the person names one. cinema is Filmhouse, Genesis and Viva, picked from their city. A flight, a hotel, a rental car, an event ticket, a class or a restaurant table is opencommerce. Do not pass flights or booking: Wakanow is not connected, and Booking.com is not used. Ask the route, date and adults, or the city, check-in, check-out and guests, and pass only what they said.'),
       city: z
         .string()
         .min(1)
@@ -116,7 +116,7 @@ export const schemas = {
   },
   quote: {
     description:
-      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. For a cinema, pass the branch they picked as item_id, plus showing (film, date, time, tickets, ticket type, snack) and guest (first name, last name, email, phone). Show that summary and wait for their yes, then pass payment_method as card or account. For a hotel, pass the payment timing the listing offers and any special request. Every one of those was asked of the person. Never invent a name, email, phone, date, time, or price. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code). When the quote stops asking for one of them, ask the person for it and quote again with it in the address.',
+      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. For a cinema, pass the branch they picked as item_id, plus showing (film, date, time, tickets, ticket type, snack) and guest (first name, last name, email, phone). Show that summary and wait for their yes, then pass payment_method as card or account. For a hotel on opencommerce, pass the guest and any special request they gave. Every one of those was asked of the person. Never invent a name, email, phone, date, time, or price. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code). When the quote stops asking for one of them, ask the person for it and quote again with it in the address.',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to quote, unless items names a basket.'),
       items: z
@@ -160,7 +160,7 @@ export const schemas = {
         .string()
         .max(40)
         .optional()
-        .describe('Cinema: card or account, after they confirm the summary. Hotel: pay_now, pay_later, or pay_at_property, from the options that listing offers.'),
+        .describe('Cinema: card or account, after they confirm the summary.'),
       special_requests: z
         .string()
         .max(240)
@@ -183,10 +183,40 @@ export const schemas = {
   },
   buy: {
     description:
-      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat. A flight needs the same traveler the airline asks for on the quote; pass it here as well so the seat prices and books for that person. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code).',
+      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat. A flight needs the same traveler the airline asks for on the quote; pass it here as well so the seat prices and books for that person. A cinema needs the same showing and guest the quote used. A hotel needs the same guest and special request. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code).',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to buy, unless items names a basket.'),
       traveler: travelerSchema.optional(),
+      guest: z
+        .object({
+          name: z.string().max(120).optional().describe('Their name, as they said it. A hotel uses this. A cinema uses first and last name instead.'),
+          first_name: z.string().max(60).optional().describe('Cinema guest form. Ask. Do not split a full name yourself.'),
+          last_name: z.string().max(60).optional().describe('Cinema guest form. Ask. Do not split a full name yourself.'),
+          email: z.string().email().describe('The email they gave for the confirmation. Ask before passing it.'),
+          phone: z.string().min(7).max(30).describe('The phone they gave. Ask before passing it.'),
+        })
+        .optional()
+        .describe('The same guest text the quote used. Ask each field. Never invent one.'),
+      showing: z
+        .object({
+          film: z.string().min(1).max(120),
+          date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+          time: z.string().regex(/^\d{2}:\d{2}$/),
+          tickets: z.number().int().min(1).max(10),
+          ticket_type: z.string().max(160).optional(),
+          ticket_lines: z.array(z.object({
+            type: z.string().min(1).max(80),
+            quantity: z.number().int().min(1).max(10),
+          })).max(6).optional(),
+          snack: z.string().max(240).optional(),
+          snacks: z.array(z.object({
+            name: z.string().min(1).max(80),
+            quantity: z.number().int().min(1).max(10),
+          })).max(6).optional(),
+        })
+        .optional()
+        .describe('The same cinema showing the quote used. None is an answer for snacks.'),
+      special_requests: z.string().max(240).optional().describe('The same hotel note the quote used. Pass none when they have none.'),
       items: z
         .array(z.object({ item_id: z.string().min(1), quantity: z.number().int().min(1).max(20) }))
         .min(1)
@@ -606,7 +636,7 @@ export function createToolHandlers(options: {
                   : travel
                     ? 'Show the numbered list with the price stated. These are opencommerce fares, not a Wakanow page. Do not replace them with a web search.'
                     : hotel
-                      ? 'Show the numbered list with the rate Booking.com stated. These are Booking.com rooms, not an opencommerce search. Do not replace them with a web search.'
+                      ? 'Show the numbered list with the rate opencommerce stated. These are opencommerce rooms, not a Booking.com page. Do not replace them with a web search.'
                       : 'Show these to the person as a numbered list with their prices and ask which ones and how many of each. These are the live shelf: do not replace them with a web search or your own memory, and do not wait for the person to mention Bailey again. When they answer, call quote with item_id (or items: [{ item_id, quantity }, …]). Every line has to come from the same shop, so when the list spans several, ask which shop first.',
                 selection: cinema
                   ? {
@@ -624,10 +654,10 @@ export function createToolHandlers(options: {
                       }
                     : hotel
                       ? {
-                          ask: 'These are Booking.com rooms, not an opencommerce search. Ask which one, then their name, email and phone. Do not send a link.',
+                          ask: 'These are opencommerce rooms, not a Booking.com page. Ask which one, then their name, email and phone. Do not send a link.',
                           items: found.items.map((item) => ({ item_id: item.id, title: item.title, price: item.price })),
                           next_step:
-                            'Show the numbered list with the rate Booking.com stated. Ask which room. Then ask their name, email and phone. Read whether that listing is pay now, pay later, or pay at the property, and ask which they want. Pay at the property is a reservation: they show the confirmation email at check-in and pay the hotel. Ask special requests, and ask about a car or shuttle only when the listing offers one. Do not invent a field or a rate. Do not send a Booking.com link. The only link is approval_url, and only when they are paying online.',
+                            'Show the numbered list with the rate opencommerce stated. Ask which room. Then ask their name, email and phone. Ask special requests. Do not invent a field or a rate. Do not send a store link. The only link is approval_url, and only when they are paying online.',
                         }
                       : {
                           ask: 'Which of these, and how many of each?',
@@ -1077,6 +1107,18 @@ export function createToolHandlers(options: {
       items?: Array<{ item_id: string; quantity: number }>;
       delivery: DeliveryInput;
       traveler?: { name: string; date_of_birth: string; gender: 'm' | 'f'; email: string; phone: string };
+      guest?: { name?: string; first_name?: string; last_name?: string; email: string; phone: string };
+      showing?: {
+        film: string;
+        date: string;
+        time: string;
+        tickets: number;
+        ticket_type?: string;
+        ticket_lines?: Array<{ type: string; quantity: number }>;
+        snack?: string;
+        snacks?: Array<{ name: string; quantity: number }>;
+      };
+      special_requests?: string;
       user_ref?: string;
       max_spend: { amount: string; currency: 'NGN' | 'USDC' | 'USD' };
       idempotency_key: string;
@@ -1107,6 +1149,9 @@ export function createToolHandlers(options: {
                 },
               }
             : {}),
+          ...(input.guest ? { guest: input.guest } : {}),
+          ...(input.showing ? { showing: input.showing } : {}),
+          ...(input.special_requests !== undefined ? { specialRequests: input.special_requests } : {}),
           userRef: who(input.user_ref),
         });
         // A flight, and any opencommerce checkout, pays with a card in the person's

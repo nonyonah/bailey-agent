@@ -27,6 +27,16 @@ describe('reading the status the page polls', () => {
     }, { status: 400 }));
     assert.equal(missing.verdict, 'pending');
     assert.match(missing.evidence, /no order/i);
+
+    const failed = await readPaymentPage('https://checkout.paystack.com/bad', async () => Response.json({
+      status: true,
+      data: { status: 'failed' },
+    }));
+    assert.equal(failed.verdict, 'failed');
+    const reversed = await readPaymentPage('https://checkout.paystack.com/back', async () => Response.json({
+      data: { status: 'reversed' },
+    }));
+    assert.equal(reversed.verdict, 'failed');
   });
 
   it('reads Nomba success and an abandoned Paystack checkout as unsuccessful', () => {
