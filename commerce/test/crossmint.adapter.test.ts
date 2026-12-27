@@ -17,6 +17,7 @@ import {
   CrossmintAdapter,
   checkoutTask,
   crossmintItemId,
+  isCinemaUrl,
   parseCrossmintItemId,
   planForm,
 } from '../src/merchants/crossmint/adapter.ts';
@@ -232,6 +233,29 @@ describe('Crossmint item ids and task', () => {
     assert.match(task, /Email: ada@example\.com\./);
     assert.match(task, /Phone: \+2348012345678\./);
     assert.match(task, /Pay by card\./);
+  });
+
+  it('books cinema tickets with a showing task, not a shipping task', () => {
+    const task = checkoutTask(2, {
+      name: 'Ada Obi',
+      email: 'ada@example.com',
+      phone: '+2348012345678',
+      answers: {},
+    }, {
+      film: 'THE FOUR',
+      date: '2026-12-27',
+      time: '14:00',
+      tickets: 2,
+      ticketType: 'BLOCKBUSTER X',
+    });
+    assert.match(task, /Book 2 tickets for the film "THE FOUR" at the showing on 2026-12-27 at 14:00\./);
+    assert.match(task, /Choose 2 of the "BLOCKBUSTER X" ticket\./);
+    assert.match(task, /Guest details: Ada Obi, ada@example\.com, \+2348012345678\./);
+    assert.match(task, /Pay by card\./);
+    assert.doesNotMatch(task, /Ship to|standard delivery/);
+    assert.equal(isCinemaUrl('https://genesiscinemas.com/lekki-purple/booknow/16442'), true);
+    assert.equal(isCinemaUrl('https://web.vivacinemas.com/showtimes'), true);
+    assert.equal(isCinemaUrl('https://shop.example.com/products/1'), false);
   });
 });
 

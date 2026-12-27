@@ -203,9 +203,41 @@ describe('the Crossmint vault pages', () => {
       body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_abc123' }),
     });
     assert.equal(filed.status, 200);
-    assert.deepEqual(await filed.json(), { linked: true, payment_method_id: 'pm_abc123' });
+    const filedBody = (await filed.json()) as Record<string, any>;
+    assert.equal(filedBody.linked, true);
+    assert.equal(filedBody.payment_method_id, 'pm_abc123');
+    assert.deepEqual(filedBody.cards.map((card: { payment_method_id: string }) => card.payment_method_id), ['pm_abc123']);
     const stored = await db.crossmintCard(u);
     assert.equal(stored?.paymentMethodId, 'pm_abc123');
+
+    // A second card is kept beside the first and becomes the one to pay with next.
+    const second = await fetch(`${base}/crossmint/cards`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_def456' }),
+    });
+    assert.equal(second.status, 200);
+    const secondBody = (await second.json()) as Record<string, any>;
+    assert.deepEqual(secondBody.cards.map((card: { payment_method_id: string }) => card.payment_method_id), ['pm_def456', 'pm_abc123']);
+    assert.equal((await db.crossmintCard(u))?.paymentMethodId, 'pm_def456');
+    assert.deepEqual((await db.crossmintCards(u)).map((card) => card.paymentMethodId), ['pm_def456', 'pm_abc123']);
+
+    // Picking the older card again makes it the default without losing the newer one.
+    const picked = await fetch(`${base}/crossmint/cards`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_abc123' }),
+    });
+    assert.equal(picked.status, 200);
+    assert.equal((await db.crossmintCard(u))?.paymentMethodId, 'pm_abc123');
+    assert.deepEqual((await db.crossmintCards(u)).map((card) => card.paymentMethodId).sort(), ['pm_abc123', 'pm_def456']);
+
+    // The developer API lists the same cards for the person.
+    const listed = await call(`/v1/crossmint/cards?user_ref=${encodeURIComponent(USER_REF)}`);
+    assert.equal(listed.status, 200);
+    assert.equal(listed.body.linked, true);
+    assert.equal(listed.body.payment_method_id, 'pm_abc123');
+    assert.deepEqual(listed.body.cards.map((card: { payment_method_id: string }) => card.payment_method_id).sort(), ['pm_abc123', 'pm_def456']);
 
     // A link for another person, a tampered signature, or a missing signature is refused.
     const otherPerson = new URLSearchParams({ u: `u_${'b'.repeat(22)}`, until, sig });

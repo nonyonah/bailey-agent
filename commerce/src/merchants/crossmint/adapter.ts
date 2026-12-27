@@ -118,9 +118,36 @@ function detailsFrom(request: QuoteRequest): CheckoutDetails {
   };
 }
 
+/** Cinema sites whose booking page is a showing, not a product: the task books tickets. */
+export function isCinemaUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'genesiscinemas.com' || host.endsWith('.genesiscinemas.com')
+      || host === 'vivacinemas.com' || host.endsWith('.vivacinemas.com');
+  } catch {
+    return false;
+  }
+}
+
 /** The task Crossmint's agent reads: what to buy, where it goes, how it is paid. */
-export function checkoutTask(quantity: number, details: CheckoutDetails): string {
+export function checkoutTask(quantity: number, details: CheckoutDetails, showing?: QuoteRequest['showing']): string {
   const count = Math.max(1, Math.trunc(quantity));
+  if (showing) {
+    const parts: string[] = [
+      `Book ${count === 1 ? 'one ticket' : `${count} tickets`} for the film "${showing.film}" at the showing on ${showing.date} at ${showing.time}.`,
+    ];
+    if (showing.ticketLines && showing.ticketLines.length > 0) {
+      parts.push(`Choose ${showing.ticketLines.map((line) => `${line.quantity} of "${line.type}"`).join(', ')}.`);
+    } else if (showing.ticketType) {
+      parts.push(`Choose ${count} of the "${showing.ticketType}" ticket.`);
+    } else {
+      parts.push(`Choose ${count} of the standard ticket type listed.`);
+    }
+    const guest = [details.name, details.email, details.phone].filter((part): part is string => part !== undefined).join(', ');
+    if (guest !== '') parts.push(`Guest details: ${guest}.`);
+    parts.push('Continue to payment. Pay by card.');
+    return parts.join(' ');
+  }
   const parts: string[] = [
     `Go to the checkout for ${count === 1 ? 'one' : count} of this product, with standard delivery.`,
   ];
@@ -338,7 +365,7 @@ export class CrossmintAdapter implements MerchantAdapter {
     const userId = context.userId;
     const key = this.#key(context, request.itemId);
     const quantity = Math.max(1, Math.trunc(request.quantity));
-    const taskHash = hashTerms({ quantity, delivery: request.delivery, guest: request.guest ?? null });
+    const taskHash = hashTerms({ quantity, delivery: request.delivery, guest: request.guest ?? null, showing: request.showing ?? null });
     let entry = this.#runs.get(key);
     if (entry && entry.taskHash !== taskHash) {
       // A run whose payment was answered may already be charging: cancelling it
@@ -361,10 +388,12 @@ export class CrossmintAdapter implements MerchantAdapter {
     }
     if (!entry) {
       const profileId = await this.#profileFor(userId);
-      const currency = currencyFor(request.delivery);
+      // A cinema prices in naira wherever the person lives; a store prices in the
+      // currency its delivery country uses.
+      const currency = isCinemaUrl(url) ? 'NGN' : currencyFor(request.delivery);
       const { runId } = await this.#client.createCheckout(userId, {
         startUrl: url,
-        task: checkoutTask(quantity, details),
+        task: checkoutTask(quantity, details, request.showing),
         maxCost: { amount: this.#maxCost[currency], currency },
         profileId,
       });

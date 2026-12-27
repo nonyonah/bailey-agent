@@ -107,28 +107,33 @@ export function CrossmintCardPage() {
   const submit = useCallback(async () => {
     setProblem(null);
     const result = await form.current?.submit();
+    if (result?.status === "selected" || result?.status === "saved") {
+      await store(result.paymentMethod);
+      return;
+    }
     if (result?.status === "invalid" || result?.status === "failed" || result?.status === "unavailable") {
       setProblem(result.message);
     }
-  }, []);
+  }, [store]);
 
   return (
     <FlowShell onDismiss={() => setStage("closed")}>
       {stage === "loading" ? (
-        <FlowCard title="Save a card" lede="One moment — opening Crossmint's secure card form." />
+        <FlowCard title="Your cards" lede="One moment — opening Crossmint's secure card form." />
       ) : null}
       {stage === "closed" ? (
         <FlowCard title="This link cannot be used" lede={problem ?? "Ask Bailey for a new link."} />
       ) : null}
       {stage === "form" && session !== null ? (
         <FlowCard
-          title="Save a card"
-          lede="Your card goes straight to Crossmint's vault — Bailey never sees the number. You approve every payment with your passkey."
+          title="Your cards"
+          lede="Add a card or pick one to use for your next order. Cards go straight to Crossmint's vault — Bailey never sees the number. You approve every payment with your passkey."
         >
           <CrossmintProvider apiKey={session.clientKey}>
             <CrossmintPaymentMethodManagement
               ref={form}
               jwt={session.jwt}
+              allowedModes={["new", "existing"]}
               onReady={() => setReady(true)}
               onChange={(event) => {
                 setComplete(event.complete);
@@ -140,14 +145,14 @@ export function CrossmintCardPage() {
           {problem !== null ? <FlowProblem>{problem}</FlowProblem> : null}
           <div className="flow-buttons">
             <FlowButton onClick={() => void submit()} disabled={!ready || !complete} busy={saving}>
-              Save card
+              Use this card
             </FlowButton>
           </div>
         </FlowCard>
       ) : null}
       {stage === "done" ? (
         <FlowCard title="Card saved">
-          <FlowDone title="Your card is in the vault">
+          <FlowDone title="This card is ready">
             Go back to Bailey and say done — your next order can be paid with this card.
           </FlowDone>
         </FlowCard>

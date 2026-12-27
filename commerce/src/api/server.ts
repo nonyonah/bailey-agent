@@ -1145,7 +1145,12 @@ export function createApiServer(options: ApiOptions) {
           throw new CommerceError('invalid_input', 'payment_method_id must be the pm_ id Crossmint returned when the card was saved');
         }
         await store.linkCrossmintCard({ userRefHash: link.userRefHash, paymentMethodId, at });
-        send(response, 200, { linked: true, payment_method_id: paymentMethodId });
+        const cards = await store.crossmintCards(link.userRefHash);
+        send(response, 200, {
+          linked: true,
+          payment_method_id: paymentMethodId,
+          cards: cards.map((card) => ({ payment_method_id: card.paymentMethodId, linked_at: new Date(card.linkedAt).toISOString() })),
+        });
         return;
       }
       if (method === 'GET' && path.startsWith('/crossmint/order-intents/')) {
@@ -2960,7 +2965,12 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('invalid_input', 'payment_method_id must be the pm_ id Crossmint returned when the card was saved');
       }
       await store.linkCrossmintCard({ userRefHash, paymentMethodId, at });
-      send(response, 200, { linked: true, payment_method_id: paymentMethodId });
+      const cards = await store.crossmintCards(userRefHash);
+      send(response, 200, {
+        linked: true,
+        payment_method_id: paymentMethodId,
+        cards: cards.map((card) => ({ payment_method_id: card.paymentMethodId, linked_at: new Date(card.linkedAt).toISOString() })),
+      });
       return;
     }
     if (crossmintCardMatch && method === 'GET') {
@@ -2968,7 +2978,12 @@ export function createApiServer(options: ApiOptions) {
       if (ref === '') throw new CommerceError('invalid_input', 'user_ref is required on this endpoint');
       const userRefHash = store.userRefHash(ref, options.userSalt);
       const card = await store.crossmintCard(userRefHash).catch(() => null);
-      send(response, 200, { linked: card !== null, ...(card ? { payment_method_id: card.paymentMethodId } : {}) });
+      const cards = await store.crossmintCards(userRefHash).catch(() => []);
+      send(response, 200, {
+        linked: card !== null,
+        ...(card ? { payment_method_id: card.paymentMethodId } : {}),
+        cards: cards.map((row) => ({ payment_method_id: row.paymentMethodId, linked_at: new Date(row.linkedAt).toISOString() })),
+      });
       return;
     }
 
