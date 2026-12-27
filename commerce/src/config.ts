@@ -27,6 +27,7 @@ import { OpencommerceClient } from './merchants/opencommerce/client.ts';
 import { CrossmintAdapter } from './merchants/crossmint/adapter.ts';
 import { CrossmintCheckoutsClient } from './merchants/crossmint/client.ts';
 import { CrossmintVault } from './payments/crossmint.ts';
+import { DisabledVault } from './payments/vault.ts';
 import { crossmintJwks as crossmintJwksDocument, signCrossmintJwt } from './payments/crossmintjwt.ts';
 import { CHOWDECK_CALLBACK_PATH } from './merchants/chowdeck/oauth.ts';
 import { ChowdeckConnections } from './merchants/chowdeck/connection.ts';
@@ -487,9 +488,14 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   const crossmintQueueTimeoutMs = Number(
     env.COMMERCE_CROSSMINT_QUEUE_TIMEOUT_MS ?? Math.max(crossmintTimeoutMs + 70_000, 300_000),
   );
-  if (crossmintKey !== '' && crossmintClientKey !== '' && crossmintProjectId !== '' && crossmintJwtKey !== '') {
+  // The checkout runs on the server key alone, so quoting works before the card
+  // vault is fully wired; paying needs the client key, the project id and the
+  // JWT signing key, and until they are set the vault is the disabled one.
+  if (crossmintKey !== '') {
     const kid = String(env.CROSSMINT_JWT_KID ?? '').trim();
     const crossmintEncryptedKey = String(env.CROSSMINT_ENCRYPTED_CARD_PRIVATE_KEY ?? '').trim();
+    const crossmintVaultReady =
+      crossmintClientKey !== '' && crossmintProjectId !== '' && crossmintJwtKey !== '';
     registry.register(
       new CrossmintAdapter({
         client: new CrossmintCheckoutsClient({
@@ -497,15 +503,17 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
           ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
           timeoutMs: Number(env.COMMERCE_CROSSMINT_HTTP_TIMEOUT_MS ?? 30_000),
         }),
-        vault: new CrossmintVault({
-          clientKey: crossmintClientKey,
-          jwtFor: (userRefHash) =>
-            signCrossmintJwt({ projectId: crossmintProjectId, privateKey: crossmintJwtKey, userId: userRefHash, ...(kid ? { kid } : {}) }),
-          paymentMethodFor: async (userRefHash) => (await store.crossmintCard(userRefHash))?.paymentMethodId ?? null,
-          ...(crossmintEncryptedKey ? { privateKey: crossmintEncryptedKey } : {}),
-          ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
-          fetchImpl: fetch,
-        }),
+        vault: crossmintVaultReady
+          ? new CrossmintVault({
+              clientKey: crossmintClientKey,
+              jwtFor: (userRefHash) =>
+                signCrossmintJwt({ projectId: crossmintProjectId, privateKey: crossmintJwtKey, userId: userRefHash, ...(kid ? { kid } : {}) }),
+              paymentMethodFor: async (userRefHash) => (await store.crossmintCard(userRefHash))?.paymentMethodId ?? null,
+              ...(crossmintEncryptedKey ? { privateKey: crossmintEncryptedKey } : {}),
+              ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
+              fetchImpl: fetch,
+            })
+          : new DisabledVault(),
         quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
         waitMs: crossmintTimeoutMs,
         maxCost: {
