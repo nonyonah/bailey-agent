@@ -937,6 +937,10 @@ export function createApiServer(options: ApiOptions) {
             return 'unusable';
           }
         })(),
+        // Whether the Crossmint user JWTs can be verified: the public half of
+        // CROSSMINT_JWT_PRIVATE_KEY is served at /.well-known/jwks.json, and the
+        // Crossmint console must point its custom JWT auth at that URL.
+        crossmint_jwks: (options.crossmintJwks?.keys.length ?? 0) > 0,
         // Which build answered. A host sets this; without it there is no way from
         // outside to tell a fix that has not deployed from a fix that did not work.
         ...(process.env.RENDER_GIT_COMMIT ? { commit: process.env.RENDER_GIT_COMMIT.slice(0, 7) } : {}),
@@ -1131,6 +1135,9 @@ export function createApiServer(options: ApiOptions) {
           client_key: vault.clientKey,
           jwt: await vault.userToken(link.userRefHash),
           expires_in: 600,
+          // The URL the Crossmint console's custom JWT auth must point at, so a
+          // page that cannot verify the token can name it instead of guessing.
+          jwks_url: `${originOf(request)}/.well-known/jwks.json`,
         });
         return;
       }
@@ -1173,6 +1180,7 @@ export function createApiServer(options: ApiOptions) {
           order_intent: orderIntent,
           client_key: vault.clientKey,
           jwt: await vault.userToken(link.userRefHash),
+          jwks_url: `${originOf(request)}/.well-known/jwks.json`,
         });
         return;
       }
