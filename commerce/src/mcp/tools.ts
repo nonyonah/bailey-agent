@@ -92,7 +92,7 @@ export const schemas = {
   },
   item: {
     description:
-      'Read one item in full: its variants (style, colour, size), add-ons, image and the store page link. Call it before quoting an item that has choices, so the person can pick the variant they want; pass the variant id as item_id to quote. Works for every store Bailey searches.',
+      'Read one item in full: its variants (style, colour, size), add-ons, image and the store page link. Call it before quoting an item that has choices, so the person can pick the variant they want. When a variant id is itself an item id (it starts with the store prefix, such as chowdeck:…), quote that variant id as item_id; otherwise quote the item id as it is and the store checkout asks for the style. Works for every store Bailey searches.',
     inputSchema: z.object({
       item_id: z.string().min(1).max(2000).describe('The item id a search returned, such as chowdeck:123 or crossmint:https://…'),
     }),
@@ -714,10 +714,13 @@ export function createToolHandlers(options: {
       try {
         const detail = await options.client.item(input.item_id);
         const variants = detail.variants ?? [];
+        const routable = variants.filter((variant) => /^[a-z][a-z0-9_-]*:/i.test(variant.id));
         return ok({
           ...detail,
           next_step: variants.length > 0
-            ? 'Show the variants (style, colour, size) and ask which one the person wants, then quote the variant id they picked as item_id. Do not pick a variant for them.'
+            ? (routable.length > 0
+                ? 'Show the variants (style, colour, size) and ask which one the person wants, then quote the variant id they picked as item_id. Do not pick a variant for them.'
+                : 'Show the variants (style, colour, size) and ask which one the person wants, then quote the item id as it is: the store checkout asks for the style. Do not pick a variant for them.')
             : 'Quote this item as it is with the delivery address; there are no variants to choose.',
         });
       } catch (error) {
