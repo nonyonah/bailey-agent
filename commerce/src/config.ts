@@ -478,7 +478,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     port: Number(env.COMMERCE_PORT ?? env.PORT ?? 8787),
     affiliate,
     fx,
-    vault: vaultFromEnv(env, fetch, fx),
+    vault: vaultFromEnv(env, fetch, fx, async (userRefHash) => (await store.vaultUser(userRefHash))?.userId ?? null),
     vaultSessions: vaultSessionsFromEnv(env),
     vaultPresets: vaultPresetsFromEnv(env),
     vaultCheckouts: vaultCheckoutsFromEnv(env),

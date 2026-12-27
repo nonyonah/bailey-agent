@@ -14,6 +14,8 @@
 import { CommerceError } from '../core/errors.ts';
 import type { FxRate } from '../core/fx.ts';
 import { compareMoney, type Money } from '../core/money.ts';
+import { CrossmintVault } from './crossmint.ts';
+import { signCrossmintJwt } from './crossmintjwt.ts';
 
 export type MerchantCheck = 'supported' | 'unsupported';
 
@@ -39,10 +41,12 @@ export interface CardVaultPurchase {
   readonly pageUrl: string;
   readonly total: Money;
   readonly lineItems: ReadonlyArray<{ readonly title: string; readonly quantity: number; readonly unitAmount: string }>;
+  /** The user the card belongs to, for a vault that holds a card per person. */
+  readonly userRefHash?: string;
 }
 
 export interface CardVault {
-  readonly id: 'sapiom' | 'agentcard' | 'none';
+  readonly id: 'sapiom' | 'agentcard' | 'crossmint' | 'none';
   readonly enabled: boolean;
   merchantCheck(domain: string): Promise<MerchantCheck>;
   prepare(purchase: CardVaultPurchase, maxSpend: Money, idempotencyKey: string): Promise<{ transactionId: string; nextAction: string; approvalUrl?: string }>;
@@ -342,7 +346,30 @@ export class AgentcardVault implements CardVault {
   }
 }
 
-export function vaultFromEnv(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = fetch, fx?: FxRate): CardVault {
+export function vaultFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
+  fx?: FxRate,
+  /** The saved card id the vault holds for a user, when the deployment stores one. */
+  paymentMethodFor?: (userRefHash: string) => Promise<string | null>,
+): CardVault {
+  if (env.COMMERCE_CARD_VAULT === 'crossmint') {
+    const clientKey = String(env.CROSSMINT_CLIENT_API_KEY ?? '').trim();
+    const projectId = String(env.CROSSMINT_PROJECT_ID ?? '').trim();
+    const jwtKey = String(env.CROSSMINT_JWT_PRIVATE_KEY ?? '').trim();
+    if (clientKey === '' || projectId === '' || jwtKey === '') return new DisabledVault();
+    const encryptedKey = String(env.CROSSMINT_ENCRYPTED_CARD_PRIVATE_KEY ?? '').trim();
+    const kid = String(env.CROSSMINT_JWT_KID ?? '').trim();
+    return new CrossmintVault({
+      clientKey,
+      jwtFor: (userRefHash) =>
+        signCrossmintJwt({ projectId, privateKey: jwtKey, userId: userRefHash, ...(kid ? { kid } : {}) }),
+      paymentMethodFor: async (userRefHash) => (paymentMethodFor ? paymentMethodFor(userRefHash) : null),
+      ...(encryptedKey ? { privateKey: encryptedKey } : {}),
+      ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
+      fetchImpl,
+    });
+  }
   if (env.COMMERCE_CARD_VAULT === 'agentcard') {
     const clientId = env.AGENTCARD_CLIENT_ID;
     const clientSecret = env.AGENTCARD_CLIENT_SECRET;

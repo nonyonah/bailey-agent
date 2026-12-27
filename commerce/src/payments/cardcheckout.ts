@@ -83,6 +83,7 @@ export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutRes
       // One purchase, this exact total. A unit price we computed by dividing a total
       // with fees in it would be a number the merchant never stated.
       lineItems: [{ title: order.title, quantity: 1, unitAmount: formatMoney(order.total) }],
+      userRefHash: order.userRefHash,
     },
     deps.maxSpend ?? order.maxSpend,
     order.id,

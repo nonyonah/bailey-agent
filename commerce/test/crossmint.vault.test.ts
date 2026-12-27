@@ -1,0 +1,555 @@
+/**
+ * Crossmint Agent Cards: the order-intent client, the user JWT, and the vault.
+ *
+ * A fixture server stands in for Crossmint so the tests cover the parts that
+ * break: the client key and user JWT on every call, the rail choice (a card
+ * network token before the encrypted-card fallback), the encrypted card
+ * decrypting to the real card, the errors that mean "ask the person" versus
+ * "not configured", and the status mapping a checkout polls.
+ */
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { createLocalJWKSet, CompactEncrypt, jwtVerify } from 'jose';
+import { generateKeyPairSync } from 'node:crypto';
+import {
+  CrossmintOrderIntentsClient,
+  CrossmintVault,
+  crossmintEncryptionPublicKey,
+  decryptCrossmintCard,
+  pendingCardRail,
+  pickCardRail,
+  type CrossmintOrderIntent,
+} from '../src/payments/crossmint.ts';
+import { crossmintJwks, signCrossmintJwt } from '../src/payments/crossmintjwt.ts';
+import { DisabledVault, vaultFromEnv } from '../src/payments/vault.ts';
+import { CommerceError } from '../src/core/errors.ts';
+import { moneyFromUnits } from '../src/core/money.ts';
+
+const rsa = () => generateKeyPairSync('rsa', { modulusLength: 2048 });
+const signing = rsa();
+const encryption = rsa();
+const SIGNING_PEM = signing.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+const ENCRYPTION_PEM = encryption.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+
+interface Recorded {
+  method: string;
+  path: string;
+  headers: Record<string, string | string[] | undefined>;
+  body: unknown;
+}
+
+async function fixture(
+  handler: (call: Recorded, response: ServerResponse) => void | Promise<void>,
+): Promise<{ origin: string; calls: Recorded[]; close: () => Promise<void> }> {
+  const calls: Recorded[] = [];
+  const server: Server = createServer((request, response) => {
+    let raw = '';
+    request.on('data', (chunk) => (raw += chunk));
+    request.on('end', () => {
+      const call: Recorded = {
+        method: request.method ?? 'GET',
+        path: request.url ?? '/',
+        headers: request.headers,
+        body: raw.trim() === '' ? undefined : (JSON.parse(raw) as unknown),
+      };
+      calls.push(call);
+      void Promise.resolve(handler(call, response)).catch(() => {
+        response.writeHead(500);
+        response.end();
+      });
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    origin: `http://127.0.0.1:${port}`,
+    calls,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+function json(response: ServerResponse, status: number, body: unknown): void {
+  response.writeHead(status, { 'content-type': 'application/json' });
+  response.end(JSON.stringify(body));
+}
+
+function intent(overrides: Partial<CrossmintOrderIntent> = {}): CrossmintOrderIntent {
+  return {
+    orderIntentId: 'oi_1',
+    paymentMethodId: 'pm_1',
+    status: 'active',
+    amount: { total: '42.50', spent: '0.00', reserved: '0.00', available: '42.50', currency: 'USD' },
+    merchant: { name: 'Example Shop', url: 'https://shop.example.com', countryCode: 'US' },
+    rails: [
+      { rail: 'agentic-token', provider: 'vic', status: 'active', credentialFormats: ['card', 'network-token'] },
+      { rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] },
+    ],
+    ...overrides,
+  };
+}
+
+const CARD = { number: '4242424242424242', expirationMonth: 12, expirationYear: 2030, cvc: '123' };
+
+async function encryptedCard(card = CARD): Promise<string> {
+  const jwk = crossmintEncryptionPublicKey(ENCRYPTION_PEM);
+  const key = await crypto.subtle.importKey(
+    'jwk',
+    { kty: jwk.kty, n: jwk.n, e: jwk.e, alg: 'RSA-OAEP-256', ext: true },
+    { name: 'RSA-OAEP', hash: 'SHA-256' },
+    false,
+    ['encrypt'],
+  );
+  return new CompactEncrypt(new TextEncoder().encode(JSON.stringify(card)))
+    .setProtectedHeader({ alg: 'RSA-OAEP-256', enc: 'A256GCM', typ: 'JWE' })
+    .encrypt(key);
+}
+
+describe('Crossmint user JWT', () => {
+  it('signs an RS256 token Crossmint can verify against our JWKS', async () => {
+    const token = signCrossmintJwt({
+      projectId: 'proj_123',
+      privateKey: SIGNING_PEM,
+      userId: 'user_hash_abc',
+      kid: 'key_1',
+      now: 1_800_000_000_000,
+    });
+    const jwks = crossmintJwks(SIGNING_PEM, 'key_1');
+    assert.equal(jwks.keys.length, 1);
+    assert.equal(jwks.keys[0]!.kid, 'key_1');
+    assert.equal(jwks.keys[0]!.alg, 'RS256');
+    assert.equal(jwks.keys[0]!.use, 'sig');
+    const verified = await jwtVerify(token, createLocalJWKSet(jwks as never), {
+      issuer: 'proj_123',
+      audience: 'crossmint.com',
+    });
+    assert.equal(verified.payload.sub, 'user_hash_abc');
+    assert.equal(verified.payload.exp, 1_800_000_600);
+    assert.equal(verified.protectedHeader.alg, 'RS256');
+    assert.equal(verified.protectedHeader.kid, 'key_1');
+  });
+
+  it('refuses to sign without a project id or a user', () => {
+    assert.throws(
+      () => signCrossmintJwt({ projectId: '', privateKey: SIGNING_PEM, userId: 'u' }),
+      (error: unknown) => error instanceof CommerceError && error.code === 'invalid_input',
+    );
+    assert.throws(
+      () => signCrossmintJwt({ projectId: 'proj_123', privateKey: SIGNING_PEM, userId: ' ' }),
+      (error: unknown) => error instanceof CommerceError && error.code === 'invalid_input',
+    );
+  });
+});
+
+describe('CrossmintOrderIntentsClient', () => {
+  it('creates an order intent with the client key and the user JWT', async () => {
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent());
+        return;
+      }
+      json(response, 404, { message: 'not found' });
+    });
+    try {
+      const client = new CrossmintOrderIntentsClient({ clientKey: 'ck_1', baseUrl: server.origin });
+      const created = await client.createOrderIntent('jwt_1', {
+        paymentMethodId: 'pm_1',
+        amount: { value: '42.50', currency: 'usd' },
+        merchant: { name: 'Example Shop', url: 'https://shop.example.com', countryCode: 'US' },
+        description: 'Example Shop',
+        expiresAt: '2026-12-27T10:15:00.000Z',
+      });
+      assert.equal(created.orderIntentId, 'oi_1');
+      assert.equal(created.rails.length, 2);
+      const call = server.calls[0]!;
+      assert.equal(call.headers['x-api-key'], 'ck_1');
+      assert.equal(call.headers.authorization, 'Bearer jwt_1');
+      assert.deepEqual(call.body, {
+        paymentMethodId: 'pm_1',
+        amount: { value: '42.50', currency: 'USD' },
+        merchant: { name: 'Example Shop', url: 'https://shop.example.com', countryCode: 'US' },
+        description: 'Example Shop',
+        expiresAt: '2026-12-27T10:15:00.000Z',
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('mints a card-network credential without a public key and an encrypted card with one', async () => {
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents/oi_1/credentials') {
+        const body = call.body as { rail: string };
+        json(
+          response,
+          200,
+          body.rail === 'encrypted-card'
+            ? { id: 'cred_2', rail: 'encrypted-card', amount: { value: '42.50', currency: 'USD' }, credential: { format: 'card', value: 'jwe.compact.string' } }
+            : { id: 'cred_1', rail: 'agentic-token', provider: 'vic', amount: { value: '42.50', currency: 'USD' }, credential: { format: 'card', value: CARD } },
+        );
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const client = new CrossmintOrderIntentsClient({ clientKey: 'ck_1', baseUrl: server.origin });
+      const network = await client.mintCredential('jwt_1', 'oi_1', {
+        rail: 'agentic-token',
+        provider: 'vic',
+        amount: { value: '42.50', currency: 'USD' },
+      });
+      assert.equal(network.id, 'cred_1');
+      assert.deepEqual(server.calls[0]!.body, {
+        rail: 'agentic-token',
+        provider: 'vic',
+        amount: { value: '42.50', currency: 'USD' },
+        credential: { format: 'card' },
+      });
+
+      const publicKey = crossmintEncryptionPublicKey(ENCRYPTION_PEM);
+      const encrypted = await client.mintCredential('jwt_1', 'oi_1', {
+        rail: 'encrypted-card',
+        amount: { value: '42.50', currency: 'USD' },
+        publicKey,
+      });
+      assert.equal(encrypted.credential.value, 'jwe.compact.string');
+      assert.deepEqual(server.calls[1]!.body, {
+        rail: 'encrypted-card',
+        amount: { value: '42.50', currency: 'USD' },
+        credential: { format: 'card', publicKey },
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('maps the errors that need a person or a configuration change', async () => {
+    const server = await fixture((call, response) => {
+      if (call.path === '/order-intents/oi_cvc/credentials') {
+        json(response, 409, { error: true, code: 'ORDER_INTENT_CVC_RECOLLECTION_REQUIRED', message: 'Re-enter the card security code' });
+        return;
+      }
+      if (call.path === '/order-intents/oi_addon/credentials') {
+        json(response, 403, { error: true, code: 'project:addon.required', message: 'Encrypted card access is not enabled' });
+        return;
+      }
+      json(response, 401, { error: true, code: 'unauthorized', message: 'Invalid JWT' });
+    });
+    try {
+      const client = new CrossmintOrderIntentsClient({ clientKey: 'ck_1', baseUrl: server.origin });
+      await assert.rejects(
+        () => client.mintCredential('jwt_1', 'oi_cvc', { rail: 'encrypted-card', amount: { value: '1.00', currency: 'USD' } }),
+        (error: unknown) => {
+          assert.ok(error instanceof CommerceError);
+          assert.equal(error.code, 'approval_required');
+          assert.equal(error.details.crossmintCode, 'ORDER_INTENT_CVC_RECOLLECTION_REQUIRED');
+          return true;
+        },
+      );
+      await assert.rejects(
+        () => client.mintCredential('jwt_1', 'oi_addon', { rail: 'encrypted-card', amount: { value: '1.00', currency: 'USD' } }),
+        (error: unknown) => error instanceof CommerceError && error.code === 'merchant_unsupported',
+      );
+      await assert.rejects(
+        () => client.getOrderIntent('jwt_1', 'oi_other'),
+        (error: unknown) => error instanceof CommerceError && error.code === 'unauthorized',
+      );
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+describe('Crossmint rail choice', () => {
+  it('prefers an active card-network rail and falls back to the encrypted card', () => {
+    assert.equal(pickCardRail(intent())?.rail, 'agentic-token');
+    const encryptedOnly = intent({
+      rails: [
+        { rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] },
+        { rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] },
+      ],
+    });
+    assert.equal(pickCardRail(encryptedOnly)?.rail, 'encrypted-card');
+    const pendingOnly = intent({
+      rails: [{ rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] }],
+    });
+    assert.equal(pickCardRail(pendingOnly), null);
+    assert.equal(pendingCardRail(pendingOnly)?.rail, 'agentic-token');
+    assert.equal(pendingCardRail(intent()), null);
+  });
+});
+
+describe('CrossmintVault', () => {
+  function vaultFor(origin: string, options: { paymentMethod?: string | null; privateKey?: string } = {}) {
+    return new CrossmintVault({
+      clientKey: 'ck_1',
+      baseUrl: origin,
+      jwtFor: (userRefHash) => signCrossmintJwt({ projectId: 'proj_123', privateKey: SIGNING_PEM, userId: userRefHash }),
+      paymentMethodFor: () => (options.paymentMethod === undefined ? 'pm_1' : options.paymentMethod),
+      ...(options.privateKey ? { privateKey: options.privateKey } : {}),
+    });
+  }
+
+  const purchase = {
+    domain: 'shop.example.com',
+    merchantName: 'Example Shop',
+    countryCode: 'US',
+    pageUrl: 'https://shop.example.com/checkout',
+    total: moneyFromUnits(4250, 'USD'),
+    lineItems: [{ title: 'Sticker pack', quantity: 1, unitAmount: '42.50' }],
+    userRefHash: 'user_hash_abc',
+  };
+
+  it('creates an order intent for the merchant and the exact total', async () => {
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent());
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const vault = vaultFor(server.origin);
+      const prepared = await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1');
+      assert.deepEqual(prepared, { transactionId: 'oi_1', nextAction: 'payment_ready' });
+      const body = server.calls[0]!.body as Record<string, unknown>;
+      assert.equal(body.paymentMethodId, 'pm_1');
+      assert.deepEqual(body.amount, { value: '42.50', currency: 'USD' });
+      assert.deepEqual(body.merchant, { name: 'Example Shop', url: 'https://shop.example.com', countryCode: 'US' });
+      assert.equal(typeof body.expiresAt, 'string');
+      assert.match(String(body.expiresAt), /^\d{4}-\d{2}-\d{2}T/);
+      // The JWT names the user the card belongs to.
+      const token = String(server.calls[0]!.headers.authorization).replace(/^Bearer /, '');
+      const verified = await jwtVerify(token, createLocalJWKSet(crossmintJwks(SIGNING_PEM) as never), {
+        issuer: 'proj_123',
+        audience: 'crossmint.com',
+      });
+      assert.equal(verified.payload.sub, 'user_hash_abc');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('asks for verification when the only card rail is pending, and refuses without a saved card', async () => {
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent({
+          rails: [{ rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] }],
+        }));
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const vault = vaultFor(server.origin);
+      const prepared = await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1');
+      assert.deepEqual(prepared, { transactionId: 'oi_1', nextAction: 'verification_required' });
+
+      const noCard = vaultFor(server.origin, { paymentMethod: null });
+      await assert.rejects(
+        () => noCard.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'),
+        (error: unknown) => error instanceof CommerceError && error.code === 'approval_required',
+      );
+      await assert.rejects(
+        () => vault.prepare(purchase, moneyFromUnits(1000, 'USD'), 'order_1'),
+        (error: unknown) => error instanceof CommerceError && error.code === 'spend_cap',
+      );
+      await assert.rejects(
+        () => vault.prepare({ ...purchase, userRefHash: undefined }, moneyFromUnits(5000, 'USD'), 'order_1'),
+        (error: unknown) => error instanceof CommerceError && error.code === 'invalid_input',
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('mints a card-network credential for the exact amount', async () => {
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent());
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        json(response, 200, intent());
+        return;
+      }
+      if (call.method === 'POST' && call.path === '/order-intents/oi_1/credentials') {
+        json(response, 200, {
+          id: 'cred_1',
+          rail: 'agentic-token',
+          provider: 'vic',
+          amount: { value: '42.50', currency: 'USD' },
+          credential: { format: 'card', value: CARD },
+        });
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const vault = vaultFor(server.origin);
+      await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1');
+      const card = await vault.placeholder('oi_1', moneyFromUnits(4250, 'USD'));
+      assert.deepEqual(card, {
+        number: '4242424242424242',
+        expMonth: '12',
+        expYear: '2030',
+        cvc: '123',
+        injectionRef: 'cred_1',
+      });
+      const mint = server.calls.find((call) => call.path === '/order-intents/oi_1/credentials');
+      assert.deepEqual(mint?.body, {
+        rail: 'agentic-token',
+        provider: 'vic',
+        amount: { value: '42.50', currency: 'USD' },
+        credential: { format: 'card' },
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('decrypts the encrypted-card fallback to the saved card', async () => {
+    const jwe = await encryptedCard();
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent({
+          rails: [
+            { rail: 'agentic-token', provider: 'vic', status: 'error', credentialFormats: ['card'], error: { code: 'CARD_RAIL_UNAVAILABLE' } },
+            { rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] },
+          ],
+        }));
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        json(response, 200, intent({
+          rails: [{ rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] }],
+        }));
+        return;
+      }
+      if (call.method === 'POST' && call.path === '/order-intents/oi_1/credentials') {
+        json(response, 200, {
+          id: 'cred_2',
+          rail: 'encrypted-card',
+          amount: { value: '42.50', currency: 'USD' },
+          credential: { format: 'card', value: jwe },
+        });
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const vault = vaultFor(server.origin, { privateKey: ENCRYPTION_PEM });
+      const prepared = await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1');
+      assert.equal(prepared.nextAction, 'payment_ready');
+      const card = await vault.placeholder('oi_1', moneyFromUnits(4250, 'USD'));
+      assert.deepEqual(card, {
+        number: '4242424242424242',
+        expMonth: '12',
+        expYear: '2030',
+        cvc: '123',
+        injectionRef: 'cred_2',
+      });
+      const mint = server.calls.find((call) => call.path === '/order-intents/oi_1/credentials');
+      const body = mint?.body as { credential: { publicKey: { kty: string; n: string; e: string } } };
+      assert.equal(body.credential.publicKey.kty, 'RSA');
+      assert.equal(body.credential.publicKey.e, 'AQAB');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('refuses the encrypted-card rail when no key pair is configured', async () => {
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent({ rails: [{ rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] }] }));
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        json(response, 200, intent({ rails: [{ rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] }] }));
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const vault = vaultFor(server.origin);
+      await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1');
+      await assert.rejects(
+        () => vault.placeholder('oi_1', moneyFromUnits(4250, 'USD')),
+        (error: unknown) => error instanceof CommerceError && error.code === 'merchant_unsupported',
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('refuses to mint for an order intent it did not create', async () => {
+    const server = await fixture((_call, response) => json(response, 404, {}));
+    try {
+      const vault = vaultFor(server.origin);
+      await assert.rejects(
+        () => vault.placeholder('oi_unknown', moneyFromUnits(4250, 'USD')),
+        (error: unknown) => error instanceof CommerceError && error.code === 'not_found',
+      );
+      assert.equal(await vault.status('oi_unknown'), 'unknown');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('reads paid, pending and failed from the order intent amount and status', async () => {
+    let current = intent({ amount: { total: '42.50', spent: '0.00', reserved: '42.50', available: '0.00', currency: 'USD' } });
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent());
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        json(response, 200, current);
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const vault = vaultFor(server.origin);
+      await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1');
+      assert.equal(await vault.status('oi_1'), 'pending');
+      current = intent({ amount: { total: '42.50', spent: '42.50', reserved: '0.00', available: '0.00', currency: 'USD' } });
+      assert.equal(await vault.status('oi_1'), 'paid');
+      current = intent({ status: 'expired', amount: { total: '42.50', spent: '0.00', reserved: '0.00', available: '42.50', currency: 'USD' } });
+      assert.equal(await vault.status('oi_1'), 'failed');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('decrypts a card encrypted to the public key and rejects a wrong key', async () => {
+    const jwe = await encryptedCard();
+    assert.deepEqual(await decryptCrossmintCard(jwe, ENCRYPTION_PEM), CARD);
+    const other = rsa().privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    await assert.rejects(
+      () => decryptCrossmintCard(jwe, other),
+      (error: unknown) => error instanceof CommerceError && error.code === 'merchant_unsupported',
+    );
+  });
+});
+
+describe('vaultFromEnv for Crossmint', () => {
+  const base = {
+    COMMERCE_CARD_VAULT: 'crossmint',
+    CROSSMINT_CLIENT_API_KEY: 'ck_1',
+    CROSSMINT_PROJECT_ID: 'proj_123',
+    CROSSMINT_JWT_PRIVATE_KEY: SIGNING_PEM,
+  };
+
+  it('is off until the key, the project and the signing key are all set', () => {
+    assert.equal(vaultFromEnv({}).id, 'none');
+    assert.equal(vaultFromEnv({ COMMERCE_CARD_VAULT: 'crossmint' }).id, 'none');
+    assert.equal(vaultFromEnv({ ...base, CROSSMINT_PROJECT_ID: '' }).id, 'none');
+    assert.equal(vaultFromEnv({ ...base, CROSSMINT_JWT_PRIVATE_KEY: '' }).id, 'none');
+    const vault = vaultFromEnv(base);
+    assert.equal(vault.id, 'crossmint');
+    assert.ok(vault instanceof CrossmintVault);
+    assert.equal(vaultFromEnv({ ...base, COMMERCE_CARD_VAULT: 'none' }) instanceof DisabledVault, true);
+  });
+});
