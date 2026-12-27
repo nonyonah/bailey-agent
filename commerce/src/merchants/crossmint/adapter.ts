@@ -305,7 +305,7 @@ export class CrossmintAdapter implements MerchantAdapter {
     });
   }
 
-  async quote(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms> {
+  async quote(request: QuoteRequest, context: MerchantContext, attempt = 0): Promise<QuoteTerms> {
     const { url } = parseCrossmintItemId(request.itemId);
     const details = detailsFrom(request);
     const userId = context.userId;
@@ -361,11 +361,14 @@ export class CrossmintAdapter implements MerchantAdapter {
       return this.#termsFromPayment(request, run.requiredAction.request.interaction, details);
     }
     if (run.status === 'succeeded') {
+      // The run is spent: a new quote starts a new checkout.
       this.#runs.delete(key);
-      throw new CommerceError('conflict', 'this checkout has already been paid; start a new quote for another purchase', {
-        run_id: entry.runId,
-      });
+      if (attempt >= 1) {
+        throw new CommerceError('conflict', 'the checkout finished before it could be quoted; try again', { run_id: entry.runId });
+      }
+      return this.quote(request, context, attempt + 1);
     }
+    this.#runs.delete(key);
     throw this.#finalError(run, entry.runId);
   }
 
@@ -386,14 +389,8 @@ export class CrossmintAdapter implements MerchantAdapter {
     const userId = context.userId;
     const deadline = Date.now() + this.#waitMs;
     let run = await this.#advance(userId, entry, deadline);
-    if (run.status === 'succeeded') {
-      this.#runs.delete(key);
-      return this.#placed(run, url, entry.runId);
-    }
-    if (isFinalCheckout(run.status)) {
-      this.#runs.delete(key);
-      throw this.#finalError(run, entry.runId);
-    }
+    if (run.status === 'succeeded') return this.#placed(run, url, entry.runId);
+    if (isFinalCheckout(run.status)) throw this.#finalError(run, entry.runId);
 
     // The checkout is at the payment step. Each payment request is answered with
     // an order intent for its exact amount; a merchant that reprices within the
@@ -459,24 +456,12 @@ export class CrossmintAdapter implements MerchantAdapter {
         const id = current.requiredAction?.requestId;
         return id !== undefined && id !== requestId && !entry.answered.has(id);
       }, true);
-      if (run.status === 'succeeded') {
-        this.#runs.delete(key);
-        return this.#placed(run, url, entry.runId);
-      }
-      if (isFinalCheckout(run.status)) {
-        this.#runs.delete(key);
-        throw this.#finalError(run, entry.runId);
-      }
+      if (run.status === 'succeeded') return this.#placed(run, url, entry.runId);
+      if (isFinalCheckout(run.status)) throw this.#finalError(run, entry.runId);
       if (run.status === 'awaiting_input' && isFormInteraction(run.requiredAction?.request?.interaction)) {
         run = await this.#advance(userId, entry, deadline);
-        if (run.status === 'succeeded') {
-          this.#runs.delete(key);
-          return this.#placed(run, url, entry.runId);
-        }
-        if (isFinalCheckout(run.status)) {
-          this.#runs.delete(key);
-          throw this.#finalError(run, entry.runId);
-        }
+        if (run.status === 'succeeded') return this.#placed(run, url, entry.runId);
+        if (isFinalCheckout(run.status)) throw this.#finalError(run, entry.runId);
       }
     }
     throw new CommerceError('outcome_unknown', 'the checkout is still running; read the order again before trying anything else', {

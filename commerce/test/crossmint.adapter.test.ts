@@ -60,8 +60,9 @@ interface Script {
   profileStatus?: number;
 }
 
-async function fixture(script: Script): Promise<{ origin: string; calls: Recorded[]; close: () => Promise<void>; script: Script }> {
+async function fixture(script: Script): Promise<{ origin: string; calls: Recorded[]; close: () => Promise<void>; script: Script; runs: Map<string, CrossmintCheckoutRun> }> {
   const calls: Recorded[] = [];
+  const runs = new Map<string, CrossmintCheckoutRun>();
   let created = 0;
   const server: Server = createServer((request, response) => {
     let raw = '';
@@ -88,24 +89,35 @@ async function fixture(script: Script): Promise<{ origin: string; calls: Recorde
       }
       if (request.method === 'POST' && path === '/') {
         created += 1;
-        script.run = { ...script.run, runId: `run_${created}` };
-        json(200, { runId: script.run.runId });
+        const runId = `run_${created}`;
+        runs.set(runId, { ...script.run, runId });
+        json(200, { runId });
         return;
       }
-      if (request.method === 'GET' && path === `/${script.run.runId}`) {
-        json(200, script.run);
-        return;
-      }
-      if (request.method === 'POST' && path === `/${script.run.runId}/messages`) {
-        const next = script.onMessage?.(body as never);
-        if (next) script.run = next;
-        json(200, { messageId: 'msg_1', status: 'accepted' });
-        return;
-      }
-      if (request.method === 'POST' && path === `/${script.run.runId}/cancel`) {
-        response.writeHead(202);
-        response.end();
-        return;
+      const match = /^\/(run_\d+)(\/messages|\/cancel)?$/.exec(path);
+      if (match) {
+        const runId = match[1] as string;
+        const current = runs.get(runId);
+        if (!current) {
+          json(404, { message: 'not found' });
+          return;
+        }
+        if (request.method === 'GET' && !match[2]) {
+          json(200, current);
+          return;
+        }
+        if (request.method === 'POST' && match[2] === '/messages') {
+          const next = script.onMessage?.(body as never);
+          if (next) runs.set(runId, { ...next, runId });
+          json(200, { messageId: 'msg_1', status: 'accepted' });
+          return;
+        }
+        if (request.method === 'POST' && match[2] === '/cancel') {
+          runs.set(runId, { ...current, status: 'cancelled' });
+          response.writeHead(202);
+          response.end();
+          return;
+        }
       }
       json(404, { message: 'not found' });
     });
@@ -116,6 +128,7 @@ async function fixture(script: Script): Promise<{ origin: string; calls: Recorde
     origin: `http://127.0.0.1:${port}`,
     calls,
     script,
+    runs,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
@@ -543,7 +556,6 @@ describe('CrossmintAdapter quote', () => {
       );
       assert.equal(placed.merchantOrderId, 'EX-1001');
       // The same link for a different address: the paid run is replaced, not refused.
-      server.script.run = paymentRun();
       const terms2 = await adapter.quote(
         quoteRequest({ delivery: { type: 'address', address: { ...address, street: '7 Ogui Road' } } }),
         context,
@@ -768,7 +780,7 @@ describe('CrossmintAdapter startOrder', () => {
       );
       assert.equal(paid, true);
       // The run now reports the receipt; reading again must not mint a second intent.
-      server.script.run = succeededRun();
+      server.runs.set('run_1', succeededRun());
       const placed = await adapter.startOrder(request, context);
       assert.equal(placed.merchantOrderId, 'EX-1001');
       assert.equal(vaultCalls.length, 1);
@@ -796,6 +808,60 @@ describe('CrossmintAdapter startOrder', () => {
           ),
         (error: unknown) => error instanceof CommerceError && error.code === 'payment_failed',
       );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('answers a retried startOrder with the same outcome after a reconciliation failure', async () => {
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) =>
+        body.parts[0]?.response?.kind === 'payment'
+          ? { runId: 'run_1', status: 'failed', reason: 'reconciliation_required' }
+          : null,
+    });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const terms = await adapter.quote(quoteRequest(), context);
+      const request: StartOrderRequest = {
+        terms,
+        approvalUrl: 'https://bailey.example/approve?order=ord_1',
+        maxSpend: moneyFromUnits(5000, 'USD'),
+        userRefHash: 'user_hash_abc',
+      };
+      await assert.rejects(
+        () => adapter.startOrder(request, context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'outcome_unknown',
+      );
+      // The retry reads the same run and gets the same answer, not a conflict.
+      await assert.rejects(
+        () => adapter.startOrder(request, context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'outcome_unknown',
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('answers a retried startOrder with the same placed reference', async () => {
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) => (body.parts[0]?.response?.kind === 'payment' ? succeededRun() : null),
+    });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const terms = await adapter.quote(quoteRequest(), context);
+      const request: StartOrderRequest = {
+        terms,
+        approvalUrl: 'https://bailey.example/approve?order=ord_1',
+        maxSpend: moneyFromUnits(5000, 'USD'),
+        userRefHash: 'user_hash_abc',
+      };
+      const first = await adapter.startOrder(request, context);
+      const second = await adapter.startOrder(request, context);
+      assert.deepEqual(second, first);
+      assert.equal(second.merchantOrderId, 'EX-1001');
     } finally {
       await server.close();
     }
