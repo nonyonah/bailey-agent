@@ -11,7 +11,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createApiServer } from '../src/api/server.ts';
-import { AdapterRegistry, type MerchantAdapter, type QuoteTerms } from '../src/core/merchant.ts';
+import { AdapterRegistry, type MerchantAdapter, type QuoteRequest, type QuoteTerms, type StartOrderRequest } from '../src/core/merchant.ts';
 import { Store } from '../src/core/store.ts';
 import { parseMoney } from '../src/core/money.ts';
 import { CommerceError } from '../src/core/errors.ts';
@@ -390,6 +390,69 @@ describe('the cinema adapter pays on the cinema payment page', () => {
         return true;
       },
     );
+  });
+
+  it('pays a Genesis card order through Crossmint when it is configured', async () => {
+    const genesisTerms = (): QuoteTerms => ({
+      ...termsFor('card'),
+      itemId: 'cinema:genesis:uyo',
+      title: 'Genesis Ibom Tropicana. AVENGERS: DOOMSDAY. 2026-12-25 19:40.',
+      cinema: {
+        branchId: 'cinema:genesis:uyo',
+        perfcode: '3340',
+        bookUrl: 'https://genesiscinemas.com/ibom-tropicana-mall-uyo/booknow/3340/',
+        film: 'AVENGERS: DOOMSDAY',
+        date: '2026-12-25',
+        time: '19:40',
+        tickets: [{ name: 'GC 3 TICKET ONLY', quantity: 1 }],
+        snacks: [],
+        guest: GUEST,
+      },
+    });
+    const calls: Array<{ kind: 'quote' | 'startOrder'; request: QuoteRequest | StartOrderRequest }> = [];
+    const crossmint = {
+      quote: async (request: QuoteRequest) => {
+        calls.push({ kind: 'quote', request });
+        return {
+          ...termsFor('card'),
+          merchant: 'crossmint',
+          itemId: request.itemId,
+          total: naira('24200.00'),
+          subtotal: naira('24000.00'),
+          fees: { delivery: { currency: 'NGN', units: 0 }, service: { currency: 'NGN', units: 0 }, other: [naira('200.00')] },
+        } as QuoteTerms;
+      },
+      startOrder: async (request: StartOrderRequest) => {
+        calls.push({ kind: 'startOrder', request });
+        return { merchantOrderId: 'GEN-24200' };
+      },
+    };
+    const cinema = new CinemaAdapter({ crossmint: () => crossmint });
+    const order = {
+      id: `ord_${'d'.repeat(24)}`,
+      merchant: 'cinema',
+      title: 'Genesis Ibom Tropicana. AVENGERS: DOOMSDAY.',
+      quantity: 1,
+      total: naira('24000.00'),
+      maxSpend: naira('25000.00'),
+      approval: { challengeId: 'vault_ord', verifiedAt: Date.now(), termsHash: 'h'.repeat(43) },
+      merchantOrderRef: null,
+      statusUrl: null,
+    } as unknown as Parameters<CinemaAdapter['payByCard']>[0];
+    const result = await cinema.payByCard(order, { userId: 'u', city: 'Uyo', device: 'desktop' }, vault, undefined, genesisTerms());
+    assert.equal(result.kind, 'paid');
+    assert.equal(result.merchantOrderRef, 'GEN-24200');
+    assert.equal(result.amount?.units, 2_420_000);
+    const quoteCall = calls.find((call) => call.kind === 'quote');
+    const request = quoteCall?.request as QuoteRequest;
+    assert.equal(request.itemId, 'crossmint:https://genesiscinemas.com/ibom-tropicana-mall-uyo/booknow/3340/');
+    assert.equal(request.quantity, 1);
+    assert.equal(request.showing?.film, 'AVENGERS: DOOMSDAY');
+    assert.equal(request.showing?.tickets, 1);
+    assert.equal(request.showing?.ticketType, 'GC 3 TICKET ONLY');
+    assert.equal(request.guest?.email, 'ada@example.com');
+    const startCall = calls.find((call) => call.kind === 'startOrder');
+    assert.equal((startCall?.request as StartOrderRequest).maxSpend.units, 2_500_000);
   });
 });
 

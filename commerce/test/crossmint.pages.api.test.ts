@@ -165,6 +165,27 @@ describe('the Crossmint vault pages', () => {
     return String(created.body.order_id);
   }
 
+  it('hands out the Crossmint card page from vault_status and vault_link', async () => {
+    const status = await call(`/v1/vault/card?user_ref=${encodeURIComponent(USER_REF)}`);
+    assert.equal(status.status, 200, JSON.stringify(status.body));
+    assert.equal(status.body.vault, 'crossmint');
+    assert.match(String(status.body.page_url), /\/crossmint\/card\?/);
+    const link = new URL(String(status.body.page_url));
+    assert.equal(
+      readCrossmintCardLink({
+        secret: approvalSecret,
+        userRefHash: link.searchParams.get('u') ?? '',
+        until: link.searchParams.get('until') ?? '',
+        sig: link.searchParams.get('sig') ?? '',
+      }).ok,
+      true,
+    );
+    assert.ok(Array.isArray(status.body.cards));
+    const session = await call('/v1/vault/session', { user_ref: USER_REF });
+    assert.equal(session.status, 200, JSON.stringify(session.body));
+    assert.match(String(session.body.url), /\/crossmint\/card\?/);
+  });
+
   it('serves both pages as the app shell', async () => {
     const card = await fetch(`${base}/crossmint/card?u=u_${'a'.repeat(22)}&until=9999999999&sig=${'0'.repeat(40)}`);
     assert.equal(card.status, 200);

@@ -2906,8 +2906,22 @@ export function createApiServer(options: ApiOptions) {
     // one person's card; none of them is reachable from another person's ref.
     if (path === '/v1/vault/session' && method === 'POST') {
       const body = await readBody(request);
-      if (!options.vaultSessions) throw new CommerceError('merchant_unsupported', 'card storage is not configured');
       const userRefHash = store.userRefHash(userRefOf(body, true) as string, options.userSalt);
+      if (!options.vaultSessions) {
+        // A Crossmint vault has no Agentcard session page: the signed Crossmint
+        // card page is where the person adds a card or picks one they saved.
+        const crossmintVault = crossmintVaultOf();
+        if (crossmintVault === null) throw new CommerceError('merchant_unsupported', 'card storage is not configured');
+        const link = crossmintCardLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
+        send(response, 200, {
+          id: `crossmint_${userRefHash.slice(2, 14)}`,
+          url: link.url,
+          expires_at: link.expires_at,
+          test_mode: false,
+          instruction: 'Send this link to the person as a message of its own. They add a card in Crossmint\'s vault themselves, or pick one they saved; never ask them for card details here.',
+        });
+        return;
+      }
       const session = await options.vaultSessions.create(userRefHash);
       const expiresAt = Date.parse(session.expires_at);
       await store.rememberVaultSession({
@@ -3047,16 +3061,32 @@ export function createApiServer(options: ApiOptions) {
         });
       }
       const limits = vaultPageLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
+      // A deployment whose card vault is Crossmint has no Agentcard session page:
+      // the person's own signed Crossmint card page is where they add a card or
+      // pick one of the cards they saved, so that is the page_url they get.
+      const crossmintVault = crossmintVaultOf();
+      const crossmintCards = crossmintVault !== null ? await store.crossmintCards(userRefHash).catch(() => []) : [];
+      const crossmintCard = session === null && crossmintVault !== null
+        ? crossmintCardLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at })
+        : null;
+      const pageUrl = session !== null ? session.url : crossmintCard?.url ?? null;
+      const pageExpiresAt = session !== null ? session.expires_at : crossmintCard?.expires_at ?? null;
       send(response, 200, {
         ...(stored
           ? { linked: true, user_id: stored.userId, test_mode: stored.testMode, linked_at: new Date(stored.linkedAt).toISOString() }
-          : { linked: false, user_id: null }),
+          : { linked: crossmintCards.length > 0, user_id: null }),
+        ...(crossmintVault === null
+          ? {}
+          : {
+              vault: 'crossmint',
+              cards: crossmintCards.map((card) => ({ payment_method_id: card.paymentMethodId, linked_at: new Date(card.linkedAt).toISOString() })),
+            }),
         // The card's own page, or nothing at all. Bailey's limits page is not a
         // substitute: it moves the transfer and stock sliders, so handing it out for
         // a card purchase lands the person on a page that cannot add their card.
-        page_url: session !== null ? session.url : null,
-        page_expires_at: session !== null ? session.expires_at : null,
-        ...(session === null
+        page_url: pageUrl,
+        page_expires_at: pageExpiresAt,
+        ...(pageUrl === null
           ? { page_error: 'the vault did not open a card page; ask again in a moment, and use limits_url only for the Bailey limits' }
           : {}),
         limits_url: limits.url,
@@ -3513,7 +3543,9 @@ export function createApiServer(options: ApiOptions) {
             ? {
                 next_step: terms.paymentMethod === 'account'
                   ? 'No approval page is opened for this cinema: call POST /v1/orders/:id/place-transfer to create the booking and get the cinema\'s review basket link. Send that link to the person as a message of its own; they confirm and pay there by card or bank transfer. Nothing is paid until they do.'
-                  : 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to create the booking and get the cinema\'s payment page link. Send that link to the person as a message of its own; they confirm and pay there by card or bank transfer. Nothing is paid until they do.',
+                  : crossmintVaultOf() !== null
+                    ? 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to pay it through Crossmint with the card in the Crossmint vault. Nothing is paid until the card pays.'
+                    : 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to create the booking and get the cinema\'s payment page link. Send that link to the person as a message of its own; they confirm and pay there by card or bank transfer. Nothing is paid until they do.',
               }
             : terms.paymentMethod === 'account'
             ? {

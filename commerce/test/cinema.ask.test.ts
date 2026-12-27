@@ -418,7 +418,7 @@ describe('cinema quote', () => {
         quantity: 1,
         mode: 'handoff',
         delivery,
-        paymentMethod: 'account',
+        paymentMethod: 'card',
         showing: { film: 'HEXED', date: '2026-12-25', time: '09:30', tickets: 2, ticketType: 'GC DELUXE', snack: 'none' },
         guest: { name: 'Ada Okonkwo', firstName: 'Ada', lastName: 'Okonkwo', email: 'ada@example.com', phone: '+2348012345678' },
       },
@@ -427,6 +427,37 @@ describe('cinema quote', () => {
     assert.equal(terms.total.units, 2_400_000);
     const { cinema: _booking, ...publicTerms } = terms;
     assert.equal(JSON.stringify(publicTerms).includes('http'), false);
+  });
+
+  it('offers Genesis card only: a bank transfer asks for card instead', async () => {
+    const cinema = new CinemaAdapter({
+      now: () => 1_700_000_000_000,
+      genesisQuote: async () => ({
+        perfcode: '16406',
+        bookUrl: 'https://genesiscinemas.com/lekki-purple/booknow/16406/',
+        tickets: [{ name: 'GC DELUXE', naira: '12000.00', code: '7YJ' }],
+      }),
+    });
+    await assert.rejects(
+      cinema.quote(
+        {
+          itemId: 'cinema:genesis:lekki-purple',
+          quantity: 1,
+          mode: 'handoff',
+          delivery,
+          paymentMethod: 'account',
+          showing: { film: 'HEXED', date: '2026-12-25', time: '09:30', tickets: 2, ticketType: 'GC DELUXE', snack: 'none' },
+          guest: { name: 'Ada Okonkwo', firstName: 'Ada', lastName: 'Okonkwo', email: 'ada@example.com', phone: '+2348012345678' },
+        },
+        context,
+      ),
+      (error: CommerceError) => {
+        assert.equal(error.details.needs, 'answer');
+        assert.match(String(error.details.ask), /Genesis can only be paid by card here/);
+        assert.match(String(error.details.ask), /do not offer bank transfer/);
+        return true;
+      },
+    );
   });
 
   it('still refuses to invent a price after they have answered', async () => {

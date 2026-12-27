@@ -392,7 +392,10 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   );
   // Genesis and Viva. Filmhouse is off until its bot wall is solved. A search names the branches near the person.
   // A quote asks for every text field and does not invent a ticket price.
-  registry.register(new CinemaAdapter({ provider }));
+  // Genesis's card payment runs through Crossmint when it is configured (its own
+  // booking steps sit behind a bot wall); the adapter is registered below.
+  let crossmintAdapter: CrossmintAdapter | null = null;
+  registry.register(new CinemaAdapter({ provider, crossmint: () => crossmintAdapter }));
   // Hotels, flights and the rest of travel are opencommerce. Booking.com is not used.
   // Flights stay there until a Wakanow API key arrives.
   // The page adapter is not registered: its search never returned a fare, and a
@@ -496,32 +499,31 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     const crossmintEncryptedKey = String(env.CROSSMINT_ENCRYPTED_CARD_PRIVATE_KEY ?? '').trim();
     const crossmintVaultReady =
       crossmintClientKey !== '' && crossmintProjectId !== '' && crossmintJwtKey !== '';
-    registry.register(
-      new CrossmintAdapter({
-        client: new CrossmintCheckoutsClient({
-          serverKey: crossmintKey,
-          ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
-          timeoutMs: Number(env.COMMERCE_CROSSMINT_HTTP_TIMEOUT_MS ?? 30_000),
-        }),
-        vault: crossmintVaultReady
-          ? new CrossmintVault({
-              clientKey: crossmintClientKey,
-              jwtFor: (userRefHash) =>
-                signCrossmintJwt({ projectId: crossmintProjectId, privateKey: crossmintJwtKey, userId: userRefHash, ...(kid ? { kid } : {}) }),
-              paymentMethodFor: async (userRefHash) => (await store.crossmintCard(userRefHash))?.paymentMethodId ?? null,
-              ...(crossmintEncryptedKey ? { privateKey: crossmintEncryptedKey } : {}),
-              ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
-              fetchImpl: fetch,
-            })
-          : new DisabledVault(),
-        quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
-        waitMs: crossmintTimeoutMs,
-        maxCost: {
-          ...(env.COMMERCE_CROSSMINT_MAX_COST_USD ? { USD: env.COMMERCE_CROSSMINT_MAX_COST_USD } : {}),
-          ...(env.COMMERCE_CROSSMINT_MAX_COST_NGN ? { NGN: env.COMMERCE_CROSSMINT_MAX_COST_NGN } : {}),
-        },
+    crossmintAdapter = new CrossmintAdapter({
+      client: new CrossmintCheckoutsClient({
+        serverKey: crossmintKey,
+        ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
+        timeoutMs: Number(env.COMMERCE_CROSSMINT_HTTP_TIMEOUT_MS ?? 30_000),
       }),
-    );
+      vault: crossmintVaultReady
+        ? new CrossmintVault({
+            clientKey: crossmintClientKey,
+            jwtFor: (userRefHash) =>
+              signCrossmintJwt({ projectId: crossmintProjectId, privateKey: crossmintJwtKey, userId: userRefHash, ...(kid ? { kid } : {}) }),
+            paymentMethodFor: async (userRefHash) => (await store.crossmintCard(userRefHash))?.paymentMethodId ?? null,
+            ...(crossmintEncryptedKey ? { privateKey: crossmintEncryptedKey } : {}),
+            ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
+            fetchImpl: fetch,
+          })
+        : new DisabledVault(),
+      quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
+      waitMs: crossmintTimeoutMs,
+      maxCost: {
+        ...(env.COMMERCE_CROSSMINT_MAX_COST_USD ? { USD: env.COMMERCE_CROSSMINT_MAX_COST_USD } : {}),
+        ...(env.COMMERCE_CROSSMINT_MAX_COST_NGN ? { NGN: env.COMMERCE_CROSSMINT_MAX_COST_NGN } : {}),
+      },
+    });
+    registry.register(crossmintAdapter);
   }
 
   return {
