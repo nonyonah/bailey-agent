@@ -218,6 +218,11 @@ describe('the Crossmint vault pages', () => {
     assert.equal(sessionBody.client_key, 'ck_test_123');
     assert.equal(sessionBody.jwt, `jwt_${u}`);
     assert.equal(sessionBody.expires_in, 600);
+    // The page names the JWKS URL the Crossmint console must point at when the
+    // token cannot be verified.
+    assert.equal(sessionBody.jwks_url, `${base}/.well-known/jwks.json`);
+    const health = (await (await fetch(`${base}/healthz`)).json()) as Record<string, unknown>;
+    assert.equal(health.crossmint_jwks, false, 'no signing key is configured on this test deployment');
 
     const filed = await fetch(`${base}/crossmint/cards`, {
       method: 'POST',
@@ -299,6 +304,7 @@ describe('the Crossmint vault pages', () => {
     assert.equal(body.order_intent.orderIntentId, 'oi_1');
     assert.equal(body.client_key, 'ck_test_123');
     assert.equal(body.jwt, `jwt_${u}`);
+    assert.equal(body.jwks_url, `${base}/.well-known/jwks.json`);
     assert.deepEqual(seenIntents.at(-1), { userRefHash: u, orderIntentId: 'oi_1' });
 
     // The same signature does not open a different intent.

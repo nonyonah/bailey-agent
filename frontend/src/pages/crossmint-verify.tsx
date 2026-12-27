@@ -6,6 +6,7 @@ import {
 } from "@crossmint/client-sdk-react-ui";
 import { FlowCard, FlowDone, FlowProblem } from "@/flow/parts";
 import { FlowShell } from "@/flow/shell";
+import { explainCrossmint } from "@/lib/crossmint";
 
 /**
  * The page a person opens to approve one card allowance with their passkey.
@@ -28,7 +29,7 @@ export function CrossmintVerifyPage() {
   const query = new URLSearchParams({ u, until, sig }).toString();
   const [stage, setStage] = useState<Stage>("loading");
   const [problem, setProblem] = useState<string | null>(null);
-  const [session, setSession] = useState<{ clientKey: string; jwt: string; orderIntent: OrderIntent } | null>(null);
+  const [session, setSession] = useState<{ clientKey: string; jwt: string; orderIntent: OrderIntent; jwksUrl?: string } | null>(null);
 
   useEffect(() => {
     document.title = "Approve a card payment with Bailey";
@@ -56,6 +57,7 @@ export function CrossmintVerifyPage() {
           order_intent?: OrderIntent;
           client_key?: string;
           jwt?: string;
+          jwks_url?: string;
           message?: string;
         };
         if (!live) return;
@@ -64,7 +66,7 @@ export function CrossmintVerifyPage() {
           setStage("closed");
           return;
         }
-        setSession({ clientKey: body.client_key, jwt: body.jwt, orderIntent: body.order_intent });
+        setSession({ clientKey: body.client_key, jwt: body.jwt, orderIntent: body.order_intent, ...(body.jwks_url ? { jwksUrl: body.jwks_url } : {}) });
         setStage("verify");
       } catch {
         if (live) {
@@ -100,7 +102,7 @@ export function CrossmintVerifyPage() {
                 setStage("done");
               }}
               onVerificationError={(error) => {
-                setProblem(error instanceof Error ? error.message : "The approval did not go through. Try again.");
+                setProblem(explainCrossmint(error instanceof Error ? error.message : "The approval did not go through. Try again.", session.jwksUrl));
               }}
             />
           </CrossmintProvider>
