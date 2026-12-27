@@ -161,6 +161,9 @@ CREATE TABLE IF NOT EXISTS vault_card_limits (
   summary TEXT NOT NULL DEFAULT '', updated_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS crossmint_cards (
   user_ref_hash TEXT PRIMARY KEY, payment_method_id TEXT NOT NULL, linked_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS crossmint_payment_methods (
+  user_ref_hash TEXT NOT NULL, payment_method_id TEXT NOT NULL, linked_at BIGINT NOT NULL,
+  PRIMARY KEY (user_ref_hash, payment_method_id));
 CREATE TABLE IF NOT EXISTS webhook_events (
   id TEXT PRIMARY KEY, source TEXT NOT NULL, received_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS repeat_grants (
@@ -554,6 +557,9 @@ export class Store {
       ALTER TABLE developers ADD COLUMN IF NOT EXISTS revoked_at BIGINT;
       ALTER TABLE stock_limits ADD COLUMN IF NOT EXISTS shop_per_order TEXT NOT NULL DEFAULT '50000.00';
       ALTER TABLE stock_limits ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'NGN';
+      INSERT INTO crossmint_payment_methods(user_ref_hash, payment_method_id, linked_at)
+        SELECT user_ref_hash, payment_method_id, linked_at FROM crossmint_cards
+        ON CONFLICT (user_ref_hash, payment_method_id) DO NOTHING;
     `);
   }
 
@@ -1902,15 +1908,27 @@ export class Store {
     return { userId: row.user_id, testMode: Number(row.test_mode) === 1, linkedAt: num(row.linked_at) };
   }
 
-  /** The Crossmint saved card (a `pm_...` payment method) a person linked, kept apart from the other vaults' user ids. */
+  /**
+   * A Crossmint saved card (a `pm_...` payment method) a person linked, kept apart
+   * from the other vaults' user ids. Every card the person saved is kept in
+   * `crossmint_payment_methods`; `crossmint_cards` names the one to pay with next,
+   * so the newest card is the default and an older one can be picked again.
+   */
   async linkCrossmintCard(input: { userRefHash: string; paymentMethodId: string; at?: number }): Promise<void> {
+    const at = input.at ?? Date.now();
+    await this.#all(
+      `INSERT INTO crossmint_payment_methods(user_ref_hash,payment_method_id,linked_at) VALUES($1,$2,$3)
+       ON CONFLICT (user_ref_hash, payment_method_id) DO UPDATE SET linked_at=excluded.linked_at`,
+      [input.userRefHash, input.paymentMethodId, at],
+    );
     await this.#all(
       `INSERT INTO crossmint_cards(user_ref_hash,payment_method_id,linked_at) VALUES($1,$2,$3)
        ON CONFLICT (user_ref_hash) DO UPDATE SET payment_method_id=excluded.payment_method_id,linked_at=excluded.linked_at`,
-      [input.userRefHash, input.paymentMethodId, input.at ?? Date.now()],
+      [input.userRefHash, input.paymentMethodId, at],
     );
   }
 
+  /** The card a person's next Crossmint purchase pays with: the one they picked last. */
   async crossmintCard(userRefHash: string): Promise<{ paymentMethodId: string; linkedAt: number } | null> {
     const row = await this.#one<{ payment_method_id: string; linked_at: string | number }>(
       'SELECT payment_method_id,linked_at FROM crossmint_cards WHERE user_ref_hash=$1',
@@ -1918,6 +1936,15 @@ export class Store {
     );
     if (!row) return null;
     return { paymentMethodId: row.payment_method_id, linkedAt: num(row.linked_at) };
+  }
+
+  /** Every card a person saved in the Crossmint vault, newest first. */
+  async crossmintCards(userRefHash: string): Promise<Array<{ paymentMethodId: string; linkedAt: number }>> {
+    const rows = await this.#all<{ payment_method_id: string; linked_at: string | number }>(
+      'SELECT payment_method_id,linked_at FROM crossmint_payment_methods WHERE user_ref_hash=$1 ORDER BY linked_at DESC',
+      [userRefHash],
+    );
+    return rows.map((row) => ({ paymentMethodId: row.payment_method_id, linkedAt: num(row.linked_at) }));
   }
 
   /** The cap a person set on their card in the vault: their own number, or nothing yet. */

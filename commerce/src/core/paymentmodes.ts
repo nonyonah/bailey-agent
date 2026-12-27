@@ -31,9 +31,9 @@ const LABELS: Record<string, string> = {
 };
 
 /**
- * A cinema takes payment on its own page: the card in the vault is filled there,
- * or the person transfers to the bank account that page states. It is not the
- * person's store wallet and there is no PIN in an app.
+ * A cinema takes payment on its own page: the person pays there by card, or
+ * transfers to the bank account that page states. It is not the person's store
+ * wallet and there is no PIN in an app.
  */
 const CINEMA_STORES = new Set(['cinema']);
 
@@ -116,8 +116,8 @@ function cinema(): PaymentModeChoice {
     mode: 'handoff',
     name: 'Pay on the cinema\'s own payment page',
     who_pays: 'you',
-    one_liner: 'Bailey creates the booking at the cinema and opens its own payment page: card is filled there with the card in your vault, or you transfer to the bank account that page states.',
-    you_need: 'a card in your vault, or your bank app for the transfer',
+    one_liner: 'Bailey creates the booking at the cinema and opens its own payment page: you pay there by card, or transfer to the bank account that page states.',
+    you_need: 'your card, or your bank app for the transfer',
     how_it_ends: 'The cinema confirms the booking and sends the tickets; a transfer is confirmed on the cinema\'s own page.',
   };
 }
@@ -156,7 +156,7 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
   if (choices.length === 1) {
     const only = choices[0] as PaymentModeChoice;
     if (CINEMA_STORES.has(merchant)) {
-      return 'At the cinema you pay on its own payment page — by card with the card in your vault, or by bank transfer to the account that page states.';
+      return 'At the cinema you pay on its own payment page — by card, or by bank transfer to the account that page states.';
     }
     if (CARD_VAULT_STORES.has(merchant)) {
       return 'Bailey pays by card from your vault: it places the order at the store and pays with the card in your vault — you approve the payment once with your passkey.';
@@ -186,7 +186,7 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
  */
 export function paymentModeStatement(merchant: string, mode: OrderMode): string {
   if (CINEMA_STORES.has(merchant)) {
-    return 'You are paying the cinema on its own payment page — by card with the card in your vault, or by bank transfer to the account that page states.';
+    return 'You are paying the cinema on its own payment page — by card, or by bank transfer to the account that page states.';
   }
   if (CARD_VAULT_STORES.has(merchant)) {
     return 'Bailey is paying the store with the card in your vault: you approve the payment once with your passkey on the link Bailey sends, and the order is placed then.';

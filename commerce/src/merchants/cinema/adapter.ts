@@ -32,7 +32,7 @@ import type { CardVault } from '../../payments/vault.ts';
 import { CommerceError } from '../../core/errors.ts';
 import { hashTerms } from '../../core/ids.ts';
 import { formatMoney, parseMoney, type Money } from '../../core/money.ts';
-import { askFor, CINEMA_GUEST_FIELDS, CINEMA_PAY_FIELDS, SHOWING_FIELDS, type AskedField } from '../ask.ts';
+import { askFor, CINEMA_GUEST_FIELDS, CINEMA_PAY_FIELDS, GENESIS_PAY_FIELDS, SHOWING_FIELDS, type AskedField } from '../ask.ts';
 import { branchById, branchesNear, type CinemaBranch } from './branches.ts';
 import { filmhouseLocationId, readFilmhouseQuote, readFilmhouseWeek, type FilmhouseShow, type StatedLine } from './filmhouse.ts';
 import { genesisBasketTotal, genesisCinemaId, genesisSessionId, readGenesisQuote, readGenesisWeek, type GenesisTicket } from './genesis.ts';
@@ -71,6 +71,17 @@ const ZERO = { currency: 'NGN' as const, units: 0 };
 /** Hosts the Genesis guest steps need: the page's own assets and its reCAPTCHA script. */
 const GENESIS_PAGE_HOSTS = ['taposapp.com', 'google.com', 'gstatic.com'];
 
+/**
+ * The Crossmint checkout the Genesis card payment runs through: Crossmint's agent
+ * drives the Genesis booking page to the payment step, and the card in the
+ * Crossmint vault pays it. Genesis's own browser steps sit behind a bot wall, so
+ * this is the card path that reaches the payment step.
+ */
+export interface CinemaCrossmint {
+  quote(request: QuoteRequest, context: MerchantContext): Promise<QuoteTerms>;
+  startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef>;
+}
+
 export class CinemaAdapter implements MerchantAdapter {
   readonly id = 'cinema';
   readonly modes: readonly OrderMode[] = ['handoff'];
@@ -93,6 +104,7 @@ export class CinemaAdapter implements MerchantAdapter {
   readonly #showtime: (showtimeId: string) => Promise<VivaShowtime | null>;
   readonly #booking: (input: { showtime: VivaShowtime; picks: readonly { name: string; quantity: number }[]; guest: CinemaBooking['guest'] }) => Promise<VivaBooking>;
   readonly #transfer: (paymentUrl: string) => Promise<NombaTransferDetails | null>;
+  readonly #crossmint: (() => CinemaCrossmint | null) | null;
   readonly #now: () => number;
 
   constructor(options: {
@@ -106,6 +118,7 @@ export class CinemaAdapter implements MerchantAdapter {
     showtime?: (showtimeId: string) => Promise<VivaShowtime | null>;
     booking?: (input: { showtime: VivaShowtime; picks: readonly { name: string; quantity: number }[]; guest: CinemaBooking['guest'] }) => Promise<VivaBooking>;
     transfer?: (paymentUrl: string) => Promise<NombaTransferDetails | null>;
+    crossmint?: () => CinemaCrossmint | null;
     now?: () => number;
   } = {}) {
     this.#week = options.week ?? readVivaWeek;
@@ -118,6 +131,7 @@ export class CinemaAdapter implements MerchantAdapter {
     this.#showtime = options.showtime ?? readVivaShowtime;
     this.#booking = options.booking ?? createVivaBooking;
     this.#transfer = options.transfer ?? readNombaTransfer;
+    this.#crossmint = options.crossmint ?? null;
     this.#now = options.now ?? Date.now;
   }
 
@@ -214,11 +228,20 @@ export class CinemaAdapter implements MerchantAdapter {
     _item?: { id: string; quantity: number },
     terms?: QuoteTerms,
   ): Promise<CardCheckoutResult> {
-    const provider = this.#provider;
-    if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to pay a cinema with');
     const booking = terms?.cinema;
     if (!booking) throw new CommerceError('merchant_unsupported', 'the cinema quote is gone; quote the showing again');
-    if (genesisCinemaId(booking.branchId)) return this.#genesisCard(order, context, booking, provider);
+    if (genesisCinemaId(booking.branchId)) {
+      // Genesis's own booking steps sit behind a bot wall; Crossmint's agent
+      // drives the same page to the payment step and the Crossmint vault card
+      // pays it. Without Crossmint the browser path hands the review basket over.
+      const crossmint = this.#crossmint?.() ?? null;
+      if (crossmint !== null) return this.#genesisCrossmint(order, context, booking, crossmint);
+      const provider = this.#provider;
+      if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to pay a cinema with');
+      return this.#genesisCard(order, context, booking, provider);
+    }
+    const provider = this.#provider;
+    if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to pay a cinema with');
     // A booking already made for this order keeps its own payment page: a retry
     // fills the card into that same page rather than opening a second booking.
     const existing = order.merchantOrderRef !== null && order.statusUrl !== null && nombaCheckoutId(order.statusUrl) !== null
@@ -302,6 +325,69 @@ export class CinemaAdapter implements MerchantAdapter {
         };
       },
     );
+  }
+
+  /**
+   * Pay a Genesis booking through Crossmint: Crossmint's agent drives the
+   * booknow page to the payment step and the card in the Crossmint vault pays
+   * the exact total it states. Nothing is paid until the vault's card pays.
+   */
+  async #genesisCrossmint(
+    order: StoredOrder,
+    context: MerchantContext,
+    booking: CinemaBooking,
+    crossmint: CinemaCrossmint,
+  ): Promise<CardCheckoutResult> {
+    if (!booking.bookUrl) {
+      throw new CommerceError('merchant_unsupported', 'the Genesis booking page is gone; quote the showing again');
+    }
+    const tickets = booking.tickets.reduce((sum, line) => sum + line.quantity, 0);
+    const name = `${booking.guest.firstName} ${booking.guest.lastName}`.trim();
+    const request: QuoteRequest = {
+      itemId: `crossmint:${booking.bookUrl}`,
+      quantity: tickets,
+      delivery: {
+        type: 'address',
+        address: {
+          name,
+          phone: booking.guest.phone,
+          street: '',
+          city: context.city,
+          state: context.city,
+          country: 'NG',
+          email: booking.guest.email,
+        },
+      },
+      mode: 'handoff',
+      showing: {
+        film: booking.film,
+        date: booking.date,
+        time: booking.time,
+        tickets,
+        ...(booking.tickets.length === 1
+          ? { ticketType: booking.tickets[0]!.name }
+          : { ticketLines: booking.tickets.map((line) => ({ type: line.name, quantity: line.quantity })) }),
+      },
+      guest: {
+        name,
+        firstName: booking.guest.firstName,
+        lastName: booking.guest.lastName,
+        email: booking.guest.email,
+        phone: booking.guest.phone,
+      },
+    };
+    const quoted = await crossmint.quote(request, context);
+    const placed = await crossmint.startOrder(
+      { terms: quoted, approvalUrl: `cinema:${order.id}`, maxSpend: order.maxSpend, userRefHash: order.userRefHash },
+      context,
+    );
+    return {
+      kind: 'paid',
+      transactionId: placed.merchantOrderId,
+      injection: { filled: [], expiryCombined: false },
+      merchantOrderRef: placed.merchantOrderId,
+      amount: quoted.total,
+    };
   }
 
   /**
@@ -572,7 +658,7 @@ export class CinemaAdapter implements MerchantAdapter {
       showing,
       tickets,
       [],
-      'Continue as guest. They accept the cinema terms on that step. The review basket states the final total before Paystack, for card or transfer. After the booking, the cinema\'s review basket link is sent to the person, who confirms and pays there by card or bank transfer. Nothing is paid until they do.',
+      'Continue as guest. They accept the cinema terms on that step. The review basket states the final total before payment. Genesis cannot be paid by bank transfer from here; card is the only way, paid through Crossmint with the card in the Crossmint vault. Nothing is paid until the card pays.',
       { perfcode: read.perfcode, bookUrl: read.bookUrl },
     );
   }
@@ -714,11 +800,15 @@ export class CinemaAdapter implements MerchantAdapter {
         `${branch.name} stated ${lines}. The total is ${formatMoney(total)}. State that, then ask first name, last name, email and phone. Do not send a cinema link.`,
       );
     }
-    const pay = this.#missingPay(request.paymentMethod);
+    const genesis = genesisCinemaId(branch.id) !== null;
+    const pay = this.#missingPay(request.paymentMethod, genesis);
     if (pay.length > 0) {
+      const payAsk = genesis
+        ? 'card means Crossmint pays the cinema with the card in your Crossmint vault; Genesis cannot be paid by bank transfer from here, so offer card only.'
+        : 'card means the card in your vault fills the Nomba page, including the CVV. account means the account on that page, not one you invent.';
       throw askFor(
         pay,
-        `Summary: ${showing.film}, ${showing.date} ${showing.time}, ${lines}, ${request.guest?.firstName ?? ''} ${request.guest?.lastName ?? ''}, total ${formatMoney(total)} as the page stated. Wait for their yes. ${afterYes} Do not send a cinema or payment link. card means Agentcard fills the card, including the CVV. account means the account on that page, not one you invent.`.replace(/\s+/g, ' '),
+        `Summary: ${showing.film}, ${showing.date} ${showing.time}, ${lines}, ${request.guest?.firstName ?? ''} ${request.guest?.lastName ?? ''}, total ${formatMoney(total)} as the page stated. Wait for their yes. ${afterYes} Do not send a cinema or payment link. ${payAsk}`.replace(/\s+/g, ' '),
       );
     }
     return this.#terms(request, branch, showing, tickets, snacks, source);
@@ -823,9 +913,12 @@ export class CinemaAdapter implements MerchantAdapter {
     return missing;
   }
 
-  #missingPay(method: string | undefined): typeof CINEMA_PAY_FIELDS[number][] {
-    if (method === 'card' || method === 'account') return [];
-    return [...CINEMA_PAY_FIELDS];
+  #missingPay(method: string | undefined, genesis: boolean): readonly AskedField[] {
+    if (method === 'card') return [];
+    // Genesis cannot be paid by bank transfer from here: its booking steps sit
+    // behind a bot wall, so card (through Crossmint) is the only way offered.
+    if (method === 'account' && !genesis) return [];
+    return genesis ? [...GENESIS_PAY_FIELDS] : [...CINEMA_PAY_FIELDS];
   }
 }
 

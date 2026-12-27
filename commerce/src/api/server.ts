@@ -24,7 +24,8 @@ import { formatMoney, parseMoney, type Currency, type Money } from '../core/mone
 import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import { assertNoChatSecret } from '../core/chatsecret.ts';
-import type { CardVault } from '../payments/vault.ts';
+import { DisabledVault, type CardVault } from '../payments/vault.ts';
+import type { CrossmintVault } from '../payments/crossmint.ts';
 import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { FixedRate, pinnedRate, type FxRate } from '../core/fx.ts';
@@ -57,7 +58,7 @@ import {
   rulesForPerson,
   sendCaps,
 } from '../stocks/personlimits.ts';
-import { approveLink, grantLink, limitsLink, passkeyLink, readApproveLink, readGrantLink, readLimitsLink, readVaultPageLink, vaultPageLink } from './limitslink.ts';
+import { approveLink, crossmintCardLink, crossmintVerifyLink, grantLink, limitsLink, passkeyLink, readApproveLink, readCrossmintCardLink, readCrossmintVerifyLink, readGrantLink, readLimitsLink, readVaultPageLink, vaultPageLink } from './limitslink.ts';
 import { grantSubject, grantTerms, grantTermsHash, grantView, readGrantRequest } from '../core/grants.ts';
 import { CARD_LIMIT, cardPresetName, readCardLimit, type VaultCardView, type VaultPresets } from '../payments/vaultpreset.ts';
 import type { VaultCheckouts } from '../payments/vaultcheckout.ts';
@@ -835,6 +836,18 @@ export function createApiServer(options: ApiOptions) {
     return store.vaultUser(userRefHash);
   };
 
+  /**
+   * The Crossmint vault, wherever it was configured: the deployment's own card
+   * rail when that is Crossmint, or the vault the Crossmint adapter pays through
+   * (which can be Crossmint even when the browser rail is another vault).
+   */
+  const crossmintVaultOf = (): CrossmintVault | null => {
+    if (options.vault?.id === 'crossmint') return options.vault as CrossmintVault;
+    if (!options.registry.has('crossmint')) return null;
+    const adapter = options.registry.get('crossmint') as { vault?: CardVault };
+    return adapter.vault?.id === 'crossmint' ? (adapter.vault as CrossmintVault) : null;
+  };
+
   const sendShell = async (response: ServerResponse) => {
     const html = web ? await web.index() : null;
     if (!web || !html) {
@@ -1088,11 +1101,82 @@ export function createApiServer(options: ApiOptions) {
     // the person by hash and nothing else, and it expires after a week.
     // The limits page is the React app; these two routes are everything it
     // needs. The link is the credential, so neither asks for an API key.
-    if ((path === '/' || path === '/limits' || path === '/approve' || path === '/passkey' || path === '/vault' || /^\/signin\/(konga|jumia)\/[a-f0-9]{32}$/.test(path)) && method === 'GET') {
+    if ((path === '/' || path === '/limits' || path === '/approve' || path === '/passkey' || path === '/vault' || path === '/crossmint/card' || path === '/crossmint/verify' || /^\/signin\/(konga|jumia)\/[a-f0-9]{32}$/.test(path)) && method === 'GET') {
       // Every approval page is the React app: an order link, a transfer link, a
       // repeat-buy grant and a passkey setup all read their own terms out of the
       // query and render the same flow card.
       return sendShell(response);
+    }
+
+    // The Crossmint vault pages: saving a card and approving one card allowance.
+    // The signed link is the credential — no API key, and no Crossmint user token
+    // is minted for anyone who cannot present a link made here for that person.
+    if (path === '/crossmint/session' || path === '/crossmint/cards' || /^\/crossmint\/order-intents\/[A-Za-z0-9_-]{1,128}$/.test(path)) {
+      const body = method === 'POST' ? await readBody(request) : {};
+      const pick = (name: 'u' | 'until' | 'sig'): string => {
+        const fromQuery = url.searchParams.get(name);
+        if (fromQuery !== null) return fromQuery;
+        const fromBody = body[name];
+        return typeof fromBody === 'string' ? fromBody : '';
+      };
+      const vault = crossmintVaultOf();
+      if (path === '/crossmint/session' && method === 'GET') {
+        const link = readCrossmintCardLink({ secret: options.approvalSecret, userRefHash: pick('u'), until: pick('until'), sig: pick('sig'), now: at });
+        if (!link.ok) {
+          send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
+          return;
+        }
+        if (!vault) throw new CommerceError('merchant_unsupported', 'the Crossmint vault is not configured on this deployment');
+        send(response, 200, {
+          client_key: vault.clientKey,
+          jwt: await vault.userToken(link.userRefHash),
+          expires_in: 600,
+        });
+        return;
+      }
+      if (path === '/crossmint/cards' && method === 'POST') {
+        const link = readCrossmintCardLink({ secret: options.approvalSecret, userRefHash: pick('u'), until: pick('until'), sig: pick('sig'), now: at });
+        if (!link.ok) {
+          send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
+          return;
+        }
+        const paymentMethodId = typeof body.payment_method_id === 'string' ? body.payment_method_id.trim() : '';
+        if (!/^pm_[A-Za-z0-9_-]{4,}$/.test(paymentMethodId)) {
+          throw new CommerceError('invalid_input', 'payment_method_id must be the pm_ id Crossmint returned when the card was saved');
+        }
+        await store.linkCrossmintCard({ userRefHash: link.userRefHash, paymentMethodId, at });
+        const cards = await store.crossmintCards(link.userRefHash);
+        send(response, 200, {
+          linked: true,
+          payment_method_id: paymentMethodId,
+          cards: cards.map((card) => ({ payment_method_id: card.paymentMethodId, linked_at: new Date(card.linkedAt).toISOString() })),
+        });
+        return;
+      }
+      if (method === 'GET' && path.startsWith('/crossmint/order-intents/')) {
+        const intentId = path.slice('/crossmint/order-intents/'.length);
+        const link = readCrossmintVerifyLink({
+          secret: options.approvalSecret,
+          userRefHash: pick('u'),
+          orderIntentId: intentId,
+          until: pick('until'),
+          sig: pick('sig'),
+          now: at,
+        });
+        if (!link.ok) {
+          send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
+          return;
+        }
+        if (!vault) throw new CommerceError('merchant_unsupported', 'the Crossmint vault is not configured on this deployment');
+        const orderIntent = await vault.readIntent(link.userRefHash, link.orderIntentId);
+        send(response, 200, {
+          order_intent: orderIntent,
+          client_key: vault.clientKey,
+          jwt: await vault.userToken(link.userRefHash),
+        });
+        return;
+      }
+      throw new CommerceError('not_found', 'no such route');
     }
 
     // A repeat-buy grant: the person's explicit permission for their agent to buy
@@ -2822,8 +2906,22 @@ export function createApiServer(options: ApiOptions) {
     // one person's card; none of them is reachable from another person's ref.
     if (path === '/v1/vault/session' && method === 'POST') {
       const body = await readBody(request);
-      if (!options.vaultSessions) throw new CommerceError('merchant_unsupported', 'card storage is not configured');
       const userRefHash = store.userRefHash(userRefOf(body, true) as string, options.userSalt);
+      if (!options.vaultSessions) {
+        // A Crossmint vault has no Agentcard session page: the signed Crossmint
+        // card page is where the person adds a card or picks one they saved.
+        const crossmintVault = crossmintVaultOf();
+        if (crossmintVault === null) throw new CommerceError('merchant_unsupported', 'card storage is not configured');
+        const link = crossmintCardLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
+        send(response, 200, {
+          id: `crossmint_${userRefHash.slice(2, 14)}`,
+          url: link.url,
+          expires_at: link.expires_at,
+          test_mode: false,
+          instruction: 'Send this link to the person as a message of its own. They add a card in Crossmint\'s vault themselves, or pick one they saved; never ask them for card details here.',
+        });
+        return;
+      }
       const session = await options.vaultSessions.create(userRefHash);
       const expiresAt = Date.parse(session.expires_at);
       await store.rememberVaultSession({
@@ -2881,7 +2979,12 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('invalid_input', 'payment_method_id must be the pm_ id Crossmint returned when the card was saved');
       }
       await store.linkCrossmintCard({ userRefHash, paymentMethodId, at });
-      send(response, 200, { linked: true, payment_method_id: paymentMethodId });
+      const cards = await store.crossmintCards(userRefHash);
+      send(response, 200, {
+        linked: true,
+        payment_method_id: paymentMethodId,
+        cards: cards.map((card) => ({ payment_method_id: card.paymentMethodId, linked_at: new Date(card.linkedAt).toISOString() })),
+      });
       return;
     }
     if (crossmintCardMatch && method === 'GET') {
@@ -2889,7 +2992,12 @@ export function createApiServer(options: ApiOptions) {
       if (ref === '') throw new CommerceError('invalid_input', 'user_ref is required on this endpoint');
       const userRefHash = store.userRefHash(ref, options.userSalt);
       const card = await store.crossmintCard(userRefHash).catch(() => null);
-      send(response, 200, { linked: card !== null, ...(card ? { payment_method_id: card.paymentMethodId } : {}) });
+      const cards = await store.crossmintCards(userRefHash).catch(() => []);
+      send(response, 200, {
+        linked: card !== null,
+        ...(card ? { payment_method_id: card.paymentMethodId } : {}),
+        cards: cards.map((row) => ({ payment_method_id: row.paymentMethodId, linked_at: new Date(row.linkedAt).toISOString() })),
+      });
       return;
     }
 
@@ -2953,16 +3061,32 @@ export function createApiServer(options: ApiOptions) {
         });
       }
       const limits = vaultPageLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
+      // A deployment whose card vault is Crossmint has no Agentcard session page:
+      // the person's own signed Crossmint card page is where they add a card or
+      // pick one of the cards they saved, so that is the page_url they get.
+      const crossmintVault = crossmintVaultOf();
+      const crossmintCards = crossmintVault !== null ? await store.crossmintCards(userRefHash).catch(() => []) : [];
+      const crossmintCard = session === null && crossmintVault !== null
+        ? crossmintCardLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at })
+        : null;
+      const pageUrl = session !== null ? session.url : crossmintCard?.url ?? null;
+      const pageExpiresAt = session !== null ? session.expires_at : crossmintCard?.expires_at ?? null;
       send(response, 200, {
         ...(stored
           ? { linked: true, user_id: stored.userId, test_mode: stored.testMode, linked_at: new Date(stored.linkedAt).toISOString() }
-          : { linked: false, user_id: null }),
+          : { linked: crossmintCards.length > 0, user_id: null }),
+        ...(crossmintVault === null
+          ? {}
+          : {
+              vault: 'crossmint',
+              cards: crossmintCards.map((card) => ({ payment_method_id: card.paymentMethodId, linked_at: new Date(card.linkedAt).toISOString() })),
+            }),
         // The card's own page, or nothing at all. Bailey's limits page is not a
         // substitute: it moves the transfer and stock sliders, so handing it out for
         // a card purchase lands the person on a page that cannot add their card.
-        page_url: session !== null ? session.url : null,
-        page_expires_at: session !== null ? session.expires_at : null,
-        ...(session === null
+        page_url: pageUrl,
+        page_expires_at: pageExpiresAt,
+        ...(pageUrl === null
           ? { page_error: 'the vault did not open a card page; ask again in a moment, and use limits_url only for the Bailey limits' }
           : {}),
         limits_url: limits.url,
@@ -3419,7 +3543,9 @@ export function createApiServer(options: ApiOptions) {
             ? {
                 next_step: terms.paymentMethod === 'account'
                   ? 'No approval page is opened for this cinema: call POST /v1/orders/:id/place-transfer to create the booking and get the cinema\'s review basket link. Send that link to the person as a message of its own; they confirm and pay there by card or bank transfer. Nothing is paid until they do.'
-                  : 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to create the booking and get the cinema\'s payment page link. Send that link to the person as a message of its own; they confirm and pay there by card or bank transfer. Nothing is paid until they do.',
+                  : crossmintVaultOf() !== null
+                    ? 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to pay it through Crossmint with the card in the Crossmint vault. Nothing is paid until the card pays.'
+                    : 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to create the booking and get the cinema\'s payment page link. Send that link to the person as a message of its own; they confirm and pay there by card or bank transfer. Nothing is paid until they do.',
               }
             : terms.paymentMethod === 'account'
             ? {
@@ -3697,7 +3823,11 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
-      if (!vault || !vault.enabled) {
+      // A cinema takes the card on its own payment page: with no vault it still
+      // opens the booking and hands that page to the person, so the card option
+      // never dead-ends on a vault that is off.
+      const cinemaHandoff = selfPays && typeof adapter.payByCard === 'function';
+      if ((!vault || !vault.enabled) && !cinemaHandoff) {
         throw new CommerceError('rail_unavailable', 'the card vault is off; hand the page to the person instead');
       }
       // The card step reads the approval it needs from the order it is given, so a
@@ -3722,7 +3852,7 @@ export function createApiServer(options: ApiOptions) {
           const result = await payByCard(
             { ...order, approval: approved },
             { userId: order.userRefHash, city: order.city, device: order.device },
-            vault,
+            vault ?? new DisabledVault(),
             item,
             terms ?? undefined,
           );
@@ -3835,7 +3965,9 @@ export function createApiServer(options: ApiOptions) {
                   : 'No card is saved in the Crossmint vault for this person: POST /v1/crossmint/cards with the pm_ id from their Crossmint save-card flow, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
                 : running.status === 'awaiting_verification'
                   ? running.order_intent_id
-                    ? 'The person must approve this card allowance with their passkey in Crossmint, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
+                    ? running.verification_url
+                      ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey in Crossmint, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
+                      : 'The person must approve this card allowance with their passkey in Crossmint, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
                     : running.verification_url
                       ? verificationNextStep
                       : running.kyc_status === 'pending'
@@ -4010,10 +4142,10 @@ export function createApiServer(options: ApiOptions) {
           const approvalUrl = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.approval_url === 'string'
             ? error.details.approval_url
             : null;
-          const addCardUrl = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.add_card_url === 'string'
+          const detailAddCardUrl = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.add_card_url === 'string'
             ? error.details.add_card_url
             : null;
-          const verificationUrl = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.verification_url === 'string'
+          const detailVerificationUrl = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.verification_url === 'string'
             ? error.details.verification_url
             : null;
           const kycStatus = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.kyc_status === 'string'
@@ -4030,6 +4162,15 @@ export function createApiServer(options: ApiOptions) {
           // paid after that.
           const saveCard = error instanceof CommerceError && error.code === 'approval_required'
             && error.details.next_action === 'save_card';
+          // Crossmint's own pages: the person saves a card or approves the card
+          // allowance on a signed link minted here for them, never with an API key.
+          const crossmintVault = crossmintVaultOf();
+          const addCardUrl = detailAddCardUrl ?? (saveCard && crossmintVault !== null
+            ? crossmintCardLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash: order.userRefHash, now: at }).url
+            : null);
+          const verificationUrl = detailVerificationUrl ?? (orderIntentId !== null && crossmintVault !== null
+            ? crossmintVerifyLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash: order.userRefHash, orderIntentId, now: at }).url
+            : null);
           if (saveCard && orderIntentId === null && approvalUrl === null && addCardUrl === null && kycStatus === null) {
             await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + LINK_QUOTE_HOLD_MS) }, at).catch(() => undefined);
             Object.assign(entry, {
@@ -4054,7 +4195,7 @@ export function createApiServer(options: ApiOptions) {
             Object.assign(entry, {
               status: 'awaiting_verification',
               order_intent_id: orderIntentId,
-              verification_url: null,
+              verification_url: verificationUrl,
               kyc_status: null,
               approval_url: null,
               add_card_url: null,
@@ -4064,7 +4205,9 @@ export function createApiServer(options: ApiOptions) {
               order_id: id,
               ...entry,
               ...(retrying ? { already: true } : {}),
-              next_step: 'The person must approve this card allowance with their passkey in Crossmint, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.',
+              next_step: verificationUrl !== null
+                ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey in Crossmint, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
+                : 'The person must approve this card allowance with their passkey in Crossmint, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.',
             });
             return;
           }

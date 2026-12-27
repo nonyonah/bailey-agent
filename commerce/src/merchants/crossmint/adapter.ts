@@ -118,8 +118,38 @@ function detailsFrom(request: QuoteRequest): CheckoutDetails {
   };
 }
 
+/** Cinema sites whose booking page is a showing, not a product: the task books tickets. */
+export function isCinemaUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'genesiscinemas.com' || host.endsWith('.genesiscinemas.com')
+      || host === 'vivacinemas.com' || host.endsWith('.vivacinemas.com');
+  } catch {
+    return false;
+  }
+}
+
 /** The task Crossmint's agent reads: what to buy, where it goes, how it is paid. */
-export function checkoutTask(quantity: number, details: CheckoutDetails): string {
+export function checkoutTask(quantity: number, details: CheckoutDetails, showing?: QuoteRequest['showing']): string {
+  if (showing) {
+    // The showing's own ticket count is the booking: the caller's quantity may be
+    // the default one when the showing carried the count.
+    const count = Math.max(1, Math.trunc(showing.tickets >= 1 ? showing.tickets : quantity));
+    const parts: string[] = [
+      `Book ${count === 1 ? 'one ticket' : `${count} tickets`} for the film "${showing.film}" at the showing on ${showing.date} at ${showing.time}.`,
+    ];
+    if (showing.ticketLines && showing.ticketLines.length > 0) {
+      parts.push(`Choose ${showing.ticketLines.map((line) => `${line.quantity} of "${line.type}"`).join(', ')}.`);
+    } else if (showing.ticketType) {
+      parts.push(`Choose ${count} of the "${showing.ticketType}" ticket.`);
+    } else {
+      parts.push(`Choose ${count} of the standard ticket type listed.`);
+    }
+    const guest = [details.name, details.email, details.phone].filter((part): part is string => part !== undefined).join(', ');
+    if (guest !== '') parts.push(`Guest details: ${guest}.`);
+    parts.push('Continue to payment. Pay by card.');
+    return parts.join(' ');
+  }
   const count = Math.max(1, Math.trunc(quantity));
   const parts: string[] = [
     `Go to the checkout for ${count === 1 ? 'one' : count} of this product, with standard delivery.`,
@@ -311,6 +341,11 @@ export class CrossmintAdapter implements MerchantAdapter {
     };
   }
 
+  /** The vault this adapter pays through, for the browser pages that save a card or approve an allowance. */
+  get vault(): Pick<CardVault, 'prepare' | 'enabled' | 'id'> {
+    return this.#vault;
+  }
+
   /** Agent Checkouts buys a product link; it does not search a store's catalogue. */
   async search(_input: SearchInput, _context: MerchantContext): Promise<SearchResult> {
     return {
@@ -332,8 +367,12 @@ export class CrossmintAdapter implements MerchantAdapter {
     const details = detailsFrom(request);
     const userId = context.userId;
     const key = this.#key(context, request.itemId);
-    const quantity = Math.max(1, Math.trunc(request.quantity));
-    const taskHash = hashTerms({ quantity, delivery: request.delivery, guest: request.guest ?? null });
+    // A cinema quote carries its ticket count in the showing; the caller's
+    // quantity may be the default one, so the showing's own count is the booking.
+    const quantity = Math.max(1, Math.trunc(
+      request.showing && request.showing.tickets >= 1 ? request.showing.tickets : request.quantity,
+    ));
+    const taskHash = hashTerms({ quantity, delivery: request.delivery, guest: request.guest ?? null, showing: request.showing ?? null });
     let entry = this.#runs.get(key);
     if (entry && entry.taskHash !== taskHash) {
       // A run whose payment was answered may already be charging: cancelling it
@@ -356,10 +395,12 @@ export class CrossmintAdapter implements MerchantAdapter {
     }
     if (!entry) {
       const profileId = await this.#profileFor(userId);
-      const currency = currencyFor(request.delivery);
+      // A cinema prices in naira wherever the person lives; a store prices in the
+      // currency its delivery country uses.
+      const currency = isCinemaUrl(url) ? 'NGN' : currencyFor(request.delivery);
       const { runId } = await this.#client.createCheckout(userId, {
         startUrl: url,
-        task: checkoutTask(quantity, details),
+        task: checkoutTask(quantity, details, request.showing),
         maxCost: { amount: this.#maxCost[currency], currency },
         profileId,
       });
