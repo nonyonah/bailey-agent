@@ -15,7 +15,7 @@ import { AdapterRegistry, type MerchantAdapter, type QuoteTerms } from '../src/c
 import { Store } from '../src/core/store.ts';
 import { parseMoney } from '../src/core/money.ts';
 import { CommerceError } from '../src/core/errors.ts';
-import type { CardVault, PlaceholderCard } from '../src/payments/vault.ts';
+import { DisabledVault, type CardVault, type PlaceholderCard } from '../src/payments/vault.ts';
 import type { BrowserProvider, Run } from '../src/browser/session.ts';
 import { CinemaAdapter } from '../src/merchants/cinema/adapter.ts';
 import type { VivaShowtime } from '../src/merchants/cinema/viva.ts';
@@ -546,6 +546,77 @@ describe('the cinema API pays on the cinema page with consent', () => {
     const call_ = seen.find((entry) => entry.orderId === orderId);
     assert.equal(call_?.terms?.cinema?.showtimeId, SHOWTIME.id);
     assert.equal(call_?.terms?.cinema?.tickets[0]?.name, 'Ticket, Popcorn & Ice cream(BB)');
+  });
+
+  it('hands a cinema card order to the cinema payment page when the card vault is off', async () => {
+    let sawVault: string | null = null;
+    const offRegistry = new AdapterRegistry();
+    offRegistry.register({
+      ...cinemaAdapter(),
+      payByCard: async (order, _context, cardVault, _item, terms) => {
+        seen.push({ orderId: order.id, terms });
+        sawVault = cardVault.id;
+        return {
+          kind: 'pending',
+          transactionId: 'handoff_bk_1',
+          approvalUrl: 'https://checkout.nomba.com/pay/abc12345',
+          merchantOrderRef: 'bk_1',
+          statusUrl: 'https://checkout.nomba.com/pay/abc12345',
+        };
+      },
+    });
+    const offServer = createApiServer({
+      store: db,
+      registry: offRegistry,
+      userSalt,
+      approvalSecret,
+      reviewBaseUrl: 'https://review.bailey.test/approve',
+      caps: () => caps,
+      vault: new DisabledVault(),
+      readPayment: async () => ({ verdict: 'pending', evidence: 'Nomba said pending.' }),
+    });
+    await new Promise<void>((resolve) => offServer.listen(0, '127.0.0.1', resolve));
+    const offBase = `http://127.0.0.1:${(offServer.address() as { port: number }).port}`;
+    try {
+      const quoteId = 'qte_cinemavaultoff00000001';
+      await db.rememberQuote(developerId, quoteId, termsFor('card'));
+      const created = await fetch(`${offBase}/v1/orders`, {
+        method: 'POST',
+        headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          quote_id: quoteId,
+          idempotency_key: 'cinema-vault-off-1',
+          max_spend: { amount: '20000.00', currency: 'NGN' },
+          user_ref: USER_REF,
+        }),
+      });
+      const order = (await created.json()) as Record<string, any>;
+      assert.equal(created.status, 201, JSON.stringify(order));
+      const started = await fetch(`${offBase}/v1/orders/${order.order_id}/pay-card`, {
+        method: 'POST',
+        headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+        body: '{}',
+      });
+      const startedBody = (await started.json()) as Record<string, any>;
+      assert.equal(started.status, 200, JSON.stringify(startedBody));
+      let read = { status: started.status, body: startedBody };
+      for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const response = await fetch(`${offBase}/v1/orders/${order.order_id}/pay-card`, {
+          headers: { 'x-api-key': apiKey },
+        });
+        read = { status: response.status, body: (await response.json()) as Record<string, any> };
+      }
+      assert.equal(read.body.status, 'pending');
+      assert.equal(read.body.approval_url, 'https://checkout.nomba.com/pay/abc12345');
+      assert.match(String(read.body.next_step), /Send this payment page link to the person/);
+      assert.equal(sawVault, 'none');
+      const stored = await db.order(developerId, String(order.order_id));
+      assert.equal(stored.merchantOrderRef, 'bk_1');
+      assert.equal(stored.statusUrl, 'https://checkout.nomba.com/pay/abc12345');
+    } finally {
+      await new Promise<void>((resolve) => offServer.close(() => resolve()));
+    }
   });
 
   it('hands a Genesis order the review basket link to send, with no approval page of ours', async () => {

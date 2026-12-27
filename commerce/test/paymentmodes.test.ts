@@ -33,7 +33,7 @@ describe('payment modes as a person reads them', async () => {
     const statement = paymentModeStatement('cinema', 'handoff');
     assert.match(statement, /cinema/);
     assert.match(statement, /own payment page/);
-    assert.match(statement, /card in your vault/);
+    assert.match(statement, /by card/);
     assert.match(statement, /bank transfer/);
     assert.doesNotMatch(statement, /PIN|wallet in the app/);
     const line = paymentModesLine('cinema', ['handoff']);

@@ -348,6 +348,7 @@ export interface CrossmintVaultOptions {
 export class CrossmintVault implements CardVault {
   readonly id = 'crossmint' as const;
   readonly enabled = true;
+  readonly #clientKey: string;
   readonly #client: CrossmintOrderIntentsClient;
   readonly #jwtFor: (userRefHash: string) => Promise<string> | string;
   readonly #paymentMethodFor: (userRefHash: string) => Promise<string | null> | string | null;
@@ -361,6 +362,7 @@ export class CrossmintVault implements CardVault {
   readonly #intents = new Map<string, string>();
 
   constructor(options: CrossmintVaultOptions) {
+    this.#clientKey = options.clientKey;
     this.#client = options.client ?? new CrossmintOrderIntentsClient({
       clientKey: options.clientKey,
       ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
@@ -372,6 +374,22 @@ export class CrossmintVault implements CardVault {
     this.#publicKey = options.publicKey ?? (this.#privateKey ? crossmintEncryptionPublicKey(this.#privateKey) : null);
     this.#now = options.now ?? Date.now;
     this.#intentTtlMs = options.intentTtlMs ?? 15 * 60 * 1000;
+  }
+
+  /** The client-side key the browser SDK needs; it is public by design. */
+  get clientKey(): string {
+    return this.#clientKey;
+  }
+
+  /** A short-lived user token for the browser SDK, minted for the user-ref hash. */
+  async userToken(userRefHash: string): Promise<string> {
+    return this.#jwtFor(userRefHash);
+  }
+
+  /** Read an order intent as its owner, for the passkey verification page. */
+  async readIntent(userRefHash: string, orderIntentId: string): Promise<CrossmintOrderIntent> {
+    const jwt = await this.#jwtFor(userRefHash);
+    return this.#client.getOrderIntent(jwt, orderIntentId);
   }
 
   async merchantCheck(domain: string): Promise<MerchantCheck> {

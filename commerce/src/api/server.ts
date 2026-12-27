@@ -24,7 +24,8 @@ import { formatMoney, parseMoney, type Currency, type Money } from '../core/mone
 import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import { assertNoChatSecret } from '../core/chatsecret.ts';
-import type { CardVault } from '../payments/vault.ts';
+import { DisabledVault, type CardVault } from '../payments/vault.ts';
+import type { CrossmintVault } from '../payments/crossmint.ts';
 import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { FixedRate, pinnedRate, type FxRate } from '../core/fx.ts';
@@ -2884,6 +2885,35 @@ export function createApiServer(options: ApiOptions) {
       send(response, 200, { linked: true, payment_method_id: paymentMethodId });
       return;
     }
+    // The browser SDK's session: the public client key and a short-lived user
+    // token, so the person can save a card or approve an order intent in our page.
+    const crossmintVault = options.vault?.id === 'crossmint' ? (options.vault as CrossmintVault) : null;
+    if (path === '/v1/crossmint/session' && method === 'GET') {
+      const ref = String(url.searchParams.get('user_ref') ?? '').trim();
+      if (ref === '') throw new CommerceError('invalid_input', 'user_ref is required on this endpoint');
+      if (!crossmintVault) throw new CommerceError('merchant_unsupported', 'the Crossmint vault is not configured on this deployment');
+      const userRefHash = store.userRefHash(ref, options.userSalt);
+      send(response, 200, {
+        client_key: crossmintVault.clientKey,
+        jwt: await crossmintVault.userToken(userRefHash),
+        expires_in: 600,
+      });
+      return;
+    }
+    const crossmintIntentMatch = /^\/v1\/crossmint\/order-intents\/([A-Za-z0-9_-]{1,128})$/.exec(path);
+    if (crossmintIntentMatch && method === 'GET') {
+      const ref = String(url.searchParams.get('user_ref') ?? '').trim();
+      if (ref === '') throw new CommerceError('invalid_input', 'user_ref is required on this endpoint');
+      if (!crossmintVault) throw new CommerceError('merchant_unsupported', 'the Crossmint vault is not configured on this deployment');
+      const userRefHash = store.userRefHash(ref, options.userSalt);
+      const orderIntent = await crossmintVault.readIntent(userRefHash, crossmintIntentMatch[1] as string);
+      send(response, 200, {
+        order_intent: orderIntent,
+        client_key: crossmintVault.clientKey,
+        jwt: await crossmintVault.userToken(userRefHash),
+      });
+      return;
+    }
     if (crossmintCardMatch && method === 'GET') {
       const ref = String(url.searchParams.get('user_ref') ?? '').trim();
       if (ref === '') throw new CommerceError('invalid_input', 'user_ref is required on this endpoint');
@@ -3697,7 +3727,11 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
-      if (!vault || !vault.enabled) {
+      // A cinema takes the card on its own payment page: with no vault it still
+      // opens the booking and hands that page to the person, so the card option
+      // never dead-ends on a vault that is off.
+      const cinemaHandoff = selfPays && typeof adapter.payByCard === 'function';
+      if ((!vault || !vault.enabled) && !cinemaHandoff) {
         throw new CommerceError('rail_unavailable', 'the card vault is off; hand the page to the person instead');
       }
       // The card step reads the approval it needs from the order it is given, so a
@@ -3722,7 +3756,7 @@ export function createApiServer(options: ApiOptions) {
           const result = await payByCard(
             { ...order, approval: approved },
             { userId: order.userRefHash, city: order.city, device: order.device },
-            vault,
+            vault ?? new DisabledVault(),
             item,
             terms ?? undefined,
           );
