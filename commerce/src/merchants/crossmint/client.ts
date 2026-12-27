@@ -67,6 +67,20 @@ export interface CrossmintPaymentInteraction {
   readonly authorizationUrl?: string;
 }
 
+export interface CrossmintFormOption {
+  readonly value: string;
+  readonly label?: string;
+  readonly disabled?: boolean;
+  readonly selected?: boolean;
+  readonly placeholder?: boolean;
+}
+
+export interface CrossmintFormSelection {
+  readonly kind?: 'one' | 'many' | string;
+  readonly min?: number;
+  readonly max?: number;
+}
+
 export interface CrossmintFormField {
   readonly key: string;
   readonly label?: string;
@@ -79,13 +93,12 @@ export interface CrossmintFormField {
     readonly placeholder?: string;
     readonly autoComplete?: string;
     readonly inputMode?: string;
+    /** A choice field carries its selection kind and options inside `input`. */
+    readonly selection?: CrossmintFormSelection;
+    readonly options?: readonly CrossmintFormOption[];
   };
-  readonly selection?: {
-    readonly kind?: 'one' | 'many' | string;
-    readonly options?: ReadonlyArray<{ readonly value: string; readonly label?: string; readonly disabled?: boolean }>;
-    readonly min?: number;
-    readonly max?: number;
-  };
+  /** Older shape: selection and options beside the input. */
+  readonly selection?: CrossmintFormSelection & { readonly options?: readonly CrossmintFormOption[] };
 }
 
 /** A question the merchant asked: the checkout waits for an answer before it moves on. */
