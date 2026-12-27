@@ -447,8 +447,11 @@ export class CommerceClient {
   item(id: string) {
     return this.#call<{
       id: string;
+      merchant: string;
       title: string;
       price: Money;
+      image: string;
+      url: string;
       variants: Array<{ id: string; title: string; price: Money; available: boolean }>;
       add_ons: Array<{ id: string; title: string; price: Money }>;
     }>(`/v1/items/${encodeURIComponent(id)}`);
