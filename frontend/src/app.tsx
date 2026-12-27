@@ -3,7 +3,6 @@ import { ApprovePage } from "@/pages/approve";
 import { GrantApprovePage } from "@/pages/grant";
 import { StoreSigninPage } from "@/pages/store-signin";
 import { LimitsPage } from "@/pages/limits";
-import { OrderApprovePage } from "@/pages/order-approve";
 import { PasskeyPage } from "@/pages/passkey";
 import { VaultPage } from "@/pages/vault";
 
@@ -13,11 +12,9 @@ export function App() {
   if (path === "/") return <LandingPage />;
   if (path === "/limits") return <LimitsPage />;
   if (path === "/approve") {
-    // A repeat-buy grant link carries `grant=`, an order link carries `order=`,
-    // and a transfer link carries its terms.
+    // A repeat-buy grant link carries `grant=`; a transfer link carries its terms.
     const params = new URLSearchParams(window.location.search);
     if (params.has("grant")) return <GrantApprovePage />;
-    if (params.has("order")) return <OrderApprovePage />;
     return <ApprovePage />;
   }
   if (path === "/passkey") return <PasskeyPage />;

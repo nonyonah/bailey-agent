@@ -269,7 +269,8 @@ describe('the quote route taking the id a search returned', () => {
     assert.equal(ordered.status, 201, JSON.stringify(order));
     assert.match(String(order.order_id), /^ord_/);
     assert.equal(order.approved, false, 'nothing is ordered before the person approves');
-    assert.match(String(order.approval_url), /\/approve\?order=ord_/);
+    assert.equal(order.approval_url, undefined, 'the vault approves the card order itself, so no approval page of ours is opened');
+    assert.match(String(order.next_step), /pay-vault/);
     const stored = await store.order(developerId, String(order.order_id));
     assert.equal(stored.merchant, 'supermart');
     assert.equal(stored.checkoutUrl, null, 'the store is not touched at the quote');

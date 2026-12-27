@@ -119,7 +119,9 @@ export function transition<T extends Order>(order: T, event: OrderEvent, now = D
   if (event.termsHash !== undefined && event.termsHash !== order.termsHash) {
     throw new CommerceError('approval_changed', 'event terms do not match the order');
   }
-  if (rule.requiresApproval && order.selfPays !== true) {
+  // A card order is approved by the vault, and a handed-off order is paid by the
+  // person on the merchant's own page: neither needs an approval page of ours.
+  if (rule.requiresApproval && order.selfPays !== true && (order.merchantOrderRef ?? null) === null) {
     if (!order.approval || order.approval.termsHash !== order.termsHash) {
       throw new CommerceError('approval_required', 'payment cannot be confirmed before a verified approval');
     }

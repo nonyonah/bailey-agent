@@ -168,7 +168,7 @@ describe('the cinema adapter pays on the cinema payment page', () => {
       maxSpend: naira('20000.00'),
       approval: { challengeId: 'vault_ord', verifiedAt: Date.now(), termsHash: 'h'.repeat(43) },
     } as unknown as Parameters<CinemaAdapter['payByCard']>[0];
-    const result = await cinema.payByCard(order, { userId: 'u', city: 'Enugu', device: 'desktop' }, vault, undefined, termsFor('card'));
+    const result = await cinema.payByCard(order, { userId: 'u', city: 'Enugu', device: 'desktop' }, { ...vault, id: 'sapiom' }, undefined, termsFor('card'));
     assert.equal(booked, 1);
     assert.deepEqual(opened, ['https://checkout.nomba.com/pay/abc12345']);
     assert.equal(result.kind, 'paid');
@@ -232,11 +232,39 @@ describe('the cinema adapter pays on the cinema payment page', () => {
       merchantOrderRef: 'bk_1',
       statusUrl: 'https://checkout.nomba.com/pay/abc12345',
     } as unknown as Parameters<CinemaAdapter['payByCard']>[0];
-    const result = await cinema.payByCard(order, { userId: 'u', city: 'Enugu', device: 'desktop' }, vault, undefined, termsFor('card'));
+    const result = await cinema.payByCard(order, { userId: 'u', city: 'Enugu', device: 'desktop' }, { ...vault, id: 'sapiom' }, undefined, termsFor('card'));
     assert.equal(booked, 0, 'no second booking is opened');
     assert.deepEqual(opened, ['https://checkout.nomba.com/pay/abc12345']);
     assert.equal(result.merchantOrderRef, 'bk_1');
     assert.equal(result.statusUrl, 'https://checkout.nomba.com/pay/abc12345');
+  });
+
+  it('hands a Viva card order to the Nomba page when the vault has no approval gate of its own', async () => {
+    let booked = 0;
+    const cinema = new CinemaAdapter({
+      provider: { run: async () => { throw new Error('no browser run is needed for a handoff'); } },
+      showtime: async () => SHOWTIME,
+      booking: async () => {
+        booked += 1;
+        return { bookingId: 'bk_3', paymentUrl: 'https://checkout.nomba.com/pay/handoff123' };
+      },
+    });
+    const order = {
+      id: `ord_${'c'.repeat(24)}`,
+      merchant: 'cinema',
+      title: 'Viva Enugu. The Angry Birds Movie 3.',
+      quantity: 2,
+      total: naira('20000.00'),
+      maxSpend: naira('20000.00'),
+      approval: null,
+    } as unknown as Parameters<CinemaAdapter['payByCard']>[0];
+    const result = await cinema.payByCard(order, { userId: 'u', city: 'Enugu', device: 'desktop' }, vault, undefined, termsFor('card'));
+    assert.equal(booked, 1);
+    assert.equal(result.kind, 'pending');
+    assert.equal(result.approvalUrl, 'https://checkout.nomba.com/pay/handoff123');
+    assert.equal(result.merchantOrderRef, 'bk_3');
+    assert.equal(result.statusUrl, 'https://checkout.nomba.com/pay/handoff123');
+    assert.equal(result.amount?.units, 2_000_000);
   });
 
   it('drives Genesis to its review basket and hands the person that page to pay on', async () => {
@@ -494,30 +522,13 @@ describe('the cinema API pays on the cinema page with consent', () => {
     });
     assert.equal(created.status, 201, JSON.stringify(created.body));
     assert.equal(created.body.payment_method, paymentMethod);
-    if (paymentMethod === 'account' || handsOff) {
-      assert.equal(created.body.approval_url, undefined, 'a bank transfer or a handoff cinema opens no approval page of ours');
-    } else {
-      assert.match(String(created.body.approval_url), /\/approve\?order=/, 'the issued-card vault has no approval gate, so the person approves on our page');
-    }
+    assert.equal(created.body.approval_url, undefined, 'no approval page of ours is opened for a cinema order');
     return { orderId: String(created.body.order_id), approvalUrl: created.body.approval_url };
   }
 
-  async function approve(orderId: string): Promise<void> {
-    const order = await db.order(developerId, orderId);
-    await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
-      now: Date.now(),
-      approval: { challengeId: 'passkey_1', verifiedAt: Date.now(), termsHash: order.termsHash },
-    });
-  }
-
-  it('asks for the passkey approval before the card pays, then places the booking once the vault card pays', async () => {
+  it('pays the card on the cinema page with no approval page of ours, and places the booking once it pays', async () => {
     const { orderId, approvalUrl } = await orderFor('card', 'cinema-card-1');
-    assert.ok(approvalUrl);
-    const refused = await call(`/v1/orders/${orderId}/pay-card`, {});
-    assert.equal(refused.status, 409, JSON.stringify(refused.body));
-    assert.equal(refused.body.error, 'approval_required');
-    assert.equal(refused.body.approval_url, approvalUrl);
-    await approve(orderId);
+    assert.equal(approvalUrl, undefined);
     const started = await call(`/v1/orders/${orderId}/pay-card`, {});
     assert.equal(started.status, 200, JSON.stringify(started.body));
     assert.equal(started.body.status, 'paying');
@@ -570,7 +581,6 @@ describe('the cinema API pays on the cinema page with consent', () => {
 
   it('keeps the stored total at the basket total the cinema page stated when the card pays', async () => {
     const { orderId } = await orderFor('card', 'cinema-card-total-1', '25000.00');
-    await approve(orderId);
     cardAmount = naira('20200.00');
     const started = await call(`/v1/orders/${orderId}/pay-card`, {});
     assert.equal(started.status, 200, JSON.stringify(started.body));
@@ -674,8 +684,7 @@ describe('the cinema API pays on the cinema page with consent', () => {
 
   it('pays a card order after its quote expired while the person was approving', async () => {
     const { orderId } = await orderFor('card', 'cinema-card-expired');
-    await approve(orderId);
-    // The quote's ninety seconds pass while the person is on the approval page.
+    // The quote's ninety seconds pass before the card step runs.
     const quoteId = `qte_${'cinemacardexpired'.padEnd(24, '0').slice(0, 24)}`;
     await db.rememberQuote(developerId, quoteId, { ...termsFor('card'), expiresAt: Date.now() - 1_000 });
     const started = await call(`/v1/orders/${orderId}/pay-card`, {});
@@ -693,7 +702,6 @@ describe('the cinema API pays on the cinema page with consent', () => {
 
   it('refuses to pay or place an order that has already failed', async () => {
     const { orderId } = await orderFor('card', 'cinema-card-failed');
-    await approve(orderId);
     await db.recordEvent(developerId, orderId, { type: 'failed', actor: 'system' }, { now: Date.now() });
     const card = await call(`/v1/orders/${orderId}/pay-card`, {});
     assert.equal(card.status, 409, JSON.stringify(card.body));

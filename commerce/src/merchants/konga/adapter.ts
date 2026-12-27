@@ -131,7 +131,7 @@ function readCart(): RawCart {
 
 export class KongaAdapter implements MerchantAdapter {
   readonly id = 'konga';
-  readonly modes: readonly OrderMode[] = ['handoff', 'browser'];
+  readonly modes: readonly OrderMode[] = ['handoff'];
   /** Konga takes the payment on its own checkout; no processor holds a charge for it. */
   readonly rails: readonly MerchantRailId[] = ['bank_transfer'];
   readonly allowlist: readonly string[] = ['www.konga.com', 'konga.com'];
@@ -519,11 +519,17 @@ export class KongaAdapter implements MerchantAdapter {
 
   async startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
     if (request.terms.mode === 'handoff') {
-      // The person completes on Konga's own page: we open the item, they pay.
-      return {
-        merchantOrderId: `handoff_${hashTerms(request.terms).slice(0, 20)}`,
-        url: `${this.#origin}${kongaProductPath(request.terms.itemId)}`,
-      };
+      // The person completes on Konga's own page: the cart is filled in their
+      // session and they log in and pay there.
+      return this.#provider.run(this.#scope(context, true), async (run) => {
+        await this.#fillCart(run, request.terms.itemId, request.terms.quantity);
+        await run.saveSession(this.#sessionTtl);
+        await run.audit('cart_handed', { item: request.terms.itemId, quantity: request.terms.quantity });
+        return {
+          merchantOrderId: `cart_${hashTerms(request.terms).slice(0, 20)}`,
+          url: `${this.#origin}/cart`,
+        };
+      });
     }
     return this.#provider.run(this.#scope(context, true), async (run) => {
       const url = await this.#reachCheckout(run);

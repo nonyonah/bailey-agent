@@ -114,8 +114,12 @@ class CommerceToolTests(unittest.TestCase):
                                       'approval_required': True, 'approved': False, 'receipt': None,
                                       'created_at': '2026-12-04T12:00:00.000Z',
                                       'updated_at': '2026-12-04T12:00:00.000Z',
-                                      'approval_url': 'https://review.bailey.test/approve/#order=ord_b&terms=x'}),
+                                      'next_step': 'No approval page is opened for this store: call POST /v1/orders/:id/place to fill the cart.'}),
             'GET /v1/orders/ord_' + 'b' * 24: (200, {'order_id': 'ord_' + 'b' * 24, 'status': 'awaiting_user'}),
+            'POST /v1/orders/ord_' + 'b' * 24 + '/place': (200, {
+                'order_id': 'ord_' + 'b' * 24, 'status': 'awaiting_payment', 'merchant_order_ref': 'cart_abc',
+                'cart_url': 'https://www.jumia.com.ng/cart/',
+                'next_step': 'The cart is filled at Jumia. Send this cart link to the person as a message of its own: they log in to Jumia and pay there. Nothing is paid until they do; do not say it is paid until the order says paid.'}),
         }
         self.env = {'BAILEY_COMMERCE_API_URL': self.origin, 'BAILEY_COMMERCE_API_KEY': KEY}
         self.client = CommerceClient(self.origin, KEY)
@@ -207,19 +211,20 @@ class CommerceToolTests(unittest.TestCase):
         self.assertNotIn('Booking.com rooms', result['instruction'])
         self.assertIn('approval_url', result['instruction'])
 
-    def test_buy_requires_a_request_key_and_returns_a_link_for_the_person(self):
+    def test_buy_requires_a_request_key_and_fills_the_cart_for_the_person(self):
         with self.assertRaisesRegex(CommerceError, 'request_key'):
             self.dispatch('buy', item_id='jumia:abc', coordinates={'latitude': 6.5, 'longitude': 3.3}, max_spend='7000.00')
         result = self.dispatch('buy', item_id='jumia:abc', coordinates={'latitude': 6.5, 'longitude': 3.3},
                                max_spend='7000.00', request_key='buy-1')
-        self.assertTrue(result['approval_required'])
-        self.assertTrue(result['approval_url'].startswith('https://review.bailey.test/'))
-        self.assertIn('That is the only link', result['instruction'])
-        self.assertIn('Chat cannot approve', result['instruction'])
+        self.assertEqual(result['cart_url'], 'https://www.jumia.com.ng/cart/')
+        self.assertNotIn('approval_url', result)
+        self.assertIn('cart_url', result['instruction'])
+        self.assertIn('log in to Jumia and pay there', result['instruction'])
         order_call = [call for call in FakeCommerce.calls if call['path'] == '/v1/orders'][0]
         self.assertEqual(order_call['body']['user_ref'], IDENTITY)
         self.assertEqual(order_call['body']['idempotency_key'], 'buy-1')
         self.assertEqual(order_call['body']['max_spend'], {'amount': '7000.00', 'currency': 'NGN'})
+        self.assertIn('/v1/orders/ord_' + 'b' * 24 + '/place', [call['path'] for call in FakeCommerce.calls])
 
     def test_refuses_a_local_ceiling_above_the_tool_limit(self):
         with self.assertRaisesRegex(CommerceError, 'at most'):
@@ -294,43 +299,6 @@ class CommerceToolTests(unittest.TestCase):
         self.assertEqual(quote_call['body']['payment_method'], 'card')
         self.assertEqual(quote_call['body']['showing']['ticket_type'], 'Ticket, Popcorn & Ice cream(BB)')
 
-    def test_cinema_buy_returns_the_approval_link_before_the_card_pays(self):
-        order_id = 'ord_' + '9' * 24
-        approval = f'https://review.bailey.test/approve?order={order_id}'
-        FakeCommerce.responses.update({
-            'POST /v1/quote': (200, {'quote_id': 'qte_' + '9' * 24, 'merchant': 'cinema',
-                                     'title': 'Viva Enugu. The Angry Birds Movie 3.',
-                                     'quantity': 1, 'unit_price': {'amount': '10000.00', 'currency': 'NGN'},
-                                     'subtotal': {'amount': '10000.00', 'currency': 'NGN'},
-                                     'fees': {'delivery': {'amount': '0.00', 'currency': 'NGN'},
-                                              'service': {'amount': '0.00', 'currency': 'NGN'}, 'other': []},
-                                     'delivery': 'Ada Okonkwo', 'total': {'amount': '10000.00', 'currency': 'NGN'},
-                                     'total_is_final': False, 'payment_method': 'card', 'mode': 'handoff',
-                                     'expires_at': '2026-12-04T12:00:00.000Z'}),
-            'POST /v1/orders': (201, {'order_id': order_id, 'status': 'awaiting_user', 'merchant': 'cinema',
-                                      'title': 'Viva Enugu. The Angry Birds Movie 3.', 'quantity': 1,
-                                      'total': {'amount': '10000.00', 'currency': 'NGN'},
-                                      'max_spend': {'amount': '10000.00', 'currency': 'NGN'},
-                                      'approval_required': True, 'approved': False, 'receipt': None,
-                                      'payment_method': 'card', 'approval_url': approval,
-                                      'created_at': '2026-12-04T12:00:00.000Z',
-                                      'updated_at': '2026-12-04T12:00:00.000Z',
-                                      'next_step': 'Send this approval link to the person as a message of its own.'}),
-        })
-        result = self.dispatch(
-            'buy', item_id='cinema:viva:enugu',
-            showing={'film': 'The Angry Birds Movie 3', 'date': '2026-12-26', 'time': '12:05', 'tickets': 1,
-                     'ticket_type': 'Ticket, Popcorn & Ice cream(BB)', 'snack': 'none'},
-            guest={'first_name': 'Ada', 'last_name': 'Okonkwo', 'email': 'ada@example.com', 'phone': '+2348012345678'},
-            payment_method='card',
-            address={'name': 'Ada', 'phone': '+2348000000000', 'street': '1 Marina', 'city': 'Enugu', 'state': 'Enugu'},
-            max_spend='10000.00', request_key='cinema-approval')
-        self.assertEqual(result['approval_url'], approval)
-        self.assertTrue(result['approval_required'])
-        self.assertIn('pay_card', result['instruction'])
-        paths = [call['path'] for call in FakeCommerce.calls]
-        self.assertNotIn(f'/v1/orders/{order_id}/pay-card', paths, 'nothing is charged before the person approves')
-
     def test_cinema_pay_card_reports_the_cinema_outcome(self):
         order_id = 'ord_' + '8' * 24
         FakeCommerce.responses.update({
@@ -395,7 +363,7 @@ class CommerceToolTests(unittest.TestCase):
         first = FakeCommerce.calls[0]
         self.assertEqual(first['method'], 'GET')
         self.assertEqual(first['path'], '/healthz')
-        self.assertIn('approval_url', result)
+        self.assertEqual(result['cart_url'], 'https://www.jumia.com.ng/cart/')
 
     def test_handle_reports_failure_without_claiming_money_moved(self):
         with patch.dict('os.environ', self.env), patch.object(commerce, 'tester_identity', side_effect=ValueError('Tester tools require an authenticated iMessage session')):

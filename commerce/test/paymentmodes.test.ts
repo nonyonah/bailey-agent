@@ -61,7 +61,9 @@ describe('payment modes as a person reads them', async () => {
 
     const onlyHandoff = paymentModesLine('konga', ['handoff']);
     assert.ok(!onlyHandoff.includes('Which one?'));
-    assert.match(onlyHandoff, /you pay from your own account in the app/);
+    assert.match(onlyHandoff, /Bailey fills your cart/);
+    assert.match(onlyHandoff, /log in and pay on Konga's own page/);
+    assert.equal(paymentModeChoices('konga', ['handoff'])[0]?.name, "Pay on Konga's own page");
 
     const onlyBrowser = paymentModesLine('konga', ['browser']);
     assert.match(onlyBrowser, /Bailey pays by card/);
@@ -87,5 +89,9 @@ describe('which mode is in force', async () => {
     for (const mode of ['handoff', 'browser'] as const) {
       assert.ok(!/handoff|browser/i.test(paymentModeStatement('konga', mode)));
     }
+    assert.equal(
+      paymentModeStatement('konga', 'handoff'),
+      'You are paying Konga on its own page: Bailey fills your cart, and you log in and pay there.',
+    );
   });
 });
