@@ -324,6 +324,8 @@ export const BAILEY_UI_HTML = `<!doctype html>
     quote: null,
     order: null,
     delivery: null,
+    deliveryInput: null,
+    deliveryDraft: null,
     deliveryOpen: false,
     busy: false,
     error: null,
@@ -415,6 +417,17 @@ export const BAILEY_UI_HTML = `<!doctype html>
     return amount + (currency ? ' ' + currency : '');
   }
 
+  function instructionAmount(amount) {
+    if (!amount) return '';
+    if (amount.amount != null) return money(amount);
+    if (amount.units != null) return (Number(amount.units) / 100).toFixed(2) + (amount.currency ? ' ' + amount.currency : '');
+    return '';
+  }
+
+  function routableItemId(id) {
+    return typeof id === 'string' && /^[a-z][a-z0-9_-]*:/i.test(id);
+  }
+
   function merchantName(id) {
     var names = {
       chowdeck: 'Chowdeck', konga: 'Konga', jumia: 'Jumia', supermart: 'Supermart',
@@ -427,6 +440,7 @@ export const BAILEY_UI_HTML = `<!doctype html>
     if (!payload || typeof payload !== 'object') return 'raw';
     if (Array.isArray(payload.items) && payload.items.length > 0) return 'cards';
     if (payload.quote_id) return 'quote';
+    if (payload.buy && typeof payload.buy === 'object' && payload.buy.symbol) return 'stockfill';
     if (payload.order_id) return 'order';
     if (Array.isArray(payload.stocks) || (payload.solana && Array.isArray(payload.solana.stocks))) return 'stocks';
     if (payload.variants || payload.add_ons) return 'detail';
@@ -436,6 +450,7 @@ export const BAILEY_UI_HTML = `<!doctype html>
 
   function onToolInput(params) {
     state.input = (params && params.arguments) || {};
+    state.deliveryInput = state.input.delivery || null;
     if (!state.delivery && state.input.delivery && state.input.delivery.address) {
       state.delivery = state.input.delivery.address;
     }
@@ -452,16 +467,19 @@ export const BAILEY_UI_HTML = `<!doctype html>
     state.quantity = 1;
     state.quote = null;
     state.order = null;
+    state.deliveryDraft = null;
     state.showJson = false;
     if (payload && payload.order_id) state.order = payload;
     state.view = viewFor(payload);
     if (state.view === 'detail') {
       state.selected = payload;
+      state.detail = payload;
     }
     render();
   }
 
   function render() {
+    captureDeliveryDraft();
     if (state.view === 'loading') {
       root.innerHTML = '<div class="loading">Opening Bailey…</div>';
       return;
@@ -470,6 +488,7 @@ export const BAILEY_UI_HTML = `<!doctype html>
     if (state.view === 'detail') { root.innerHTML = renderDetail(); return; }
     if (state.view === 'quote') { root.innerHTML = renderQuote(); return; }
     if (state.view === 'order') { root.innerHTML = renderOrder(); return; }
+    if (state.view === 'stockfill') { root.innerHTML = renderStockFill(); return; }
     if (state.view === 'stocks') { root.innerHTML = renderStocks(); return; }
     if (state.view === 'link') { root.innerHTML = renderLink(); return; }
     if (state.view === 'empty') { root.innerHTML = renderEmpty(); return; }
@@ -512,7 +531,7 @@ export const BAILEY_UI_HTML = `<!doctype html>
 
   function renderDetail() {
     var item = state.selected || {};
-    var detail = state.detail;
+    var detail = state.detail || item;
     var variants = (detail && detail.variants) || [];
     var addOns = (detail && detail.add_ons) || [];
     var html = '<div class="stack">';
@@ -526,14 +545,25 @@ export const BAILEY_UI_HTML = `<!doctype html>
       '<span class="badge">' + esc(merchantName(item.merchant)) + '</span></div></div>';
     html += errorBox();
     if (variants.length > 0) {
+      var anyRoutable = false;
+      for (var r = 0; r < variants.length; r += 1) {
+        if (routableItemId(variants[r].id)) anyRoutable = true;
+      }
       html += '<div class="stack" style="gap:6px"><h3>Choose a style</h3><div class="chips">';
       for (var v = 0; v < variants.length; v += 1) {
         var variant = variants[v];
+        var selectable = routableItemId(variant.id);
         var on = state.variantId === variant.id;
-        html += '<button class="chip' + (on ? ' on' : '') + '" data-action="variant" data-value="' + esc(variant.id) + '"' + (variant.available === false ? ' disabled' : '') + '>' +
-          esc(variant.title) + (variant.price ? ' · ' + esc(money(variant.price)) : '') + '</button>';
+        if (selectable) {
+          html += '<button class="chip' + (on ? ' on' : '') + '" data-action="variant" data-value="' + esc(variant.id) + '"' + (variant.available === false ? ' disabled' : '') + '>' +
+            esc(variant.title) + (variant.price ? ' · ' + esc(money(variant.price)) : '') + '</button>';
+        } else {
+          html += '<span class="chip">' + esc(variant.title) + (variant.price ? ' · ' + esc(money(variant.price)) : '') + '</span>';
+        }
       }
-      html += '</div></div>';
+      html += '</div>';
+      if (!anyRoutable) html += '<div class="tiny">The store checkout asks for the style.</div>';
+      html += '</div>';
     }
     if (addOns.length > 0) {
       html += '<div class="stack" style="gap:6px"><h3>Add-ons</h3><div class="chips">';
@@ -549,7 +579,7 @@ export const BAILEY_UI_HTML = `<!doctype html>
         '<div>' + esc(state.delivery.name || '') + ' · ' + esc(state.delivery.street || '') + ', ' + esc(state.delivery.city || '') + ', ' + esc(state.delivery.state || '') + '</div></div>' +
         '<button class="btn ghost small" data-action="edit-delivery">Change</button></div></div>';
     } else {
-      var d = state.delivery || {};
+      var d = state.deliveryDraft || state.delivery || {};
       html += '<div class="panel stack" style="gap:8px"><h3>Delivery details</h3>' +
         '<div class="fields">' +
           '<div class="field wide"><label>Full name</label><input id="d-name" value="' + esc(d.name || '') + '" placeholder="Ada Okonkwo" autocomplete="name"></div>' +
@@ -621,18 +651,47 @@ export const BAILEY_UI_HTML = `<!doctype html>
     html += '<h2>' + esc(order.title || 'Your order') + '</h2>';
     html += errorBox();
     if (order.total) html += '<div class="price" style="font-size:18px">' + esc(money(order.total)) + '</div>';
+    if (order.instruction && typeof order.instruction === 'object') {
+      var ins = order.instruction;
+      html += '<div class="panel stack" style="gap:6px"><h3>Pay by bank transfer</h3>';
+      if (ins.bank) html += '<div class="fee"><span>Bank</span><span>' + esc(ins.bank) + '</span></div>';
+      if (ins.accountName) html += '<div class="fee"><span>Account name</span><span>' + esc(ins.accountName) + '</span></div>';
+      if (ins.accountNumber) html += '<div class="fee"><span>Account number</span><span>' + esc(ins.accountNumber) + '</span></div>';
+      if (ins.amount) html += '<div class="fee total"><span>Amount</span><span>' + esc(instructionAmount(ins.amount)) + '</span></div>';
+      if (ins.reference) html += '<div class="fee"><span>Reference</span><span>' + esc(ins.reference) + '</span></div>';
+      html += '</div>';
+    }
     if (order.order_pin) html += '<div class="stack" style="gap:4px"><h3>Order PIN</h3><div class="pin">' + esc(order.order_pin) + '</div><div class="tiny">Give this to the rider at the door.</div></div>';
+    var finished = /^(paid|placed|confirmed|succeeded|failed|cancelled|refused)$/i.test(String(order.status || ''));
     var links = [];
-    if (order.approval_url) links.push({ label: 'Approve payment', url: order.approval_url, primary: true });
-    if (order.add_card_url) links.push({ label: 'Add a card', url: order.add_card_url, primary: true });
-    if (order.verification_url) links.push({ label: 'Verify identity', url: order.verification_url, primary: true });
-    if (order.cart_url) links.push({ label: 'Open cart', url: order.cart_url, primary: true });
-    if (order.payment_url) links.push({ label: 'Open payment page', url: order.payment_url, primary: true });
+    if (!finished) {
+      if (order.approval_url) links.push({ label: 'Approve payment', url: order.approval_url, primary: true });
+      if (order.add_card_url) links.push({ label: 'Add a card', url: order.add_card_url, primary: true });
+      if (order.verification_url) links.push({ label: 'Verify identity', url: order.verification_url, primary: true });
+      if (order.cart_url) links.push({ label: 'Open cart', url: order.cart_url, primary: true });
+      if (order.payment_url) links.push({ label: 'Open payment page', url: order.payment_url, primary: true });
+    }
     for (var i = 0; i < links.length; i += 1) {
       html += '<button class="btn ' + (links[i].primary ? 'primary ' : '') + 'block" data-action="open-link" data-value="' + esc(links[i].url) + '">' + esc(links[i].label) + ' ↗</button>';
     }
     if (order.next_step) html += '<div class="note">' + esc(order.next_step) + '</div>';
     if (order.order_id) html += '<button class="btn block" data-action="check-status"' + (state.busy ? ' disabled' : '') + '>' + (state.busy ? 'Checking…' : 'Check status') + '</button>';
+    html += '</div>';
+    return html;
+  }
+
+  function renderStockFill() {
+    var payload = state.result || {};
+    var buy = payload.buy || {};
+    var html = '<div class="stack">';
+    html += '<div class="row between"><h2>' + esc(buy.symbol || 'Stock') + '</h2><span class="badge ok">' + (buy.mock ? 'Demo fill' : 'Filled') + '</span></div>';
+    html += '<div class="panel stack" style="gap:6px">';
+    if (buy.spent) html += '<div class="fee"><span>Spent</span><span>' + esc(buy.spent) + ' USDC</span></div>';
+    if (buy.received) html += '<div class="fee"><span>Received</span><span>' + esc(buy.received) + ' ' + esc(buy.symbol || '') + '</span></div>';
+    if (buy.txHash) html += '<div class="tiny" style="word-break:break-all">' + esc(buy.txHash) + '</div>';
+    html += '</div>';
+    if (buy.explorerUrl) html += '<button class="btn block" data-action="open-link" data-value="' + esc(buy.explorerUrl) + '">View on explorer ↗</button>';
+    if (payload.next_step) html += '<div class="note">' + esc(payload.next_step) + '</div>';
     html += '</div>';
     return html;
   }
@@ -746,6 +805,12 @@ export const BAILEY_UI_HTML = `<!doctype html>
     return null;
   }
 
+  function captureDeliveryDraft() {
+    if (!state.deliveryOpen) return;
+    if (!document.getElementById('d-name')) return;
+    state.deliveryDraft = readDelivery();
+  }
+
   function openItem(item) {
     state.selected = item;
     state.detail = null;
@@ -762,6 +827,10 @@ export const BAILEY_UI_HTML = `<!doctype html>
     }).catch(function () {});
   }
 
+  function userRefArg() {
+    return state.input && state.input.user_ref ? { user_ref: state.input.user_ref } : {};
+  }
+
   function addToCart() {
     var item = state.selected;
     if (!item) return;
@@ -770,22 +839,23 @@ export const BAILEY_UI_HTML = `<!doctype html>
       var problem = validateDelivery(address);
       if (problem) { state.error = problem; state.deliveryOpen = true; render(); return; }
       state.delivery = address;
+      state.deliveryDraft = null;
       state.deliveryOpen = false;
     }
     state.busy = true;
     state.error = null;
     render();
-    var itemId = state.variantId || item.id;
-    callTool('quote', {
+    var itemId = routableItemId(state.variantId) ? state.variantId : item.id;
+    callTool('quote', Object.assign({
       item_id: itemId,
       quantity: state.quantity,
       delivery: { address: state.delivery }
-    }).then(function (quote) {
+    }, userRefArg())).then(function (quote) {
       state.busy = false;
       state.quote = quote;
       state.view = 'quote';
       render();
-      tellModel('The person picked "' + (item.title || 'an item') + '"' + (state.variantId ? ' (variant ' + state.variantId + ')' : '') + ' × ' + state.quantity + ' and added it to the cart. Quote ' + (quote.quote_id || '') + ' totals ' + money(quote.total) + '.');
+      tellModel('The person picked "' + (item.title || 'an item') + '"' + (itemId !== item.id ? ' (variant ' + itemId + ')' : '') + ' × ' + state.quantity + ' and added it to the cart. Quote ' + (quote.quote_id || '') + ' totals ' + money(quote.total) + '.');
     }).catch(function (error) {
       state.busy = false;
       state.error = error.message || 'Could not price that item.';
@@ -800,12 +870,13 @@ export const BAILEY_UI_HTML = `<!doctype html>
     state.error = null;
     render();
     var key = 'ui_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
-    callTool('buy', {
+    var delivery = state.delivery ? { address: state.delivery } : (state.deliveryInput || { address: {} });
+    callTool('buy', Object.assign({
       quote_id: quote.quote_id,
-      delivery: { address: state.delivery || {} },
+      delivery: delivery,
       max_spend: { amount: quote.total.amount, currency: quote.total.currency },
       idempotency_key: key
-    }).then(function (order) {
+    }, userRefArg())).then(function (order) {
       state.busy = false;
       state.order = order;
       state.view = 'order';
@@ -826,7 +897,7 @@ export const BAILEY_UI_HTML = `<!doctype html>
     render();
     callTool('status', { order_id: order.order_id }).then(function (fresh) {
       state.busy = false;
-      state.order = fresh;
+      state.order = Object.assign({}, state.order || {}, fresh);
       render();
     }).catch(function (error) {
       state.busy = false;
@@ -847,11 +918,10 @@ export const BAILEY_UI_HTML = `<!doctype html>
     state.busy = true;
     state.error = null;
     render();
-    callTool('buy_stock', { symbol: symbol, amount: state.stockAmount, chain: chain || 'base' }).then(function (bought) {
+    callTool('buy_stock', Object.assign({ symbol: symbol, amount: state.stockAmount, chain: chain || 'base' }, userRefArg())).then(function (bought) {
       state.busy = false;
       state.result = bought;
       state.view = viewFor(bought);
-      if (state.view === 'raw') state.view = 'order';
       render();
     }).catch(function (error) {
       state.busy = false;
@@ -887,6 +957,7 @@ export const BAILEY_UI_HTML = `<!doctype html>
       state.quantity = Math.min(10, state.quantity + 1);
       render();
     } else if (action === 'edit-delivery') {
+      state.deliveryDraft = state.delivery || {};
       state.deliveryOpen = true;
       render();
     } else if (action === 'save-delivery') {
@@ -894,6 +965,7 @@ export const BAILEY_UI_HTML = `<!doctype html>
       var problem = validateDelivery(address);
       if (problem) { state.error = problem; render(); return; }
       state.delivery = address;
+      state.deliveryDraft = null;
       state.deliveryOpen = false;
       state.error = null;
       render();

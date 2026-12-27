@@ -187,6 +187,29 @@ describe('the MCP Apps view', () => {
     assert.match(structured.next_step, /variant/);
   });
 
+  it('does not tell the model to quote a store-local variant token as an item id', async () => {
+    const client = {
+      async item(id: string) {
+        return {
+          id,
+          merchant: 'jumia',
+          title: 'Ankara Dress',
+          price: { amount: '12000.00', currency: 'NGN' },
+          image: '',
+          url: 'https://www.jumia.com.ng/ankara-dress.html',
+          variants: [{ id: 'v1', title: 'Blue', price: { amount: '12000.00', currency: 'NGN' }, available: true }],
+          add_ons: [],
+        };
+      },
+    } as unknown as Parameters<typeof createToolHandlers>[0]['client'];
+    const handlers = createToolHandlers({ client });
+    const result = await handlers.item({ item_id: 'jumia:abc' });
+    assert.notEqual(result.isError, true);
+    const structured = result.structuredContent as { next_step: string };
+    assert.match(structured.next_step, /quote the item id as it is/);
+    assert.doesNotMatch(structured.next_step, /quote the variant id/);
+  });
+
   it('gives every object result structuredContent for the view', async () => {
     const client = {
       async vaultCard() {
