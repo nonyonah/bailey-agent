@@ -175,8 +175,13 @@ function optionValue(field: CrossmintFormField, value: unknown): unknown {
     const lower = entry.toLowerCase();
     const byLabel = options.find((option) => (option.label ?? '').toLowerCase() === lower);
     if (byLabel) return byLabel.value;
-    const byPrefix = options.find((option) => (option.label ?? '').toLowerCase().startsWith(`${lower} `) || (option.label ?? '').toLowerCase().startsWith(`${lower}(`));
-    return byPrefix?.value;
+    // A prefix only answers when it names exactly one option: "10" must not pick
+    // between "10 (Regular)" and "10 (Wide)".
+    const byPrefix = options.filter((option) => {
+      const label = (option.label ?? '').toLowerCase();
+      return label.startsWith(`${lower} `) || label.startsWith(`${lower}(`);
+    });
+    return byPrefix.length === 1 ? byPrefix[0]?.value : undefined;
   };
   if (Array.isArray(value)) {
     const mapped = value.map(pick);
@@ -395,7 +400,7 @@ export class CrossmintAdapter implements MerchantAdapter {
     // run that never reached payment is spent and can be replaced.
     const mayHaveCharged = entry.paymentSubmitted === true && (run.status === 'failed' || run.status === 'cancelled');
     if (!mayHaveCharged && isFinalCheckout(run.status)) this.#runs.delete(key);
-    throw this.#finalError(run, entry.runId);
+    throw this.#finalError(run, entry.runId, entry.paymentSubmitted === true);
   }
 
   async startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
@@ -416,7 +421,7 @@ export class CrossmintAdapter implements MerchantAdapter {
     const deadline = Date.now() + this.#waitMs;
     let run = await this.#advance(userId, entry, deadline);
     if (run.status === 'succeeded') return this.#placed(run, url, entry.runId);
-    if (isFinalCheckout(run.status)) throw this.#finalError(run, entry.runId);
+    if (isFinalCheckout(run.status)) throw this.#finalError(run, entry.runId, entry.paymentSubmitted === true);
 
     // The checkout is at the payment step. Each payment request is answered with
     // an order intent for its exact amount; a merchant that reprices within the
@@ -473,9 +478,17 @@ export class CrossmintAdapter implements MerchantAdapter {
         orderIntentId = prepared.transactionId;
         entry.orderIntent = { requestId, id: orderIntentId };
       }
-      await this.#client.payWithOrderIntent(userId, entry.runId, requestId, orderIntentId);
-      entry.answered.add(requestId);
+      // Mark the run before the answer leaves: a timeout may still have been accepted,
+      // and a run that may have charged must never be replaced by a second checkout.
       entry.paymentSubmitted = true;
+      try {
+        await this.#client.payWithOrderIntent(userId, entry.runId, requestId, orderIntentId);
+      } catch (error) {
+        // A definite refusal means nothing was submitted; an ambiguous timeout keeps the mark.
+        if (error instanceof CommerceError && error.code !== 'outcome_unknown') entry.paymentSubmitted = false;
+        throw error;
+      }
+      entry.answered.add(requestId);
       run = await this.#waitFor(userId, entry.runId, deadline, (current) => {
         if (isFinalCheckout(current.status)) return true;
         if (current.status !== 'awaiting_input') return false;
@@ -718,7 +731,7 @@ export class CrossmintAdapter implements MerchantAdapter {
     };
   }
 
-  #finalError(run: CrossmintCheckoutRun, runId: string): CommerceError {
+  #finalError(run: CrossmintCheckoutRun, runId: string, paid = false): CommerceError {
     if (run.status === 'blocked') {
       const code = run.result?.code ?? 'merchant.no_safe_path';
       const summary = run.result?.summary?.trim();
@@ -751,7 +764,13 @@ export class CrossmintAdapter implements MerchantAdapter {
       return new CommerceError('store_unavailable', `the checkout failed (${reason})`, { run_id: runId, reason });
     }
     if (run.status === 'cancelled') {
-      return new CommerceError('conflict', 'the checkout was cancelled; quote again to start a new one', { run_id: runId });
+      return new CommerceError(
+        'conflict',
+        paid
+          ? 'the checkout was cancelled after the payment was submitted; check the order before buying again'
+          : 'the checkout was cancelled; quote again to start a new one',
+        { run_id: runId },
+      );
     }
     return new CommerceError('store_unavailable', `the checkout ended as ${run.status}`, { run_id: runId });
   }

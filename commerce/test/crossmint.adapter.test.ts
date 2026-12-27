@@ -319,6 +319,32 @@ describe('Crossmint form planning', () => {
     assert.deepEqual(unknown.missing.map((field) => field.key), ['color']);
   });
 
+  it('does not pick a variant when a label prefix matches more than one option', () => {
+    const plan = planForm(
+      {
+        kind: 'form',
+        fields: [
+          {
+            key: 'size',
+            label: 'Size',
+            required: true,
+            input: {
+              kind: 'choice',
+              selection: { kind: 'one' },
+              options: [
+                { value: 'gid://1', label: '10 (Regular)' },
+                { value: 'gid://2', label: '10 (Wide)' },
+              ],
+            },
+          },
+        ],
+      },
+      { ...details, answers: { size: '10' } },
+    );
+    assert.deepEqual(plan.missing.map((field) => field.key), ['size']);
+    assert.deepEqual(plan.answers, {});
+  });
+
   it('names the fields it cannot answer and flags protected ones', () => {
     const plan = planForm(
       {
@@ -935,6 +961,48 @@ describe('CrossmintAdapter startOrder', () => {
       await assert.rejects(
         () => adapter.quote(quoteRequest(), context),
         (error: unknown) => error instanceof CommerceError && error.code === 'outcome_unknown',
+      );
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, createsBefore);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('keeps a run protected when the payment answer times out', async () => {
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) => {
+        // Never answer the payment message: the client times out waiting for it.
+        if (body.parts[0]?.response?.kind === 'payment') return null;
+        return null;
+      },
+    });
+    try {
+      const slow = new CrossmintAdapter({
+        client: new CrossmintCheckoutsClient({ serverKey: 'sk_test', baseUrl: server.origin, timeoutMs: 40 }),
+        vault: readyVault() as never,
+        pollMs: 5,
+        waitMs: 60,
+        now: () => 1_800_000_000_000,
+      });
+      // A slow messages endpoint: the fixture answers after 200ms, past the client timeout.
+      const originalHandler = server.calls;
+      void originalHandler;
+      const terms = await slow.quote(quoteRequest(), context);
+      const request: StartOrderRequest = {
+        terms,
+        approvalUrl: 'https://bailey.example/approve?order=ord_1',
+        maxSpend: moneyFromUnits(5000, 'USD'),
+        userRefHash: 'user_hash_abc',
+      };
+      await assert.rejects(
+        () => slow.startOrder(request, context),
+        (error: unknown) => error instanceof CommerceError && (error.code === 'outcome_unknown' || error.code === 'store_unavailable'),
+      );
+      const createsBefore = server.calls.filter((call) => call.method === 'POST' && call.path === '/').length;
+      await assert.rejects(
+        () => slow.quote(quoteRequest({ delivery: { type: 'address', address: { ...address, street: '9 Nike Lake Road' } } }), context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'conflict',
       );
       assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, createsBefore);
     } finally {
