@@ -253,6 +253,16 @@ describe('Crossmint item ids and task', () => {
     assert.match(task, /Guest details: Ada Obi, ada@example\.com, \+2348012345678\./);
     assert.match(task, /Pay by card\./);
     assert.doesNotMatch(task, /Ship to|standard delivery/);
+    // The showing's own ticket count wins over a default quantity of one.
+    const mismatch = checkoutTask(1, { name: 'Ada Obi', email: 'ada@example.com', phone: '+2348012345678', answers: {} }, {
+      film: 'THE FOUR',
+      date: '2026-12-27',
+      time: '14:00',
+      tickets: 2,
+      ticketType: 'Non Member',
+    });
+    assert.match(mismatch, /Book 2 tickets for the film "THE FOUR"/);
+    assert.match(mismatch, /Choose 2 of the "Non Member" ticket\./);
     assert.equal(isCinemaUrl('https://genesiscinemas.com/lekki-purple/booknow/16442'), true);
     assert.equal(isCinemaUrl('https://web.vivacinemas.com/showtimes'), true);
     assert.equal(isCinemaUrl('https://shop.example.com/products/1'), false);
@@ -417,6 +427,57 @@ describe('CrossmintAdapter quote', () => {
           response: { kind: 'form', answers: { email: 'ada@example.com', phone: '+2348012345678' } },
         },
       ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('quotes a cinema booking from the showing ticket count, not the default quantity', async () => {
+    const cinemaRun: CrossmintCheckoutRun = {
+      runId: 'run_1',
+      status: 'awaiting_input',
+      requiredAction: {
+        requestId: 'req_pay',
+        request: {
+          interaction: {
+            kind: 'payment',
+            purpose: 'checkout_payment',
+            method: 'card',
+            amount: {
+              kind: 'exact',
+              value: '24200.00',
+              currency: 'NGN',
+              breakdown: [
+                { kind: 'item', label: 'THE FOUR Certificate 12a - 2 Seats, BLOCKBUSTER X', quantity: '2', amount: '24000.00' },
+                { kind: 'fee', label: 'Booking Fee', amount: '200.00' },
+              ],
+            },
+            merchant: { url: 'https://genesiscinemas.com/', name: 'Genesis Deluxe Cinemas Ltd', countryCode: 'NG' },
+          },
+        },
+      },
+    };
+    const server = await fixture({ run: cinemaRun });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const terms = await adapter.quote(quoteRequest({
+        itemId: crossmintItemId('https://genesiscinemas.com/lekki-purple/booknow/16442'),
+        quantity: 1,
+        showing: { film: 'THE FOUR', date: '2026-12-27', time: '14:00', tickets: 2, ticketType: 'BLOCKBUSTER X' },
+        guest: { name: 'Ada Obi', email: 'ada@example.com', phone: '+2348012345678' },
+      }), context);
+      assert.equal(terms.quantity, 2);
+      assert.equal(terms.total.units, 2_420_000);
+      assert.equal(terms.total.currency, 'NGN');
+      assert.equal(terms.subtotal.units, 2_400_000);
+      assert.deepEqual(terms.fees.other.map((fee) => fee.units), [20_000]);
+      const create = server.calls.find((call) => call.method === 'POST' && call.path === '/');
+      const body = create?.body as { request: { task: string }; constraints: { maxCost: { amount: string; currency: string } } };
+      assert.match(body.request.task, /Book 2 tickets for the film "THE FOUR" at the showing on 2026-12-27 at 14:00\./);
+      assert.match(body.request.task, /Choose 2 of the "BLOCKBUSTER X" ticket\./);
+      assert.match(body.request.task, /Guest details: Ada Obi, ada@example\.com, \+2348012345678\./);
+      assert.doesNotMatch(body.request.task, /Ship to|standard delivery/);
+      assert.equal(body.constraints.maxCost.currency, 'NGN');
     } finally {
       await server.close();
     }

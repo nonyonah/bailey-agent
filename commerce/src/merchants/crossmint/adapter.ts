@@ -131,8 +131,10 @@ export function isCinemaUrl(url: string): boolean {
 
 /** The task Crossmint's agent reads: what to buy, where it goes, how it is paid. */
 export function checkoutTask(quantity: number, details: CheckoutDetails, showing?: QuoteRequest['showing']): string {
-  const count = Math.max(1, Math.trunc(quantity));
   if (showing) {
+    // The showing's own ticket count is the booking: the caller's quantity may be
+    // the default one when the showing carried the count.
+    const count = Math.max(1, Math.trunc(Number.isFinite(showing.tickets) ? showing.tickets : quantity));
     const parts: string[] = [
       `Book ${count === 1 ? 'one ticket' : `${count} tickets`} for the film "${showing.film}" at the showing on ${showing.date} at ${showing.time}.`,
     ];
@@ -148,6 +150,7 @@ export function checkoutTask(quantity: number, details: CheckoutDetails, showing
     parts.push('Continue to payment. Pay by card.');
     return parts.join(' ');
   }
+  const count = Math.max(1, Math.trunc(quantity));
   const parts: string[] = [
     `Go to the checkout for ${count === 1 ? 'one' : count} of this product, with standard delivery.`,
   ];
@@ -364,7 +367,11 @@ export class CrossmintAdapter implements MerchantAdapter {
     const details = detailsFrom(request);
     const userId = context.userId;
     const key = this.#key(context, request.itemId);
-    const quantity = Math.max(1, Math.trunc(request.quantity));
+    // A cinema quote carries its ticket count in the showing; the caller's
+    // quantity may be the default one, so the showing's own count is the booking.
+    const quantity = Math.max(1, Math.trunc(
+      request.showing && Number.isFinite(request.showing.tickets) ? request.showing.tickets : request.quantity,
+    ));
     const taskHash = hashTerms({ quantity, delivery: request.delivery, guest: request.guest ?? null, showing: request.showing ?? null });
     let entry = this.#runs.get(key);
     if (entry && entry.taskHash !== taskHash) {
