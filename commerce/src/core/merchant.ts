@@ -189,6 +189,13 @@ export interface QuoteRequest {
    * refuses rather than quietly choosing another.
    */
   readonly paymentMethod?: string;
+  /**
+   * Optional: answers to the store's own checkout questions, by the field key the
+   * store asked for. A store that asks for something the delivery and guest details
+   * do not carry names the fields it needs; the person answers, and the quote is
+   * asked again with them here.
+   */
+  readonly answers?: Readonly<Record<string, string>>;
 }
 
 export interface QuoteFees {

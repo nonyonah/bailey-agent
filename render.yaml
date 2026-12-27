@@ -47,6 +47,20 @@ services:
         sync: false
       - key: AGENTCARD_USER_ID
         sync: false
+      # Crossmint Agent Checkouts: buying on any store's website, paid from the
+      # card saved in Crossmint's vault. The browser rail above stays Agentcard.
+      - key: CROSSMINT_SERVER_API_KEY
+        sync: false
+      - key: CROSSMINT_CLIENT_API_KEY
+        sync: false
+      - key: CROSSMINT_PROJECT_ID
+        sync: false
+      - key: CROSSMINT_JWT_PRIVATE_KEY
+        sync: false
+      - key: CROSSMINT_JWT_KID
+        sync: false
+      - key: CROSSMINT_ENCRYPTED_CARD_PRIVATE_KEY
+        sync: false
       - key: STOCKS_ENABLED
         value: 'true'
       - key: NETWORK
