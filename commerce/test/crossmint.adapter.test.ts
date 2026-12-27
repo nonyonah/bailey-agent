@@ -62,6 +62,7 @@ interface Script {
 
 async function fixture(script: Script): Promise<{ origin: string; calls: Recorded[]; close: () => Promise<void>; script: Script }> {
   const calls: Recorded[] = [];
+  let created = 0;
   const server: Server = createServer((request, response) => {
     let raw = '';
     request.on('data', (chunk) => (raw += chunk));
@@ -86,6 +87,8 @@ async function fixture(script: Script): Promise<{ origin: string; calls: Recorde
         return;
       }
       if (request.method === 'POST' && path === '/') {
+        created += 1;
+        script.run = { ...script.run, runId: `run_${created}` };
         json(200, { runId: script.run.runId });
         return;
       }
@@ -520,6 +523,33 @@ describe('CrossmintAdapter quote', () => {
       );
       void paid;
       assert.equal(server.calls.filter((call) => call.path === '/run_1/cancel').length, 0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('starts a fresh run for a later purchase after one has paid', async () => {
+    let paidOnce = false;
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) => (body.parts[0]?.response?.kind === 'payment' && !paidOnce ? ((paidOnce = true), succeededRun()) : null),
+    });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const terms = await adapter.quote(quoteRequest(), context);
+      const placed = await adapter.startOrder(
+        { terms, approvalUrl: 'https://bailey.example/approve?order=ord_1', maxSpend: moneyFromUnits(5000, 'USD'), userRefHash: 'user_hash_abc' },
+        context,
+      );
+      assert.equal(placed.merchantOrderId, 'EX-1001');
+      // The same link for a different address: the paid run is replaced, not refused.
+      server.script.run = paymentRun();
+      const terms2 = await adapter.quote(
+        quoteRequest({ delivery: { type: 'address', address: { ...address, street: '7 Ogui Road' } } }),
+        context,
+      );
+      assert.equal(terms2.total.units, 4250);
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, 2);
     } finally {
       await server.close();
     }
