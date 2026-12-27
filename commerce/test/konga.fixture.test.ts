@@ -496,11 +496,11 @@ describe('konga adapter over a local store', async () => {
     await konga.unlinkSession(user);
   });
 
-  it('declares the store rail and both modes, and nothing that pays through us', async () => {
+  it('declares the store rail and the handoff mode, and nothing that pays through us', async () => {
     const konga = adapter();
     // Konga takes payment on its own checkout; no processor holds a charge for it.
     assert.deepEqual(konga.rails, ['bank_transfer']);
-    assert.deepEqual(konga.modes, ['handoff', 'browser']);
+    assert.deepEqual(konga.modes, ['handoff']);
     assert.deepEqual(konga.allowlist, ['www.konga.com', 'konga.com']);
     assert.match(konga.loginHandoff().url, /\/account\/login$/);
     assert.match(konga.loginHandoff().instructions, /Never send a password, PIN or one-time code/i);

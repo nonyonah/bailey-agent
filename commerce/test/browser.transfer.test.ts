@@ -315,8 +315,10 @@ describe("reading a store's own order page", () => {
     });
     const body = (await answered.json()) as Record<string, any>;
     assert.equal(answered.status, 200, JSON.stringify(body));
-    assert.deepEqual(body.advanced, ['paid']);
-    assert.equal(body.status, 'paid');
+    // The order was already placed at the store, so the page saying paid confirms
+    // both the payment and the placement the store numbered.
+    assert.deepEqual(body.advanced, ['paid', 'placed']);
+    assert.equal(body.status, 'placed');
   });
 
   it('still refuses a worker signature that does not verify', async () => {

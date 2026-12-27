@@ -305,9 +305,9 @@ describe('the quickstart, end to end', async () => {
     });
     const order = JSON.parse(buy.content[0]?.text ?? '{}') as { order_id: string; cart_url?: string; next_step: string };
     assert.match(String(order.cart_url), /\/cart\/$/);
-    assert.match(order.next_step, /log in and pay/);
+    assert.match(order.next_step, /log in to Jumia and pay there/);
     const status = await tools.status({ order_id: order.order_id });
-    assert.equal((JSON.parse(status.content[0]?.text ?? '{}') as { status: string }).status, 'awaiting_payment');
+    assert.equal((JSON.parse(status.content[0]?.text ?? '{}') as { status: string }).status, 'awaiting_user');
   });
 });
 
