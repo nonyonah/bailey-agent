@@ -119,6 +119,11 @@ export interface ApiOptions {
   readonly queue?: MerchantQueue;
   /** The card rail, when the operator turned one on. */
   readonly vault?: CardVault;
+  /**
+   * The JWKS Crossmint fetches to verify our user JWTs (custom auth tokens):
+   * the public half of the same key the tokens are signed with.
+   */
+  readonly crossmintJwks?: { readonly keys: ReadonlyArray<Record<string, unknown>> };
   readonly vaultSessions?: { create(externalUserId?: string): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }>;
                         read(id: string): Promise<{ id: string; url: string; poll_interval: number; expires_at: string; status: string; user_id: string | null; test_mode: boolean }> } | null;
   /** The vault's presets: where a cap a person sets on their card is kept, and by whom it is enforced. */
@@ -888,6 +893,18 @@ export function createApiServer(options: ApiOptions) {
       return;
     }
 
+    if (method === 'GET' && path === '/.well-known/jwks.json') {
+      // Crossmint verifies our user JWTs against the keys published here, so
+      // this is the one URL an operator registers in the Crossmint console.
+      // No key material beyond the public half ever leaves the process.
+      if (!options.crossmintJwks || options.crossmintJwks.keys.length === 0) {
+        throw new CommerceError('not_found', 'no Crossmint signing key is configured on this deployment');
+      }
+      const raw = JSON.stringify(options.crossmintJwks);
+      response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=600' });
+      response.end(raw);
+      return;
+    }
     if (method === 'GET' && path === '/healthz') {
       // A health check answers at once, so the market is only asked in the
       // background: the next check reports what it said, and why it failed.
@@ -2852,6 +2869,30 @@ export function createApiServer(options: ApiOptions) {
       return;
     }
 
+    // Crossmint: the person saves a card in Crossmint's own vault, and the save
+    // flow hands us the payment method it created. We file it against the person
+    // who asked; the card itself never passes through here.
+    const crossmintCardMatch = /^\/v1\/crossmint\/cards$/.exec(path);
+    if (crossmintCardMatch && method === 'POST') {
+      const body = await readBody(request);
+      const userRefHash = store.userRefHash(userRefOf(body, true) as string, options.userSalt);
+      const paymentMethodId = typeof body.payment_method_id === 'string' ? body.payment_method_id.trim() : '';
+      if (!/^pm_[A-Za-z0-9_-]{4,}$/.test(paymentMethodId)) {
+        throw new CommerceError('invalid_input', 'payment_method_id must be the pm_ id Crossmint returned when the card was saved');
+      }
+      await store.linkCrossmintCard({ userRefHash, paymentMethodId, at });
+      send(response, 200, { linked: true, payment_method_id: paymentMethodId });
+      return;
+    }
+    if (crossmintCardMatch && method === 'GET') {
+      const ref = String(url.searchParams.get('user_ref') ?? '').trim();
+      if (ref === '') throw new CommerceError('invalid_input', 'user_ref is required on this endpoint');
+      const userRefHash = store.userRefHash(ref, options.userSalt);
+      const card = await store.crossmintCard(userRefHash).catch(() => null);
+      send(response, 200, { linked: card !== null, ...(card ? { payment_method_id: card.paymentMethodId } : {}) });
+      return;
+    }
+
     if (path === '/v1/identity' && method === 'GET') {
       const ref = String(url.searchParams.get('user_ref') ?? '').trim();
       if (ref.length === 0) throw new CommerceError('invalid_input', "pass user_ref= to read a person's identity check");
@@ -3789,7 +3830,9 @@ export function createApiServer(options: ApiOptions) {
             next_step: running.status === 'awaiting_approval'
               ? relay(approvalStep, running.reply)
               : running.status === 'needs_card'
-                ? addCardNextStep
+                ? running.add_card_url
+                  ? addCardNextStep
+                  : 'No card is saved in the Crossmint vault for this person: POST /v1/crossmint/cards with the pm_ id from their Crossmint save-card flow, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
                 : running.status === 'awaiting_verification'
                   ? running.order_intent_id
                     ? 'The person must approve this card allowance with their passkey in Crossmint, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
@@ -3982,6 +4025,30 @@ export function createApiServer(options: ApiOptions) {
           const orderIntentId = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.order_intent_id === 'string'
             ? error.details.order_intent_id
             : null;
+          // No card saved in the Crossmint vault yet: a wait on the person, not a
+          // failure. The save flow stores the payment method, and this order is
+          // paid after that.
+          const saveCard = error instanceof CommerceError && error.code === 'approval_required'
+            && error.details.next_action === 'save_card';
+          if (saveCard && orderIntentId === null && approvalUrl === null && addCardUrl === null && kycStatus === null) {
+            await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + LINK_QUOTE_HOLD_MS) }, at).catch(() => undefined);
+            Object.assign(entry, {
+              status: 'needs_card',
+              add_card_url: null,
+              approval_url: null,
+              verification_url: null,
+              kyc_status: null,
+              order_intent_id: null,
+              reason: 'no card is saved in the Crossmint vault for this person yet',
+            });
+            send(response, 200, {
+              order_id: id,
+              ...entry,
+              ...(retrying ? { already: true } : {}),
+              next_step: 'No card is saved in the Crossmint vault for this person: the person saves it themselves in Crossmint, then POST /v1/crossmint/cards with the pm_ id that flow returned, then call POST /v1/orders/:id/pay-vault again. Never ask for card details; nothing is ordered before that.',
+            });
+            return;
+          }
           if (orderIntentId !== null && approvalUrl === null && addCardUrl === null && kycStatus === null) {
             await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + LINK_QUOTE_HOLD_MS) }, at).catch(() => undefined);
             Object.assign(entry, {

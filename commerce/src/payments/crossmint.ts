@@ -393,7 +393,16 @@ export class CrossmintVault implements CardVault {
     const remembered = idempotencyKey ? this.#intents.get(idempotencyKey) : undefined;
     if (remembered) {
       const existing = await this.#client.getOrderIntent(jwt, remembered).catch(() => null);
-      if (existing && existing.status === 'active') {
+      const wanted = decimalMoney(purchase.total);
+      // The remembered intent stands only for the exact amount it was minted for:
+      // a store that repriced asks for a new allowance at the new total.
+      if (
+        existing
+        && existing.status === 'active'
+        && typeof existing.amount?.total === 'string'
+        && (existing.amount.currency ?? '').toUpperCase() === wanted.currency
+        && Number(existing.amount.total) === Number(wanted.value)
+      ) {
         this.#remember(existing.orderIntentId, userRefHash);
         return this.#prepared(existing);
       }

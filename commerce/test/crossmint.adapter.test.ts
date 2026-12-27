@@ -486,6 +486,45 @@ describe('CrossmintAdapter quote', () => {
     }
   });
 
+  it('refuses to quote a new purchase while a run may already be paying', async () => {
+    const server = await fixture({ run: paymentRun() });
+    try {
+      let paid = false;
+      const adapter = new CrossmintAdapter({
+        client: new CrossmintCheckoutsClient({ serverKey: 'sk_test', baseUrl: server.origin }),
+        vault: readyVault() as never,
+        pollMs: 5,
+        waitMs: 60,
+        now: () => 1_800_000_000_000,
+      });
+      const terms = await adapter.quote(quoteRequest(), context);
+      const request: StartOrderRequest = {
+        terms,
+        approvalUrl: 'https://bailey.example/approve?order=ord_1',
+        maxSpend: moneyFromUnits(5000, 'USD'),
+        userRefHash: 'user_hash_abc',
+      };
+      await assert.rejects(
+        () => adapter.startOrder(request, context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'outcome_unknown',
+      );
+      paid = true;
+      await assert.rejects(
+        () => adapter.quote(quoteRequest({ delivery: { type: 'address', address: { ...address, street: '9 Nike Lake Road' } } }), context),
+        (error: unknown) => {
+          assert.ok(error instanceof CommerceError);
+          assert.equal(error.code, 'conflict');
+          assert.match(error.message, /may already be paying/);
+          return true;
+        },
+      );
+      void paid;
+      assert.equal(server.calls.filter((call) => call.path === '/run_1/cancel').length, 0);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('refuses to place an order whose delivery no longer matches the run', async () => {
     const server = await fixture({ run: paymentRun() });
     try {

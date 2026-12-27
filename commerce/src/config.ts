@@ -26,6 +26,8 @@ import { OpencommerceAdapter } from './merchants/opencommerce/adapter.ts';
 import { OpencommerceClient } from './merchants/opencommerce/client.ts';
 import { CrossmintAdapter } from './merchants/crossmint/adapter.ts';
 import { CrossmintCheckoutsClient } from './merchants/crossmint/client.ts';
+import { CrossmintVault } from './payments/crossmint.ts';
+import { crossmintJwks as crossmintJwksDocument, signCrossmintJwt } from './payments/crossmintjwt.ts';
 import { CHOWDECK_CALLBACK_PATH } from './merchants/chowdeck/oauth.ts';
 import { ChowdeckConnections } from './merchants/chowdeck/connection.ts';
 import { CHOWDECK_PRODUCTION, CHOWDECK_SANDBOX, type ChowdeckEnvironment } from './merchants/chowdeck/oauth.ts';
@@ -466,16 +468,28 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   // own payment method, stored apart from the other vaults' user ids.
   const vault = vaultFromEnv(env, fetch, fx, async (userRefHash) => (await store.crossmintCard(userRefHash))?.paymentMethodId ?? null);
 
+  // The public half of the key our Crossmint user JWTs are signed with: the one
+  // URL an operator registers with Crossmint as the auth provider.
+  const crossmintJwtKey = String(env.CROSSMINT_JWT_PRIVATE_KEY ?? '').trim();
+  const crossmintJwks = crossmintJwtKey === ''
+    ? undefined
+    : crossmintJwksDocument(crossmintJwtKey, String(env.CROSSMINT_JWT_KID ?? '').trim() || undefined);
+
   // Crossmint Agent Checkouts buys on any store's website: a product link, a task
   // and a spending cap, with the card in the Crossmint vault paying at the payment
-  // step. It is registered only when the server key is configured and the card
-  // vault is Crossmint: another vault's card id is not an order intent.
+  // step. Its vault is its own, built from the CROSSMINT_* keys, so it can run
+  // beside whatever COMMERCE_CARD_VAULT pays the browser rail: an Agentcard card
+  // id and a Crossmint order intent are different things and must never mix.
   const crossmintKey = String(env.CROSSMINT_SERVER_API_KEY ?? '').trim();
+  const crossmintClientKey = String(env.CROSSMINT_CLIENT_API_KEY ?? '').trim();
+  const crossmintProjectId = String(env.CROSSMINT_PROJECT_ID ?? '').trim();
   const crossmintTimeoutMs = Number(env.COMMERCE_CROSSMINT_TIMEOUT_MS ?? 130_000);
   const crossmintQueueTimeoutMs = Number(
     env.COMMERCE_CROSSMINT_QUEUE_TIMEOUT_MS ?? Math.max(crossmintTimeoutMs + 70_000, 300_000),
   );
-  if (crossmintKey !== '' && vault.id === 'crossmint') {
+  if (crossmintKey !== '' && crossmintClientKey !== '' && crossmintProjectId !== '' && crossmintJwtKey !== '') {
+    const kid = String(env.CROSSMINT_JWT_KID ?? '').trim();
+    const crossmintEncryptedKey = String(env.CROSSMINT_ENCRYPTED_CARD_PRIVATE_KEY ?? '').trim();
     registry.register(
       new CrossmintAdapter({
         client: new CrossmintCheckoutsClient({
@@ -483,7 +497,15 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
           ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
           timeoutMs: Number(env.COMMERCE_CROSSMINT_HTTP_TIMEOUT_MS ?? 30_000),
         }),
-        vault,
+        vault: new CrossmintVault({
+          clientKey: crossmintClientKey,
+          jwtFor: (userRefHash) =>
+            signCrossmintJwt({ projectId: crossmintProjectId, privateKey: crossmintJwtKey, userId: userRefHash, ...(kid ? { kid } : {}) }),
+          paymentMethodFor: async (userRefHash) => (await store.crossmintCard(userRefHash))?.paymentMethodId ?? null,
+          ...(crossmintEncryptedKey ? { privateKey: crossmintEncryptedKey } : {}),
+          ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
+          fetchImpl: fetch,
+        }),
         quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
         waitMs: crossmintTimeoutMs,
         maxCost: {
@@ -514,6 +536,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     affiliate,
     fx,
     vault,
+    ...(crossmintJwks ? { crossmintJwks } : {}),
     vaultSessions: vaultSessionsFromEnv(env),
     vaultPresets: vaultPresetsFromEnv(env),
     vaultCheckouts: vaultCheckoutsFromEnv(env),

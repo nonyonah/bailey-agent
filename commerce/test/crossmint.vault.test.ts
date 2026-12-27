@@ -518,6 +518,46 @@ describe('CrossmintVault', () => {
     }
   });
 
+  it('mints a fresh intent when the remembered one was for a different amount', async () => {
+    let created = 0;
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        const body = call.body as { amount: { value: string } };
+        created += 1;
+        const id = `oi_${created}`;
+        json(response, 200, intent({ orderIntentId: id, amount: { total: body.amount.value, spent: '0.00', reserved: '0.00', available: body.amount.value, currency: 'USD' } }));
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        json(response, 200, intent());
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const vault = vaultFor(server.origin);
+      assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
+        transactionId: 'oi_1',
+        nextAction: 'payment_ready',
+      });
+      // The same purchase re-reads the same intent: no second create call.
+      assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
+        transactionId: 'oi_1',
+        nextAction: 'payment_ready',
+      });
+      // A repriced purchase refuses to reuse it and mints a new allowance.
+      assert.deepEqual(
+        await vault.prepare({ ...purchase, total: moneyFromUnits(6000, 'USD') }, moneyFromUnits(7000, 'USD'), 'order_1'),
+        { transactionId: 'oi_2', nextAction: 'payment_ready' },
+      );
+      const creates = server.calls.filter((call) => call.method === 'POST' && call.path === '/order-intents');
+      assert.equal(creates.length, 2);
+      assert.equal((creates[1]!.body as { amount: { value: string } }).amount.value, '60.00');
+    } finally {
+      await server.close();
+    }
+  });
+
   it('refuses to mint for an order intent it did not create', async () => {
     const server = await fixture((_call, response) => json(response, 404, {}));
     try {

@@ -314,6 +314,11 @@ export class CrossmintAdapter implements MerchantAdapter {
     const taskHash = hashTerms({ quantity, delivery: request.delivery, guest: request.guest ?? null });
     let entry = this.#runs.get(key);
     if (entry && entry.taskHash !== taskHash) {
+      // A run whose payment was answered may already be charging: cancelling it
+      // and starting another could pay twice, so the caller reads that order first.
+      if (entry.paymentSubmitted) {
+        throw new CommerceError('conflict', 'this checkout may already be paying: read the order before quoting another', { run_id: entry.runId });
+      }
       // A different address or quantity is a different purchase: the old run's
       // cart ships where the old task said, so it cannot stand for this quote.
       await this.#client.cancelCheckout(userId, entry.runId).catch(() => undefined);
@@ -363,8 +368,12 @@ export class CrossmintAdapter implements MerchantAdapter {
     if (!entry) {
       throw new CommerceError('conflict', 'this order has no checkout run; quote the link again');
     }
-    if (entry.deliveryHash !== request.terms.delivery.targetHash || entry.quantity !== request.terms.quantity) {
-      throw new CommerceError('conflict', 'the checkout was started for a different delivery or quantity; quote the link again');
+    // The delivery the cart was built for is what binds placement: the run's task
+    // named the address the cart shipped to. The quantity the store reports back
+    // can differ from the request (bundles, minimums), and the exact total the
+    // person approved is the ceiling, so only the delivery is a hard gate here.
+    if (entry.deliveryHash !== request.terms.delivery.targetHash) {
+      throw new CommerceError('conflict', 'the checkout was started for a different delivery address; quote the link again');
     }
     const userId = context.userId;
     const deadline = Date.now() + this.#waitMs;
