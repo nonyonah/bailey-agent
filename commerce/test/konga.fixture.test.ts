@@ -390,7 +390,7 @@ describe('konga adapter over a local store', async () => {
     );
   });
 
-  it('hands off with the product page and reads no status of its own', async () => {
+  it('fills the cart and hands the cart page over, and reads no status of its own', async () => {
     const konga = adapter();
     const terms = await konga.quote(
       {
@@ -405,8 +405,8 @@ describe('konga adapter over a local store', async () => {
       { terms, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: terms.total, userRefHash: 'u_hash' },
       context,
     );
-    assert.match(ref.merchantOrderId, /^handoff_/);
-    assert.equal(ref.url, `${origin}/product/qasa-high-power-blender-and-grinder-2l-6665365`);
+    assert.match(ref.merchantOrderId, /^cart_/);
+    assert.equal(ref.url, `${origin}/cart`);
     assert.equal(await konga.getStatus(ref, context), null);
   });
 
@@ -496,11 +496,11 @@ describe('konga adapter over a local store', async () => {
     await konga.unlinkSession(user);
   });
 
-  it('declares the store rail and both modes, and nothing that pays through us', async () => {
+  it('declares the store rail and the handoff mode, and nothing that pays through us', async () => {
     const konga = adapter();
     // Konga takes payment on its own checkout; no processor holds a charge for it.
     assert.deepEqual(konga.rails, ['bank_transfer']);
-    assert.deepEqual(konga.modes, ['handoff', 'browser']);
+    assert.deepEqual(konga.modes, ['handoff']);
     assert.deepEqual(konga.allowlist, ['www.konga.com', 'konga.com']);
     assert.match(konga.loginHandoff().url, /\/account\/login$/);
     assert.match(konga.loginHandoff().instructions, /Never send a password, PIN or one-time code/i);

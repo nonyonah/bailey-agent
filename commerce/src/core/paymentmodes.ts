@@ -43,6 +43,13 @@ const CINEMA_STORES = new Set(['cinema']);
  */
 const CARD_VAULT_STORES = new Set(['opencommerce']);
 
+/**
+ * Stores where the person pays on the store's own page: Bailey fills the cart in
+ * their session and hands it over; they log in and pay there. No wallet in an app
+ * and no card in the vault.
+ */
+const STORE_HANDOFF_STORES = new Set(['jumia', 'konga']);
+
 /** The store's name as a person says it, never its id. */
 export function merchantLabel(merchant: string): string {
   const known = LABELS[merchant];
@@ -60,6 +67,17 @@ function handoff(store: string): PaymentModeChoice {
     one_liner: `Bailey places the order at ${store} for you, paid from your ${store} wallet or the card you keep there; the app asks for your PIN to release it.`,
     you_need: `a ${store} account with money in its wallet or a card saved in it`,
     how_it_ends: `${store} confirms the order, and the app shows you its delivery PIN.`,
+  };
+}
+
+function storeHandoff(store: string): PaymentModeChoice {
+  return {
+    mode: 'handoff',
+    name: `Pay on ${store}'s own page`,
+    who_pays: 'you',
+    one_liner: `Bailey fills your cart at ${store}; you log in and pay on ${store}'s own page.`,
+    you_need: `a ${store} account`,
+    how_it_ends: `${store} confirms the order on its own page; your password and card stay with ${store}.`,
   };
 }
 
@@ -102,7 +120,7 @@ export function paymentModeChoices(merchant: string, modes: readonly OrderMode[]
   const wanted = new Set(modes);
   const choices: PaymentModeChoice[] = [];
   // Paying yourself first: it is the one that always exists, and the cheaper ask.
-  if (wanted.has('handoff')) choices.push(CINEMA_STORES.has(merchant) ? cinema() : CARD_VAULT_STORES.has(merchant) ? cardVault() : handoff(store));
+  if (wanted.has('handoff')) choices.push(CINEMA_STORES.has(merchant) ? cinema() : CARD_VAULT_STORES.has(merchant) ? cardVault() : STORE_HANDOFF_STORES.has(merchant) ? storeHandoff(store) : handoff(store));
   if (wanted.has('browser')) choices.push(browser(store));
   return choices;
 }
@@ -123,6 +141,9 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
     }
     if (CARD_VAULT_STORES.has(merchant)) {
       return 'Bailey pays by card from your vault: it places the order at the store and pays with the card in your vault — you approve the payment once with your passkey.';
+    }
+    if (STORE_HANDOFF_STORES.has(merchant) && only.mode === 'handoff') {
+      return `At ${store}, Bailey fills your cart and hands it to you: you log in and pay on ${store}'s own page.`;
     }
     return only.mode === 'browser'
       ? `At ${store}, Bailey pays by card: it fills ${store}'s own checkout and pays with the card in your vault — you sign in there once, and approve once with your passkey.`
@@ -147,6 +168,9 @@ export function paymentModeStatement(merchant: string, mode: OrderMode): string 
   }
   if (CARD_VAULT_STORES.has(merchant)) {
     return 'Bailey is paying the store with the card in your vault: you approve the payment once with your passkey on the link Bailey sends, and the order is placed then.';
+  }
+  if (STORE_HANDOFF_STORES.has(merchant)) {
+    return `You are paying ${merchantLabel(merchant)} on its own page: Bailey fills your cart, and you log in and pay there.`;
   }
   const store = merchantLabel(merchant);
   return mode === 'browser'

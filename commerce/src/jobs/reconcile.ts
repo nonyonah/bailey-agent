@@ -50,7 +50,9 @@ export async function reconcileOrder(
 ): Promise<ReconcileResult> {
   const at = options.now?.() ?? Date.now();
   const order = await options.store.order(developerId, orderId);
-  if (!order.approval) return { kind: 'unchanged', order };
+  // An order with no approval page of ours is still read once it has been handed
+  // to the store: the store's own account page is the witness to the payment.
+  if (!order.approval && order.merchantOrderRef === null) return { kind: 'unchanged', order };
 
   const adapter = options.registry.get(order.merchant);
   const call = () =>

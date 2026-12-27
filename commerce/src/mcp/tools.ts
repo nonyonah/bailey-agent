@@ -939,11 +939,16 @@ export function createToolHandlers(options: {
     async placeOrder(input: { order_id: string }): Promise<ToolResult> {
       try {
         const placed = await options.client.placeOrder(input.order_id);
+        const cartUrl = placed.cart_url ?? undefined;
+        if (cartUrl !== undefined) await options.deliverLink?.({ orderId: input.order_id, url: cartUrl });
         return ok({
           ...placed,
-          next_step: placed.already
-            ? 'This order is already placed at the store; the same number pays it. Do not place it again.'
-            : 'The order is placed and pays from the person’s own store account. Tell them to expect the store’s app to ask for their PIN to release the money, and give them the order number.',
+          ...(cartUrl === undefined ? {} : { cart_url: cartUrl }),
+          next_step: cartUrl !== undefined
+            ? (placed.next_step ?? 'The cart is filled at the store. Send this cart link to the person as a message of its own: they log in and pay there. Nothing is paid until they do.')
+            : placed.already
+              ? 'This order is already placed at the store; the same number pays it. Do not place it again.'
+              : 'The order is placed and pays from the person’s own store account. Tell them to expect the store’s app to ask for their PIN to release the money, and give them the order number.',
         });
       } catch (error) {
         return fail(error);
@@ -1235,14 +1240,21 @@ export function createToolHandlers(options: {
         // the person gets. Any other rail keeps the order's own approval page.
         let approvalUrl = order.approval_url;
         let vault: Awaited<ReturnType<typeof options.client.payVault>> | null = null;
-        // A cinema card order is approved with a passkey first when the vault has no
-        // approval gate of its own; after that the card is filled on the cinema page.
-        if (approvalUrl !== undefined && merchant === 'cinema') {
-          await options.deliverLink?.({ orderId: order.order_id, url: approvalUrl });
+        // Jumia and Konga are paid by the person on the store's own page: the cart
+        // is filled in their session and they log in and pay there. No approval
+        // page of ours stands in front of it.
+        if (approvalUrl === undefined && (merchant === 'jumia' || merchant === 'konga')) {
+          const placed = await options.client.placeOrder(order.order_id);
+          const cartUrl = placed.cart_url ?? undefined;
+          if (cartUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: cartUrl });
+          const label = merchant === 'jumia' ? 'Jumia' : 'Konga';
           return ok({
             ...order,
-            approval_url: approvalUrl,
-            next_step: 'Send this approval link to the person as a message of its own. Once they approve this exact total with their passkey, call pay_card with this order id: it creates the booking and fills the card in the vault into the cinema\'s own payment page. Nothing is ordered before they approve. Do not send a cinema or payment link.',
+            ...placed,
+            ...(cartUrl === undefined ? {} : { cart_url: cartUrl }),
+            next_step: cartUrl !== undefined
+              ? (placed.next_step ?? `The cart is filled at ${label}. Send this cart link to the person as a message of its own: they log in and pay on ${label}'s own page. Nothing is paid until they do; do not say it is paid until the order says paid.`)
+              : `The cart is filled at ${label}; tell the person to log in and pay there.`,
           });
         }
         // A cinema takes payment on its own page: the card is filled there by the

@@ -119,6 +119,8 @@ export interface OrderView {
   readonly receipt: string | null;
   readonly updated_at: string;
   readonly approval_url?: string;
+  /** The store's own cart page, when the cart is filled for the person to pay. */
+  readonly cart_url?: string;
   /** The store's own payment option this order is being paid with. */
   readonly payment_method?: string;
   /** Present when a person's repeat grant covered this order's approval. */
@@ -722,6 +724,8 @@ export class CommerceClient {
       order_id: string;
       status: string;
       merchant_order_ref: string | null;
+      /** The store's own cart page, when the cart is filled for the person to pay. */
+      cart_url?: string | null;
       already?: boolean;
       next_step: string;
     }>(`/v1/orders/${encodeURIComponent(orderId)}/place`, { method: 'POST', body: '{}' });

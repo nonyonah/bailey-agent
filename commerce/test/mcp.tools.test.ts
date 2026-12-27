@@ -106,11 +106,11 @@ function recorder() {
       seen.push({ tool: 'storeConnection', userRef });
       return { provider, connected: false, user_ref: userRef, connection_key: 'a1b2c3d4' };
     },
-    async kongaSignin(input: { userRef: string; city?: string; device?: string }) {
-      seen.push({ tool: 'kongaSignin', userRef: input.userRef, args: input });
+    async storeSignin(merchant: 'konga' | 'jumia', input: { userRef: string; city?: string; device?: string }) {
+      seen.push({ tool: 'storeSignin', userRef: input.userRef, args: input });
       return {
-        merchant: 'konga' as const,
-        signin_url: `https://bailey.test/signin/konga/${'a'.repeat(32)}`,
+        merchant,
+        signin_url: `https://bailey.test/signin/${merchant}/${'a'.repeat(32)}`,
         expires_at: '2026-12-19T00:00:00.000Z',
         instruction: 'Send signin_url to the person as a message of its own.',
       };
@@ -645,7 +645,7 @@ describe('the store path tools', () => {
     assert.ok(seen.some((entry) => entry.tool === 'payVault'));
   });
 
-  it('hands a Konga browser buy the approval link and does not send the model to pay_with_vault', async () => {
+  it('fills a Konga cart and hands the cart link over, with no approval page of ours', async () => {
     const { client, seen } = storeRecorder();
     const konga = {
       ...client,
@@ -657,7 +657,7 @@ describe('the store path tools', () => {
           subtotal: { amount: '7500.00', currency: 'NGN' },
           fees: { delivery: { amount: '0.00', currency: 'NGN' }, service: { amount: '0.00', currency: 'NGN' }, other: [] },
           delivery: 'Enugu', total: { amount: '7500.00', currency: 'NGN' }, total_is_final: true,
-          payment_method: 'vaulted_card', mode: 'browser',
+          payment_method: 'merchant_checkout', mode: 'handoff',
         };
       },
       async createOrder(input: Record<string, unknown>) {
@@ -666,8 +666,15 @@ describe('the store path tools', () => {
           order_id: 'ord_000000000000000000000003', status: 'awaiting_user', merchant: 'konga',
           title: 'Wireless Earbuds', quantity: 1, total: { amount: '7500.00', currency: 'NGN' },
           approval_required: true, approved: false, receipt: null, updated_at: '2026-12-23T00:00:00.000Z',
-          approval_url: 'https://review.bailey.test/approve?order=ord_konga',
-          next_step: 'Once they approve this ceiling with their passkey, call pay_card with this order id to drive Konga\'s checkout.',
+          next_step: 'call place to fill the cart',
+        };
+      },
+      async placeOrder(orderId: string) {
+        seen.push({ tool: 'placeOrder', args: orderId });
+        return {
+          order_id: orderId, status: 'awaiting_payment', merchant_order_ref: 'cart_abc',
+          cart_url: 'https://www.konga.com/cart',
+          next_step: 'The cart is filled at Konga. Send this cart link to the person as a message of its own: they log in to Konga and pay there. Nothing is paid until they do; do not say it is paid until the order says paid.',
         };
       },
     } as unknown as typeof client;
@@ -680,14 +687,12 @@ describe('the store path tools', () => {
     const bought = text(await handlers.buy({
       item_id: 'konga:earbuds',
       delivery: { address: ADDRESS },
-      mode: 'browser',
       max_spend: { amount: '10000.00', currency: 'NGN' },
       idempotency_key: 'k-konga',
     }));
-    assert.equal(bought.approval_url, 'https://review.bailey.test/approve?order=ord_konga');
-    assert.match(String(bought.next_step), /pay_card/i);
-    assert.doesNotMatch(String(bought.next_step), /call pay_with_vault with this order id/i);
-    assert.deepEqual(delivered, ['https://review.bailey.test/approve?order=ord_konga']);
+    assert.equal(bought.cart_url, 'https://www.konga.com/cart');
+    assert.match(String(bought.next_step), /log in to Konga and pay there/);
+    assert.deepEqual(delivered, ['https://www.konga.com/cart']);
     assert.equal(seen.some((entry) => entry.tool === 'payVault'), false);
   });
 
@@ -850,7 +855,7 @@ describe('a Konga sign-in link asked for over chat', async () => {
     const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
     const result = await handlers.storeLogin({ store: 'konga', city: 'Abuja' });
     assert.equal((result as { isError?: boolean }).isError, undefined);
-    assert.deepEqual(seen, [{ tool: 'kongaSignin', userRef: 'person-7', args: { userRef: 'person-7', city: 'Abuja' } }]);
+    assert.deepEqual(seen, [{ tool: 'storeSignin', userRef: 'person-7', args: { userRef: 'person-7', city: 'Abuja' } }]);
     const body = text(result) as { signin_url: string; next_step: string };
     assert.match(body.signin_url, /\/signin\/konga\/[a-f0-9]{32}$/);
     assert.match(body.next_step, /Never ask for the password, PIN or one-time code/);
@@ -1113,7 +1118,7 @@ describe('repeat buys granted by the person', async () => {
     assert.equal(seen.some((entry) => entry.tool === 'payCard'), true);
   });
 
-  it('buys a cinema from its quote_id and returns the approval link before the card pays', async () => {
+  it('buys a cinema from its quote_id and hands the person the cinema payment page when the vault has no approval gate', async () => {
     const seen: Array<{ tool: string; args: unknown }> = [];
     const client = {
       async quote() {
@@ -1127,26 +1132,35 @@ describe('repeat buys granted by the person', async () => {
           total: { amount: '20000.00', currency: 'NGN' },
           approval_required: true, approved: false, receipt: null, updated_at: '2026-12-25T00:00:00.000Z',
           payment_method: 'card',
-          approval_url: 'https://review.bailey.test/approve?order=ord_000000000000000000000006',
-          next_step: 'Send this approval link to the person as a message of its own.',
+          next_step: 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to create the booking and get the cinema\'s payment page link.',
         };
       },
-      async payCard() {
-        seen.push({ tool: 'payCard', args: null });
-        throw new Error('nothing is charged before the person approves');
+      async payCard(orderId: string) {
+        seen.push({ tool: 'payCard', args: orderId });
+        return {
+          order_id: orderId, status: 'pending' as const,
+          approval_url: 'https://checkout.nomba.com/pay/abc12345',
+          merchant_order_ref: 'bk_1',
+          next_step: 'Send this payment page link to the person as a message of its own. They confirm and pay there by card or bank transfer; nothing is paid until they do. Do not say it is paid until the order says paid.',
+        };
       },
     } as unknown as Parameters<typeof createToolHandlers>[0]['client'];
-    const handlers = createToolHandlers({ client, defaultUserRef: 'person-9' });
+    const delivered: string[] = [];
+    const handlers = createToolHandlers({
+      client,
+      defaultUserRef: 'person-9',
+      deliverLink: (link) => { delivered.push(link.url); },
+    });
     const bought = text(await handlers.buy({
       quote_id: 'qte_000000000000000000000011',
       delivery: { address: ADDRESS },
       max_spend: { amount: '20000.00', currency: 'NGN' },
       idempotency_key: 'k-cinema-card-approval',
     })) as { approval_url?: string; next_step?: string };
-    assert.match(String(bought.approval_url), /\/approve\?order=/);
-    assert.match(String(bought.next_step), /passkey/);
-    assert.match(String(bought.next_step), /pay_card/);
-    assert.equal(seen.some((entry) => entry.tool === 'payCard'), false);
+    assert.equal(bought.approval_url, 'https://checkout.nomba.com/pay/abc12345');
+    assert.match(String(bought.next_step), /Send this payment page link to the person/);
+    assert.deepEqual(delivered, ['https://checkout.nomba.com/pay/abc12345']);
+    assert.equal(seen.some((entry) => entry.tool === 'payCard'), true);
   });
 
   it('buys a cinema from its quote_id and hands back the bank account for a transfer', async () => {
