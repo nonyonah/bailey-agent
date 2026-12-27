@@ -19,6 +19,7 @@ import { parseMoney } from '../src/core/money.ts';
 import { CommerceError } from '../src/core/errors.ts';
 import { DisabledVault, type CardVault } from '../src/payments/vault.ts';
 import type { CrossmintVault } from '../src/payments/crossmint.ts';
+import { AgentcardVaultSessions } from '../src/payments/vaultsession.ts';
 import { readCrossmintCardLink, readCrossmintVerifyLink } from '../src/api/limitslink.ts';
 
 const userSalt = 'c'.repeat(32);
@@ -313,5 +314,110 @@ describe('the Crossmint vault pages', () => {
     assert.equal(again.body.status, 'awaiting_verification');
     assert.equal(again.body.verification_url, verificationUrl);
     assert.match(String(again.body.next_step), /Send this link to the person/);
+  });
+});
+
+describe('the Crossmint vault pages beside Agentcard credentials', () => {
+  let db: Store;
+  let directory: string;
+  let base: string;
+  let apiKey: string;
+  let server: ReturnType<typeof createApiServer>;
+  let agentcardCalls = 0;
+
+  // Agentcard is still configured on this deployment (the browser rail's own
+  // credentials), but the Crossmint vault is the one that holds the card: the
+  // add-card link must be Crossmint's page, never Agentcard's session page.
+  const agentcardFetch = (async () => {
+    agentcardCalls += 1;
+    return new Response(JSON.stringify({ error: { message: 'Agentcard should not be asked for a card page when Crossmint is the vault' } }), { status: 500 });
+  }) as typeof fetch;
+
+  const crossmintAdapter = {
+    id: 'crossmint',
+    modes: ['handoff'],
+    rails: ['card_vault'],
+    allowlist: [],
+    search: async () => ({ items: [], cached: false }),
+    item: async () => ({}) as never,
+    quote: async () => ({}) as never,
+    startOrder: async () => ({ merchantOrderId: 'cm_1', url: 'https://shop.example/order/1' }),
+    getStatus: async () => null,
+    vault: {
+      id: 'crossmint',
+      enabled: true,
+      clientKey: 'ck_test_123',
+      userToken: async (userRefHash: string) => `jwt_${userRefHash}`,
+      prepare: async () => ({ transactionId: 'oi_1', nextAction: 'payment_ready' }),
+      merchantCheck: async () => 'supported',
+      placeholder: async () => {
+        throw new Error('not used in this test');
+      },
+      status: async () => 'pending',
+    },
+  } as unknown as MerchantAdapter;
+
+  before(async () => {
+    directory = await mkdtemp(path.join(tmpdir(), 'commerce-crossmint-beside-agentcard-'));
+    db = new Store(path.join(directory, 'pages.db'));
+    const developer = await db.registerDeveloper({ name: 'Crossmint beside Agentcard', testMode: true });
+    apiKey = developer.apiKey;
+    const registry = new AdapterRegistry();
+    registry.register(crossmintAdapter);
+    server = createApiServer({
+      store: db,
+      registry,
+      userSalt,
+      approvalSecret,
+      reviewBaseUrl: 'https://review.bailey.test/approve',
+      caps: () => caps,
+      vault: new DisabledVault(),
+      vaultSessions: new AgentcardVaultSessions('id', 'secret', agentcardFetch),
+      web: {
+        dir: directory,
+        index: async () => Buffer.from('<!doctype html><html><body>app</body></html>'),
+        asset: async () => null,
+        typeOf: () => 'application/octet-stream',
+      },
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  async function call(route: string, body?: Record<string, unknown>): Promise<{ status: number; body: Record<string, any> }> {
+    const response = await fetch(`${base}${route}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { status: response.status, body: (await response.json()) as Record<string, any> };
+  }
+
+  it('hands out the Crossmint card page from vault_status and vault_link, not Agentcard’s session page', async () => {
+    const status = await call(`/v1/vault/card?user_ref=${encodeURIComponent(USER_REF)}`);
+    assert.equal(status.status, 200, JSON.stringify(status.body));
+    assert.equal(status.body.vault, 'crossmint');
+    assert.equal(status.body.linked, false);
+    assert.match(String(status.body.page_url), /\/crossmint\/card\?/);
+    const link = new URL(String(status.body.page_url));
+    assert.equal(
+      readCrossmintCardLink({
+        secret: approvalSecret,
+        userRefHash: link.searchParams.get('u') ?? '',
+        until: link.searchParams.get('until') ?? '',
+        sig: link.searchParams.get('sig') ?? '',
+      }).ok,
+      true,
+    );
+    const session = await call('/v1/vault/session', { user_ref: USER_REF });
+    assert.equal(session.status, 200, JSON.stringify(session.body));
+    assert.match(String(session.body.url), /\/crossmint\/card\?/);
+    assert.equal(agentcardCalls, 0, 'Agentcard is not asked to open a vault session when Crossmint is the vault');
   });
 });

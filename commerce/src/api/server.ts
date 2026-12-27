@@ -2907,11 +2907,12 @@ export function createApiServer(options: ApiOptions) {
     if (path === '/v1/vault/session' && method === 'POST') {
       const body = await readBody(request);
       const userRefHash = store.userRefHash(userRefOf(body, true) as string, options.userSalt);
-      if (!options.vaultSessions) {
-        // A Crossmint vault has no Agentcard session page: the signed Crossmint
-        // card page is where the person adds a card or picks one they saved.
-        const crossmintVault = crossmintVaultOf();
-        if (crossmintVault === null) throw new CommerceError('merchant_unsupported', 'card storage is not configured');
+      // A ready Crossmint vault is the one that holds the card, so its signed card
+      // page is the link the person gets — even when Agentcard credentials are
+      // still configured beside it. Agentcard's session page is the fallback for
+      // a deployment whose vault is Agentcard.
+      const crossmintVault = crossmintVaultOf();
+      if (crossmintVault !== null) {
         const link = crossmintCardLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
         send(response, 200, {
           id: `crossmint_${userRefHash.slice(2, 14)}`,
@@ -2922,6 +2923,7 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
+      if (!options.vaultSessions) throw new CommerceError('merchant_unsupported', 'card storage is not configured');
       const session = await options.vaultSessions.create(userRefHash);
       const expiresAt = Date.parse(session.expires_at);
       await store.rememberVaultSession({
@@ -3048,11 +3050,20 @@ export function createApiServer(options: ApiOptions) {
       if (ref.length === 0) throw new CommerceError('invalid_input', "pass user_ref= to read a person's stored card");
       const userRefHash = store.userRefHash(ref, options.userSalt);
       const stored = await store.vaultUser(userRefHash);
-      // The card itself lives in the vault, and the vault's own page is where it is
-      // added, where its rules are set and where auto approval is turned on. That is
-      // the link a person gets; this service's page is the fallback for a deployment
-      // whose vault has no page of its own, and it stays reachable as the limits page.
-      const session = options.vaultSessions ? await options.vaultSessions.create(userRefHash).catch(() => null) : null;
+      const limits = vaultPageLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
+      // A ready Crossmint vault is the one that holds the card: the person's own
+      // signed Crossmint card page is where they add a card or pick one of the
+      // cards they saved, so that is the page_url they get — even when Agentcard
+      // credentials are still configured beside it. Agentcard's session page is
+      // the fallback for a deployment whose vault is Agentcard.
+      const crossmintVault = crossmintVaultOf();
+      const crossmintCards = crossmintVault !== null ? await store.crossmintCards(userRefHash).catch(() => []) : [];
+      const crossmintCard = crossmintVault !== null
+        ? crossmintCardLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at })
+        : null;
+      const session = crossmintVault === null && options.vaultSessions
+        ? await options.vaultSessions.create(userRefHash).catch(() => null)
+        : null;
       if (session !== null) {
         const expiresAt = Date.parse(session.expires_at);
         await store.rememberVaultSession({
@@ -3060,21 +3071,14 @@ export function createApiServer(options: ApiOptions) {
           createdAt: at, expiresAt: Number.isFinite(expiresAt) ? expiresAt : at + 86_400_000,
         });
       }
-      const limits = vaultPageLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
-      // A deployment whose card vault is Crossmint has no Agentcard session page:
-      // the person's own signed Crossmint card page is where they add a card or
-      // pick one of the cards they saved, so that is the page_url they get.
-      const crossmintVault = crossmintVaultOf();
-      const crossmintCards = crossmintVault !== null ? await store.crossmintCards(userRefHash).catch(() => []) : [];
-      const crossmintCard = session === null && crossmintVault !== null
-        ? crossmintCardLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at })
-        : null;
-      const pageUrl = session !== null ? session.url : crossmintCard?.url ?? null;
-      const pageExpiresAt = session !== null ? session.expires_at : crossmintCard?.expires_at ?? null;
+      const pageUrl = crossmintCard?.url ?? session?.url ?? null;
+      const pageExpiresAt = crossmintCard?.expires_at ?? session?.expires_at ?? null;
       send(response, 200, {
-        ...(stored
-          ? { linked: true, user_id: stored.userId, test_mode: stored.testMode, linked_at: new Date(stored.linkedAt).toISOString() }
-          : { linked: crossmintCards.length > 0, user_id: null }),
+        ...(crossmintVault !== null
+          ? { linked: crossmintCards.length > 0, user_id: null }
+          : stored
+            ? { linked: true, user_id: stored.userId, test_mode: stored.testMode, linked_at: new Date(stored.linkedAt).toISOString() }
+            : { linked: false, user_id: null }),
         ...(crossmintVault === null
           ? {}
           : {
@@ -3187,13 +3191,16 @@ export function createApiServer(options: ApiOptions) {
       // person, and the millions of stores opencommerce reaches. The local answer is
       // awaited because it is the fast one and it is what "local" means; the global
       // one gets a budget, because it is a shopping call that runs 25–40s and nobody
-      // should wait that long to see rice.
+      // should wait that long to see rice. When the Crossmint vault is ready, the
+      // global shelf is quoted through Crossmint Agent Checkouts: the catalogue is
+      // opencommerce's, the checkout is Crossmint's.
+      const farMerchant = options.registry.has('crossmint') && crossmintVaultOf() !== null ? 'crossmint' : 'opencommerce';
       if (asked === '' && merchant !== 'opencommerce' && options.registry.has('opencommerce')) {
         const local = await viaQueue(merchant, () => options.registry.get(merchant).search(searchInput, context))
           .catch(() => null);
         const budget = Number(process.env.COMMERCE_OPENCOMMERCE_SEARCH_SECONDS ?? 15) * 1000;
         const far = await within(
-          viaQueue('opencommerce', () => options.registry.get('opencommerce').search(searchInput, context)),
+          viaQueue(farMerchant, () => options.registry.get(farMerchant).search(searchInput, context)),
           Number.isFinite(budget) && budget > 0 ? budget : 15_000,
         );
         // The local shelf states the money the person actually spends, so its
@@ -3229,7 +3236,7 @@ export function createApiServer(options: ApiOptions) {
           merchant,
           sources: [
             { merchant, count: local?.items.length ?? 0, ...(local === null ? { failed: true } : {}) },
-            { merchant: 'opencommerce', count: far.ok ? far.value.items.length : 0, ...(far.ok ? {} : { timed_out: true }) },
+            { merchant: farMerchant, count: far.ok ? far.value.items.length : 0, ...(far.ok ? {} : { timed_out: true }) },
           ],
           ...(merged.length === 0 ? { note: 'neither shelf matched that query; try a product word (rice, milk, tomatoes) or name the store' } : {}),
         });

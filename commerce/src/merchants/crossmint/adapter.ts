@@ -297,6 +297,12 @@ export interface CrossmintAdapterOptions {
   readonly client: CrossmintCheckoutsClient;
   /** The vault that creates the order intent the checkout is paid with. */
   readonly vault: Pick<CardVault, 'prepare' | 'enabled' | 'id'>;
+  /**
+   * A catalogue to find a product link in, when the deployment has one
+   * (opencommerce). Its items are turned into Crossmint item ids, so the agent
+   * searches the shelf and still quotes the product link through Crossmint.
+   */
+  readonly catalogue?: (input: SearchInput, context: MerchantContext) => Promise<SearchResult>;
   readonly quoteTtlSeconds?: number;
   readonly now?: () => number;
   /** How long to wait for the checkout to reach the payment step, and to finish paying. */
@@ -325,6 +331,7 @@ export class CrossmintAdapter implements MerchantAdapter {
   readonly baskets = false;
   readonly #client: CrossmintCheckoutsClient;
   readonly #vault: Pick<CardVault, 'prepare' | 'enabled' | 'id'>;
+  readonly #catalogue?: (input: SearchInput, context: MerchantContext) => Promise<SearchResult>;
   readonly #quoteTtlSeconds: number;
   readonly #now: () => number;
   readonly #waitMs: number;
@@ -336,6 +343,7 @@ export class CrossmintAdapter implements MerchantAdapter {
   constructor(options: CrossmintAdapterOptions) {
     this.#client = options.client;
     this.#vault = options.vault;
+    if (options.catalogue !== undefined) this.#catalogue = options.catalogue;
     this.#quoteTtlSeconds = options.quoteTtlSeconds ?? 90;
     this.#now = options.now ?? Date.now;
     this.#waitMs = options.waitMs ?? 120_000;
@@ -351,12 +359,36 @@ export class CrossmintAdapter implements MerchantAdapter {
     return this.#vault;
   }
 
-  /** Agent Checkouts buys a product link; it does not search a store's catalogue. */
-  async search(_input: SearchInput, _context: MerchantContext): Promise<SearchResult> {
+  /**
+   * Agent Checkouts buys a product link; it does not search a store's catalogue.
+   * When the deployment has a catalogue (opencommerce), its results become
+   * Crossmint item ids, so the agent finds the product on the shelf and still
+   * quotes the product link through Crossmint.
+   */
+  async search(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
+    const catalogue = this.#catalogue;
+    if (catalogue === undefined) {
+      return {
+        items: [],
+        cached: false,
+        note: 'Crossmint buys a product link. Find the product on the store\'s own site or catalogue first, then quote its link.',
+      };
+    }
+    const found = await catalogue(input, context);
+    const items = found.items.flatMap((item) => {
+      if (item.url === '') return [];
+      try {
+        return [{ ...item, id: crossmintItemId(item.url), merchant: CROSSMINT_MERCHANT }];
+      } catch {
+        return [];
+      }
+    });
     return {
-      items: [],
-      cached: false,
-      note: 'Crossmint buys a product link. Find the product on the store\'s own site or catalogue first, then quote its link.',
+      items,
+      cached: found.cached,
+      ...(items.length === 0
+        ? { note: found.note ?? 'Crossmint buys a product link. Find the product on the store\'s own site or catalogue first, then quote its link.' }
+        : {}),
     };
   }
 
