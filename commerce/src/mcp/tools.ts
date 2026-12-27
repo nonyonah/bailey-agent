@@ -95,6 +95,13 @@ export const schemas = {
       user_ref: z.string().min(1).max(200).optional().describe('Your own reference for this person; we store only a salted hash.'),
     }),
   },
+  item: {
+    description:
+      'Read one item in full: its variants (style, colour, size), add-ons, image and the store page link. Call it before quoting an item that has choices, so the person can pick the variant they want; pass the variant id as item_id to quote. Works for every store Bailey searches.',
+    inputSchema: z.object({
+      item_id: z.string().min(1).max(2000).describe('The item id a search returned, such as chowdeck:123 or crossmint:https://…'),
+    }),
+  },
   clear_cart: {
     description:
       'Empty the cart a store is holding for this person, so a basket from an earlier quote is not priced into the next one. A store cart belongs to one shop, so name the shop: pass item_id (any item from that shop, such as one a search returned) or vendor_id. opencommerce has no shop id: pass merchant "opencommerce" and nothing else. Answers how many lines were removed, or how many open purchases were dropped.',
@@ -501,10 +508,19 @@ export const schemas = {
   },
 } as const;
 
-export type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+export type ToolResult = {
+  content: Array<{ type: 'text'; text: string }>;
+  /** The same answer as data, for an MCP Apps view: the text stays what the model reads. */
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+};
 
-function ok(value: unknown): ToolResult {
-  return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] };
+function ok(value: unknown, structured?: Record<string, unknown>): ToolResult {
+  const payload = structured ?? (typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined);
+  return {
+    content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    ...(payload === undefined ? {} : { structuredContent: payload }),
+  };
 }
 
 /**
@@ -649,9 +665,8 @@ export function createToolHandlers(options: {
         });
         const hotel = isHotelSearch(input.merchant ?? '', input.query);
         const choices = found.items.map(({ url: _storePage, ...item }) => item);
-        return ok({
+        const answer = {
           ...found,
-          items: choices,
           ...(found.items.length > 0
             ? {
                 next_step: cinema
@@ -693,6 +708,24 @@ export function createToolHandlers(options: {
                 next_step:
                   'Nothing on this shelf matched. Say so plainly, then try one more search with a product word the shop would use (for example "rice" or "phone case") or name another shop — do not fall back to a web search for prices.',
               }),
+        };
+        // The model reads the list without store links; the view gets the full
+        // items, url included, so a card opens the product on the store.
+        return ok({ ...answer, items: choices }, answer);
+      } catch (error) {
+        return fail(error);
+      }
+    },
+
+    async item(input: { item_id: string }): Promise<ToolResult> {
+      try {
+        const detail = await options.client.item(input.item_id);
+        const variants = detail.variants ?? [];
+        return ok({
+          ...detail,
+          next_step: variants.length > 0
+            ? 'Show the variants (style, colour, size) and ask which one the person wants, then quote the variant id they picked as item_id. Do not pick a variant for them.'
+            : 'Quote this item as it is with the delivery address; there are no variants to choose.',
         });
       } catch (error) {
         return fail(error);

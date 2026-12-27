@@ -7,6 +7,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { CommerceClient } from '../sdk/client.ts';
 import { flag } from '../stocks/limits.ts';
+import { BAILEY_UI_CSP, BAILEY_UI_HTML, BAILEY_UI_MIME, BAILEY_UI_TOOLS, BAILEY_UI_URI } from './apps.ts';
 import { createToolHandlers, schemas, type ToolResult } from './tools.ts';
 
 export interface McpOptions {
@@ -42,6 +43,7 @@ export interface McpToolRoute {
 // they are, so a shopping request finds them without naming Bailey.
 export const MCP_TOOLS: readonly McpToolRoute[] = [
   { name: 'search', title: 'Bailey — search shops for products', schema: schemas.search, handler: 'search' },
+  { name: 'item', title: 'Bailey — read an item’s variants and details', schema: schemas.item, handler: 'item' },
   { name: 'store_connect', title: 'Bailey — connect a store account', schema: schemas.store_connect, handler: 'storeConnect' },
   { name: 'store_login', title: 'Bailey — send a Konga sign-in link', schema: schemas.store_login, handler: 'storeLogin' },
   { name: 'quote', title: 'Bailey — price an item or basket (free)', schema: schemas.quote, handler: 'quote' },
@@ -108,6 +110,24 @@ export function createMcpServer(options: McpOptions): McpServer {
     ].join('\n\n'),
   });
 
+  // The MCP Apps view: one HTML resource every card tool points at, so a host
+  // that supports MCP Apps renders results as cards with images, variants, a
+  // cart and payment. The text result stays what the model reads.
+  const uiMeta = { ui: { csp: BAILEY_UI_CSP, prefersBorder: true } };
+  server.registerResource(
+    'bailey-shop',
+    BAILEY_UI_URI,
+    {
+      title: 'Bailey shop',
+      description: 'Product cards with images, variants, cart and payment for every store Bailey supports.',
+      mimeType: BAILEY_UI_MIME,
+      _meta: uiMeta,
+    },
+    async (uri) => ({
+      contents: [{ uri: uri.href, mimeType: BAILEY_UI_MIME, text: BAILEY_UI_HTML, _meta: uiMeta }],
+    }),
+  );
+
   // The registry is typed for reading, not for the SDK's per-schema generics:
   // each route's schema is a different zod object, and the SDK infers its
   // callback's argument from that one object. The cast is the price of listing
@@ -117,7 +137,13 @@ export function createMcpServer(options: McpOptions): McpServer {
     const run = handlers[tool.handler] as (input: never) => Promise<ToolResult>;
     (server.registerTool as unknown as Register)(
       tool.name,
-      { ...tool.schema, ...(tool.title === undefined ? {} : { title: tool.title }) },
+      {
+        ...tool.schema,
+        ...(tool.title === undefined ? {} : { title: tool.title }),
+        ...(BAILEY_UI_TOOLS.has(tool.name)
+          ? { _meta: { ui: { resourceUri: BAILEY_UI_URI }, 'openai/outputTemplate': BAILEY_UI_URI } }
+          : {}),
+      },
       (input) => run(input),
     );
   }

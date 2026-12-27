@@ -7,6 +7,7 @@ import {
 } from "@crossmint/client-sdk-react-ui";
 import { FlowButton, FlowCard, FlowDone, FlowProblem } from "@/flow/parts";
 import { FlowShell } from "@/flow/shell";
+import { explainCrossmint } from "@/lib/crossmint";
 
 /**
  * The page a person opens to save a card in Crossmint's vault.
@@ -26,24 +27,13 @@ const linkFromQuery = () => {
   };
 };
 
-/**
- * Crossmint's own words when the client key is missing the payment-methods
- * scopes are a wall of auth detail; say what the operator has to change.
- */
-const explain = (message: string): string => {
-  if (/payment-methods\.create|required scopes/i.test(message)) {
-    return "Crossmint's client API key is missing the payment-methods scopes. In the Crossmint console, edit the client key to add payment-methods.create, payment-methods.read and payment-methods.update (and add this site's origin), then reload this page.";
-  }
-  return message;
-};
-
 export function CrossmintCardPage() {
   const form = useRef<CrossmintPaymentMethodManagementRef>(null);
   const link = linkFromQuery();
   const query = new URLSearchParams({ u: link.u, until: link.until, sig: link.sig }).toString();
   const [stage, setStage] = useState<Stage>("loading");
   const [problem, setProblem] = useState<string | null>(null);
-  const [session, setSession] = useState<{ clientKey: string; jwt: string } | null>(null);
+  const [session, setSession] = useState<{ clientKey: string; jwt: string; jwksUrl?: string } | null>(null);
   const [ready, setReady] = useState(false);
   const [complete, setComplete] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -69,14 +59,14 @@ export function CrossmintCardPage() {
         const response = await fetch(`/crossmint/session?${query}`, {
           headers: { accept: "application/json" },
         });
-        const body = (await response.json().catch(() => ({}))) as { client_key?: string; jwt?: string; message?: string };
+        const body = (await response.json().catch(() => ({}))) as { client_key?: string; jwt?: string; jwks_url?: string; message?: string };
         if (!live) return;
         if (!response.ok || !body.client_key || !body.jwt) {
           setProblem(body.message ?? "Card saving is not available right now.");
           setStage("closed");
           return;
         }
-        setSession({ clientKey: body.client_key, jwt: body.jwt });
+        setSession({ clientKey: body.client_key, jwt: body.jwt, ...(body.jwks_url ? { jwksUrl: body.jwks_url } : {}) });
         setStage("form");
       } catch {
         if (live) {
@@ -123,9 +113,9 @@ export function CrossmintCardPage() {
       return;
     }
     if (result?.status === "invalid" || result?.status === "failed" || result?.status === "unavailable") {
-      setProblem(explain(result.message));
+      setProblem(explainCrossmint(result.message, session?.jwksUrl));
     }
-  }, [store]);
+  }, [store, session?.jwksUrl]);
 
   return (
     <FlowShell onDismiss={() => setStage("closed")}>
