@@ -53,6 +53,12 @@ export interface Order {
    * before it charges anything.
    */
   readonly selfPays?: boolean;
+  /**
+   * The merchant's own order reference, once the merchant has one. A store that
+   * already holds the order (a filled cart handed to the person) has taken the
+   * order itself, so its confirmation needs no approval page of ours.
+   */
+  readonly merchantOrderRef?: string | null;
   readonly createdAt: number;
   readonly updatedAt: number;
 }

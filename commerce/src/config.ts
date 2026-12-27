@@ -24,6 +24,8 @@ import { CinemaAdapter } from './merchants/cinema/adapter.ts';
 import { ChowdeckAdapter } from './merchants/chowdeck/adapter.ts';
 import { OpencommerceAdapter } from './merchants/opencommerce/adapter.ts';
 import { OpencommerceClient } from './merchants/opencommerce/client.ts';
+import { CrossmintAdapter } from './merchants/crossmint/adapter.ts';
+import { CrossmintCheckoutsClient } from './merchants/crossmint/client.ts';
 import { CHOWDECK_CALLBACK_PATH } from './merchants/chowdeck/oauth.ts';
 import { ChowdeckConnections } from './merchants/chowdeck/connection.ts';
 import { CHOWDECK_PRODUCTION, CHOWDECK_SANDBOX, type ChowdeckEnvironment } from './merchants/chowdeck/oauth.ts';
@@ -459,6 +461,37 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     ttlMs: fxTtlMs(env),
   });
 
+  // The card vault is read once: the Crossmint adapter creates its order intents
+  // through the same vault the card rail uses.
+  const vault = vaultFromEnv(env, fetch, fx, async (userRefHash) => (await store.vaultUser(userRefHash))?.userId ?? null);
+
+  // Crossmint Agent Checkouts buys on any store's website: a product link, a task
+  // and a spending cap, with the card in the Crossmint vault paying at the payment
+  // step. It is registered only when the server key is configured.
+  const crossmintKey = String(env.CROSSMINT_SERVER_API_KEY ?? '').trim();
+  const crossmintTimeoutMs = Number(env.COMMERCE_CROSSMINT_TIMEOUT_MS ?? 130_000);
+  const crossmintQueueTimeoutMs = Number(
+    env.COMMERCE_CROSSMINT_QUEUE_TIMEOUT_MS ?? Math.max(crossmintTimeoutMs + 70_000, 300_000),
+  );
+  if (crossmintKey !== '') {
+    registry.register(
+      new CrossmintAdapter({
+        client: new CrossmintCheckoutsClient({
+          serverKey: crossmintKey,
+          ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
+          timeoutMs: Number(env.COMMERCE_CROSSMINT_HTTP_TIMEOUT_MS ?? 30_000),
+        }),
+        vault,
+        quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
+        waitMs: crossmintTimeoutMs,
+        maxCost: {
+          ...(env.COMMERCE_CROSSMINT_MAX_COST_USD ? { USD: env.COMMERCE_CROSSMINT_MAX_COST_USD } : {}),
+          ...(env.COMMERCE_CROSSMINT_MAX_COST_NGN ? { NGN: env.COMMERCE_CROSSMINT_MAX_COST_NGN } : {}),
+        },
+      }),
+    );
+  }
+
   return {
     store,
     provider,
@@ -466,7 +499,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     queue: new MerchantQueue({
       concurrency: Number(env.COMMERCE_QUEUE_CONCURRENCY ?? 2),
       timeoutMs: Number(env.COMMERCE_QUEUE_TIMEOUT_MS ?? 60_000),
-      timeouts: { opencommerce: opencommerceQueueTimeoutMs },
+      timeouts: { opencommerce: opencommerceQueueTimeoutMs, crossmint: crossmintQueueTimeoutMs },
     }),
     webhooks,
     userSalt,
@@ -478,7 +511,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     port: Number(env.COMMERCE_PORT ?? env.PORT ?? 8787),
     affiliate,
     fx,
-    vault: vaultFromEnv(env, fetch, fx, async (userRefHash) => (await store.vaultUser(userRefHash))?.userId ?? null),
+    vault,
     vaultSessions: vaultSessionsFromEnv(env),
     vaultPresets: vaultPresetsFromEnv(env),
     vaultCheckouts: vaultCheckoutsFromEnv(env),

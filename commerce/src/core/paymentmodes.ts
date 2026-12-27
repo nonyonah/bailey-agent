@@ -25,6 +25,7 @@ const LABELS: Record<string, string> = {
   jumia: 'Jumia',
   konga: 'Konga',
   opencommerce: 'OpenCommerce',
+  crossmint: 'Crossmint',
   supermart: 'Supermart',
   cinema: 'the cinema',
 };
@@ -42,6 +43,13 @@ const CINEMA_STORES = new Set(['cinema']);
  * person's app, and not on a store page a browser drives.
  */
 const CARD_VAULT_STORES = new Set(['opencommerce']);
+
+/**
+ * Stores Bailey buys on through Crossmint Agent Checkouts: Crossmint runs the
+ * store's own checkout and pays with the card in the Crossmint vault, and the
+ * person approves the amount once with their passkey.
+ */
+const CROSSMINT_STORES = new Set(['crossmint']);
 
 /**
  * Stores where the person pays on the store's own page: Bailey fills the cart in
@@ -92,6 +100,17 @@ function cardVault(): PaymentModeChoice {
   };
 }
 
+function crossmint(): PaymentModeChoice {
+  return {
+    mode: 'handoff',
+    name: 'Pay by card through Crossmint',
+    who_pays: 'Bailey',
+    one_liner: 'Bailey runs the store\'s checkout through Crossmint and pays with the card in your Crossmint vault; you approve the amount once with your passkey.',
+    you_need: 'a card in your Crossmint vault',
+    how_it_ends: 'You approve the amount with your passkey, Crossmint places the order at the store, and the store sends its receipt.',
+  };
+}
+
 function cinema(): PaymentModeChoice {
   return {
     mode: 'handoff',
@@ -120,7 +139,7 @@ export function paymentModeChoices(merchant: string, modes: readonly OrderMode[]
   const wanted = new Set(modes);
   const choices: PaymentModeChoice[] = [];
   // Paying yourself first: it is the one that always exists, and the cheaper ask.
-  if (wanted.has('handoff')) choices.push(CINEMA_STORES.has(merchant) ? cinema() : CARD_VAULT_STORES.has(merchant) ? cardVault() : STORE_HANDOFF_STORES.has(merchant) ? storeHandoff(store) : handoff(store));
+  if (wanted.has('handoff')) choices.push(CINEMA_STORES.has(merchant) ? cinema() : CROSSMINT_STORES.has(merchant) ? crossmint() : CARD_VAULT_STORES.has(merchant) ? cardVault() : STORE_HANDOFF_STORES.has(merchant) ? storeHandoff(store) : handoff(store));
   if (wanted.has('browser')) choices.push(browser(store));
   return choices;
 }
@@ -141,6 +160,9 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
     }
     if (CARD_VAULT_STORES.has(merchant)) {
       return 'Bailey pays by card from your vault: it places the order at the store and pays with the card in your vault — you approve the payment once with your passkey.';
+    }
+    if (CROSSMINT_STORES.has(merchant)) {
+      return 'Bailey pays by card through Crossmint: it runs the store\'s checkout and pays with the card in your Crossmint vault — you approve the amount once with your passkey.';
     }
     if (STORE_HANDOFF_STORES.has(merchant) && only.mode === 'handoff') {
       return `At ${store}, Bailey fills your cart and hands it to you: you log in and pay on ${store}'s own page.`;
@@ -168,6 +190,9 @@ export function paymentModeStatement(merchant: string, mode: OrderMode): string 
   }
   if (CARD_VAULT_STORES.has(merchant)) {
     return 'Bailey is paying the store with the card in your vault: you approve the payment once with your passkey on the link Bailey sends, and the order is placed then.';
+  }
+  if (CROSSMINT_STORES.has(merchant)) {
+    return 'Bailey is paying the store through Crossmint with the card in your Crossmint vault: you approve the amount once with your passkey, and the order is placed then.';
   }
   if (STORE_HANDOFF_STORES.has(merchant)) {
     return `You are paying ${merchantLabel(merchant)} on its own page: Bailey fills your cart, and you log in and pay there.`;

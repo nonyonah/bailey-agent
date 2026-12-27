@@ -1,0 +1,717 @@
+/**
+ * The Crossmint Agent Checkouts adapter, against a fixture server.
+ *
+ * The fixture plays Crossmint: it records the checkout run we start, answers
+ * with the questions and the payment request a real run would ask, and moves
+ * to the receipt once the payment request is answered with an order intent.
+ * The tests cover the parts that break: the task and cap we send, answering
+ * the store's questions from what the person said, the quote built from the
+ * payment request, the order intent the vault creates, and every way a run
+ * can stop.
+ */
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import {
+  CrossmintAdapter,
+  checkoutTask,
+  crossmintItemId,
+  parseCrossmintItemId,
+  planForm,
+} from '../src/merchants/crossmint/adapter.ts';
+import type { CrossmintCheckoutRun } from '../src/merchants/crossmint/client.ts';
+import { CrossmintCheckoutsClient } from '../src/merchants/crossmint/client.ts';
+import { CommerceError } from '../src/core/errors.ts';
+import { moneyFromUnits } from '../src/core/money.ts';
+import type { MerchantContext, QuoteRequest, StartOrderRequest } from '../src/core/merchant.ts';
+
+const context: MerchantContext = { userId: 'user_hash_abc', city: 'Enugu', device: 'desktop' };
+
+const address = {
+  name: 'Ada Obi',
+  phone: '+2348012345678',
+  street: '12 Ogui Road',
+  city: 'Enugu',
+  state: 'Enugu',
+  postalCode: '400001',
+  country: 'NG',
+  email: 'ada@example.com',
+};
+
+const quoteRequest = (overrides: Partial<QuoteRequest> = {}): QuoteRequest => ({
+  itemId: crossmintItemId('https://shop.example.com/products/sticker-pack'),
+  quantity: 1,
+  delivery: { type: 'address', address },
+  mode: 'handoff',
+  ...overrides,
+});
+
+interface Recorded {
+  method: string;
+  path: string;
+  body: unknown;
+}
+
+interface Script {
+  run: CrossmintCheckoutRun;
+  /** What the run becomes after a message is accepted. */
+  onMessage?: (body: { parts: Array<{ type: string; response?: { kind?: string; orderIntentId?: string; answers?: Record<string, unknown> } }> }) => CrossmintCheckoutRun | null;
+  profileStatus?: number;
+}
+
+async function fixture(script: Script): Promise<{ origin: string; calls: Recorded[]; close: () => Promise<void>; script: Script }> {
+  const calls: Recorded[] = [];
+  const server: Server = createServer((request, response) => {
+    let raw = '';
+    request.on('data', (chunk) => (raw += chunk));
+    request.on('end', () => {
+      const body = raw.trim() === '' ? undefined : (JSON.parse(raw) as unknown);
+      const path = request.url ?? '/';
+      calls.push({ method: request.method ?? 'GET', path, body });
+      const json = (status: number, payload: unknown): void => {
+        response.writeHead(status, { 'content-type': 'application/json' });
+        response.end(JSON.stringify(payload));
+      };
+      if (request.method === 'POST' && path === '/browser-profiles') {
+        if (script.profileStatus === 409) {
+          json(409, { message: 'A browser profile already exists for this user' });
+          return;
+        }
+        json(200, { id: 'bp_1' });
+        return;
+      }
+      if (request.method === 'GET' && path === '/browser-profiles') {
+        json(200, { profiles: [{ id: 'bp_existing' }] });
+        return;
+      }
+      if (request.method === 'POST' && path === '/') {
+        json(200, { runId: script.run.runId });
+        return;
+      }
+      if (request.method === 'GET' && path === `/${script.run.runId}`) {
+        json(200, script.run);
+        return;
+      }
+      if (request.method === 'POST' && path === `/${script.run.runId}/messages`) {
+        const next = script.onMessage?.(body as never);
+        if (next) script.run = next;
+        json(200, { messageId: 'msg_1', status: 'accepted' });
+        return;
+      }
+      if (request.method === 'POST' && path === `/${script.run.runId}/cancel`) {
+        response.writeHead(202);
+        response.end();
+        return;
+      }
+      json(404, { message: 'not found' });
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    origin: `http://127.0.0.1:${port}`,
+    calls,
+    script,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+function paymentRun(overrides: Partial<CrossmintCheckoutRun> = {}): CrossmintCheckoutRun {
+  return {
+    runId: 'run_1',
+    status: 'awaiting_input',
+    requiredAction: {
+      requestId: 'req_pay',
+      request: {
+        interaction: {
+          kind: 'payment',
+          purpose: 'checkout_payment',
+          method: 'card',
+          amount: {
+            kind: 'exact',
+            value: '42.50',
+            currency: 'USD',
+            breakdown: [
+              { kind: 'item', label: 'Canvas tote / Natural', quantity: '1', amount: '34.00' },
+              { kind: 'shipping', label: 'Standard', amount: '5.99' },
+              { kind: 'tax', label: 'Sales tax', amount: '2.51' },
+            ],
+          },
+          merchant: { url: 'https://shop.example.com', name: 'Example Shop', countryCode: 'US' },
+        },
+      },
+    },
+    ...overrides,
+  };
+}
+
+function succeededRun(overrides: Partial<CrossmintCheckoutRun> = {}): CrossmintCheckoutRun {
+  return {
+    runId: 'run_1',
+    status: 'succeeded',
+    result: {
+      summary: 'Ordered one canvas tote from Example Shop.',
+      purchase: {
+        kind: 'receipt_captured',
+        receipt: { total: { amount: '42.50', currency: 'USD' }, merchantOrderId: 'EX-1001' },
+      },
+    },
+    ...overrides,
+  };
+}
+
+function adapterFor(origin: string, vault: { prepare: (purchase: unknown, maxSpend: unknown, key: string) => Promise<{ transactionId: string; nextAction: string }>; enabled: boolean }) {
+  return new CrossmintAdapter({
+    client: new CrossmintCheckoutsClient({ serverKey: 'sk_test', baseUrl: origin }),
+    vault: vault as never,
+    pollMs: 5,
+    waitMs: 2_000,
+    now: () => 1_800_000_000_000,
+  });
+}
+
+const readyVault = (calls: Array<{ purchase: unknown; maxSpend: unknown; key: string }> = []) => ({
+  enabled: true,
+  prepare: async (purchase: unknown, maxSpend: unknown, key: string) => {
+    calls.push({ purchase, maxSpend, key });
+    return { transactionId: 'oi_1', nextAction: 'payment_ready' };
+  },
+});
+
+describe('Crossmint item ids and task', () => {
+  it('carries the product link as the item id', () => {
+    const id = crossmintItemId('https://shop.example.com/products/sticker-pack?ref=1');
+    assert.equal(id, 'crossmint:https://shop.example.com/products/sticker-pack?ref=1');
+    assert.deepEqual(parseCrossmintItemId(id), { url: 'https://shop.example.com/products/sticker-pack?ref=1' });
+    assert.throws(
+      () => crossmintItemId('not a link'),
+      (error: unknown) => error instanceof CommerceError && error.code === 'invalid_input',
+    );
+    assert.throws(
+      () => crossmintItemId('ftp://shop.example.com/p/1'),
+      (error: unknown) => error instanceof CommerceError && error.code === 'invalid_input',
+    );
+    assert.throws(
+      () => parseCrossmintItemId('jumia:123'),
+      (error: unknown) => error instanceof CommerceError && error.code === 'invalid_input',
+    );
+  });
+
+  it('writes a task with the quantity, the address and the card', () => {
+    const task = checkoutTask(2, {
+      name: 'Ada Obi',
+      email: 'ada@example.com',
+      phone: '+2348012345678',
+      street: '12 Ogui Road',
+      city: 'Enugu',
+      state: 'Enugu',
+      postalCode: '400001',
+      country: 'NG',
+      answers: {},
+    });
+    assert.match(task, /Go to the checkout for 2 of this product/);
+    assert.match(task, /Ship to: Ada Obi, 12 Ogui Road, Enugu, Enugu, 400001, NG\./);
+    assert.match(task, /Email: ada@example\.com\./);
+    assert.match(task, /Phone: \+2348012345678\./);
+    assert.match(task, /Pay by card\./);
+  });
+});
+
+describe('Crossmint form planning', () => {
+  const details = {
+    name: 'Ada Obi',
+    email: 'ada@example.com',
+    phone: '+2348012345678',
+    street: '12 Ogui Road',
+    city: 'Enugu',
+    state: 'Enugu',
+    postalCode: '400001',
+    country: 'NG',
+    answers: { size: 'M' },
+  };
+
+  it('answers the standard fields from what the person said', () => {
+    const plan = planForm(
+      {
+        kind: 'form',
+        fields: [
+          { key: 'email', label: 'Email', required: true, input: { kind: 'text', autoComplete: 'email' } },
+          { key: 'phone', label: 'Phone', required: true, input: { kind: 'text', autoComplete: 'tel' } },
+          { key: 'full_name', label: 'Full name', required: true, input: { kind: 'text' } },
+          { key: 'street', label: 'Street address', required: true, input: { kind: 'text' } },
+          { key: 'city', label: 'City', required: true, input: { kind: 'text' } },
+          { key: 'postal', label: 'Postal code', required: true, input: { kind: 'text' } },
+          { key: 'size', label: 'Size', required: true, selection: { kind: 'one', options: [{ value: 'S' }, { value: 'M' }, { value: 'L' }] } },
+        ],
+      },
+      details,
+    );
+    assert.deepEqual(plan.missing, []);
+    assert.deepEqual(plan.answers, {
+      email: 'ada@example.com',
+      phone: '+2348012345678',
+      full_name: 'Ada Obi',
+      street: '12 Ogui Road',
+      city: 'Enugu',
+      postal: '400001',
+      size: 'M',
+    });
+  });
+
+  it('names the fields it cannot answer and flags protected ones', () => {
+    const plan = planForm(
+      {
+        kind: 'form',
+        fields: [
+          { key: 'color', label: 'Colour', required: true, selection: { kind: 'one', options: [{ value: 'black' }, { value: 'navy' }] } },
+          { key: 'gift_note', label: 'Gift note', required: false, input: { kind: 'text' } },
+          { key: 'password', label: 'Password', required: true, handling: 'protected', input: { kind: 'text', display: 'masked' } },
+        ],
+      },
+      details,
+    );
+    assert.deepEqual(plan.missing.map((field) => field.key), ['color']);
+    assert.deepEqual(plan.protectedFields.map((field) => field.key), ['password']);
+  });
+});
+
+describe('CrossmintAdapter quote', () => {
+  it('starts a run, answers the store question and quotes the payment request', async () => {
+    const formRun: CrossmintCheckoutRun = {
+      runId: 'run_1',
+      status: 'awaiting_input',
+      requiredAction: {
+        requestId: 'req_form',
+        request: {
+          interaction: {
+            kind: 'form',
+            fields: [
+              { key: 'email', label: 'Email', required: true, input: { kind: 'text', autoComplete: 'email' } },
+              { key: 'phone', label: 'Phone', required: true, input: { kind: 'text', autoComplete: 'tel' } },
+            ],
+          },
+        },
+      },
+    };
+    const server = await fixture({
+      run: formRun,
+      onMessage: (body) => {
+        const part = body.parts[0];
+        if (part?.response?.kind === 'form') return paymentRun();
+        return null;
+      },
+    });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const terms = await adapter.quote(quoteRequest(), context);
+      assert.equal(terms.merchant, 'crossmint');
+      assert.equal(terms.title, 'Canvas tote / Natural');
+      assert.equal(terms.quantity, 1);
+      assert.equal(terms.total.units, 4250);
+      assert.equal(terms.total.currency, 'USD');
+      assert.equal(terms.subtotal.units, 3400);
+      assert.equal(terms.fees.delivery.units, 599);
+      assert.deepEqual(terms.fees.other.map((fee) => fee.units), [251]);
+      assert.equal(terms.totalIsFinal, true);
+      assert.equal(terms.paymentMethod, 'vaulted_card');
+      assert.equal(terms.mode, 'handoff');
+
+      const create = server.calls.find((call) => call.method === 'POST' && call.path === '/');
+      const body = create?.body as { request: { startUrl: string; task: string }; browser: { profileId: string }; constraints: { maxCost: { amount: string; currency: string } } };
+      assert.equal(body.request.startUrl, 'https://shop.example.com/products/sticker-pack');
+      assert.match(body.request.task, /Ship to: Ada Obi/);
+      assert.equal(body.browser.profileId, 'bp_1');
+      assert.deepEqual(body.constraints.maxCost, { amount: '500000.00', currency: 'NGN' });
+
+      const answer = server.calls.find((call) => call.path === '/run_1/messages');
+      assert.deepEqual((answer?.body as { parts: unknown[] }).parts, [
+        {
+          type: 'input_response',
+          requestId: 'req_form',
+          action: 'submit',
+          response: { kind: 'form', answers: { email: 'ada@example.com', phone: '+2348012345678' } },
+        },
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('reuses the browser profile and the run across quotes', async () => {
+    const server = await fixture({ run: paymentRun() });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      await adapter.quote(quoteRequest(), context);
+      await adapter.quote(quoteRequest(), context);
+      assert.equal(server.calls.filter((call) => call.path === '/browser-profiles').length, 1);
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, 1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('finds the existing browser profile when Crossmint already has one', async () => {
+    const server = await fixture({ run: paymentRun(), profileStatus: 409 });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      await adapter.quote(quoteRequest(), context);
+      const create = server.calls.find((call) => call.method === 'POST' && call.path === '/');
+      assert.equal((create?.body as { browser: { profileId: string } }).browser.profileId, 'bp_existing');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('asks for the answers it does not have and resumes the same run when they arrive', async () => {
+    const formRun: CrossmintCheckoutRun = {
+      runId: 'run_1',
+      status: 'awaiting_input',
+      requiredAction: {
+        requestId: 'req_size',
+        request: {
+          question: 'Which size?',
+          interaction: {
+            kind: 'form',
+            fields: [
+              { key: 'size', label: 'Size', required: true, selection: { kind: 'one', options: [{ value: 'S' }, { value: 'M' }] } },
+            ],
+          },
+        },
+      },
+    };
+    const server = await fixture({
+      run: formRun,
+      onMessage: (body) => (body.parts[0]?.response?.kind === 'form' ? paymentRun() : null),
+    });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      await assert.rejects(
+        () => adapter.quote(quoteRequest(), context),
+        (error: unknown) => {
+          assert.ok(error instanceof CommerceError);
+          assert.equal(error.code, 'invalid_input');
+          assert.deepEqual(error.details.missing, ['size']);
+          assert.equal((error.details.fields as Array<{ key: string }>)[0]?.key, 'size');
+          return true;
+        },
+      );
+      const terms = await adapter.quote(quoteRequest({ answers: { size: 'M' } }), context);
+      assert.equal(terms.total.units, 4250);
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, 1);
+      const answer = server.calls.find((call) => call.path === '/run_1/messages');
+      assert.deepEqual((answer?.body as { parts: Array<{ response: unknown }> }).parts[0]?.response, {
+        kind: 'form',
+        answers: { size: 'M' },
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('refuses a store that asks for a password or one-time code', async () => {
+    const server = await fixture({
+      run: {
+        runId: 'run_1',
+        status: 'awaiting_input',
+        requiredAction: {
+          requestId: 'req_login',
+          request: {
+            interaction: {
+              kind: 'form',
+              fields: [{ key: 'password', label: 'Password', required: true, handling: 'protected' }],
+            },
+          },
+        },
+      },
+    });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      await assert.rejects(
+        () => adapter.quote(quoteRequest(), context),
+        (error: unknown) => {
+          assert.ok(error instanceof CommerceError);
+          assert.equal(error.code, 'merchant_blocked');
+          assert.equal(error.details.next_action, 'sign_in_required');
+          return true;
+        },
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('maps a blocked or failed run to the right refusal', async () => {
+    for (const [run, code] of [
+      [{ runId: 'run_1', status: 'blocked', result: { code: 'merchant.human_verification_required', summary: 'The store asked for a human check.' } }, 'merchant_blocked'],
+      [{ runId: 'run_1', status: 'blocked', result: { code: 'policy.max_cost_exceeded', summary: 'Above the cap.' } }, 'spend_cap'],
+      [{ runId: 'run_1', status: 'blocked', result: { code: 'merchant.payment_declined', summary: 'The card was declined.' } }, 'payment_failed'],
+      [{ runId: 'run_1', status: 'failed', reason: 'input_expired' }, 'quote_expired'],
+      [{ runId: 'run_1', status: 'failed', reason: 'reconciliation_required' }, 'outcome_unknown'],
+      [{ runId: 'run_1', status: 'failed', reason: 'runtime_error' }, 'store_unavailable'],
+      [{ runId: 'run_1', status: 'cancelled' }, 'conflict'],
+    ] as Array<[CrossmintCheckoutRun, string]>) {
+      const server = await fixture({ run });
+      try {
+        const adapter = adapterFor(server.origin, readyVault());
+        await assert.rejects(
+          () => adapter.quote(quoteRequest(), context),
+          (error: unknown) => {
+            assert.ok(error instanceof CommerceError, `expected CommerceError for ${run.status}`);
+            assert.equal(error.code, code, `wrong code for ${JSON.stringify(run)}`);
+            return true;
+          },
+        );
+      } finally {
+        await server.close();
+      }
+    }
+  });
+
+  it('refuses a currency it cannot represent', async () => {
+    const server = await fixture({
+      run: paymentRun({
+        requiredAction: {
+          requestId: 'req_pay',
+          request: {
+            interaction: {
+              kind: 'payment',
+              method: 'card',
+              amount: { kind: 'exact', value: '30.00', currency: 'GBP' },
+              merchant: { url: 'https://shop.example.co.uk', name: 'UK Shop', countryCode: 'GB' },
+            },
+          },
+        },
+      }),
+    });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      await assert.rejects(
+        () => adapter.quote(quoteRequest(), context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'merchant_unsupported',
+      );
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+describe('CrossmintAdapter startOrder', () => {
+  const termsFor = async (origin: string) => {
+    const adapter = adapterFor(origin, readyVault());
+    const terms = await adapter.quote(quoteRequest(), context);
+    return { adapter, terms };
+  };
+
+  it('creates the order intent, pays the payment request and returns the receipt', async () => {
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) => (body.parts[0]?.response?.kind === 'payment' ? succeededRun() : null),
+    });
+    try {
+      const vaultCalls: Array<{ purchase: unknown; maxSpend: unknown; key: string }> = [];
+      const adapter = adapterFor(server.origin, readyVault(vaultCalls));
+      const terms = await adapter.quote(quoteRequest(), context);
+      const request: StartOrderRequest = {
+        terms,
+        approvalUrl: 'https://bailey.example/approve?order=ord_1',
+        maxSpend: moneyFromUnits(5000, 'USD'),
+        userRefHash: 'user_hash_abc',
+      };
+      const placed = await adapter.startOrder(request, context);
+      assert.equal(placed.merchantOrderId, 'EX-1001');
+      assert.equal(placed.url, 'https://shop.example.com/products/sticker-pack');
+      assert.match(placed.reply ?? '', /Ordered one canvas tote/);
+      assert.equal(vaultCalls.length, 1);
+      const purchase = vaultCalls[0]!.purchase as { domain: string; merchantName: string; countryCode: string; total: { units: number }; userRefHash: string };
+      assert.equal(purchase.domain, 'shop.example.com');
+      assert.equal(purchase.merchantName, 'Example Shop');
+      assert.equal(purchase.countryCode, 'US');
+      assert.equal(purchase.total.units, 4250);
+      assert.equal(purchase.userRefHash, 'user_hash_abc');
+      const pay = server.calls.find((call) => call.path === '/run_1/messages');
+      assert.deepEqual((pay?.body as { parts: unknown[] }).parts, [
+        {
+          type: 'input_response',
+          requestId: 'req_pay',
+          action: 'submit',
+          response: { kind: 'payment', orderIntentId: 'oi_1' },
+        },
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('asks for the passkey approval when the card rail is pending verification', async () => {
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) => (body.parts[0]?.response?.kind === 'payment' ? succeededRun() : null),
+    });
+    try {
+      let verified = false;
+      const vault = {
+        enabled: true,
+        prepare: async () => (verified ? { transactionId: 'oi_2', nextAction: 'payment_ready' } : { transactionId: 'oi_1', nextAction: 'verification_required' }),
+      };
+      const adapter = adapterFor(server.origin, vault);
+      const terms = await adapter.quote(quoteRequest(), context);
+      const request: StartOrderRequest = {
+        terms,
+        approvalUrl: 'https://bailey.example/approve?order=ord_1',
+        maxSpend: moneyFromUnits(5000, 'USD'),
+        userRefHash: 'user_hash_abc',
+      };
+      await assert.rejects(
+        () => adapter.startOrder(request, context),
+        (error: unknown) => {
+          assert.ok(error instanceof CommerceError);
+          assert.equal(error.code, 'approval_required');
+          assert.equal(error.details.order_intent_id, 'oi_1');
+          assert.equal(error.details.next_action, 'verification_required');
+          return true;
+        },
+      );
+      assert.equal(server.calls.filter((call) => call.path === '/run_1/messages').length, 0);
+      verified = true;
+      const placed = await adapter.startOrder(request, context);
+      assert.equal(placed.merchantOrderId, 'EX-1001');
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, 1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('refuses a total above the approved ceiling', async () => {
+    const server = await fixture({ run: paymentRun() });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const terms = await adapter.quote(quoteRequest(), context);
+      await assert.rejects(
+        () =>
+          adapter.startOrder(
+            {
+              terms,
+              approvalUrl: 'https://bailey.example/approve?order=ord_1',
+              maxSpend: moneyFromUnits(4000, 'USD'),
+              userRefHash: 'user_hash_abc',
+            },
+            context,
+          ),
+        (error: unknown) => error instanceof CommerceError && error.code === 'approval_changed',
+      );
+      assert.equal(server.calls.filter((call) => call.path === '/run_1/messages').length, 0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('reuses the order intent when the checkout is read again after a timeout', async () => {
+    let paid = false;
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) => {
+        if (body.parts[0]?.response?.kind === 'payment') {
+          paid = true;
+          return null;
+        }
+        return null;
+      },
+    });
+    try {
+      const vaultCalls: Array<{ purchase: unknown; maxSpend: unknown; key: string }> = [];
+      const adapter = new CrossmintAdapter({
+        client: new CrossmintCheckoutsClient({ serverKey: 'sk_test', baseUrl: server.origin }),
+        vault: readyVault(vaultCalls) as never,
+        pollMs: 5,
+        waitMs: 60,
+        now: () => 1_800_000_000_000,
+      });
+      const terms = await adapter.quote(quoteRequest(), context);
+      const request: StartOrderRequest = {
+        terms,
+        approvalUrl: 'https://bailey.example/approve?order=ord_1',
+        maxSpend: moneyFromUnits(5000, 'USD'),
+        userRefHash: 'user_hash_abc',
+      };
+      await assert.rejects(
+        () => adapter.startOrder(request, context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'store_unavailable',
+      );
+      assert.equal(paid, true);
+      // The run now reports the receipt; reading again must not mint a second intent.
+      server.script.run = succeededRun();
+      const placed = await adapter.startOrder(request, context);
+      assert.equal(placed.merchantOrderId, 'EX-1001');
+      assert.equal(vaultCalls.length, 1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('reports a declined payment and a blocked checkout as failures', async () => {
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) =>
+        body.parts[0]?.response?.kind === 'payment'
+          ? { runId: 'run_1', status: 'blocked', result: { code: 'merchant.payment_declined', summary: 'The card was declined.' } }
+          : null,
+    });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const terms = await adapter.quote(quoteRequest(), context);
+      await assert.rejects(
+        () =>
+          adapter.startOrder(
+            { terms, approvalUrl: 'https://bailey.example/approve?order=ord_1', maxSpend: moneyFromUnits(5000, 'USD'), userRefHash: 'user_hash_abc' },
+            context,
+          ),
+        (error: unknown) => error instanceof CommerceError && error.code === 'payment_failed',
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('refuses to place an order that was never quoted', async () => {
+    const server = await fixture({ run: paymentRun() });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const terms = await adapter.quote(quoteRequest(), context);
+      await assert.rejects(
+        () =>
+          adapter.startOrder(
+            {
+              terms: { ...terms, itemId: crossmintItemId('https://other.example.com/p/2') },
+              approvalUrl: 'https://bailey.example/approve?order=ord_1',
+              maxSpend: moneyFromUnits(5000, 'USD'),
+              userRefHash: 'user_hash_abc',
+            },
+            context,
+          ),
+        (error: unknown) => error instanceof CommerceError && error.code === 'conflict',
+      );
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+describe('CrossmintAdapter search and item', () => {
+  it('does not pretend to search a catalogue and does not price an item without a run', async () => {
+    const server = await fixture({ run: paymentRun() });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const found = await adapter.search({ query: 'tote bag', limit: 5 }, context);
+      assert.deepEqual(found.items, []);
+      assert.match(found.note ?? '', /product link/);
+      await assert.rejects(
+        () => adapter.item(crossmintItemId('https://shop.example.com/products/sticker-pack'), context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'merchant_unsupported',
+      );
+      assert.equal(await adapter.getStatus({ merchantOrderId: 'EX-1001' }, context), null);
+    } finally {
+      await server.close();
+    }
+  });
+});

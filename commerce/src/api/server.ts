@@ -3144,6 +3144,15 @@ export function createApiServer(options: ApiOptions) {
       const traveler = travelerOf(body);
       const guest = guestOf(body);
       const showing = showingOf(body);
+      // A store that asks its own checkout questions takes the person's answers by
+      // field key; anything that is not a string is dropped rather than guessed.
+      const answers = body.answers && typeof body.answers === 'object' && !Array.isArray(body.answers)
+        ? Object.fromEntries(
+            Object.entries(body.answers as Record<string, unknown>).filter(
+              (entry): entry is [string, string] => typeof entry[1] === 'string' && entry[0].trim() !== '',
+            ),
+          )
+        : undefined;
       const ref = userRefOf(body, false);
       // A searched item from a store we reach through the browser answers with its
       // own page's price: the id a search returns is the id a quote takes, so a
@@ -3183,6 +3192,7 @@ export function createApiServer(options: ApiOptions) {
                 ...(typeof body.payment_method === 'string' && body.payment_method.trim() !== ''
                   ? { paymentMethod: body.payment_method.trim() }
                   : {}),
+                ...(answers !== undefined && Object.keys(answers).length > 0 ? { answers } : {}),
                 ...(typeof body.special_requests === 'string' ? { requests: body.special_requests } : {}),
               },
               contextOf(developer.id, ref, delivery.type === 'address' ? delivery.address.city : undefined),
