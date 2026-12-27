@@ -55,10 +55,15 @@ export const travelerSchema = z
 const MODE_DESCRIPTION =
   'How the person pays. Omit it unless the person picked one: quote answers with say_this, which names every way this store takes payment. handoff means Bailey places the order and the person pays either from their own account in the store’s app (Chowdeck, Konga) or, at the stores opencommerce reaches, with the card in their vault: Bailey builds the cart at the real store, then sends one link where they approve the payment with their passkey. browser means Bailey drives the store’s own website and pays with the card in the vault; only Konga and Jumia are paid that way, and it needs the person signed in at the store once. Never pass a mode the quote did not offer.';
 
+/** Answers to the questions a store's own checkout asked, by the field key the quote named. */
+const answersSchema = z
+  .record(z.string().min(1).max(120), z.string().max(500))
+  .describe('Answers to the questions the store’s own checkout asked, by the field key the quote named (for example { "intent": "book a room for 2 adults" }). Quote again with the same item and these answers; never invent an answer the person did not give.');
+
 export const schemas = {
   search: {
     description:
-      'Search for what the person wants to buy, with prices read from the stores themselves. An unqualified product search asks both shelves at once: the local shops that deliver to the person (Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu) and the global stores (Amazon, Walmart, Target, Best Buy and the rest opencommerce reaches). Both come back in one list, each item tagged with its merchant, and the global prices are converted into the money the person spends with the store’s own price beside them. The local shelf answers first; the global one gets a short budget, so a search is never held up by a slow store. Global items are bought through Crossmint Agent Checkouts when the Crossmint vault is ready: their id is a crossmint: product link, and quote runs the store’s own checkout through Crossmint and pays with the card in the Crossmint vault. Without the Crossmint vault they are opencommerce items. A flight is not mixed into that list: it is opencommerce alone, and it waits for the fare. Wakanow is not the flight path until its API key is configured. A hotel is opencommerce too, not Booking.com. Ask the city, check-in, check-out and how many guests, and pass only what they said. Do not assume Lagos. Search matches what a shop sells, so give a product search a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category. Pass city whenever you know where they are. Name a store only when the person names one. Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty. Rental cars, event tickets, fitness classes and restaurant tables that are not a cinema or a hotel stay on opencommerce: pass merchant: "opencommerce" and put the whole request in the query.',
+      'Search for what the person wants to buy, with prices read from the stores themselves. An unqualified product search asks both shelves at once: the local shops that deliver to the person (Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu) and the global stores (Amazon, Walmart, Target, Best Buy and the rest opencommerce reaches). Both come back in one list, each item tagged with its merchant, and the global prices are converted into the money the person spends with the store’s own price beside them. The local shelf answers first; the global one gets a short budget, so a search is never held up by a slow store. Global items are bought through Crossmint Agent Checkouts when the Crossmint vault is ready: their id is a crossmint: product link, and quote runs the store’s own checkout through Crossmint and pays with the card in the Crossmint vault. Without the Crossmint vault they are opencommerce items. A flight is not mixed into that list: it is opencommerce alone, and it waits for the fare. Wakanow is not the flight path until its API key is configured. A hotel is opencommerce too, not Booking.com. Ask the city, check-in, check-out and how many guests, and pass only what they said. Do not assume Lagos. When the person gives a link instead — a Booking.com or Expedia hotel page, a Wakanow or airline flight page, or any other store’s page — do not search for it: quote the link directly as crossmint:<url>; Crossmint Agent Checkouts runs that page’s own checkout, including flights and hotels. Search matches what a shop sells, so give a product search a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category. Pass city whenever you know where they are. Name a store only when the person names one. Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty. Rental cars, event tickets, fitness classes and restaurant tables that are not a cinema or a hotel stay on opencommerce: pass merchant: "opencommerce" and put the whole request in the query.',
     inputSchema: z.object({
       query: z.string().min(1).max(200).describe('What the person wants. A shop matches a product word ("rice", "milk", "tomatoes"), not a category. A hotel, rental car, event ticket, class or restaurant table is the exception: pass the whole request, including the city and the dates.'),
       merchant: z
@@ -66,7 +71,7 @@ export const schemas = {
         .min(1)
         .max(40)
         .optional()
-        .describe('Which store to ask — chowdeck, supermart, jumia, konga, cinema, crossmint or opencommerce. Omit it for a product: the local shops and the global shelf are searched together. Name one only when the person names one. cinema is Genesis and Viva, picked from their city. crossmint buys a product link through Crossmint Agent Checkouts; search with merchant "crossmint" finds the product on the global shelf and returns crossmint: item ids to quote. A flight, a hotel, a rental car, an event ticket, a class or a restaurant table is opencommerce. Do not pass flights or booking: Wakanow is not connected, and Booking.com is not used. Ask the route, date and adults, or the city, check-in, check-out and guests, and pass only what they said.'),
+        .describe('Which store to ask — chowdeck, supermart, jumia, konga, cinema, crossmint or opencommerce. Omit it for a product: the local shops and the global shelf are searched together. Name one only when the person names one. cinema is Genesis and Viva, picked from their city. crossmint buys any store’s page link through Crossmint Agent Checkouts; search with merchant "crossmint" finds the product on the global shelf and returns crossmint: item ids to quote. A flight, a hotel, a rental car, an event ticket, a class or a restaurant table is opencommerce. Do not pass flights or booking: Wakanow is not connected, and Booking.com is not used for search — but when the person gives a Booking.com, Expedia, Wakanow or airline link, quote it directly as crossmint:<url>. Ask the route, date and adults, or the city, check-in, check-out and guests, and pass only what they said.'),
       city: z
         .string()
         .min(1)
@@ -126,7 +131,7 @@ export const schemas = {
   },
   quote: {
     description:
-      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. A crossmint: item is a product link bought through Crossmint Agent Checkouts: quote it with the delivery address (and the email and phone the person gave), and the quote answers with the store’s own checkout total and the questions the store still asks. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. For a cinema, pass the branch they picked as item_id, plus showing (film, date, time, tickets, ticket type, snack) and guest (first name, last name, email, phone). Show that summary and wait for their yes, then ask how they want to pay: for Viva, card or bank transfer (pass payment_method card or account); for Genesis, card only — Genesis cannot be paid by bank transfer from here, so pass payment_method card. Never choose for them. For a hotel on opencommerce, pass the guest and any special request they gave. Every one of those was asked of the person. Never invent a name, email, phone, date, time, or price. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code). When the quote stops asking for one of them, ask the person for it and quote again with it in the address.',
+      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. A crossmint: item is any store’s page link bought through Crossmint Agent Checkouts — a product, a Booking.com or Expedia hotel page, a Wakanow or airline flight page, or any other store the person names: pass crossmint:<url> directly, with the delivery address (and the email and phone the person gave), and the quote answers with the store’s own checkout total and the questions the store still asks. When the store asks questions, ask the person for the answers and quote again with answers { \"field\": \"answer\" } — the same item, delivery and answers; never invent an answer. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. For a cinema, pass the branch they picked as item_id, plus showing (film, date, time, tickets, ticket type, snack) and guest (first name, last name, email, phone). Show that summary and wait for their yes, then ask how they want to pay: for Viva, card or bank transfer (pass payment_method card or account); for Genesis, card only — Genesis cannot be paid by bank transfer from here, so pass payment_method card. Never choose for them. For a hotel on opencommerce, pass the guest and any special request they gave. Every one of those was asked of the person. Never invent a name, email, phone, date, time, or price. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code). When the quote stops asking for one of them, ask the person for it and quote again with it in the address.',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to quote, unless items names a basket.'),
       items: z
@@ -176,6 +181,7 @@ export const schemas = {
         .max(240)
         .optional()
         .describe('What they asked the hotel to note. Pass none when they have none. Do not invent one.'),
+      answers: answersSchema.optional(),
       quantity: z.number().int().min(1).max(10).optional(),
       mode: z
         .enum(['handoff', 'browser'])
@@ -193,7 +199,7 @@ export const schemas = {
   },
   buy: {
     description:
-      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat. A flight needs the same traveler the airline asks for on the quote; pass it here as well so the seat prices and books for that person. A cinema needs the same showing and guest the quote used, or the quote_id from quote so nothing is asked again: for Viva, card is approved with a passkey on the approval link first, then the vault card is filled into the cinema\'s own payment page, and account (bank transfer) opens no approval page and returns the bank account details that page states; for Genesis, card is paid through Crossmint with the card in the Crossmint vault, and bank transfer is not available. A hotel needs the same guest and special request. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code).',
+      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat. A flight needs the same traveler the airline asks for on the quote; pass it here as well so the seat prices and books for that person. A cinema needs the same showing and guest the quote used, or the quote_id from quote so nothing is asked again: for Viva, card is approved with a passkey on the approval link first, then the vault card is filled into the cinema\'s own payment page, and account (bank transfer) opens no approval page and returns the bank account details that page states; for Genesis, card is paid through Crossmint with the card in the Crossmint vault, and bank transfer is not available. A hotel needs the same guest and special request. When the store’s checkout asked questions, pass the same answers here (or the quote_id) so the checkout is answered before it is placed. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code).',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to buy, unless items names a basket.'),
       quote_id: z
@@ -233,6 +239,7 @@ export const schemas = {
         .optional()
         .describe('The same cinema showing the quote used. None is an answer for snacks.'),
       special_requests: z.string().max(240).optional().describe('The same hotel note the quote used. Pass none when they have none.'),
+      answers: answersSchema.optional(),
       items: z
         .array(z.object({ item_id: z.string().min(1), quantity: z.number().int().min(1).max(20) }))
         .min(1)
@@ -1092,6 +1099,7 @@ export function createToolHandlers(options: {
         snacks?: Array<{ name: string; quantity: number }>;
       };
       special_requests?: string;
+      answers?: Record<string, string>;
       quantity?: number;
       mode?: 'handoff' | 'browser';
       payment_method?: string;
@@ -1124,6 +1132,7 @@ export function createToolHandlers(options: {
           ...(input.guest ? { guest: input.guest } : {}),
           ...(input.showing ? { showing: input.showing } : {}),
           ...(input.special_requests !== undefined ? { specialRequests: input.special_requests } : {}),
+          ...(input.answers && Object.keys(input.answers).length > 0 ? { answers: input.answers } : {}),
           ...(ref === '' ? {} : { userRef: ref }),
         });
         // The quote knows how this store can be paid and which way this one is being
@@ -1166,6 +1175,7 @@ export function createToolHandlers(options: {
         snacks?: Array<{ name: string; quantity: number }>;
       };
       special_requests?: string;
+      answers?: Record<string, string>;
       user_ref?: string;
       max_spend: { amount: string; currency: 'NGN' | 'USDC' | 'USD' };
       idempotency_key: string;
@@ -1203,6 +1213,7 @@ export function createToolHandlers(options: {
               ...(input.guest ? { guest: input.guest } : {}),
               ...(input.showing ? { showing: input.showing } : {}),
               ...(input.special_requests !== undefined ? { specialRequests: input.special_requests } : {}),
+              ...(input.answers && Object.keys(input.answers).length > 0 ? { answers: input.answers } : {}),
               userRef: who(input.user_ref),
             });
         // A flight, and any opencommerce checkout, pays with a card in the person's

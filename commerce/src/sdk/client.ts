@@ -481,6 +481,8 @@ export class CommerceClient {
       };
       /** A hotel note they asked for. "none" is an answer. */
       specialRequests?: string;
+      /** Answers to the store's own checkout questions, by the field key the quote named. */
+      answers?: Record<string, string>;
     } = {},
   ) {
     const { paymentMethod, userRef, items, traveler, guest, showing, specialRequests, ...rest } = options;
