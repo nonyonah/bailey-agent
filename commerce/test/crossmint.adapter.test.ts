@@ -1139,4 +1139,29 @@ describe('CrossmintAdapter search and item', () => {
       await server.close();
     }
   });
+
+  it('turns a catalogue shelf into Crossmint item ids, so the product link is quoted through Crossmint', async () => {
+    const server = await fixture({ run: paymentRun() });
+    try {
+      const adapter = new CrossmintAdapter({
+        client: new CrossmintCheckoutsClient({ serverKey: 'sk_test', baseUrl: server.origin }),
+        vault: readyVault() as never,
+        catalogue: async () => ({
+          cached: false,
+          items: [
+            { id: 'opencommerce:p_1@Amazon', merchant: 'opencommerce', title: 'Air Force 1', price: { currency: 'USD', units: 10_999 }, image: '', url: 'https://www.amazon.com/dp/B00NTCH52W' },
+            { id: 'opencommerce:p_2@Amazon', merchant: 'opencommerce', title: 'No link', price: { currency: 'USD', units: 1_000 }, image: '', url: '' },
+          ],
+        }),
+      });
+      const found = await adapter.search({ query: 'air force 1', limit: 5 }, context);
+      assert.equal(found.items.length, 1);
+      assert.equal(found.items[0]?.id, 'crossmint:https://www.amazon.com/dp/B00NTCH52W');
+      assert.equal(found.items[0]?.merchant, 'crossmint');
+      assert.equal(found.items[0]?.title, 'Air Force 1');
+      assert.equal(found.note, undefined);
+    } finally {
+      await server.close();
+    }
+  });
 });

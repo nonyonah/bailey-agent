@@ -243,4 +243,22 @@ describe('a plain search asks both shelves', async () => {
       assert.equal(body.sources, undefined, 'a named shop is not a fan-out');
     });
   });
+
+  it('quotes the global shelf through Crossmint Agent Checkouts when the Crossmint vault is ready', async () => {
+    const crossmint = {
+      ...shelf('crossmint', [
+        { id: 'crossmint:https://amazon.test/dp/1', merchant: 'crossmint', title: 'Kindle Paperwhite', price: { currency: 'USD', units: 13_999 }, image: '', url: 'https://amazon.test/dp/1' },
+      ]),
+      vault: { id: 'crossmint', enabled: true },
+    } as MerchantAdapter & { vault: { id: string; enabled: boolean } };
+    await withApi([shelf('chowdeck', LOCAL), shelf('opencommerce', GLOBAL), crossmint], async (base) => {
+      const response = await search(base, { query: 'rice', city: 'Enugu' });
+      const body = (await response.json()) as Record<string, any>;
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.equal(body.items.length, 2);
+      assert.equal(body.items[1].merchant, 'crossmint');
+      assert.equal(body.items[1].id, 'crossmint:https://amazon.test/dp/1');
+      assert.deepEqual(body.sources.map((source: { merchant: string }) => source.merchant), ['chowdeck', 'crossmint']);
+    });
+  });
 });

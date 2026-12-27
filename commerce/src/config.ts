@@ -419,18 +419,18 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   // window covers a few of them instead of cutting the quote off mid-way.
   const opencommerceTimeoutMs = Number(env.COMMERCE_OPENCOMMERCE_TIMEOUT_MS ?? 130_000);
   const opencommerceQueueTimeoutMs = Number(env.COMMERCE_OPENCOMMERCE_QUEUE_TIMEOUT_MS ?? Math.max(opencommerceTimeoutMs + 70_000, 300_000));
+  let opencommerceAdapter: OpencommerceAdapter | null = null;
   if (opencommerceId !== '' && opencommerceSecret !== '') {
-    registry.register(
-      new OpencommerceAdapter({
-        client: new OpencommerceClient({
-          clientId: opencommerceId,
-          clientSecret: opencommerceSecret,
-          ...(env.OPENCOMMERCE_BASE_URL ? { baseUrl: env.OPENCOMMERCE_BASE_URL } : {}),
-          timeoutMs: opencommerceTimeoutMs,
-        }),
-        quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
+    opencommerceAdapter = new OpencommerceAdapter({
+      client: new OpencommerceClient({
+        clientId: opencommerceId,
+        clientSecret: opencommerceSecret,
+        ...(env.OPENCOMMERCE_BASE_URL ? { baseUrl: env.OPENCOMMERCE_BASE_URL } : {}),
+        timeoutMs: opencommerceTimeoutMs,
       }),
-    );
+      quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
+    });
+    registry.register(opencommerceAdapter);
   }
 
   const webhookSecret = env.COMMERCE_WEBHOOK_SECRET ?? '';
@@ -511,6 +511,9 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
         ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
         timeoutMs: Number(env.COMMERCE_CROSSMINT_HTTP_TIMEOUT_MS ?? 30_000),
       }),
+      // The opencommerce catalogue is where a product link is found; Crossmint
+      // buys it. Without it, Crossmint still quotes a link the person gives.
+      ...(opencommerceAdapter === null ? {} : { catalogue: (input, context) => opencommerceAdapter.search(input, context) }),
       vault: crossmintVaultReady
         ? new CrossmintVault({
             clientKey: crossmintClientKey,

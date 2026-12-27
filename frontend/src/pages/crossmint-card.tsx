@@ -26,6 +26,17 @@ const linkFromQuery = () => {
   };
 };
 
+/**
+ * Crossmint's own words when the client key is missing the payment-methods
+ * scopes are a wall of auth detail; say what the operator has to change.
+ */
+const explain = (message: string): string => {
+  if (/payment-methods\.create|required scopes/i.test(message)) {
+    return "Crossmint's client API key is missing the payment-methods scopes. In the Crossmint console, edit the client key to add payment-methods.create, payment-methods.read and payment-methods.update (and add this site's origin), then reload this page.";
+  }
+  return message;
+};
+
 export function CrossmintCardPage() {
   const form = useRef<CrossmintPaymentMethodManagementRef>(null);
   const link = linkFromQuery();
@@ -112,7 +123,7 @@ export function CrossmintCardPage() {
       return;
     }
     if (result?.status === "invalid" || result?.status === "failed" || result?.status === "unavailable") {
-      setProblem(result.message);
+      setProblem(explain(result.message));
     }
   }, [store]);
 
