@@ -17,11 +17,19 @@ import { FlowShell } from "@/flow/shell";
  */
 type Stage = "loading" | "closed" | "form" | "done";
 
-const userRefFromQuery = () => new URLSearchParams(window.location.search).get("user_ref")?.trim() ?? "";
+const linkFromQuery = () => {
+  const params = new URLSearchParams(window.location.search);
+  return {
+    u: params.get("u")?.trim() ?? "",
+    until: params.get("until")?.trim() ?? "",
+    sig: params.get("sig")?.trim() ?? "",
+  };
+};
 
 export function CrossmintCardPage() {
   const form = useRef<CrossmintPaymentMethodManagementRef>(null);
-  const ref = userRefFromQuery();
+  const link = linkFromQuery();
+  const query = new URLSearchParams({ u: link.u, until: link.until, sig: link.sig }).toString();
   const [stage, setStage] = useState<Stage>("loading");
   const [problem, setProblem] = useState<string | null>(null);
   const [session, setSession] = useState<{ clientKey: string; jwt: string } | null>(null);
@@ -41,13 +49,13 @@ export function CrossmintCardPage() {
   useEffect(() => {
     let live = true;
     void (async () => {
-      if (ref === "") {
+      if (link.u === "" || link.until === "" || link.sig === "") {
         setProblem("This link is missing the person it belongs to. Ask Bailey for a new one.");
         setStage("closed");
         return;
       }
       try {
-        const response = await fetch(`/v1/crossmint/session?user_ref=${encodeURIComponent(ref)}`, {
+        const response = await fetch(`/crossmint/session?${query}`, {
           headers: { accept: "application/json" },
         });
         const body = (await response.json().catch(() => ({}))) as { client_key?: string; jwt?: string; message?: string };
@@ -69,17 +77,17 @@ export function CrossmintCardPage() {
     return () => {
       live = false;
     };
-  }, [ref]);
+  }, [link.u, link.until, link.sig, query]);
 
   const store = useCallback(
     async (paymentMethod: CrossmintPaymentMethod) => {
       setSaving(true);
       setProblem(null);
       try {
-        const response = await fetch("/v1/crossmint/cards", {
+        const response = await fetch("/crossmint/cards", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ user_ref: ref, payment_method_id: paymentMethod.paymentMethodId }),
+          body: JSON.stringify({ u: link.u, until: link.until, sig: link.sig, payment_method_id: paymentMethod.paymentMethodId }),
         });
         const body = (await response.json().catch(() => ({}))) as { message?: string };
         if (!response.ok) {
@@ -93,7 +101,7 @@ export function CrossmintCardPage() {
         setSaving(false);
       }
     },
-    [ref],
+    [link.u, link.until, link.sig],
   );
 
   const submit = useCallback(async () => {

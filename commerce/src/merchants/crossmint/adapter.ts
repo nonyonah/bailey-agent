@@ -311,6 +311,11 @@ export class CrossmintAdapter implements MerchantAdapter {
     };
   }
 
+  /** The vault this adapter pays through, for the browser pages that save a card or approve an allowance. */
+  get vault(): Pick<CardVault, 'prepare' | 'enabled' | 'id'> {
+    return this.#vault;
+  }
+
   /** Agent Checkouts buys a product link; it does not search a store's catalogue. */
   async search(_input: SearchInput, _context: MerchantContext): Promise<SearchResult> {
     return {

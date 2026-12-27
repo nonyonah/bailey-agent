@@ -22,7 +22,10 @@ type OrderIntent = OrderIntentVerificationProps["orderIntent"];
 export function CrossmintVerifyPage() {
   const params = new URLSearchParams(window.location.search);
   const intentId = params.get("intent")?.trim() ?? "";
-  const ref = params.get("user_ref")?.trim() ?? "";
+  const u = params.get("u")?.trim() ?? "";
+  const until = params.get("until")?.trim() ?? "";
+  const sig = params.get("sig")?.trim() ?? "";
+  const query = new URLSearchParams({ u, until, sig }).toString();
   const [stage, setStage] = useState<Stage>("loading");
   const [problem, setProblem] = useState<string | null>(null);
   const [session, setSession] = useState<{ clientKey: string; jwt: string; orderIntent: OrderIntent } | null>(null);
@@ -39,14 +42,14 @@ export function CrossmintVerifyPage() {
   useEffect(() => {
     let live = true;
     void (async () => {
-      if (intentId === "" || ref === "") {
+      if (intentId === "" || u === "" || until === "" || sig === "") {
         setProblem("This link is missing the payment it belongs to. Ask Bailey for a new one.");
         setStage("closed");
         return;
       }
       try {
         const response = await fetch(
-          `/v1/crossmint/order-intents/${encodeURIComponent(intentId)}?user_ref=${encodeURIComponent(ref)}`,
+          `/crossmint/order-intents/${encodeURIComponent(intentId)}?${query}`,
           { headers: { accept: "application/json" } },
         );
         const body = (await response.json().catch(() => ({}))) as {
@@ -73,7 +76,7 @@ export function CrossmintVerifyPage() {
     return () => {
       live = false;
     };
-  }, [intentId, ref]);
+  }, [intentId, u, until, sig, query]);
 
   return (
     <FlowShell onDismiss={() => setStage("closed")}>

@@ -279,3 +279,125 @@ export function readApproveLink(input: {
   }
   return { ok: true, userRefHash };
 }
+
+/**
+ * The page where a person saves a card in the Crossmint vault.
+ *
+ * The link names the person by hash and expires; it is the only credential the
+ * page needs, so the browser never holds an API key or a Crossmint user token
+ * minted for somebody else. The token itself is handed out only to whoever
+ * presents this signed link.
+ */
+const CROSSMINT_CARD_TTL_SECONDS = 24 * 60 * 60;
+
+function crossmintCardSignature(secret: string, userRefHash: string, expiresAt: number): string {
+  return createHmac('sha256', secret).update(`crossmint-card.${userRefHash}.${expiresAt}`).digest('hex').slice(0, 40);
+}
+
+export function crossmintCardLink(input: {
+  secret: string;
+  origin: string;
+  userRefHash: string;
+  now?: number;
+  ttlSeconds?: number;
+}): { url: string; expires_at: string } {
+  const at = input.now ?? Date.now();
+  const expiresAt = Math.floor(at / 1000) + (input.ttlSeconds ?? CROSSMINT_CARD_TTL_SECONDS);
+  const sig = crossmintCardSignature(input.secret, input.userRefHash, expiresAt);
+  const query = new URLSearchParams({ u: input.userRefHash, until: String(expiresAt), sig });
+  return {
+    url: `${input.origin.replace(/\/$/, '')}/crossmint/card?${query.toString()}`,
+    expires_at: new Date(expiresAt * 1000).toISOString(),
+  };
+}
+
+export function readCrossmintCardLink(input: {
+  secret: string;
+  userRefHash: string | null;
+  until: string | null;
+  sig: string | null;
+  now?: number;
+}): { ok: true; userRefHash: string } | { ok: false; reason: string } {
+  const userRefHash = String(input.userRefHash ?? '');
+  if (!HASH.test(userRefHash)) return { ok: false, reason: 'This link is missing who it is for.' };
+  const expiresAt = Number(input.until ?? '');
+  if (!Number.isSafeInteger(expiresAt)) return { ok: false, reason: 'This link is malformed.' };
+  if (expiresAt * 1000 <= (input.now ?? Date.now())) {
+    return { ok: false, reason: 'This link has expired. Ask Bailey for a fresh one.' };
+  }
+  const presented = String(input.sig ?? '');
+  if (!/^[0-9a-f]{40}$/.test(presented)) return { ok: false, reason: 'This link is malformed.' };
+  const expected = crossmintCardSignature(input.secret, userRefHash, expiresAt);
+  const a = Buffer.from(presented, 'hex');
+  const b = Buffer.from(expected, 'hex');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { ok: false, reason: 'This link was not made here. Ask Bailey for a fresh one.' };
+  }
+  return { ok: true, userRefHash };
+}
+
+/**
+ * The page where a person approves one Crossmint card allowance (an order intent).
+ *
+ * The link is bound to the person and to that one intent, so it cannot be used
+ * to read or approve a different payment.
+ */
+const CROSSMINT_VERIFY_TTL_SECONDS = 30 * 60;
+
+function crossmintVerifySignature(secret: string, userRefHash: string, orderIntentId: string, expiresAt: number): string {
+  return createHmac('sha256', secret)
+    .update(`crossmint-verify.${userRefHash}.${orderIntentId}.${expiresAt}`)
+    .digest('hex')
+    .slice(0, 40);
+}
+
+export function crossmintVerifyLink(input: {
+  secret: string;
+  origin: string;
+  userRefHash: string;
+  orderIntentId: string;
+  now?: number;
+  ttlSeconds?: number;
+}): { url: string; expires_at: string } {
+  const at = input.now ?? Date.now();
+  const expiresAt = Math.floor(at / 1000) + (input.ttlSeconds ?? CROSSMINT_VERIFY_TTL_SECONDS);
+  const sig = crossmintVerifySignature(input.secret, input.userRefHash, input.orderIntentId, expiresAt);
+  const query = new URLSearchParams({
+    u: input.userRefHash,
+    intent: input.orderIntentId,
+    until: String(expiresAt),
+    sig,
+  });
+  return {
+    url: `${input.origin.replace(/\/$/, '')}/crossmint/verify?${query.toString()}`,
+    expires_at: new Date(expiresAt * 1000).toISOString(),
+  };
+}
+
+export function readCrossmintVerifyLink(input: {
+  secret: string;
+  userRefHash: string | null;
+  orderIntentId: string | null;
+  until: string | null;
+  sig: string | null;
+  now?: number;
+}): { ok: true; userRefHash: string; orderIntentId: string } | { ok: false; reason: string } {
+  const userRefHash = String(input.userRefHash ?? '');
+  if (!HASH.test(userRefHash)) return { ok: false, reason: 'This link is missing who it is for.' };
+  const orderIntentId = String(input.orderIntentId ?? '');
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(orderIntentId)) return { ok: false, reason: 'This link is missing which payment it approves.' };
+  const expiresAt = Number(input.until ?? '');
+  if (!Number.isSafeInteger(expiresAt)) return { ok: false, reason: 'This link is malformed.' };
+  if (expiresAt * 1000 <= (input.now ?? Date.now())) {
+    return { ok: false, reason: 'This link has expired. Ask Bailey for a fresh one.' };
+  }
+  const presented = String(input.sig ?? '');
+  if (!/^[0-9a-f]{40}$/.test(presented)) return { ok: false, reason: 'This link is malformed.' };
+  const expected = crossmintVerifySignature(input.secret, userRefHash, orderIntentId, expiresAt);
+  const a = Buffer.from(presented, 'hex');
+  const b = Buffer.from(expected, 'hex');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { ok: false, reason: 'This link was not made here. Ask Bailey for a fresh one.' };
+  }
+  return { ok: true, userRefHash, orderIntentId };
+}

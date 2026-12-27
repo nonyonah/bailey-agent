@@ -1,0 +1,264 @@
+/**
+ * The Crossmint vault pages: saving a card and approving one card allowance.
+ *
+ * The signed link is the credential. These tests hold the API to that: a link
+ * minted for one person opens the session and files their card, a tampered or
+ * expired link is refused, an allowance link is bound to its own order intent,
+ * and the Crossmint vault is found even when the deployment's browser rail is
+ * another vault.
+ */
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createApiServer } from '../src/api/server.ts';
+import { AdapterRegistry, type MerchantAdapter, type QuoteTerms } from '../src/core/merchant.ts';
+import { Store } from '../src/core/store.ts';
+import { parseMoney } from '../src/core/money.ts';
+import { CommerceError } from '../src/core/errors.ts';
+import { DisabledVault, type CardVault } from '../src/payments/vault.ts';
+import type { CrossmintVault } from '../src/payments/crossmint.ts';
+import { readCrossmintCardLink, readCrossmintVerifyLink } from '../src/api/limitslink.ts';
+
+const userSalt = 'c'.repeat(32);
+const approvalSecret = 'a'.repeat(40);
+const USER_REF = 'photon:+2348000000000';
+const naira = (value: string) => parseMoney(value, 'NGN');
+
+const caps = {
+  perOrder: naira('50000.00'),
+  daily: naira('300000.00'),
+  weekly: naira('500000.00'),
+  monthly: naira('2000000.00'),
+};
+
+function termsFor(): QuoteTerms {
+  const now = Date.now();
+  const total = naira('20000.00');
+  return {
+    merchant: 'crossmint',
+    itemId: 'crossmint:https://shop.example/products/widget',
+    title: 'Widget',
+    quantity: 1,
+    unitPrice: total,
+    subtotal: total,
+    fees: { delivery: { currency: 'NGN', units: 0 }, service: { currency: 'NGN', units: 0 }, other: [] },
+    total,
+    totalIsFinal: false,
+    paymentMethod: 'vaulted_card',
+    mode: 'handoff',
+    delivery: { summary: 'Ada Okonkwo', targetHash: 'h'.repeat(43) },
+    createdAt: now,
+    expiresAt: now + 60 * 60 * 1000,
+  };
+}
+
+describe('the Crossmint vault pages', () => {
+  let db: Store;
+  let directory: string;
+  let base: string;
+  let apiKey: string;
+  let developerId: string;
+  let server: ReturnType<typeof createApiServer>;
+  let startMode: 'save_card' | 'verify' | 'placed' = 'save_card';
+  const seenIntents: Array<{ userRefHash: string; orderIntentId: string }> = [];
+
+  const vaultStub = {
+    id: 'crossmint' as const,
+    enabled: true,
+    clientKey: 'ck_test_123',
+    userToken: async (userRefHash: string) => `jwt_${userRefHash}`,
+    readIntent: async (userRefHash: string, orderIntentId: string) => {
+      seenIntents.push({ userRefHash, orderIntentId });
+      return { orderIntentId, status: 'active', amount: { total: '20000.00', currency: 'NGN' } };
+    },
+    prepare: async () => ({ transactionId: 'oi_1', nextAction: 'payment_ready' }),
+    merchantCheck: async () => 'supported',
+    placeholder: async () => {
+      throw new Error('not used in this test');
+    },
+    status: async () => 'pending',
+  } as unknown as CrossmintVault;
+
+  const adapter: MerchantAdapter & { vault: CardVault } = {
+    id: 'crossmint',
+    modes: ['handoff'],
+    rails: ['card_vault'],
+    allowlist: [],
+    search: async () => ({ items: [], cached: false }),
+    item: async () => ({}) as never,
+    quote: async () => ({}) as never,
+    startOrder: async () => {
+      if (startMode === 'save_card') {
+        throw new CommerceError('approval_required', 'no card is saved in the Crossmint vault for this person yet', {
+          vault: 'crossmint',
+          next_action: 'save_card',
+        });
+      }
+      if (startMode === 'verify') {
+        throw new CommerceError('approval_required', 'the person must approve this card allowance with their passkey before the checkout can be paid', {
+          order_intent_id: 'oi_1',
+          next_action: 'verification_required',
+        });
+      }
+      return { merchantOrderId: 'cm_1', url: 'https://shop.example/order/1' };
+    },
+    getStatus: async () => null,
+    vault: vaultStub,
+  };
+
+  before(async () => {
+    directory = await mkdtemp(path.join(tmpdir(), 'commerce-crossmint-pages-'));
+    db = new Store(path.join(directory, 'pages.db'));
+    const developer = await db.registerDeveloper({ name: 'Crossmint pages', testMode: true });
+    developerId = developer.id;
+    apiKey = developer.apiKey;
+    const registry = new AdapterRegistry();
+    registry.register(adapter);
+    server = createApiServer({
+      store: db,
+      registry,
+      userSalt,
+      approvalSecret,
+      reviewBaseUrl: 'https://review.bailey.test/approve',
+      caps: () => caps,
+      // The deployment's browser rail is off; the Crossmint adapter carries its
+      // own vault, and the pages must find it there.
+      vault: new DisabledVault(),
+      web: {
+        dir: directory,
+        index: async () => Buffer.from('<!doctype html><html><body>app</body></html>'),
+        asset: async () => null,
+        typeOf: () => 'application/octet-stream',
+      },
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  async function call(route: string, body?: Record<string, unknown>): Promise<{ status: number; body: Record<string, any> }> {
+    const response = await fetch(`${base}${route}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { status: response.status, body: (await response.json()) as Record<string, any> };
+  }
+
+  async function orderFor(key: string): Promise<string> {
+    const quoteId = `qte_${key.replace(/[^a-z0-9]/gi, '').padEnd(24, '0').slice(0, 24)}`;
+    await db.rememberQuote(developerId, quoteId, termsFor());
+    const created = await call('/v1/orders', {
+      quote_id: quoteId,
+      idempotency_key: key,
+      max_spend: { amount: '20000.00', currency: 'NGN' },
+      user_ref: USER_REF,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    return String(created.body.order_id);
+  }
+
+  it('serves both pages as the app shell', async () => {
+    const card = await fetch(`${base}/crossmint/card?u=u_${'a'.repeat(22)}&until=9999999999&sig=${'0'.repeat(40)}`);
+    assert.equal(card.status, 200);
+    assert.match(await card.text(), /<html/);
+    const verify = await fetch(`${base}/crossmint/verify?u=u_${'a'.repeat(22)}&intent=oi_1&until=9999999999&sig=${'0'.repeat(40)}`);
+    assert.equal(verify.status, 200);
+    assert.match(await verify.text(), /<html/);
+  });
+
+  it('mints a signed save-card link when no card is saved, and the link opens the session and files the card', async () => {
+    startMode = 'save_card';
+    const orderId = await orderFor('crossmint-pages-save-1');
+    const started = await call(`/v1/orders/${orderId}/pay-vault`, {});
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    assert.equal(started.body.status, 'needs_card');
+    const addCardUrl = String(started.body.add_card_url);
+    assert.match(addCardUrl, /\/crossmint\/card\?/);
+    assert.match(String(started.body.next_step), /Send this link to the person/);
+    const link = new URL(addCardUrl);
+    const u = link.searchParams.get('u') ?? '';
+    const until = link.searchParams.get('until') ?? '';
+    const sig = link.searchParams.get('sig') ?? '';
+    assert.equal(readCrossmintCardLink({ secret: approvalSecret, userRefHash: u, until, sig }).ok, true);
+
+    // No API key: the signed link is the credential.
+    const session = await fetch(`${base}/crossmint/session?${link.searchParams.toString()}`);
+    assert.equal(session.status, 200);
+    const sessionBody = (await session.json()) as Record<string, any>;
+    assert.equal(sessionBody.client_key, 'ck_test_123');
+    assert.equal(sessionBody.jwt, `jwt_${u}`);
+    assert.equal(sessionBody.expires_in, 600);
+
+    const filed = await fetch(`${base}/crossmint/cards`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_abc123' }),
+    });
+    assert.equal(filed.status, 200);
+    assert.deepEqual(await filed.json(), { linked: true, payment_method_id: 'pm_abc123' });
+    const stored = await db.crossmintCard(u);
+    assert.equal(stored?.paymentMethodId, 'pm_abc123');
+
+    // A link for another person, a tampered signature, or a missing signature is refused.
+    const otherPerson = new URLSearchParams({ u: `u_${'b'.repeat(22)}`, until, sig });
+    assert.equal((await fetch(`${base}/crossmint/session?${otherPerson.toString()}`)).status, 410);
+    const tampered = new URLSearchParams({ u, until, sig: `${sig.slice(0, -1)}${sig.endsWith('0') ? '1' : '0'}` });
+    assert.equal((await fetch(`${base}/crossmint/session?${tampered.toString()}`)).status, 410);
+    assert.equal((await fetch(`${base}/crossmint/session?u=${u}`)).status, 410);
+    const badCard = await fetch(`${base}/crossmint/cards`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'not-a-pm-id' }),
+    });
+    assert.equal(badCard.status, 400);
+  });
+
+  it('mints a signed allowance link bound to its order intent, and reads the intent only for that link', async () => {
+    startMode = 'verify';
+    const orderId = await orderFor('crossmint-pages-verify-1');
+    const started = await call(`/v1/orders/${orderId}/pay-vault`, {});
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    assert.equal(started.body.status, 'awaiting_verification');
+    assert.equal(started.body.order_intent_id, 'oi_1');
+    const verificationUrl = String(started.body.verification_url);
+    assert.match(verificationUrl, /\/crossmint\/verify\?/);
+    assert.match(String(started.body.next_step), /Send this link to the person/);
+    const link = new URL(verificationUrl);
+    const u = link.searchParams.get('u') ?? '';
+    const intent = link.searchParams.get('intent') ?? '';
+    const until = link.searchParams.get('until') ?? '';
+    const sig = link.searchParams.get('sig') ?? '';
+    assert.equal(intent, 'oi_1');
+    assert.equal(readCrossmintVerifyLink({ secret: approvalSecret, userRefHash: u, orderIntentId: intent, until, sig }).ok, true);
+
+    const read = await fetch(`${base}/crossmint/order-intents/${intent}?${new URLSearchParams({ u, until, sig }).toString()}`);
+    assert.equal(read.status, 200);
+    const body = (await read.json()) as Record<string, any>;
+    assert.equal(body.order_intent.orderIntentId, 'oi_1');
+    assert.equal(body.client_key, 'ck_test_123');
+    assert.equal(body.jwt, `jwt_${u}`);
+    assert.deepEqual(seenIntents.at(-1), { userRefHash: u, orderIntentId: 'oi_1' });
+
+    // The same signature does not open a different intent.
+    const otherIntent = await fetch(`${base}/crossmint/order-intents/oi_2?${new URLSearchParams({ u, until, sig }).toString()}`);
+    assert.equal(otherIntent.status, 410);
+    // Nor does it open the intent for another person.
+    const otherPerson = await fetch(`${base}/crossmint/order-intents/${intent}?${new URLSearchParams({ u: `u_${'b'.repeat(22)}`, until, sig }).toString()}`);
+    assert.equal(otherPerson.status, 410);
+
+    // Reading the payment again repeats the link and says to send it.
+    const again = await call(`/v1/orders/${orderId}/pay-vault`);
+    assert.equal(again.status, 200);
+    assert.equal(again.body.status, 'awaiting_verification');
+    assert.equal(again.body.verification_url, verificationUrl);
+    assert.match(String(again.body.next_step), /Send this link to the person/);
+  });
+});
