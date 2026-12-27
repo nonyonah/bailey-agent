@@ -41,6 +41,7 @@ import {
   type CrossmintCheckoutRun,
   type CrossmintFormField,
   type CrossmintFormInteraction,
+  type CrossmintFormOption,
   type CrossmintPaymentInteraction,
 } from './client.ts';
 
@@ -137,6 +138,15 @@ function hintOf(field: CrossmintFormField): string {
   return `${field.key} ${field.label ?? ''} ${field.input?.autoComplete ?? ''}`.toLowerCase();
 }
 
+function optionsOf(field: CrossmintFormField): readonly CrossmintFormOption[] {
+  const options = field.input?.options ?? field.selection?.options;
+  return Array.isArray(options) ? options : [];
+}
+
+function selectionKind(field: CrossmintFormField): string {
+  return field.input?.selection?.kind ?? field.selection?.kind ?? '';
+}
+
 function coerceAnswer(field: CrossmintFormField, value: string): unknown {
   const kind = field.input?.kind ?? '';
   if (kind === 'number' || kind === 'integer') {
@@ -148,21 +158,31 @@ function coerceAnswer(field: CrossmintFormField, value: string): unknown {
     if (/^(false|no|0)$/i.test(value)) return false;
     return undefined;
   }
-  if (field.selection?.kind === 'many') return value.split(',').map((part) => part.trim()).filter((part) => part !== '');
+  if (selectionKind(field) === 'many' || kind === 'multi_choice') {
+    return value.split(',').map((part) => part.trim()).filter((part) => part !== '');
+  }
   return value;
 }
 
-function optionExists(field: CrossmintFormField, value: unknown): boolean {
-  const options = field.selection?.options;
-  if (!Array.isArray(options) || options.length === 0) return true;
-  const wanted = Array.isArray(value) ? value : [value];
-  return wanted.every((entry) =>
-    options.some(
-      (option) =>
-        option.value === entry ||
-        (typeof entry === 'string' && (option.label ?? '').toLowerCase() === entry.toLowerCase()),
-    ),
-  );
+/** A choice answer must be one of the options; a label the person used maps to its value. */
+function optionValue(field: CrossmintFormField, value: unknown): unknown {
+  const options = optionsOf(field);
+  if (options.length === 0) return value;
+  const pick = (entry: unknown): unknown => {
+    if (typeof entry !== 'string') return undefined;
+    const byValue = options.find((option) => option.value === entry);
+    if (byValue) return byValue.value;
+    const lower = entry.toLowerCase();
+    const byLabel = options.find((option) => (option.label ?? '').toLowerCase() === lower);
+    if (byLabel) return byLabel.value;
+    const byPrefix = options.find((option) => (option.label ?? '').toLowerCase().startsWith(`${lower} `) || (option.label ?? '').toLowerCase().startsWith(`${lower}(`));
+    return byPrefix?.value;
+  };
+  if (Array.isArray(value)) {
+    const mapped = value.map(pick);
+    return mapped.every((entry) => entry !== undefined) ? mapped : undefined;
+  }
+  return pick(value);
 }
 
 /** One answer for a field, from what the person said, or undefined when we do not know. */
@@ -184,7 +204,7 @@ function answerFor(field: CrossmintFormField, details: CheckoutDetails): unknown
   if (raw === undefined) return undefined;
   const coerced = coerceAnswer(field, raw);
   if (coerced === undefined) return undefined;
-  return optionExists(field, coerced) ? coerced : undefined;
+  return optionValue(field, coerced);
 }
 
 interface FormPlan {
@@ -211,13 +231,15 @@ export function planForm(interaction: CrossmintFormInteraction, details: Checkou
 }
 
 function fieldSummary(field: CrossmintFormField): Record<string, unknown> {
+  const options = optionsOf(field);
   return {
     key: field.key,
     label: field.label ?? field.key,
     required: field.required !== false,
     ...(field.input?.kind ? { kind: field.input.kind } : {}),
-    ...(field.selection?.options
-      ? { options: field.selection.options.map((option) => ({ value: option.value, label: option.label ?? option.value })) }
+    ...(selectionKind(field) ? { selection: selectionKind(field) } : {}),
+    ...(options.length > 0
+      ? { options: options.map((option) => ({ value: option.value, label: option.label ?? option.value })) }
       : {}),
   };
 }
@@ -368,7 +390,11 @@ export class CrossmintAdapter implements MerchantAdapter {
       }
       return this.quote(request, context, attempt + 1);
     }
-    this.#runs.delete(key);
+    // A run that may have charged keeps its slot: a re-quote repeats the unknown
+    // outcome instead of starting a second purchase. A safe stop (blocked) or a
+    // run that never reached payment is spent and can be replaced.
+    const mayHaveCharged = entry.paymentSubmitted === true && (run.status === 'failed' || run.status === 'cancelled');
+    if (!mayHaveCharged && isFinalCheckout(run.status)) this.#runs.delete(key);
     throw this.#finalError(run, entry.runId);
   }
 

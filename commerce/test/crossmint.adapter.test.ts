@@ -276,6 +276,49 @@ describe('Crossmint form planning', () => {
     });
   });
 
+  it('reads a live choice field whose options sit inside input, and maps a label to its value', () => {
+    const plan = planForm(
+      {
+        kind: 'form',
+        fields: [
+          {
+            key: 'color',
+            label: 'Color',
+            required: true,
+            handling: 'standard',
+            input: {
+              kind: 'choice',
+              selection: { kind: 'one' },
+              options: [
+                { value: 'gid://shopify/Product/1', label: 'Dark Grey (Light Grey Sole) — $110', disabled: false, selected: false, placeholder: false },
+                { value: 'gid://shopify/Product/2', label: 'Dark Navy (Blizzard Sole) — $110', disabled: false, selected: false, placeholder: false },
+              ],
+            },
+          },
+        ],
+      },
+      { ...details, answers: { color: 'Dark Navy (Blizzard Sole) — $110' } },
+    );
+    assert.deepEqual(plan.missing, []);
+    assert.deepEqual(plan.answers, { color: 'gid://shopify/Product/2' });
+
+    const unknown = planForm(
+      {
+        kind: 'form',
+        fields: [
+          {
+            key: 'color',
+            label: 'Color',
+            required: true,
+            input: { kind: 'choice', selection: { kind: 'one' }, options: [{ value: 'a', label: 'Alpha' }] },
+          },
+        ],
+      },
+      { ...details, answers: { color: 'Purple' } },
+    );
+    assert.deepEqual(unknown.missing.map((field) => field.key), ['color']);
+  });
+
   it('names the fields it cannot answer and flags protected ones', () => {
     const plan = planForm(
       {
@@ -862,6 +905,38 @@ describe('CrossmintAdapter startOrder', () => {
       const second = await adapter.startOrder(request, context);
       assert.deepEqual(second, first);
       assert.equal(second.merchantOrderId, 'EX-1001');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('does not start a second checkout when a paid run needs reconciliation', async () => {
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) =>
+        body.parts[0]?.response?.kind === 'payment'
+          ? { runId: 'run_1', status: 'failed', reason: 'reconciliation_required' }
+          : null,
+    });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const terms = await adapter.quote(quoteRequest(), context);
+      const request: StartOrderRequest = {
+        terms,
+        approvalUrl: 'https://bailey.example/approve?order=ord_1',
+        maxSpend: moneyFromUnits(5000, 'USD'),
+        userRefHash: 'user_hash_abc',
+      };
+      await assert.rejects(
+        () => adapter.startOrder(request, context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'outcome_unknown',
+      );
+      const createsBefore = server.calls.filter((call) => call.method === 'POST' && call.path === '/').length;
+      await assert.rejects(
+        () => adapter.quote(quoteRequest(), context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'outcome_unknown',
+      );
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, createsBefore);
     } finally {
       await server.close();
     }
