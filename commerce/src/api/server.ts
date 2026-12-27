@@ -742,6 +742,8 @@ export function createApiServer(options: ApiOptions) {
     verification_url?: string | null;
     /** Where that verification stands: actionable, pending, rejected or unknown. */
     kyc_status?: string | null;
+    /** The Crossmint order intent the person approves with their passkey. */
+    order_intent_id?: string | null;
     /** What the store said, so the caller can relay it instead of inventing a next step. */
     reply?: string | null;
   };
@@ -3789,11 +3791,13 @@ export function createApiServer(options: ApiOptions) {
               : running.status === 'needs_card'
                 ? addCardNextStep
                 : running.status === 'awaiting_verification'
-                  ? running.verification_url
-                    ? verificationNextStep
-                    : running.kyc_status === 'pending'
-                      ? kycPendingNextStep
-                      : kycUnknownNextStep
+                  ? running.order_intent_id
+                    ? 'The person must approve this card allowance with their passkey in Crossmint, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
+                    : running.verification_url
+                      ? verificationNextStep
+                      : running.kyc_status === 'pending'
+                        ? kycPendingNextStep
+                        : kycUnknownNextStep
                   : 'The vault card is paying the store; read this again for the outcome.',
           });
           return;
@@ -3972,6 +3976,31 @@ export function createApiServer(options: ApiOptions) {
           const kycStatus = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.kyc_status === 'string'
             ? error.details.kyc_status
             : null;
+          // Crossmint's own passkey approval: the person verifies the card
+          // allowance on the order intent, and the same order is paid once they
+          // have. It is a wait on the person, not a failure.
+          const orderIntentId = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.order_intent_id === 'string'
+            ? error.details.order_intent_id
+            : null;
+          if (orderIntentId !== null && approvalUrl === null && addCardUrl === null && kycStatus === null) {
+            await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + LINK_QUOTE_HOLD_MS) }, at).catch(() => undefined);
+            Object.assign(entry, {
+              status: 'awaiting_verification',
+              order_intent_id: orderIntentId,
+              verification_url: null,
+              kyc_status: null,
+              approval_url: null,
+              add_card_url: null,
+              reason: null,
+            });
+            send(response, 200, {
+              order_id: id,
+              ...entry,
+              ...(retrying ? { already: true } : {}),
+              next_step: 'The person must approve this card allowance with their passkey in Crossmint, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.',
+            });
+            return;
+          }
           if (approvalUrl !== null || addCardUrl !== null || kycStatus !== null) {
             // The link is the person's next step, and it outlives the quote: keep the
             // terms readable while it is open so asking again after they answer can

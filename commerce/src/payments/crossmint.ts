@@ -357,6 +357,8 @@ export class CrossmintVault implements CardVault {
   readonly #intentTtlMs: number;
   /** Which user an order intent belongs to, so minting and status can sign as them. */
   readonly #owners = new Map<string, string>();
+  /** The order intent one purchase already created, so a retry resumes it instead of minting a second allowance. */
+  readonly #intents = new Map<string, string>();
 
   constructor(options: CrossmintVaultOptions) {
     this.#client = options.client ?? new CrossmintOrderIntentsClient({
@@ -377,13 +379,25 @@ export class CrossmintVault implements CardVault {
     return 'supported';
   }
 
-  async prepare(purchase: CardVaultPurchase, maxSpend: Money, _idempotencyKey: string) {
+  async prepare(purchase: CardVaultPurchase, maxSpend: Money, idempotencyKey: string) {
     if (compareMoney(purchase.total, maxSpend) > 0) {
       throw new CommerceError('spend_cap', 'the purchase total is above the approved ceiling');
     }
     const userRefHash = purchase.userRefHash;
     if (!userRefHash) {
       throw new CommerceError('invalid_input', 'the Crossmint vault needs the user the saved card belongs to');
+    }
+    const jwt = await this.#jwtFor(userRefHash);
+    // A retry of the same purchase resumes the allowance it already created: the
+    // person may have verified that one, and a second intent would ask again.
+    const remembered = idempotencyKey ? this.#intents.get(idempotencyKey) : undefined;
+    if (remembered) {
+      const existing = await this.#client.getOrderIntent(jwt, remembered).catch(() => null);
+      if (existing && existing.status === 'active') {
+        this.#remember(existing.orderIntentId, userRefHash);
+        return this.#prepared(existing);
+      }
+      this.#intents.delete(idempotencyKey);
     }
     const paymentMethodId = await this.#paymentMethodFor(userRefHash);
     if (!paymentMethodId) {
@@ -392,7 +406,6 @@ export class CrossmintVault implements CardVault {
         next_action: 'save_card',
       });
     }
-    const jwt = await this.#jwtFor(userRefHash);
     const intent = await this.#client.createOrderIntent(jwt, {
       paymentMethodId,
       amount: decimalMoney(purchase.total),
@@ -405,6 +418,17 @@ export class CrossmintVault implements CardVault {
       expiresAt: new Date(this.#now() + this.#intentTtlMs).toISOString(),
     });
     this.#remember(intent.orderIntentId, userRefHash);
+    if (idempotencyKey) {
+      this.#intents.set(idempotencyKey, intent.orderIntentId);
+      if (this.#intents.size > 500) {
+        const oldest = this.#intents.keys().next().value;
+        if (oldest !== undefined) this.#intents.delete(oldest);
+      }
+    }
+    return this.#prepared(intent);
+  }
+
+  #prepared(intent: CrossmintOrderIntent): { transactionId: string; nextAction: string } {
     if (intent.status !== 'active') {
       throw new CommerceError('merchant_unsupported', `the Crossmint order intent is ${intent.status}`, { vault: 'crossmint' });
     }

@@ -159,6 +159,8 @@ CREATE TABLE IF NOT EXISTS vault_users (
 CREATE TABLE IF NOT EXISTS vault_card_limits (
   user_ref_hash TEXT PRIMARY KEY, per_day TEXT NOT NULL, preset TEXT NOT NULL,
   summary TEXT NOT NULL DEFAULT '', updated_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS crossmint_cards (
+  user_ref_hash TEXT PRIMARY KEY, payment_method_id TEXT NOT NULL, linked_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS webhook_events (
   id TEXT PRIMARY KEY, source TEXT NOT NULL, received_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS repeat_grants (
@@ -1898,6 +1900,24 @@ export class Store {
     );
     if (!row) return null;
     return { userId: row.user_id, testMode: Number(row.test_mode) === 1, linkedAt: num(row.linked_at) };
+  }
+
+  /** The Crossmint saved card (a `pm_...` payment method) a person linked, kept apart from the other vaults' user ids. */
+  async linkCrossmintCard(input: { userRefHash: string; paymentMethodId: string; at?: number }): Promise<void> {
+    await this.#all(
+      `INSERT INTO crossmint_cards(user_ref_hash,payment_method_id,linked_at) VALUES($1,$2,$3)
+       ON CONFLICT (user_ref_hash) DO UPDATE SET payment_method_id=excluded.payment_method_id,linked_at=excluded.linked_at`,
+      [input.userRefHash, input.paymentMethodId, input.at ?? Date.now()],
+    );
+  }
+
+  async crossmintCard(userRefHash: string): Promise<{ paymentMethodId: string; linkedAt: number } | null> {
+    const row = await this.#one<{ payment_method_id: string; linked_at: string | number }>(
+      'SELECT payment_method_id,linked_at FROM crossmint_cards WHERE user_ref_hash=$1',
+      [userRefHash],
+    );
+    if (!row) return null;
+    return { paymentMethodId: row.payment_method_id, linkedAt: num(row.linked_at) };
   }
 
   /** The cap a person set on their card in the vault: their own number, or nothing yet. */

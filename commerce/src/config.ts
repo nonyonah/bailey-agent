@@ -462,18 +462,20 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   });
 
   // The card vault is read once: the Crossmint adapter creates its order intents
-  // through the same vault the card rail uses.
-  const vault = vaultFromEnv(env, fetch, fx, async (userRefHash) => (await store.vaultUser(userRefHash))?.userId ?? null);
+  // through the same vault the card rail uses. The saved card id is Crossmint's
+  // own payment method, stored apart from the other vaults' user ids.
+  const vault = vaultFromEnv(env, fetch, fx, async (userRefHash) => (await store.crossmintCard(userRefHash))?.paymentMethodId ?? null);
 
   // Crossmint Agent Checkouts buys on any store's website: a product link, a task
   // and a spending cap, with the card in the Crossmint vault paying at the payment
-  // step. It is registered only when the server key is configured.
+  // step. It is registered only when the server key is configured and the card
+  // vault is Crossmint: another vault's card id is not an order intent.
   const crossmintKey = String(env.CROSSMINT_SERVER_API_KEY ?? '').trim();
   const crossmintTimeoutMs = Number(env.COMMERCE_CROSSMINT_TIMEOUT_MS ?? 130_000);
   const crossmintQueueTimeoutMs = Number(
     env.COMMERCE_CROSSMINT_QUEUE_TIMEOUT_MS ?? Math.max(crossmintTimeoutMs + 70_000, 300_000),
   );
-  if (crossmintKey !== '') {
+  if (crossmintKey !== '' && vault.id === 'crossmint') {
     registry.register(
       new CrossmintAdapter({
         client: new CrossmintCheckoutsClient({

@@ -226,6 +226,12 @@ interface RunEntry {
   readonly runId: string;
   details: CheckoutDetails;
   readonly answered: Set<string>;
+  /** The task the run was started with: a different address or quantity is a different run. */
+  readonly taskHash: string;
+  readonly deliveryHash: string;
+  readonly quantity: number;
+  /** True once the payment request has been answered: a timeout now may still have charged. */
+  paymentSubmitted?: boolean;
   /** The order intent minted for one payment request, reused only for that request. */
   orderIntent?: { readonly requestId: string; readonly id: string };
 }
@@ -233,7 +239,7 @@ interface RunEntry {
 export interface CrossmintAdapterOptions {
   readonly client: CrossmintCheckoutsClient;
   /** The vault that creates the order intent the checkout is paid with. */
-  readonly vault: Pick<CardVault, 'prepare' | 'enabled'>;
+  readonly vault: Pick<CardVault, 'prepare' | 'enabled' | 'id'>;
   readonly quoteTtlSeconds?: number;
   readonly now?: () => number;
   /** How long to wait for the checkout to reach the payment step, and to finish paying. */
@@ -261,7 +267,7 @@ export class CrossmintAdapter implements MerchantAdapter {
   readonly allowlist: readonly string[] = [];
   readonly baskets = false;
   readonly #client: CrossmintCheckoutsClient;
-  readonly #vault: Pick<CardVault, 'prepare' | 'enabled'>;
+  readonly #vault: Pick<CardVault, 'prepare' | 'enabled' | 'id'>;
   readonly #quoteTtlSeconds: number;
   readonly #now: () => number;
   readonly #waitMs: number;
@@ -304,17 +310,33 @@ export class CrossmintAdapter implements MerchantAdapter {
     const details = detailsFrom(request);
     const userId = context.userId;
     const key = this.#key(context, request.itemId);
+    const quantity = Math.max(1, Math.trunc(request.quantity));
+    const taskHash = hashTerms({ quantity, delivery: request.delivery, guest: request.guest ?? null });
     let entry = this.#runs.get(key);
+    if (entry && entry.taskHash !== taskHash) {
+      // A different address or quantity is a different purchase: the old run's
+      // cart ships where the old task said, so it cannot stand for this quote.
+      await this.#client.cancelCheckout(userId, entry.runId).catch(() => undefined);
+      this.#runs.delete(key);
+      entry = undefined;
+    }
     if (!entry) {
       const profileId = await this.#profileFor(userId);
       const currency = currencyFor(request.delivery);
       const { runId } = await this.#client.createCheckout(userId, {
         startUrl: url,
-        task: checkoutTask(request.quantity, details),
+        task: checkoutTask(quantity, details),
         maxCost: { amount: this.#maxCost[currency], currency },
         profileId,
       });
-      entry = { runId, details, answered: new Set() };
+      entry = {
+        runId,
+        details,
+        answered: new Set(),
+        taskHash,
+        deliveryHash: hashTerms(request.delivery),
+        quantity,
+      };
       this.#remember(key, entry);
     } else {
       // A re-quote after the store asked a question carries the person's answers.
@@ -341,6 +363,9 @@ export class CrossmintAdapter implements MerchantAdapter {
     if (!entry) {
       throw new CommerceError('conflict', 'this order has no checkout run; quote the link again');
     }
+    if (entry.deliveryHash !== request.terms.delivery.targetHash || entry.quantity !== request.terms.quantity) {
+      throw new CommerceError('conflict', 'the checkout was started for a different delivery or quantity; quote the link again');
+    }
     const userId = context.userId;
     const deadline = Date.now() + this.#waitMs;
     let run = await this.#advance(userId, entry, deadline);
@@ -365,8 +390,8 @@ export class CrossmintAdapter implements MerchantAdapter {
           { total, max_spend: request.maxSpend },
         );
       }
-      if (!this.#vault.enabled) {
-        throw new CommerceError('rail_unavailable', 'the card vault is off; this store can only be paid with the card in the vault');
+      if (!this.#vault.enabled || this.#vault.id !== 'crossmint') {
+        throw new CommerceError('rail_unavailable', 'the card vault is not Crossmint; this store can only be paid with the card in the Crossmint vault');
       }
       let orderIntentId = entry.orderIntent?.requestId === requestId ? entry.orderIntent.id : undefined;
       if (!orderIntentId) {
@@ -401,12 +426,13 @@ export class CrossmintAdapter implements MerchantAdapter {
       }
       await this.#client.payWithOrderIntent(userId, entry.runId, requestId, orderIntentId);
       entry.answered.add(requestId);
+      entry.paymentSubmitted = true;
       run = await this.#waitFor(userId, entry.runId, deadline, (current) => {
         if (isFinalCheckout(current.status)) return true;
         if (current.status !== 'awaiting_input') return false;
         const id = current.requiredAction?.requestId;
         return id !== undefined && id !== requestId && !entry.answered.has(id);
-      });
+      }, true);
       if (run.status === 'succeeded') return this.#placed(run, url, entry.runId);
       if (isFinalCheckout(run.status)) throw this.#finalError(run, entry.runId);
       if (run.status === 'awaiting_input' && isFormInteraction(run.requiredAction?.request?.interaction)) {
@@ -467,7 +493,7 @@ export class CrossmintAdapter implements MerchantAdapter {
     for (let step = 0; step < 12; step += 1) {
       if (isFinalCheckout(run.status)) return run;
       if (run.status !== 'awaiting_input') {
-        run = await this.#waitFor(userId, entry.runId, deadline, (current) => current.status !== 'queued' && current.status !== 'running');
+        run = await this.#waitFor(userId, entry.runId, deadline, (current) => current.status !== 'queued' && current.status !== 'running', entry.paymentSubmitted === true);
         continue;
       }
       const action = run.requiredAction;
@@ -482,7 +508,7 @@ export class CrossmintAdapter implements MerchantAdapter {
           if (current.status !== 'awaiting_input') return false;
           const id = current.requiredAction?.requestId;
           return id !== undefined && id !== requestId && !entry.answered.has(id);
-        });
+        }, entry.paymentSubmitted === true);
         continue;
       }
       if (isPaymentInteraction(interaction)) return run;
@@ -522,24 +548,33 @@ export class CrossmintAdapter implements MerchantAdapter {
         if (current.status !== 'awaiting_input') return false;
         const id = current.requiredAction?.requestId;
         return id !== undefined && id !== requestId && !entry.answered.has(id);
-      });
+      }, entry.paymentSubmitted === true);
     }
     return run;
   }
 
+  /**
+   * Poll until `until` holds. Once a payment has been submitted a timeout is an
+   * unknown outcome, not a failure: the checkout may still charge and place the
+   * order, so the caller must read it again rather than start over.
+   */
   async #waitFor(
     userId: string,
     runId: string,
     deadline: number,
     until: (run: CrossmintCheckoutRun) => boolean,
+    pending = false,
   ): Promise<CrossmintCheckoutRun> {
     let run = await this.#client.getCheckout(userId, runId);
     while (!until(run)) {
       if (Date.now() >= deadline) {
-        throw new CommerceError('store_unavailable', 'the checkout did not reach the next step in time; read it again shortly', {
-          run_id: runId,
-          status: run.status,
-        });
+        throw new CommerceError(
+          pending ? 'outcome_unknown' : 'store_unavailable',
+          pending
+            ? 'the checkout is still running after the payment was submitted; read the order again before trying anything else'
+            : 'the checkout did not reach the next step in time; read it again shortly',
+          { run_id: runId, status: run.status },
+        );
       }
       await sleep(this.#pollMs);
       run = await this.#client.getCheckout(userId, runId);

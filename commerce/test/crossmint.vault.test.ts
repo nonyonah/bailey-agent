@@ -483,6 +483,41 @@ describe('CrossmintVault', () => {
     }
   });
 
+  it('resumes the same order intent when the same purchase is prepared again', async () => {
+    let railStatus = 'pending_verification';
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent({ rails: [{ rail: 'agentic-token', provider: 'vic', status: railStatus, credentialFormats: ['card'] }] }));
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        json(response, 200, intent({ rails: [{ rail: 'agentic-token', provider: 'vic', status: railStatus, credentialFormats: ['card'] }] }));
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const vault = vaultFor(server.origin);
+      assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
+        transactionId: 'oi_1',
+        nextAction: 'verification_required',
+      });
+      assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
+        transactionId: 'oi_1',
+        nextAction: 'verification_required',
+      });
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/order-intents').length, 1);
+      railStatus = 'active';
+      assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
+        transactionId: 'oi_1',
+        nextAction: 'payment_ready',
+      });
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/order-intents').length, 1);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('refuses to mint for an order intent it did not create', async () => {
     const server = await fixture((_call, response) => json(response, 404, {}));
     try {

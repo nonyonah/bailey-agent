@@ -355,4 +355,15 @@ describe('quotes and usage', async () => {
     assert.equal(success[0]?.merchant, 'jumia');
     assert.ok((success[0]?.rate ?? 0) > 0);
   });
+
+  it('keeps the Crossmint saved card apart from the other vaults user ids', async () => {
+    const hash = 'u_crossmint_card_test';
+    assert.equal(await store.crossmintCard(hash), null);
+    await store.linkVaultUser({ userRefHash: hash, userId: 'usr_agentcard_1', testMode: false });
+    await store.linkCrossmintCard({ userRefHash: hash, paymentMethodId: 'pm_1', at: 1_000 });
+    assert.deepEqual(await store.crossmintCard(hash), { paymentMethodId: 'pm_1', linkedAt: 1_000 });
+    assert.equal((await store.vaultUser(hash))?.userId, 'usr_agentcard_1');
+    await store.linkCrossmintCard({ userRefHash: hash, paymentMethodId: 'pm_2', at: 2_000 });
+    assert.deepEqual(await store.crossmintCard(hash), { paymentMethodId: 'pm_2', linkedAt: 2_000 });
+  });
 });

@@ -172,6 +172,7 @@ function adapterFor(origin: string, vault: { prepare: (purchase: unknown, maxSpe
 }
 
 const readyVault = (calls: Array<{ purchase: unknown; maxSpend: unknown; key: string }> = []) => ({
+  id: 'crossmint',
   enabled: true,
   prepare: async (purchase: unknown, maxSpend: unknown, key: string) => {
     calls.push({ purchase, maxSpend, key });
@@ -468,6 +469,63 @@ describe('CrossmintAdapter quote', () => {
     }
   });
 
+  it('starts a new run when the delivery address changes, cancelling the old one', async () => {
+    const server = await fixture({ run: paymentRun() });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      await adapter.quote(quoteRequest(), context);
+      const other = quoteRequest({
+        delivery: { type: 'address', address: { ...address, street: '5 Abakaliki Road', city: 'Enugu' } },
+      });
+      const terms = await adapter.quote(other, context);
+      assert.equal(terms.total.units, 4250);
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, 2);
+      assert.equal(server.calls.filter((call) => call.path === '/run_1/cancel').length, 1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('refuses to place an order whose delivery no longer matches the run', async () => {
+    const server = await fixture({ run: paymentRun() });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const terms = await adapter.quote(quoteRequest(), context);
+      const moved = { ...terms, delivery: { ...terms.delivery, targetHash: 'other-address' } };
+      await assert.rejects(
+        () =>
+          adapter.startOrder(
+            { terms: moved, approvalUrl: 'https://bailey.example/approve?order=ord_1', maxSpend: moneyFromUnits(5000, 'USD'), userRefHash: 'user_hash_abc' },
+            context,
+          ),
+        (error: unknown) => error instanceof CommerceError && error.code === 'conflict',
+      );
+      assert.equal(server.calls.filter((call) => call.path === '/run_1/messages').length, 0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('refuses to pay when the configured vault is not Crossmint', async () => {
+    const server = await fixture({ run: paymentRun() });
+    try {
+      const agentcard = { id: 'agentcard', enabled: true, prepare: async () => ({ transactionId: 'card_1', nextAction: 'payment_ready' }) };
+      const adapter = adapterFor(server.origin, agentcard);
+      const terms = await adapter.quote(quoteRequest(), context);
+      await assert.rejects(
+        () =>
+          adapter.startOrder(
+            { terms, approvalUrl: 'https://bailey.example/approve?order=ord_1', maxSpend: moneyFromUnits(5000, 'USD'), userRefHash: 'user_hash_abc' },
+            context,
+          ),
+        (error: unknown) => error instanceof CommerceError && error.code === 'rail_unavailable',
+      );
+      assert.equal(server.calls.filter((call) => call.path === '/run_1/messages').length, 0);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('refuses a currency it cannot represent', async () => {
     const server = await fixture({
       run: paymentRun({
@@ -551,6 +609,7 @@ describe('CrossmintAdapter startOrder', () => {
     try {
       let verified = false;
       const vault = {
+        id: 'crossmint',
         enabled: true,
         prepare: async () => (verified ? { transactionId: 'oi_2', nextAction: 'payment_ready' } : { transactionId: 'oi_1', nextAction: 'verification_required' }),
       };
@@ -636,7 +695,7 @@ describe('CrossmintAdapter startOrder', () => {
       };
       await assert.rejects(
         () => adapter.startOrder(request, context),
-        (error: unknown) => error instanceof CommerceError && error.code === 'store_unavailable',
+        (error: unknown) => error instanceof CommerceError && error.code === 'outcome_unknown',
       );
       assert.equal(paid, true);
       // The run now reports the receipt; reading again must not mint a second intent.
