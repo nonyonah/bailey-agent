@@ -58,6 +58,8 @@ interface Script {
   /** What the run becomes after a message is accepted. */
   onMessage?: (body: { parts: Array<{ type: string; response?: { kind?: string; orderIntentId?: string; answers?: Record<string, unknown> } }> }) => CrossmintCheckoutRun | null;
   profileStatus?: number;
+  /** Hold the response to a payment answer past the client timeout, to exercise an ambiguous submit. */
+  delayPaymentMs?: number;
 }
 
 async function fixture(script: Script): Promise<{ origin: string; calls: Recorded[]; close: () => Promise<void>; script: Script; runs: Map<string, CrossmintCheckoutRun> }> {
@@ -107,9 +109,15 @@ async function fixture(script: Script): Promise<{ origin: string; calls: Recorde
           return;
         }
         if (request.method === 'POST' && match[2] === '/messages') {
-          const next = script.onMessage?.(body as never);
-          if (next) runs.set(runId, { ...next, runId });
-          json(200, { messageId: 'msg_1', status: 'accepted' });
+          const parts = (body as { parts?: Array<{ response?: { kind?: string } }> })?.parts ?? [];
+          const isPayment = parts.some((part) => part.response?.kind === 'payment');
+          const answer = (): void => {
+            const next = script.onMessage?.(body as never);
+            if (next) runs.set(runId, { ...next, runId });
+            json(200, { messageId: 'msg_1', status: 'accepted' });
+          };
+          if (isPayment && script.delayPaymentMs) setTimeout(answer, script.delayPaymentMs);
+          else answer();
           return;
         }
         if (request.method === 'POST' && match[2] === '/cancel') {
@@ -971,23 +979,17 @@ describe('CrossmintAdapter startOrder', () => {
   it('keeps a run protected when the payment answer times out', async () => {
     const server = await fixture({
       run: paymentRun(),
-      onMessage: (body) => {
-        // Never answer the payment message: the client times out waiting for it.
-        if (body.parts[0]?.response?.kind === 'payment') return null;
-        return null;
-      },
+      // The payment answer is accepted after 800ms, past the client's 200ms timeout.
+      delayPaymentMs: 800,
     });
     try {
       const slow = new CrossmintAdapter({
-        client: new CrossmintCheckoutsClient({ serverKey: 'sk_test', baseUrl: server.origin, timeoutMs: 40 }),
+        client: new CrossmintCheckoutsClient({ serverKey: 'sk_test', baseUrl: server.origin, timeoutMs: 200 }),
         vault: readyVault() as never,
         pollMs: 5,
-        waitMs: 60,
+        waitMs: 500,
         now: () => 1_800_000_000_000,
       });
-      // A slow messages endpoint: the fixture answers after 200ms, past the client timeout.
-      const originalHandler = server.calls;
-      void originalHandler;
       const terms = await slow.quote(quoteRequest(), context);
       const request: StartOrderRequest = {
         terms,
@@ -995,9 +997,10 @@ describe('CrossmintAdapter startOrder', () => {
         maxSpend: moneyFromUnits(5000, 'USD'),
         userRefHash: 'user_hash_abc',
       };
+      // The payment submission itself times out: the outcome is unknown.
       await assert.rejects(
         () => slow.startOrder(request, context),
-        (error: unknown) => error instanceof CommerceError && (error.code === 'outcome_unknown' || error.code === 'store_unavailable'),
+        (error: unknown) => error instanceof CommerceError && error.code === 'outcome_unknown',
       );
       const createsBefore = server.calls.filter((call) => call.method === 'POST' && call.path === '/').length;
       await assert.rejects(

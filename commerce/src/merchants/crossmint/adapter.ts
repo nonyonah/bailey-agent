@@ -480,12 +480,14 @@ export class CrossmintAdapter implements MerchantAdapter {
       }
       // Mark the run before the answer leaves: a timeout may still have been accepted,
       // and a run that may have charged must never be replaced by a second checkout.
+      const wasSubmitted = entry.paymentSubmitted === true;
       entry.paymentSubmitted = true;
       try {
         await this.#client.payWithOrderIntent(userId, entry.runId, requestId, orderIntentId);
       } catch (error) {
-        // A definite refusal means nothing was submitted; an ambiguous timeout keeps the mark.
-        if (error instanceof CommerceError && error.code !== 'outcome_unknown') entry.paymentSubmitted = false;
+        // A definite refusal means this answer was not accepted; an ambiguous
+        // timeout keeps the mark. An earlier submission is never rolled back.
+        if (error instanceof CommerceError && error.code !== 'outcome_unknown') entry.paymentSubmitted = wasSubmitted;
         throw error;
       }
       entry.answered.add(requestId);
