@@ -59,6 +59,8 @@ interface Script {
   /** What the run becomes after a message is accepted. */
   onMessage?: (body: { parts: Array<{ type: string; response?: { kind?: string; orderIntentId?: string; answers?: Record<string, unknown> } }> }) => CrossmintCheckoutRun | null;
   profileStatus?: number;
+  /** Hold the response to a payment answer past the client timeout, to exercise an ambiguous submit. */
+  delayPaymentMs?: number;
 }
 
 async function fixture(script: Script): Promise<{ origin: string; calls: Recorded[]; close: () => Promise<void>; script: Script; runs: Map<string, CrossmintCheckoutRun> }> {
@@ -108,9 +110,15 @@ async function fixture(script: Script): Promise<{ origin: string; calls: Recorde
           return;
         }
         if (request.method === 'POST' && match[2] === '/messages') {
-          const next = script.onMessage?.(body as never);
-          if (next) runs.set(runId, { ...next, runId });
-          json(200, { messageId: 'msg_1', status: 'accepted' });
+          const parts = (body as { parts?: Array<{ response?: { kind?: string } }> })?.parts ?? [];
+          const isPayment = parts.some((part) => part.response?.kind === 'payment');
+          const answer = (): void => {
+            const next = script.onMessage?.(body as never);
+            if (next) runs.set(runId, { ...next, runId });
+            json(200, { messageId: 'msg_1', status: 'accepted' });
+          };
+          if (isPayment && script.delayPaymentMs) setTimeout(answer, script.delayPaymentMs);
+          else answer();
           return;
         }
         if (request.method === 'POST' && match[2] === '/cancel') {
@@ -351,6 +359,32 @@ describe('Crossmint form planning', () => {
       { ...details, answers: { color: 'Purple' } },
     );
     assert.deepEqual(unknown.missing.map((field) => field.key), ['color']);
+  });
+
+  it('does not pick a variant when a label prefix matches more than one option', () => {
+    const plan = planForm(
+      {
+        kind: 'form',
+        fields: [
+          {
+            key: 'size',
+            label: 'Size',
+            required: true,
+            input: {
+              kind: 'choice',
+              selection: { kind: 'one' },
+              options: [
+                { value: 'gid://1', label: '10 (Regular)' },
+                { value: 'gid://2', label: '10 (Wide)' },
+              ],
+            },
+          },
+        ],
+      },
+      { ...details, answers: { size: '10' } },
+    );
+    assert.deepEqual(plan.missing.map((field) => field.key), ['size']);
+    assert.deepEqual(plan.answers, {});
   });
 
   it('names the fields it cannot answer and flags protected ones', () => {
@@ -1020,6 +1054,43 @@ describe('CrossmintAdapter startOrder', () => {
       await assert.rejects(
         () => adapter.quote(quoteRequest(), context),
         (error: unknown) => error instanceof CommerceError && error.code === 'outcome_unknown',
+      );
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, createsBefore);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('keeps a run protected when the payment answer times out', async () => {
+    const server = await fixture({
+      run: paymentRun(),
+      // The payment answer is accepted after 800ms, past the client's 200ms timeout.
+      delayPaymentMs: 800,
+    });
+    try {
+      const slow = new CrossmintAdapter({
+        client: new CrossmintCheckoutsClient({ serverKey: 'sk_test', baseUrl: server.origin, timeoutMs: 200 }),
+        vault: readyVault() as never,
+        pollMs: 5,
+        waitMs: 500,
+        now: () => 1_800_000_000_000,
+      });
+      const terms = await slow.quote(quoteRequest(), context);
+      const request: StartOrderRequest = {
+        terms,
+        approvalUrl: 'https://bailey.example/approve?order=ord_1',
+        maxSpend: moneyFromUnits(5000, 'USD'),
+        userRefHash: 'user_hash_abc',
+      };
+      // The payment submission itself times out: the outcome is unknown.
+      await assert.rejects(
+        () => slow.startOrder(request, context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'outcome_unknown',
+      );
+      const createsBefore = server.calls.filter((call) => call.method === 'POST' && call.path === '/').length;
+      await assert.rejects(
+        () => slow.quote(quoteRequest({ delivery: { type: 'address', address: { ...address, street: '9 Nike Lake Road' } } }), context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'conflict',
       );
       assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, createsBefore);
     } finally {
