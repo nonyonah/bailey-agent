@@ -3,10 +3,10 @@
  *
  * The account is a Clerk user: its id is the `user_ref` every commerce record
  * is filed under — the vault, limits, repeat grants, the stock wallet. A
- * WhatsApp number is an alias on an account, never an account of its own: if a
- * Clerk user already has this phone number, the number is linked to that
- * person; otherwise one is minted for it. The link is kept here so the second
- * message never asks Clerk again.
+ * WhatsApp number or a Photon handle is an alias on an account, never an
+ * account of its own: if a Clerk user already has this phone number, the
+ * number is linked to that person; otherwise one is minted for it. The link
+ * is kept here so the second message never asks Clerk again.
  */
 import type { AgentStore } from './store.ts';
 
@@ -78,19 +78,27 @@ export class ClerkPeople {
   }
 
   /**
-   * The Clerk user for this WhatsApp number: the one already carrying it as an
-   * alias, or a new one minted with the number and `external_id = wa:<wa_id>`.
+   * The Clerk user for this alias: the one already carrying it, or a new one
+   * minted with it. A WhatsApp number is digits only and keeps its old shape
+   * (`external_id = wa:<wa_id>`, phone `+<wa_id>`); any other channel's alias
+   * (for example `photon:imessage:+14155550123`) is its own external id, and
+   * carries a phone number only when the handle already is one.
    */
-  async findOrCreate(waId: string): Promise<string> {
-    const externalId = `wa:${waId}`;
-    const phone = `+${waId}`;
+  async findOrCreate(alias: string): Promise<string> {
+    const digits = /^\d{6,15}$/.test(alias);
+    const externalId = digits ? `wa:${alias}` : alias;
+    // A Photon alias carries its handle after the platform: `photon:imessage:+1415…`.
+    const handle = alias.startsWith('photon:') ? alias.split(':').slice(2).join(':') : alias;
+    const phone = digits ? `+${alias}` : /^\+\d{6,15}$/.test(handle) ? handle : null;
     const byExternal = await this.#find(`external_id=${encodeURIComponent(externalId)}`);
     if (byExternal !== null) return byExternal;
-    const byPhone = await this.#find(`phone_number=${encodeURIComponent(phone)}`);
-    if (byPhone !== null) return byPhone;
+    if (phone !== null) {
+      const byPhone = await this.#find(`phone_number=${encodeURIComponent(phone)}`);
+      if (byPhone !== null) return byPhone;
+    }
     const created = await this.#call('/users', {
       method: 'POST',
-      body: JSON.stringify({ external_id: externalId, phone_number: [phone] }),
+      body: JSON.stringify({ external_id: externalId, ...(phone === null ? {} : { phone_number: [phone] }) }),
     });
     if (created.status < 400) {
       const id = usersFrom([created.data])[0]?.id ?? null;
@@ -99,7 +107,9 @@ export class ClerkPeople {
     }
     // Two deliveries of the same first message can race here; the second one
     // finds what the first created instead of failing the person's question.
-    const again = (await this.#find(`external_id=${encodeURIComponent(externalId)}`)) ?? (await this.#find(`phone_number=${encodeURIComponent(phone)}`));
+    const again =
+      (await this.#find(`external_id=${encodeURIComponent(externalId)}`)) ??
+      (phone === null ? null : await this.#find(`phone_number=${encodeURIComponent(phone)}`));
     if (again !== null) return again;
     throw this.#error('could not create the person', created);
   }
@@ -115,10 +125,10 @@ export class People {
     this.#clerk = options.clerk;
   }
 
-  async ensure(waId: string, at: number): Promise<string> {
-    const known = await this.#store.identity(waId);
+  async ensure(alias: string, at: number): Promise<string> {
+    const known = await this.#store.identity(alias);
     if (known !== null) return known;
-    const userRef = await this.#clerk.findOrCreate(waId);
-    return this.#store.linkIdentity(waId, userRef, at);
+    const userRef = await this.#clerk.findOrCreate(alias);
+    return this.#store.linkIdentity(alias, userRef, at);
   }
 }

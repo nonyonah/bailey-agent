@@ -1,10 +1,12 @@
 /**
- * One place that turns the environment into a running WhatsApp service.
+ * One place that turns the environment into a running Bailey service.
  *
  * Nothing here has a default that could talk to the wrong system: a missing
- * WhatsApp secret, commerce key or Clerk secret stops the boot instead of
- * guessing one. The model endpoint and the database are the only settings with
- * a local default, because both have a development answer that costs nothing.
+ * channel secret, commerce key or Clerk secret stops the boot instead of
+ * guessing one. A channel is on when its variables are set: WhatsApp Cloud API
+ * (WHATSAPP_CLOUD_*) and/or Photon (PHOTON_*). The model endpoint and the
+ * database are the only settings with a local default, because both have a
+ * development answer that costs nothing.
  */
 
 export interface WhatsAppConfig {
@@ -17,6 +19,17 @@ export interface WhatsAppConfig {
   readonly verifyToken: string;
   readonly apiVersion: string;
   readonly graphUrl: string;
+}
+
+export interface PhotonConfig {
+  /** The Photon project the key belongs to, `pho_prj_…`. */
+  readonly projectId: string;
+  /** The project API key, `pho_sk_…` (or an account service key, `pho_ask_…`). */
+  readonly apiKey: string;
+  /** The webhook destination's `whsec_…` signing secret. */
+  readonly webhookSecret: string;
+  readonly apiBase: string;
+  readonly apiVersion: string;
 }
 
 export interface LlmConfig {
@@ -38,7 +51,8 @@ export interface AgentConfig {
   readonly port: number;
   /** Where this service is reachable, for the /a/{token} redirect and template buttons. */
   readonly publicUrl: string;
-  readonly whatsapp: WhatsAppConfig;
+  readonly whatsapp?: WhatsAppConfig;
+  readonly photon?: PhotonConfig;
   readonly commerce: { readonly baseUrl: string; readonly apiKey: string };
   readonly clerk: ClerkConfig;
   /** A postgres:// URL, or a local path for PGlite in development. */
@@ -62,7 +76,13 @@ function optionalNumber(env: NodeJS.ProcessEnv, name: string, fallback: number):
   return Math.trunc(value);
 }
 
-export function loadAgentConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
+function anySet(env: NodeJS.ProcessEnv, names: readonly string[]): boolean {
+  return names.some((name) => String(env[name] ?? '').trim() !== '');
+}
+
+function whatsappFromEnv(env: NodeJS.ProcessEnv): WhatsAppConfig | undefined {
+  const names = ['WHATSAPP_CLOUD_PHONE_NUMBER_ID', 'WHATSAPP_CLOUD_ACCESS_TOKEN', 'WHATSAPP_CLOUD_APP_SECRET', 'WHATSAPP_CLOUD_VERIFY_TOKEN'] as const;
+  if (!anySet(env, names)) return undefined;
   const phoneNumberId = required(env, 'WHATSAPP_CLOUD_PHONE_NUMBER_ID', 5);
   if (!/^\d+$/.test(phoneNumberId)) {
     throw new Error('WHATSAPP_CLOUD_PHONE_NUMBER_ID must be the number id digits Meta shows');
@@ -75,6 +95,37 @@ export function loadAgentConfig(env: NodeJS.ProcessEnv = process.env): AgentConf
     throw new Error('WHATSAPP_CLOUD_API_VERSION must look like v22.0');
   }
   const graphUrl = String(env.WHATSAPP_CLOUD_GRAPH_URL ?? '').trim().replace(/\/$/, '') || 'https://graph.facebook.com';
+  return { phoneNumberId, accessToken, appSecret, verifyToken, apiVersion, graphUrl };
+}
+
+function photonFromEnv(env: NodeJS.ProcessEnv): PhotonConfig | undefined {
+  const names = ['PHOTON_PROJECT_ID', 'PHOTON_API_KEY', 'PHOTON_WEBHOOK_SECRET'] as const;
+  if (!anySet(env, names)) return undefined;
+  const projectId = required(env, 'PHOTON_PROJECT_ID', 8);
+  if (!projectId.startsWith('pho_prj_')) {
+    throw new Error('PHOTON_PROJECT_ID must be the Photon 2.0 project id (pho_prj_…)');
+  }
+  const apiKey = required(env, 'PHOTON_API_KEY', 20);
+  if (!apiKey.startsWith('pho_sk_') && !apiKey.startsWith('pho_ask_')) {
+    throw new Error('PHOTON_API_KEY must be a Photon project API key (pho_sk_…) or account service key (pho_ask_…)');
+  }
+  const webhookSecret = required(env, 'PHOTON_WEBHOOK_SECRET', 16);
+  if (!webhookSecret.startsWith('whsec_')) {
+    throw new Error('PHOTON_WEBHOOK_SECRET must be the webhook destination signing secret (whsec_…)');
+  }
+  const apiBase = (String(env.PHOTON_API_BASE ?? '').trim() || 'https://api.photon.codes/v1').replace(/\/+$/, '');
+  if (!/^https?:\/\//.test(apiBase)) throw new Error('PHOTON_API_BASE must be an http(s) URL');
+  const apiVersion = String(env.PHOTON_API_VERSION ?? '').trim() || '2026-07-01';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(apiVersion)) throw new Error('PHOTON_API_VERSION must look like 2026-07-01');
+  return { projectId, apiKey, webhookSecret, apiBase, apiVersion };
+}
+
+export function loadAgentConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
+  const whatsapp = whatsappFromEnv(env);
+  const photon = photonFromEnv(env);
+  if (whatsapp === undefined && photon === undefined) {
+    throw new Error('set WHATSAPP_CLOUD_* or PHOTON_* so the agent has a channel to talk on');
+  }
 
   const commerceBase = required(env, 'COMMERCE_API_URL', 8).replace(/\/$/, '');
   if (!/^https?:\/\//.test(commerceBase)) throw new Error('COMMERCE_API_URL must be an http(s) URL');
@@ -102,7 +153,8 @@ export function loadAgentConfig(env: NodeJS.ProcessEnv = process.env): AgentConf
     host,
     port,
     publicUrl,
-    whatsapp: { phoneNumberId, accessToken, appSecret, verifyToken, apiVersion, graphUrl },
+    ...(whatsapp === undefined ? {} : { whatsapp }),
+    ...(photon === undefined ? {} : { photon }),
     commerce: { baseUrl: commerceBase, apiKey: commerceKey },
     clerk: { secretKey: clerkSecret, apiBase: clerkBase },
     database,
