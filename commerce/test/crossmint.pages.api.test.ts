@@ -266,6 +266,23 @@ describe('the Crossmint vault pages', () => {
     assert.equal(listed.body.payment_method_id, 'pm_abc123');
     assert.deepEqual(listed.body.cards.map((card: { payment_method_id: string }) => card.payment_method_id).sort(), ['pm_abc123', 'pm_def456']);
 
+    // Crossmint's saved-card id is a UUID today; the page files it the same way.
+    const uuidCard = '7c1e5a93-2d4b-4f68-a0c9-3b8e6d2f1a47';
+    const filedUuid = await fetch(`${base}/crossmint/cards`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: uuidCard }),
+    });
+    assert.equal(filedUuid.status, 200);
+    const filedUuidBody = (await filedUuid.json()) as Record<string, any>;
+    assert.equal(filedUuidBody.payment_method_id, uuidCard);
+    assert.equal((await db.crossmintCard(u))?.paymentMethodId, uuidCard);
+
+    // The developer API files a UUID card too.
+    const apiCard = await call('/v1/crossmint/cards', { user_ref: USER_REF, payment_method_id: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d' });
+    assert.equal(apiCard.status, 200, JSON.stringify(apiCard.body));
+    assert.equal(apiCard.body.payment_method_id, 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d');
+
     // A link for another person, a tampered signature, or a missing signature is refused.
     const otherPerson = new URLSearchParams({ u: `u_${'b'.repeat(22)}`, until, sig });
     assert.equal((await fetch(`${base}/crossmint/session?${otherPerson.toString()}`)).status, 410);
