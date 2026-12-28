@@ -69,6 +69,13 @@ describe('payment modes as a person reads them', async () => {
     assert.match(onlyBrowser, /Bailey pays by card/);
     assert.ok(!onlyBrowser.includes('Which one?'));
 
+    const kongaBoth = paymentModesLine('konga', ['handoff', 'browser']);
+    assert.match(kongaBoth, /Konga takes payment two ways/);
+    assert.match(kongaBoth, /\*\*Pay on Konga's own page\*\*/);
+    assert.match(kongaBoth, /\*\*Pay by card at checkout\*\*/);
+    assert.match(kongaBoth, /Which one\?$/);
+    assert.doesNotMatch(kongaBoth, /wallet in the app|order PIN/);
+
     assert.match(paymentModesLine('konga', []), /no way to pay/);
   });
 });
@@ -93,5 +100,9 @@ describe('which mode is in force', async () => {
       paymentModeStatement('konga', 'handoff'),
       'You are paying Konga on its own page: Bailey fills your cart, and you log in and pay there.',
     );
+    const kongaBrowser = paymentModeStatement('konga', 'browser');
+    assert.match(kongaBrowser, /^Bailey is paying Konga by card at its own checkout/);
+    assert.match(kongaBrowser, /approve once with your passkey/);
+    assert.doesNotMatch(kongaBrowser, /order PIN/);
   });
 });

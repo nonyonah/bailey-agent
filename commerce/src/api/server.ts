@@ -608,7 +608,6 @@ export function createApiServer(options: ApiOptions) {
         }
       }
       const phone = String(address.phone).replaceAll(' ', '');
-      if (!/^\+234\d{10}$/.test(phone)) throw new CommerceError('invalid_input', 'phone must be +234 and ten digits');
       const email = typeof address.email === 'string' && address.email.trim() !== '' ? address.email.trim() : undefined;
       if (email !== undefined && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         throw new CommerceError('invalid_input', `${email} is not an email address`);
@@ -617,6 +616,15 @@ export function createApiServer(options: ApiOptions) {
       const countryRaw = typeof address.country === 'string' && address.country.trim() !== '' ? address.country.trim().toUpperCase() : undefined;
       if (countryRaw !== undefined && !/^[A-Z]{2}$/.test(countryRaw)) {
         throw new CommerceError('invalid_input', 'a country is a two-letter code, such as NG or US');
+      }
+      // A Nigerian address keeps the local +234 form; anywhere else takes any
+      // international number in E.164 form, so a US store is not refused a US phone.
+      const nigerian = countryRaw === undefined || countryRaw === 'NG';
+      if (nigerian ? !/^\+234\d{10}$/.test(phone) : !/^\+[1-9]\d{7,14}$/.test(phone)) {
+        throw new CommerceError(
+          'invalid_input',
+          nigerian ? 'phone must be +234 and ten digits' : 'phone must be an international number in E.164 form, such as +12125550199',
+        );
       }
       return {
         type: 'address' as const,
@@ -3755,7 +3763,9 @@ export function createApiServer(options: ApiOptions) {
                 }
               : terms.paymentMethod === 'vaulted_card'
                 ? {
-                    next_step: 'The vault card pays this order and the vault approves it: call POST /v1/orders/:id/pay-vault, which drives the store and returns the vault\'s own approval link. Send that link to the person; nothing is charged before they approve it there.',
+                    next_step: terms.merchant === 'konga' && mode === 'browser'
+                      ? 'The vault card pays this order at Konga\'s own checkout: call POST /v1/orders/:id/pay-card, which drives Konga\'s checkout and returns the vault\'s own approval link when one is needed. Send that link to the person; nothing is charged before they approve it there.'
+                      : 'The vault card pays this order and the vault approves it: call POST /v1/orders/:id/pay-vault, which drives the store and returns the vault\'s own approval link. Send that link to the person; nothing is charged before they approve it there.',
                   }
                 : {
                     next_step: 'No approval page is opened for this order: call POST /v1/orders/:id/place to place it. The person pays from their own account or on the provider\'s own page; nothing is charged before they do.',
@@ -3926,12 +3936,12 @@ export function createApiServer(options: ApiOptions) {
       const id = payCardMatch[1] as string;
       const order = await store.order(developer.id, id);
       assertOpen(order, 'be paid');
-      if (order.merchant === 'konga' || order.merchant === 'jumia') {
-        const label = order.merchant === 'konga' ? 'Konga' : 'Jumia';
-        throw new CommerceError('merchant_unsupported', `${label} is paid by the person on its own page: call POST /v1/orders/:id/place to fill the cart, then send them the cart link to log in and pay there.`, {
+      if (order.merchant === 'jumia') {
+        throw new CommerceError('merchant_unsupported', 'Jumia is paid by the person on its own page: call POST /v1/orders/:id/place to fill the cart, then send them the cart link to log in and pay there.', {
           order_id: id,
         });
       }
+      const vault = options.vault;
       // Asking again answers the run already in flight rather than paying twice.
       const running = cardPayments.get(id);
       if (running && running.status === 'paying') {
@@ -3942,7 +3952,13 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
-      if (running && (running.status === 'paid' || typeof running.approval_url === 'string')) {
+      // A Crossmint card allowance is approved on the vault's own page, and the
+      // card still has to be minted and filled into the checkout afterwards: a
+      // pending run with a link is resumed here, not answered with the same link.
+      const crossmintResume = vault?.id === 'crossmint'
+        && running?.status === 'pending'
+        && (typeof running.approval_url === 'string' || typeof running.add_card_url === 'string');
+      if (running && (running.status === 'paid' || (typeof running.approval_url === 'string' && !crossmintResume))) {
         send(response, 200, {
           order_id: id,
           ...running,
@@ -3952,7 +3968,6 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
-      const vault = options.vault;
       // A card order is approved where the card is: the vault asks the person for
       // their passkey over this exact total, and that approval is the consent.
       // The order's own terms outlive the quote's ninety seconds: the person may
@@ -3971,6 +3986,11 @@ export function createApiServer(options: ApiOptions) {
       }
       const vaultOwnApproval = vault?.enabled === true && vault.id === 'sapiom';
       const cardOrder = terms?.paymentMethod === 'vaulted_card' || (selfPays && vaultOwnApproval);
+      if (terms !== null && !cardOrder && !selfPays) {
+        throw new CommerceError('merchant_unsupported', 'this order is set to be paid on the store\'s own page, not with the vault card: call place to fill the cart and hand the link to the person', {
+          order_id: id,
+        });
+      }
       const handsOff = selfPays && terms !== null && adapter.handsOff?.(terms) === true;
       const item = terms === null ? undefined : { id: terms.itemId, quantity: order.quantity };
       const handPayment = (adapter as {
@@ -4031,6 +4051,10 @@ export function createApiServer(options: ApiOptions) {
       // The run is started and answered at once: a browser payment outlives any
       // caller's patience, and a caller that gave up must not be told it failed.
       const payByCard = adapter.payByCard.bind(adapter);
+      const crossmintVault = vault?.id === 'crossmint' ? (vault as CrossmintVault) : null;
+      const origin = originOf(request);
+      const priorApprovalUrl = typeof running?.approval_url === 'string' ? running.approval_url : undefined;
+      const priorAddCardUrl = typeof running?.add_card_url === 'string' ? running.add_card_url : undefined;
       cardPayments.set(id, { status: 'paying', started_at: at });
       void (async () => {
         try {
@@ -4071,10 +4095,23 @@ export function createApiServer(options: ApiOptions) {
             const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
             notify(next);
           }
+          // A Crossmint order intent waiting for the person's passkey has no
+          // approval link of its own: the vault's verify page is the link, minted
+          // here for this person and this intent.
+          const crossmintApprovalUrl = result.kind === 'pending'
+            ? (result.approvalUrl ?? (crossmintVault !== null
+                ? (priorApprovalUrl ?? crossmintVerifyLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, orderIntentId: result.transactionId, now: at }).url)
+                : undefined))
+            : undefined;
+          // The person may take longer than the quote's ninety seconds to approve
+          // the card allowance: keep the terms readable while the link is open.
+          if (crossmintVault !== null && result.kind === 'pending' && typeof crossmintApprovalUrl === 'string' && terms !== null) {
+            await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + LINK_QUOTE_HOLD_MS) }, at).catch(() => undefined);
+          }
           cardPayments.set(id, {
             status: result.kind,
             card_transaction: result.transactionId,
-            ...(result.kind === 'pending' && result.approvalUrl ? { approval_url: result.approvalUrl } : {}),
+            ...(result.kind === 'pending' && crossmintApprovalUrl ? { approval_url: crossmintApprovalUrl } : {}),
             ...(result.kind !== 'failed' && 'injection' in result ? { filled: result.injection.filled } : {}),
             // A store that hands out a delivery PIN states it after payment; it
             // belongs to the person, so it travels with the answer.
@@ -4082,14 +4119,37 @@ export function createApiServer(options: ApiOptions) {
             ...(result.merchantOrderRef ? { merchant_order_ref: result.merchantOrderRef } : {}),
             ...(selfPays && result.kind === 'pending'
               ? {
-                  next_step: handsOff || (typeof result.approvalUrl === 'string' && result.approvalUrl !== '')
-                    ? 'Send this payment page link to the person as a message of its own. They confirm and pay there by card or bank transfer; nothing is paid until they do. Do not say it is paid until the order says paid.'
-                    : 'The cinema payment page has not confirmed the card yet. Call observe_order with this order id to read the payment page; never send the payment page link to the person.',
+                  next_step: crossmintVault !== null && typeof crossmintApprovalUrl === 'string'
+                    ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call pay_card with this order id again to pay the cinema. Nothing is paid before that.'
+                    : handsOff || (typeof result.approvalUrl === 'string' && result.approvalUrl !== '')
+                      ? 'Send this payment page link to the person as a message of its own. They confirm and pay there by card or bank transfer; nothing is paid until they do. Do not say it is paid until the order says paid.'
+                      : 'The cinema payment page has not confirmed the card yet. Call observe_order with this order id to read the payment page; never send the payment page link to the person.',
+                }
+              : {}),
+            ...(!selfPays && result.kind === 'pending' && crossmintVault !== null && typeof crossmintApprovalUrl === 'string'
+              ? {
+                  next_step: 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call pay_card with this order id again to pay the store. Nothing is paid before that.',
                 }
               : {}),
             settled_at: Date.now(),
           });
         } catch (error) {
+          // A Crossmint card allowance that cannot be minted yet is a wait on the
+          // person, not a failed payment: no card saved yet.
+          if (crossmintVault !== null && error instanceof CommerceError && error.code === 'approval_required'
+            && error.details.next_action === 'save_card') {
+            const addCardUrl = priorAddCardUrl ?? crossmintCardLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, now: at }).url;
+            if (terms !== null) {
+              await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + LINK_QUOTE_HOLD_MS) }, at).catch(() => undefined);
+            }
+            cardPayments.set(id, {
+              status: 'pending',
+              add_card_url: addCardUrl,
+              next_step: 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_card with this order id again to pay the store.',
+              settled_at: Date.now(),
+            });
+            return;
+          }
           cardPayments.set(id, {
             status: 'failed',
             reason: error instanceof Error ? error.message : 'the card payment could not be driven',
@@ -4182,9 +4242,13 @@ export function createApiServer(options: ApiOptions) {
 
       const body = await readBody(request);
       if (method === 'POST') assertOpen(order, 'be paid');
-      if (method === 'POST' && (order.merchant === 'konga' || order.merchant === 'jumia')) {
-        const label = order.merchant === 'konga' ? 'Konga' : 'Jumia';
-        throw new CommerceError('merchant_unsupported', `${label} is paid by the person on its own page: call POST /v1/orders/:id/place to fill the cart, then send them the cart link to log in and pay there.`, {
+      if (method === 'POST' && order.merchant === 'jumia') {
+        throw new CommerceError('merchant_unsupported', 'Jumia is paid by the person on its own page: call POST /v1/orders/:id/place to fill the cart, then send them the cart link to log in and pay there.', {
+          order_id: id,
+        });
+      }
+      if (method === 'POST' && order.merchant === 'konga') {
+        throw new CommerceError('merchant_unsupported', 'Konga is paid by the person on its own page (handoff) or by card at its own checkout (browser): call POST /v1/orders/:id/pay-card for a browser order, or POST /v1/orders/:id/place for a handoff cart.', {
           order_id: id,
         });
       }

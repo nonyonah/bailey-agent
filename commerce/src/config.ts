@@ -585,6 +585,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
       ...(catalogue !== undefined ? { catalogue } : {}),
       vault: crossmintVaultReady
         ? new CrossmintVault({
+            serverKey: crossmintKey,
             clientKey: crossmintClientKey,
             jwtFor: (userRefHash) =>
               signCrossmintJwt({ projectId: crossmintProjectId, privateKey: crossmintJwtKey, userId: userRefHash, ...(kid ? { kid } : {}) }),

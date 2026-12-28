@@ -90,7 +90,8 @@ export interface CrossmintMintInput {
 }
 
 export interface CrossmintOrderIntentsOptions {
-  readonly clientKey: string;
+  /** The server-side key: order intents are a server API, and a client key is refused without a browser origin. */
+  readonly serverKey: string;
   readonly baseUrl?: string;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
@@ -120,13 +121,13 @@ function crossmintErrorCode(status: number, code: string | undefined): 'unauthor
 }
 
 export class CrossmintOrderIntentsClient {
-  readonly #clientKey: string;
+  readonly #serverKey: string;
   readonly #baseUrl: string;
   readonly #fetch: typeof fetch;
   readonly #timeoutMs: number;
 
   constructor(options: CrossmintOrderIntentsOptions) {
-    this.#clientKey = requireText(options.clientKey, 'a Crossmint client key');
+    this.#serverKey = requireText(options.serverKey, 'a Crossmint server key');
     this.#baseUrl = (options.baseUrl ?? CROSSMINT_API_BASE).replace(/\/+$/, '');
     this.#fetch = options.fetchImpl ?? fetch;
     this.#timeoutMs = options.timeoutMs ?? 30_000;
@@ -212,7 +213,7 @@ export class CrossmintOrderIntentsClient {
       response = await this.#fetch(`${this.#baseUrl}${path}`, {
         method,
         headers: {
-          'X-API-KEY': this.#clientKey,
+          'X-API-KEY': this.#serverKey,
           authorization: `Bearer ${token}`,
           accept: 'application/json',
           ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
@@ -330,6 +331,9 @@ function placeholderFromCard(card: CrossmintCardCredential, injectionRef: string
 }
 
 export interface CrossmintVaultOptions {
+  /** The server-side key the order-intents API is called with. */
+  readonly serverKey: string;
+  /** The client-side key the browser SDK needs; it is public by design. */
   readonly clientKey: string;
   /** The user's Crossmint JWT, minted by us for the user-ref hash. */
   readonly jwtFor: (userRefHash: string) => Promise<string> | string;
@@ -364,7 +368,7 @@ export class CrossmintVault implements CardVault {
   constructor(options: CrossmintVaultOptions) {
     this.#clientKey = options.clientKey;
     this.#client = options.client ?? new CrossmintOrderIntentsClient({
-      clientKey: options.clientKey,
+      serverKey: options.serverKey,
       ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
     });
