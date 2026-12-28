@@ -520,9 +520,18 @@ export class KongaAdapter implements MerchantAdapter {
   async startOrder(request: StartOrderRequest, context: MerchantContext): Promise<MerchantOrderRef> {
     if (request.terms.mode === 'handoff') {
       // The person completes on Konga's own page: the cart is filled in their
-      // session and they log in and pay there.
+      // own signed-in session and they pay there. A guest cart on the server is
+      // not theirs — opening /cart on their phone would show an empty cart — so
+      // without a linked session this is a login handoff, never a guest cart.
       return this.#provider.run(this.#scope(context, true), async (run) => {
+        if (!run.resumed) {
+          throw this.#loginRequired('Konga keeps a cart only for a signed-in account; the person signs in and links that session');
+        }
         await this.#fillCart(run, request.terms.itemId, request.terms.quantity);
+        const cart = await this.#readCartPage(run);
+        if (cart.empty) {
+          throw this.#loginRequired('the Konga session is no longer signed in; the person signs in again and links that session');
+        }
         await run.saveSession(this.#sessionTtl);
         await run.audit('cart_handed', { item: request.terms.itemId, quantity: request.terms.quantity });
         return {

@@ -228,18 +228,21 @@ export class Run {
   readonly page: Page;
   readonly context: BrowserContext;
   readonly contextInfo: RunContext;
+  /** True when a saved session for this person was loaded into the run. */
+  readonly resumed: boolean;
   readonly #store: SessionVault | null;
   readonly #auditFile: string;
   readonly #allowLocalhttp: boolean;
   #heavyBlocked = false;
 
-  constructor(page: Page, context: BrowserContext, info: RunContext, store: SessionVault | null, auditFile: string, allowLocalhttp = false) {
+  constructor(page: Page, context: BrowserContext, info: RunContext, store: SessionVault | null, auditFile: string, allowLocalhttp = false, resumed = false) {
     this.#allowLocalhttp = allowLocalhttp;
     this.page = page;
     this.context = context;
     this.contextInfo = info;
     this.#store = store;
     this.#auditFile = auditFile;
+    this.resumed = resumed;
   }
 
   async audit(action: string, detail: Record<string, unknown> = {}): Promise<void> {
@@ -390,7 +393,7 @@ export class PlaywrightProvider implements BrowserProvider {
       const page = await browserContext.newPage();
       await mkdir(this.#options.auditDir, { recursive: true, mode: 0o700 });
       const auditFile = path.join(this.#options.auditDir, `${new Date().toISOString().slice(0, 10)}.jsonl`);
-      const run = new Run(page, browserContext, context, this.#options.store ?? null, auditFile, this.#options.allowLocalhttp === true);
+      const run = new Run(page, browserContext, context, this.#options.store ?? null, auditFile, this.#options.allowLocalhttp === true, Boolean(usable));
       await browserContext.route('**/*', async (route) => {
         const request = route.request();
         const url = request.url();
