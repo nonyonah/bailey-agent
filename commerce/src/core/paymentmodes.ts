@@ -171,14 +171,6 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
       ? `At ${store}, Bailey pays by card: it fills ${store}'s own checkout and pays with the card in your vault — you sign in there once, and approve once with your passkey.`
       : `At ${store} you pay from your own account in the app — your wallet or the card you keep there; Bailey places the order and the app asks for your PIN.`;
   }
-  if (STORE_HANDOFF_STORES.has(merchant)) {
-    return [
-      `${store} takes payment two ways.`,
-      `**Pay on ${store}'s own page** — Bailey fills your cart; you log in and pay on ${store}'s own page.`,
-      `**Pay by card at checkout** — Bailey fills ${store}'s own checkout and pays with the card in your vault through the page's processor; you approve once with your passkey.`,
-      'Which one?',
-    ].join(' ');
-  }
   return [
     `${store} takes payment two ways.`,
     `**Pay from your wallet in the app** — Bailey places the order for you and it comes out of your ${store} wallet; the app asks for your PIN to release it.`,
@@ -203,10 +195,7 @@ export function paymentModeStatement(merchant: string, mode: OrderMode): string 
     return 'Bailey is paying the store through Crossmint with the card in your Crossmint vault: you approve the amount once with your passkey, and the order is placed then.';
   }
   if (STORE_HANDOFF_STORES.has(merchant)) {
-    const store = merchantLabel(merchant);
-    return mode === 'browser'
-      ? `Bailey is paying ${store} by card at its own checkout, with the card in your vault; you sign in to ${store} once, then approve once with your passkey, and the order is placed then.`
-      : `You are paying ${store} on its own page: Bailey fills your cart, and you log in and pay there.`;
+    return `You are paying ${merchantLabel(merchant)} on its own page: Bailey fills your cart, and you log in and pay there.`;
   }
   const store = merchantLabel(merchant);
   return mode === 'browser'

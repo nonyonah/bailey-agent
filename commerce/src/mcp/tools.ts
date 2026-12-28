@@ -394,7 +394,7 @@ export const schemas = {
   },
   pay_card: {
     description:
-      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid. For a Viva cinema, it creates the booking and fills the vault card into the cinema\'s own payment page; the vault approval link, when one is returned, is the only link to send. For a Konga browser order, it fills the vault card into Konga\'s own checkout. For Genesis it pays with the card in the vault: the booking is made and paid by the card, and the order reads paid when it does.',
+      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid. For a Viva cinema, it creates the booking and fills the vault card into the cinema\'s own payment page; the vault approval link, when one is returned, is the only link to send. For Genesis it pays with the card in the vault: the booking is made and paid by the card, and the order reads paid when it does.',
     inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
   },
   cancel_order: {
@@ -1429,11 +1429,10 @@ export function createToolHandlers(options: {
         // the person gets. Any other rail keeps the order's own approval page.
         let approvalUrl = order.approval_url;
         let vault: Awaited<ReturnType<typeof options.client.payVault>> | null = null;
-        // Jumia and Konga handoff orders are paid by the person on the store's own
-        // page: the cart is filled in their session and they log in and pay there.
-        // A Konga browser order is paid by the vault card at Konga's own checkout
-        // instead, so it falls through to the card path below.
-        if (approvalUrl === undefined && (merchant === 'jumia' || (merchant === 'konga' && paymentMethod !== 'vaulted_card'))) {
+        // Jumia and Konga are paid by the person on the store's own page: the cart
+        // is filled in their session and they log in and pay there. No approval
+        // page of ours stands in front of it.
+        if (approvalUrl === undefined && (merchant === 'jumia' || merchant === 'konga')) {
           const placed = await options.client.placeOrder(order.order_id);
           const cartUrl = placed.cart_url ?? undefined;
           if (cartUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: cartUrl });

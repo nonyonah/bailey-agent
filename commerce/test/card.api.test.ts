@@ -21,14 +21,14 @@ let developerId: string;
 let server: ReturnType<typeof createApiServer>;
 
 const paidAdapter = (): MerchantAdapter => ({
-  id: 'konga',
+  id: 'chowdeck',
   modes: ['handoff', 'browser'],
   rails: ['card_vault'],
-  allowlist: ['www.konga.com'],
+  allowlist: ['www.chowdeck.com'],
   search: async () => ({ items: [], cached: false }) as never,
   item: async () => ({}) as never,
   quote: async () => ({}) as never,
-  startOrder: async () => ({ merchantOrderId: 'x', url: 'https://www.konga.com/checkout/' }),
+  startOrder: async () => ({ merchantOrderId: 'x', url: 'https://www.chowdeck.com/checkout/' }),
   getStatus: async () => null,
   payByCard: async () => ({ kind: 'paid', transactionId: 'card_1', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } }),
 });
@@ -67,7 +67,7 @@ async function placedOrder(approved: boolean): Promise<string> {
   const created = await db.createOrder(
     {
       developerId,
-      merchant: 'konga',
+      merchant: 'chowdeck',
       quoteId: 'qte_' + 'a'.repeat(24),
       termsHash: 't'.repeat(32),
       title: 'Generic Notebook A5',

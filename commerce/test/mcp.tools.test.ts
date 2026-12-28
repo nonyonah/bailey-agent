@@ -736,56 +736,6 @@ describe('the store path tools', () => {
     }));
   });
 
-  it('pays a Konga browser order with the vault card at Konga own checkout', async () => {
-    const { client, seen } = storeRecorder();
-    const konga = {
-      ...client,
-      async quote(itemId: string, delivery: unknown, options: unknown) {
-        seen.push({ tool: 'quote', args: { itemId, delivery, options } });
-        return {
-          quote_id: 'qte_000000000000000000000001', merchant: 'konga', title: 'Wireless Earbuds',
-          quantity: 1, unit_price: { amount: '7500.00', currency: 'NGN' },
-          subtotal: { amount: '7500.00', currency: 'NGN' },
-          fees: { delivery: { amount: '0.00', currency: 'NGN' }, service: { amount: '0.00', currency: 'NGN' }, other: [] },
-          delivery: 'Enugu', total: { amount: '7500.00', currency: 'NGN' }, total_is_final: true,
-          payment_method: 'vaulted_card', mode: 'browser',
-        };
-      },
-      async createOrder(input: Record<string, unknown>) {
-        seen.push({ tool: 'createOrder', args: input });
-        return {
-          order_id: 'ord_000000000000000000000004', status: 'awaiting_user', merchant: 'konga',
-          title: 'Wireless Earbuds', quantity: 1, total: { amount: '7500.00', currency: 'NGN' },
-          approval_required: true, approved: false, receipt: null, updated_at: '2026-12-23T00:00:00.000Z',
-          next_step: 'call pay-card',
-        };
-      },
-      async payVault() {
-        throw new ApiError({ error: 'merchant_unsupported', message: 'Konga is paid by the person on its own page (handoff) or by card at its own checkout (browser)', status: 422 });
-      },
-      async payCard(orderId: string) {
-        seen.push({ tool: 'payCard', args: orderId });
-        return { order_id: orderId, status: 'paying' as const };
-      },
-    } as unknown as typeof client;
-    const handlers = createToolHandlers({ client: konga, defaultUserRef: 'photon:+2348000000000' });
-    process.env.COMMERCE_MCP_CARD_WAIT_MS = '0';
-    try {
-      const bought = text(await handlers.buy({
-        item_id: 'konga:earbuds',
-        delivery: { address: ADDRESS },
-        max_spend: { amount: '10000.00', currency: 'NGN' },
-        idempotency_key: 'k-konga-browser',
-      }));
-      assert.equal(bought.cart_url, undefined);
-      assert.match(String(bought.next_step), /call pay_card/i);
-      assert.equal(seen.some((entry) => entry.tool === 'payCard'), true);
-      assert.equal(seen.some((entry) => entry.tool === 'placeOrder'), false);
-    } finally {
-      delete process.env.COMMERCE_MCP_CARD_WAIT_MS;
-    }
-  });
-
   it('drives the store own card step from pay_with_vault when the generic checkout cannot', async () => {
     const { client, seen } = storeRecorder();
     const driving = {
