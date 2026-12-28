@@ -78,6 +78,7 @@ const server = createApiServer({
   webhooks: config.webhooks,
   queue: config.queue,
   vault: config.vault,
+  ...(config.crossmintJwks ? { crossmintJwks: config.crossmintJwks } : {}),
   vaultSessions: config.vaultSessions,
   vaultPresets: config.vaultPresets,
   vaultCheckouts: config.vaultCheckouts,
