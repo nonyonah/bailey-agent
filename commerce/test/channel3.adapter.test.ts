@@ -147,16 +147,16 @@ describe('the Channel3 discovery shelf', () => {
     assert.equal(channel3Item({ title: 'x', offers: [{ url: 'not a url', price: { price: 1, currency: 'USD' } }] }), null);
   });
 
-  it('refuses to quote or place an order itself — Crossmint does that', async () => {
+  it('refuses to quote or place an order itself — the store checkout does that', async () => {
     const { impl } = fakeFetch(PRODUCTS);
     const adapter = new Channel3Adapter({ client: new Channel3Client({ apiKey: 'ch3_test_key', fetchImpl: impl }) });
     await assert.rejects(
       () => adapter.quote({ itemId: 'crossmint:https://www.amazon.com/dp/B0ANKER' } as never, CONTEXT),
-      /quoted through Crossmint Agent Checkouts/,
+      /quoted on the store/,
     );
     await assert.rejects(
       () => adapter.startOrder({ terms: { itemId: 'crossmint:https://www.amazon.com/dp/B0ANKER' } } as never, CONTEXT),
-      /bought through Crossmint Agent Checkouts/,
+      /bought on the store/,
     );
   });
 

@@ -1135,7 +1135,7 @@ export function createApiServer(options: ApiOptions) {
           send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
           return;
         }
-        if (!vault) throw new CommerceError('merchant_unsupported', 'the Crossmint vault is not configured on this deployment');
+        if (!vault) throw new CommerceError('merchant_unsupported', 'the card vault is not configured on this deployment');
         send(response, 200, {
           client_key: vault.clientKey,
           jwt: await vault.userToken(link.userRefHash),
@@ -1154,7 +1154,7 @@ export function createApiServer(options: ApiOptions) {
         }
         const paymentMethodId = typeof body.payment_method_id === 'string' ? body.payment_method_id.trim() : '';
         if (!PAYMENT_METHOD_ID.test(paymentMethodId)) {
-          throw new CommerceError('invalid_input', 'payment_method_id must be the id Crossmint returned when the card was saved');
+          throw new CommerceError('invalid_input', 'payment_method_id must be the payment method id the card save flow returned');
         }
         await store.linkCrossmintCard({ userRefHash: link.userRefHash, paymentMethodId, at });
         const cards = await store.crossmintCards(link.userRefHash);
@@ -1179,7 +1179,7 @@ export function createApiServer(options: ApiOptions) {
           send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
           return;
         }
-        if (!vault) throw new CommerceError('merchant_unsupported', 'the Crossmint vault is not configured on this deployment');
+        if (!vault) throw new CommerceError('merchant_unsupported', 'the card vault is not configured on this deployment');
         const orderIntent = await vault.readIntent(link.userRefHash, link.orderIntentId);
         send(response, 200, {
           order_intent: orderIntent,
@@ -2932,7 +2932,7 @@ export function createApiServer(options: ApiOptions) {
           url: link.url,
           expires_at: link.expires_at,
           test_mode: false,
-          instruction: 'Send this link to the person as a message of its own. They add a card in Crossmint\'s vault themselves, or pick one they saved; never ask them for card details here.',
+          instruction: 'Send this link to the person as a message of its own. They add a card in the card vault themselves, or pick one they saved; never ask them for card details here.',
         });
         return;
       }
@@ -2991,7 +2991,7 @@ export function createApiServer(options: ApiOptions) {
       const userRefHash = store.userRefHash(userRefOf(body, true) as string, options.userSalt);
       const paymentMethodId = typeof body.payment_method_id === 'string' ? body.payment_method_id.trim() : '';
       if (!PAYMENT_METHOD_ID.test(paymentMethodId)) {
-        throw new CommerceError('invalid_input', 'payment_method_id must be the id Crossmint returned when the card was saved');
+        throw new CommerceError('invalid_input', 'payment_method_id must be the payment method id the card save flow returned');
       }
       await store.linkCrossmintCard({ userRefHash, paymentMethodId, at });
       const cards = await store.crossmintCards(userRefHash);
@@ -3583,7 +3583,7 @@ export function createApiServer(options: ApiOptions) {
                 next_step: terms.paymentMethod === 'account'
                   ? 'No approval page is opened for this cinema: call POST /v1/orders/:id/place-transfer to create the booking and get the cinema\'s review basket link. Send that link to the person as a message of its own; they confirm and pay there by card or bank transfer. Nothing is paid until they do.'
                   : crossmintVaultOf() !== null
-                    ? 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to pay it through Crossmint with the card in the Crossmint vault. Nothing is paid until the card pays.'
+                    ? 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to pay it with the card in the vault. Nothing is paid until the card pays.'
                     : 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to create the booking and get the cinema\'s payment page link. Send that link to the person as a message of its own; they confirm and pay there by card or bank transfer. Nothing is paid until they do.',
               }
             : terms.paymentMethod === 'account'
@@ -4001,12 +4001,12 @@ export function createApiServer(options: ApiOptions) {
               : running.status === 'needs_card'
                 ? running.add_card_url
                   ? addCardNextStep
-                  : 'No card is saved in the Crossmint vault for this person: POST /v1/crossmint/cards with the payment method id from their Crossmint save-card flow, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
+                  : 'No card is saved in the vault for this person: POST /v1/crossmint/cards with the payment method id from their save-card flow, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
                 : running.status === 'awaiting_verification'
                   ? running.order_intent_id
                     ? running.verification_url
-                      ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey in Crossmint, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
-                      : 'The person must approve this card allowance with their passkey in Crossmint, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
+                      ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
+                      : 'The person must approve this card allowance with their passkey on the card page, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
                     : running.verification_url
                       ? verificationNextStep
                       : running.kyc_status === 'pending'
@@ -4219,13 +4219,13 @@ export function createApiServer(options: ApiOptions) {
               verification_url: null,
               kyc_status: null,
               order_intent_id: null,
-              reason: 'no card is saved in the Crossmint vault for this person yet',
+              reason: 'no card is saved in the vault for this person yet',
             });
             send(response, 200, {
               order_id: id,
               ...entry,
               ...(retrying ? { already: true } : {}),
-              next_step: 'No card is saved in the Crossmint vault for this person: the person saves it themselves in Crossmint, then POST /v1/crossmint/cards with the payment method id that flow returned, then call POST /v1/orders/:id/pay-vault again. Never ask for card details; nothing is ordered before that.',
+              next_step: 'No card is saved in the vault for this person: the person saves it themselves on the card page, then POST /v1/crossmint/cards with the payment method id that flow returned, then call POST /v1/orders/:id/pay-vault again. Never ask for card details; nothing is ordered before that.',
             });
             return;
           }
@@ -4245,8 +4245,8 @@ export function createApiServer(options: ApiOptions) {
               ...entry,
               ...(retrying ? { already: true } : {}),
               next_step: verificationUrl !== null
-                ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey in Crossmint, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
-                : 'The person must approve this card allowance with their passkey in Crossmint, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.',
+                ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
+                : 'The person must approve this card allowance with their passkey on the card page, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.',
             });
             return;
           }

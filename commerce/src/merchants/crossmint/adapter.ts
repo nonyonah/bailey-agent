@@ -371,7 +371,7 @@ export class CrossmintAdapter implements MerchantAdapter {
       return {
         items: [],
         cached: false,
-        note: 'Crossmint buys a product link. Find the product on the store\'s own site or catalogue first, then quote its link.',
+        note: 'A product link is bought on the store\'s own checkout. Find the product on the store\'s own site or catalogue first, then quote its link.',
       };
     }
     const found = await catalogue(input, context);
@@ -387,14 +387,14 @@ export class CrossmintAdapter implements MerchantAdapter {
       items,
       cached: found.cached,
       ...(items.length === 0
-        ? { note: found.note ?? 'Crossmint buys a product link. Find the product on the store\'s own site or catalogue first, then quote its link.' }
+        ? { note: found.note ?? 'A product link is bought on the store\'s own checkout. Find the product on the store\'s own site or catalogue first, then quote its link.' }
         : {}),
     };
   }
 
   async item(id: string, _context: MerchantContext): Promise<ItemDetail> {
     const { url } = parseCrossmintItemId(id);
-    throw new CommerceError('merchant_unsupported', 'Crossmint prices a product when it runs the store\'s checkout: quote the link instead', {
+    throw new CommerceError('merchant_unsupported', 'a product is priced when the store\'s checkout runs: quote the link instead', {
       url,
     });
   }
@@ -515,10 +515,10 @@ export class CrossmintAdapter implements MerchantAdapter {
         );
       }
       if (!this.#vault.enabled) {
-        throw new CommerceError('rail_unavailable', 'the Crossmint card vault is not configured (needs CROSSMINT_CLIENT_API_KEY, CROSSMINT_PROJECT_ID and CROSSMINT_JWT_PRIVATE_KEY): the checkout can be quoted and read, but not paid yet');
+        throw new CommerceError('rail_unavailable', 'the card vault is not configured on this deployment: the checkout can be quoted and read, but not paid yet');
       }
       if (this.#vault.id !== 'crossmint') {
-        throw new CommerceError('rail_unavailable', 'the card vault is not Crossmint; this store can only be paid with the card in the Crossmint vault');
+        throw new CommerceError('rail_unavailable', 'the card vault is not the one this store pays with; this store can only be paid with the card in the vault');
       }
       let orderIntentId = entry.orderIntent?.requestId === requestId ? entry.orderIntent.id : undefined;
       if (!orderIntentId) {
@@ -610,7 +610,7 @@ export class CrossmintAdapter implements MerchantAdapter {
       if (!(error instanceof CommerceError) || error.code !== 'conflict') throw error;
       const existing = await this.#client.listBrowserProfiles(userId);
       const first = existing[0];
-      if (!first) throw new CommerceError('store_unavailable', 'Crossmint has a browser profile for this user but did not list it');
+      if (!first) throw new CommerceError('store_unavailable', 'the checkout has a browser profile for this user but did not list it');
       profileId = first.id;
     }
     this.#profiles.set(userId, profileId);
@@ -773,7 +773,7 @@ export class CrossmintAdapter implements MerchantAdapter {
       .map((line) => lineMoney(line))
       .filter((money): money is Money => money !== null);
     const now = this.#now();
-    const title = itemLine?.label?.trim() || new URL(request.itemId.slice(CROSSMINT_ITEM_PREFIX.length)).pathname.split('/').filter(Boolean).pop() || 'Crossmint order';
+    const title = itemLine?.label?.trim() || new URL(request.itemId.slice(CROSSMINT_ITEM_PREFIX.length)).pathname.split('/').filter(Boolean).pop() || 'Store order';
     const summary = request.delivery.type === 'address'
       ? `${request.delivery.address.city}, ${request.delivery.address.state}`
       : `${request.delivery.coordinates.latitude.toFixed(4)}, ${request.delivery.coordinates.longitude.toFixed(4)}`;
