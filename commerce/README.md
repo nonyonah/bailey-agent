@@ -278,6 +278,22 @@ database, the salt, the caps or which merchants exist. A missing salt, a short
 approval secret, a non-https review URL or caps out of order stops the boot in
 front of the operator rather than at the first order.
 
+## Moving the database (Render → Neon)
+
+`COMMERCE_DATABASE_URL` is the only database setting. To move the commerce state
+to a Neon Postgres, create the database there and copy the rows with the script:
+
+```sh
+cd commerce
+node scripts/migrate-db.ts --from "postgres://…render external url…" --to "postgres://…neon url…?sslmode=require" --dry-run
+node scripts/migrate-db.ts --from "…" --to "…"
+```
+
+The target schema is created by the app's own `Store` init, rows are copied in
+foreign-key order in one transaction, sequences are reset, and every table's row
+count is compared at the end. The target must be empty unless `--replace` is
+passed. Then set `COMMERCE_DATABASE_URL` on Render to the Neon URL and redeploy.
+
 The console takes over where the API key does not belong: sign in with the key,
 and the browser keeps a short-lived signed cookie naming the developer — never
 the key. It shows spend against caps, the funnel, orders by status, recent orders

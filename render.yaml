@@ -16,10 +16,11 @@ services:
     healthCheckPath: /healthz
     autoDeploy: true
     envVars:
+      # The Postgres the commerce state lives in: a Neon connection string
+      # (postgres://…?sslmode=require). Set it in the Render dashboard; the
+      # Render Postgres this blueprint used to create is retired.
       - key: COMMERCE_DATABASE_URL
-        fromDatabase:
-          name: bailey-commerce-db
-          property: connectionString
+        sync: false
       - key: COMMERCE_USER_SALT
         generateValue: true
       - key: COMMERCE_APPROVAL_SECRET
@@ -112,9 +113,3 @@ services:
         sync: false
       - key: CLERK_OAUTH_CLIENT_SECRET
         sync: false
-
-databases:
-  - name: bailey-commerce-db
-    plan: free
-    databaseName: bailey
-    region: frankfurt
