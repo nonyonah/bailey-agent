@@ -1251,7 +1251,7 @@
               <h4>Copy the endpoint</h4>
               <p>This is the address your app connects to. It handles the sign-in for you.</p>
               <div class="endpoint">
-                <span id="endpoint-text">https://bailey-agent.onrender.com/mcp</span>
+                <span id="endpoint-text">https://bailey-commerce-production.up.railway.app/mcp</span>
                 <button class="copy" id="copy-endpoint" type="button"><span>Copy</span></button>
               </div>
             </div>
@@ -1280,17 +1280,17 @@
             <pre class="code">{
   <span class="g">"mcpServers"</span>: {
     <span class="g">"bailey"</span>: {
-      <span class="g">"url"</span>: <span class="y">"https://bailey-agent.onrender.com/mcp"</span>
+      <span class="g">"url"</span>: <span class="y">"https://bailey-commerce-production.up.railway.app/mcp"</span>
     }
   }
 }
 
 <span class="c"># or from a terminal, no client at all</span>
-K=$(curl -s -X POST https://bailey-agent.onrender.com/v1/signup \
+K=$(curl -s -X POST https://bailey-commerce-production.up.railway.app/v1/signup \
       -H <span class="y">'content-type: application/json'</span> \
       -d <span class="y">'{"name":"judge"}'</span> | jq -r .api_key)
 
-curl -s <span class="y">"https://bailey-agent.onrender.com/v1/stocks?chain=solana"</span> \
+curl -s <span class="y">"https://bailey-commerce-production.up.railway.app/v1/stocks?chain=solana"</span> \
      -H <span class="y">"x-api-key: $K"</span></pre>
           </div>
         </div>
