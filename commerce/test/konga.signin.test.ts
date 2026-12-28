@@ -164,6 +164,38 @@ describe('konga signIn', async () => {
     assert.equal(resumePage.filled['input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[name*="code" i], input[id*="code" i], input[inputmode="numeric"][maxlength]'], '123456');
     assert.equal(resumed.state.saved.length, 1);
   });
+
+  it('hands the login over instead of filling a guest cart in handoff mode', async () => {
+    const page = fakePage({ outcome: 'signed-in' });
+    const { provider } = providerFor(page);
+    const adapter = new KongaAdapter({ provider });
+    const total = parseMoney('115000.00', 'NGN');
+    const terms = {
+      merchant: 'konga',
+      itemId: 'konga:qasa-high-power-blender-and-grinder-2l-6665365',
+      title: 'QASA High Power Blender & Grinder - 2L',
+      quantity: 1,
+      unitPrice: total,
+      subtotal: total,
+      fees: { delivery: { currency: 'NGN' as const, units: 0 }, service: { currency: 'NGN' as const, units: 0 }, other: [] },
+      total,
+      totalIsFinal: false,
+      paymentMethod: 'merchant_checkout',
+      mode: 'handoff' as const,
+      delivery: { summary: 'Enugu, Enugu', targetHash: 'h'.repeat(43) },
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+    };
+    await assert.rejects(
+      adapter.startOrder({ terms, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: total, userRefHash: 'u_hash' }, context),
+      (error: Error & { code?: string; details?: { login_required?: boolean; reconnect_url?: string } }) => {
+        assert.equal(error.code, 'approval_required');
+        assert.equal(error.details?.login_required, true);
+        assert.match(error.details?.reconnect_url ?? '', /\/account\/login$/);
+        return true;
+      },
+    );
+  });
 });
 
 const naira = (value: string) => parseMoney(value, 'NGN');
