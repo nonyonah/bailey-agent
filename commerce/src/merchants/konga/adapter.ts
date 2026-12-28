@@ -6,10 +6,10 @@
  * drawn itself, so every read here is a browser run — no price is ever guessed, and
  * the product page is what states it.
  *
- * Two modes. Handoff is the default: the person pays on Konga's own page. Browser
- * mode fills the cart with the session the person linked and stops at checkout, so
- * the vault card can pay it — Konga keeps a cart only for a signed-in account, so a
- * browser run without a linked session is a login handoff, never a guess.
+ * Handoff only: Bailey shops, signs in with the session the person linked, fills
+ * the cart and hands the cart to the person to pay on Konga's own page. Konga
+ * keeps a cart only for a signed-in account, so a run without a linked session is
+ * a login handoff, never a guess.
  */
 import type {
   ItemDetail,
@@ -131,7 +131,7 @@ function readCart(): RawCart {
 
 export class KongaAdapter implements MerchantAdapter {
   readonly id = 'konga';
-  readonly modes: readonly OrderMode[] = ['handoff', 'browser'];
+  readonly modes: readonly OrderMode[] = ['handoff'];
   /** Konga takes the payment on its own checkout; no processor holds a charge for it. */
   readonly rails: readonly MerchantRailId[] = ['bank_transfer'];
   readonly allowlist: readonly string[] = ['www.konga.com', 'konga.com'];

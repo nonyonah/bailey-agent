@@ -14,8 +14,6 @@ import { AdapterRegistry, MemorySearchCache } from '../src/core/merchant.ts';
 import { parseMoney } from '../src/core/money.ts';
 import { Store } from '../src/core/store.ts';
 import { createApiServer } from '../src/api/server.ts';
-import type { CardVault } from '../src/payments/vault.ts';
-import type { StoredOrder } from '../src/core/store.ts';
 
 let server: Server;
 let origin: string;
@@ -187,43 +185,6 @@ after(async () => {
   await browser.close();
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await rm(directory, { recursive: true, force: true });
-});
-
-describe('konga card payment', async () => {
-  it('fills the processor own fields with the vault card and pays', async () => {
-    const konga = adapter();
-    const user = { ...context, userId: 'card-user' };
-    await konga.linkSession(linkedSession(), user);
-    const vault: CardVault = {
-      id: 'agentcard',
-      enabled: true,
-      merchantCheck: async () => 'supported',
-      prepare: async () => ({ transactionId: 'card_1', nextAction: 'payment_ready' }),
-      placeholder: async () => ({ number: '4242424242424242', expMonth: '12', expYear: '2028', cvc: '123', injectionRef: 'card_1' }),
-      status: async () => 'paid',
-    };
-    const order = {
-      id: `ord_${'a'.repeat(24)}`,
-      merchant: 'konga',
-      title: 'QASA High Power Blender & Grinder - 2L',
-      quantity: 1,
-      total: parseMoney('119499.00', 'NGN'),
-      maxSpend: parseMoney('120000.00', 'NGN'),
-      approval: { challengeId: 'challenge-1', verifiedAt: Date.now(), termsHash: 'hash' },
-      checkoutUrl: `${origin}/checkout`,
-      userRefHash: 'card-user',
-      city: 'Enugu',
-      device: 'desktop' as const,
-    } as unknown as StoredOrder;
-
-    const result = await konga.payByCard(order, user, vault);
-
-    assert.equal(result.kind, 'paid');
-    if (result.kind === 'paid') {
-      assert.equal(result.transactionId, 'card_1');
-      assert.ok(result.injection.filled.length > 0);
-    }
-  });
 });
 
 describe('konga item ids', async () => {
@@ -657,7 +618,7 @@ describe('konga adapter over a local store', async () => {
     const konga = adapter();
     // Konga takes payment on its own checkout; no processor holds a charge for it.
     assert.deepEqual(konga.rails, ['bank_transfer']);
-    assert.deepEqual(konga.modes, ['handoff', 'browser']);
+    assert.deepEqual(konga.modes, ['handoff']);
     assert.deepEqual(konga.allowlist, ['www.konga.com', 'konga.com']);
     assert.match(konga.loginHandoff().url, /\/account\/login$/);
     assert.match(konga.loginHandoff().instructions, /Never send a password, PIN or one-time code/i);
