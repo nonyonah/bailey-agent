@@ -399,6 +399,7 @@ export class CommerceClient {
     if (!response.ok) {
       const body = parsed as Partial<ApiErrorBody>;
       throw new ApiError({
+        ...body,
         error: body.error ?? 'internal',
         message: body.message ?? `request failed with ${response.status}`,
         status: response.status,

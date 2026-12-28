@@ -171,7 +171,7 @@ export class Channel3Adapter implements MerchantAdapter {
       items,
       cached: false,
       ...(items.length === 0
-        ? { note: 'Channel3 matched nothing the store sells in a price Bailey can quote; try a product word the store would use, or a different store.' }
+        ? { note: 'Nothing on the global shelf matched in a price Bailey can quote; try a product word the store would use, or a different store.' }
         : {}),
     };
   }
@@ -180,10 +180,10 @@ export class Channel3Adapter implements MerchantAdapter {
     const url = id.startsWith('crossmint:') ? id.slice('crossmint:'.length) : id;
     const product = this.#products.get(url);
     if (!product) {
-      throw new CommerceError('not_found', 'Channel3 has not listed this product in a recent search; search for it again', { url });
+      throw new CommerceError('not_found', 'this product is not on the shelf from a recent search; search for it again', { url });
     }
     const mapped = channel3Item(product);
-    if (mapped === null) throw new CommerceError('not_found', 'Channel3 has no quotable offer for this product', { url });
+    if (mapped === null) throw new CommerceError('not_found', 'no quotable offer for this product', { url });
     return {
       id: mapped.id,
       merchant: CROSSMINT_MERCHANT,
@@ -197,13 +197,13 @@ export class Channel3Adapter implements MerchantAdapter {
   }
 
   async quote(request: QuoteRequest, _context: MerchantContext): Promise<QuoteTerms> {
-    throw new CommerceError('merchant_unsupported', 'Channel3 is the discovery shelf: its items are quoted through Crossmint Agent Checkouts', {
+    throw new CommerceError('merchant_unsupported', 'this item is quoted on the store’s own checkout', {
       item_id: request.itemId,
     });
   }
 
   async startOrder(request: StartOrderRequest, _context: MerchantContext): Promise<MerchantOrderRef> {
-    throw new CommerceError('merchant_unsupported', 'Channel3 never places an order; the item is bought through Crossmint Agent Checkouts', {
+    throw new CommerceError('merchant_unsupported', 'this shelf never places an order; the item is bought on the store’s own checkout', {
       item_id: request.terms.itemId,
     });
   }
