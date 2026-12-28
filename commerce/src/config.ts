@@ -72,6 +72,8 @@ export interface RuntimeConfig {
   readonly affiliate: AffiliateConfig | null;
   /** The card vault. Off unless the operator sets COMMERCE_CARD_VAULT=sapiom. */
   readonly vault: CardVault;
+  /** The public JWKS our Crossmint user JWTs verify against, when the signing key is set. */
+  readonly crossmintJwks?: { readonly keys: ReadonlyArray<Record<string, unknown>> };
   /** The naira-per-dollar rate the caps, the card limit and the search convert at. */
   readonly fx: FxRate;
   /** Agentcard Vault sessions: the person's own card, stored once. Null without credentials. */

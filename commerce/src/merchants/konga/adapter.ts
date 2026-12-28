@@ -524,7 +524,7 @@ export class KongaAdapter implements MerchantAdapter {
       // not theirs — opening /cart on their phone would show an empty cart — so
       // without a linked session this is a login handoff, never a guest cart.
       return this.#provider.run(this.#scope(context, true), async (run) => {
-        if (!run.resumed) {
+        if (!run.signedIn) {
           throw this.#loginRequired('Konga keeps a cart only for a signed-in account; the person signs in and links that session');
         }
         await this.#fillCart(run, request.terms.itemId, request.terms.quantity);
@@ -709,7 +709,7 @@ export class KongaAdapter implements MerchantAdapter {
       const codeVisible = await codeField.isVisible().catch(() => false);
       const needsCode = stillPassword === 0 && codeVisible;
       const signedIn = stillPassword === 0 && !needsCode && !/\/account\/login/i.test(run.page.url());
-      if (signedIn) await run.saveSession(this.#sessionTtl);
+      if (signedIn) await run.saveSession(this.#sessionTtl, { signedIn: true });
       await run.audit('konga_signin', { signed_in: signedIn, needs_code: needsCode });
       return { signedIn, needsCode, resumeUrl: needsCode ? run.page.url() : null };
     });

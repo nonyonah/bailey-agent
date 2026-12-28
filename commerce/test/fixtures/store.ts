@@ -192,6 +192,10 @@ export async function startStore(): Promise<FakeStore> {
     }
 
     if (url.pathname === '/cart/') return send(200, cart(jar));
+    if (url.pathname === '/customer/account/') {
+      if (!signedIn) return send(302, '', { location: '/customer/account/login/?return=%2Fcustomer%2Faccount%2F' });
+      return send(200, page('Your account', '<h1>Your account</h1><p>Signed in</p>'));
+    }
     if (url.pathname === '/customer/account/orders/') return send(200, orders(placed));
     if (url.pathname === '/customer/account/login/') return send(200, login());
     if (url.pathname === '/checkout/summary/') {

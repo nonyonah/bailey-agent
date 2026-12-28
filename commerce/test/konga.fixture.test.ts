@@ -19,6 +19,7 @@ let origin: string;
 let directory: string;
 let browser: Browser;
 let provider: PlaywrightProvider;
+let sessionStore: SessionStore;
 let key: Buffer;
 
 const context = { userId: 'user-one', city: 'Enugu', device: 'desktop' as const };
@@ -143,10 +144,11 @@ before(async () => {
   origin = `http://127.0.0.1:${address.port}`;
   key = randomBytes(32);
   browser = await chromium.launch({ headless: true });
+  sessionStore = new SessionStore(path.join(directory, 'sessions'), key);
   provider = new PlaywrightProvider({
     launch: async () => browser,
     auditDir: path.join(directory, 'audit'),
-    store: new SessionStore(path.join(directory, 'sessions'), key),
+    store: sessionStore,
     headless: true,
     allowLocalhttp: true,
   });
@@ -481,6 +483,58 @@ describe('konga adapter over a local store', async () => {
         return true;
       },
     );
+    await konga.unlinkSession(user);
+  });
+
+  it('hands the login over when only a guest session was saved earlier', async () => {
+    const konga = adapter();
+    const user = { ...context, userId: 'guest-session-user' };
+    // A session saved by a guest cart run (or before sign-in tracking existed):
+    // it resumes, but it is not a login and must not be treated as one.
+    await sessionStore.save(user.userId, {
+      state: { cookies: [], origins: [] },
+      expiresAt: Date.now() + 3_600_000,
+      city: user.city,
+      device: user.device,
+    });
+    const terms = await konga.quote(
+      {
+        itemId: 'konga:qasa-high-power-blender-and-grinder-2l-6665365',
+        quantity: 1,
+        mode: 'handoff',
+        delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 7.5 } },
+      },
+      user,
+    );
+    await assert.rejects(
+      konga.startOrder(
+        { terms, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: terms.total, userRefHash: 'u_hash' },
+        user,
+      ),
+      (error: Error & { code?: string; details?: { login_required?: boolean } }) => {
+        assert.equal(error.code, 'approval_required');
+        assert.equal(error.details?.login_required, true);
+        return true;
+      },
+    );
+    await konga.unlinkSession(user);
+  });
+
+  it('keeps a linked session signed in after a browser quote', async () => {
+    const konga = adapter();
+    const user = { ...context, userId: 'signed-in-cart-user' };
+    await konga.linkSession(linkedSession(), user);
+    const terms = await konga.quote(
+      {
+        itemId: 'konga:qasa-high-power-blender-and-grinder-2l-6665365',
+        quantity: 1,
+        mode: 'browser',
+        delivery: { type: 'address', address: { name: 'Ada', phone: '08000000000', street: '9 Ogui Road', city: 'Enugu', state: 'Enugu' } },
+      },
+      user,
+    );
+    assert.equal(terms.mode, 'browser');
+    assert.equal((await sessionStore.load(user.userId))?.signedIn, true);
     await konga.unlinkSession(user);
   });
 
