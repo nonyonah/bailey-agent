@@ -26,6 +26,8 @@ import { OpencommerceAdapter } from './merchants/opencommerce/adapter.ts';
 import { OpencommerceClient } from './merchants/opencommerce/client.ts';
 import { CrossmintAdapter } from './merchants/crossmint/adapter.ts';
 import { CrossmintCheckoutsClient } from './merchants/crossmint/client.ts';
+import { Channel3Adapter } from './merchants/channel3/adapter.ts';
+import { Channel3Client } from './merchants/channel3/client.ts';
 import { CrossmintVault } from './payments/crossmint.ts';
 import { DisabledVault } from './payments/vault.ts';
 import { crossmintJwks as crossmintJwksDocument, signCrossmintJwt } from './payments/crossmintjwt.ts';
@@ -490,6 +492,20 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   // step. Its vault is its own, built from the CROSSMINT_* keys, so it can run
   // beside whatever COMMERCE_CARD_VAULT pays the browser rail: an Agentcard card
   // id and a Crossmint order intent are different things and must never mix.
+  // Channel3 is the discovery shelf: it finds the product and returns every
+  // store offer that sells it, and an item id from it is a `crossmint:<url>` — the
+  // quote and the order run through Crossmint Agent Checkouts.
+  const channel3Key = String(env.CHANNEL3_API_KEY ?? '').trim();
+  let channel3Adapter: Channel3Adapter | null = null;
+  if (channel3Key !== '') {
+    channel3Adapter = new Channel3Adapter({
+      client: new Channel3Client({
+        apiKey: channel3Key,
+        ...(env.CHANNEL3_API_BASE ? { baseUrl: env.CHANNEL3_API_BASE } : {}),
+      }),
+    });
+    registry.register(channel3Adapter);
+  }
   const crossmintKey = String(env.CROSSMINT_SERVER_API_KEY ?? '').trim();
   const crossmintClientKey = String(env.CROSSMINT_CLIENT_API_KEY ?? '').trim();
   const crossmintProjectId = String(env.CROSSMINT_PROJECT_ID ?? '').trim();
@@ -511,9 +527,14 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
         ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
         timeoutMs: Number(env.COMMERCE_CROSSMINT_HTTP_TIMEOUT_MS ?? 30_000),
       }),
-      // The opencommerce catalogue is where a product link is found; Crossmint
-      // buys it. Without it, Crossmint still quotes a link the person gives.
-      ...(opencommerceAdapter === null ? {} : { catalogue: (input, context) => opencommerceAdapter.search(input, context) }),
+      // Channel3 is the discovery shelf Crossmint buys from; the opencommerce
+      // catalogue is the fallback when Channel3 is not configured. Without
+      // either, Crossmint still quotes a link the person gives.
+      ...(channel3Adapter !== null
+        ? { catalogue: (input, context) => channel3Adapter.search(input, context) }
+        : opencommerceAdapter === null
+          ? {}
+          : { catalogue: (input, context) => opencommerceAdapter.search(input, context) }),
       vault: crossmintVaultReady
         ? new CrossmintVault({
             clientKey: crossmintClientKey,

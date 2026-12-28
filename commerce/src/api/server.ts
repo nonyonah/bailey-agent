@@ -3202,8 +3202,15 @@ export function createApiServer(options: ApiOptions) {
       // should wait that long to see rice. When the Crossmint vault is ready, the
       // global shelf is quoted through Crossmint Agent Checkouts: the catalogue is
       // opencommerce's, the checkout is Crossmint's.
-      const farMerchant = options.registry.has('crossmint') && crossmintVaultOf() !== null ? 'crossmint' : 'opencommerce';
-      if (asked === '' && merchant !== 'opencommerce' && options.registry.has('opencommerce')) {
+      // Channel3 is the discovery shelf the global answer now comes from: it runs
+      // through the Crossmint adapter's catalogue, so its items are crossmint:
+      // links. opencommerce stays the far shelf only when neither is set up.
+      const farMerchant = options.registry.has('crossmint') && (crossmintVaultOf() !== null || options.registry.has('channel3'))
+        ? 'crossmint'
+        : options.registry.has('opencommerce')
+          ? 'opencommerce'
+          : null;
+      if (asked === '' && merchant !== 'opencommerce' && farMerchant !== null) {
         const local = await viaQueue(merchant, () => options.registry.get(merchant).search(searchInput, context))
           .catch(() => null);
         const budget = Number(process.env.COMMERCE_OPENCOMMERCE_SEARCH_SECONDS ?? 15) * 1000;
@@ -3287,7 +3294,19 @@ export function createApiServer(options: ApiOptions) {
 
     if (method === 'GET' && path.startsWith('/v1/items/')) {
       const id = decodeURIComponent(path.slice('/v1/items/'.length));
-      const detail = await options.registry.get(merchantOf(id)).item(id, contextOf(developer.id, null));
+      const detail = await (async () => {
+        const merchant = merchantOf(id);
+        try {
+          return await options.registry.get(merchant).item(id, contextOf(developer.id, null));
+        } catch (error) {
+          // A crossmint: link is read for its variants by the shelf it came from
+          // (Channel3); Crossmint itself prices the link at quote time.
+          if (merchant === 'crossmint' && options.registry.has('channel3')) {
+            return await options.registry.get('channel3').item(id, contextOf(developer.id, null));
+          }
+          throw error;
+        }
+      })();
       send(response, 200, {
         id: detail.id,
         merchant: detail.merchant,
