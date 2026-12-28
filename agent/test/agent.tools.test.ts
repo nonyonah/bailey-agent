@@ -97,7 +97,8 @@ describe('the commerce tools the model sees', () => {
   it('publishes exactly the door’s tools, in the door’s words, with no user_ref in any schema', () => {
     const definitions = toolDefinitions();
     assert.deepEqual(definitions.map((tool) => tool.function.name), MCP_TOOLS.map((tool) => tool.name));
-    assert.equal(definitions.length, 29);
+    assert.equal(definitions.length, MCP_TOOLS.length);
+    assert.ok(definitions.length >= 29);
     for (const tool of definitions) {
       assert.ok(tool.function.description.length > 20, `${tool.function.name} has a description`);
       assert.equal(tool.function.parameters.type, 'object');

@@ -138,4 +138,21 @@ describe('who a WhatsApp number is', () => {
       await clerk.close();
     }
   });
+
+  it('files a Photon person under their channel alias, with the phone number when the handle is one', async () => {
+    const clerk = await fakeClerk();
+    try {
+      const people = new People({ store, clerk: new ClerkPeople({ secretKey: 'sk_test_abc', apiBase: clerk.apiBase }) });
+      const userRef = await people.ensure('photon:imessage:+14155550123', 1000);
+      assert.equal(userRef, 'user_minted_1');
+      const minted = clerk.calls.find((call) => call.method === 'POST');
+      assert.deepEqual(minted?.body, { external_id: 'photon:imessage:+14155550123', phone_number: ['+14155550123'] });
+      // An iMessage email is a handle, not a phone number.
+      await people.ensure('photon:imessage:sam@example.com', 2000);
+      const email = clerk.calls.filter((call) => call.method === 'POST')[1];
+      assert.deepEqual(email?.body, { external_id: 'photon:imessage:sam@example.com' });
+    } finally {
+      await clerk.close();
+    }
+  });
 });

@@ -1,10 +1,14 @@
-# Bailey on WhatsApp
+# Bailey on WhatsApp and iMessage
 
-The WhatsApp door: the Cloud API webhook, who is talking, the model, and the
-commerce tools behind them. It is a Node service beside `commerce/` and calls the
-commerce API with a key, exactly as the MCP door does — the tools the model gets
-are read from commerce's own MCP registry (`MCP_TOOLS`), so the two doors cannot
-drift apart.
+The doors: Meta's WhatsApp Cloud API webhook and Photon's signed webhooks for
+iMessage and WhatsApp, who is talking, the model, and the commerce tools behind
+them. It is a Node service beside `commerce/` and calls the commerce API with a
+key, exactly as the MCP door does — the tools the model gets are read from
+commerce's own MCP registry (`MCP_TOOLS`), so the doors cannot drift apart.
+
+Either channel can run alone or both together: WhatsApp Cloud API is on when
+`WHATSAPP_CLOUD_*` is set, Photon when `PHOTON_*` is set. Both feed the same
+person, session, link policy and commerce tools.
 
 ## What happens to a message
 
@@ -30,6 +34,26 @@ drift apart.
    handled in order, one at a time (`PersonQueue`); two people never wait on each
    other.
 
+## What happens to a Photon message
+
+1. Photon posts `message.received` to `/photon/webhook`. The Standard Webhooks
+   signature (`webhook-id`, `webhook-timestamp`, `webhook-signature`) is checked
+   against the raw body with `PHOTON_WEBHOOK_SECRET`, and a timestamp more than
+   five minutes off is refused; a body that is not signed gets 400 before
+   anything reads it. Photon gets its 200 at once.
+2. The message id is claimed in Postgres (`wa_messages`): a redelivery is not a
+   second message and never buys twice.
+3. The person is resolved to an account under the alias
+   `photon:<platform>:<handle>` (for example `photon:imessage:+14155550123`),
+   with the phone number attached when the handle is one. It is the same Clerk
+   `user_ref` every commerce call is filed under, so a person who wrote on
+   WhatsApp Cloud API before keeps their card, limits and history.
+4. The model runs with the commerce tools and the same link policy as WhatsApp:
+   step links leave as their own message, the model never sees the URL.
+5. The answer goes back into the same Space as the agent user that received it
+   (`spaceId` = `space.id`, `senderId` = `receivedBy.id`), with an idempotency
+   key per message. A typing signal goes first where the channel shows one.
+
 ## What is not in this service
 
 - No approvals: nothing here can approve a purchase, and no link is opened by the
@@ -38,18 +62,23 @@ drift apart.
   templates, and the window rule (`agent/src/whatsapp/window.ts`) says when a
   template is required, but the commerce webhooks that would trigger an order
   update message are not wired to this service yet.
-- No channel other than WhatsApp.
+- No media: a photo, voice note or reaction gets the text-only line.
 
 ## Env
 
 | Variable | Needed | What it is |
 | --- | --- | --- |
-| `WHATSAPP_CLOUD_PHONE_NUMBER_ID` | yes | The number id digits Meta shows for the sender. |
-| `WHATSAPP_CLOUD_ACCESS_TOKEN` | yes | Cloud API access token. |
-| `WHATSAPP_CLOUD_APP_SECRET` | yes | Meta app secret; the webhook signature is checked against it. |
-| `WHATSAPP_CLOUD_VERIFY_TOKEN` | yes | Echoed back when the webhook is subscribed. |
+| `WHATSAPP_CLOUD_PHONE_NUMBER_ID` | for WhatsApp | The number id digits Meta shows for the sender. |
+| `WHATSAPP_CLOUD_ACCESS_TOKEN` | for WhatsApp | Cloud API access token. |
+| `WHATSAPP_CLOUD_APP_SECRET` | for WhatsApp | Meta app secret; the webhook signature is checked against it. |
+| `WHATSAPP_CLOUD_VERIFY_TOKEN` | for WhatsApp | Echoed back when the webhook is subscribed. |
 | `WHATSAPP_CLOUD_API_VERSION` | no | Graph API version, default `v22.0`. |
 | `WHATSAPP_CLOUD_GRAPH_URL` | no | Default `https://graph.facebook.com`; tests point it at a local server. |
+| `PHOTON_PROJECT_ID` | for Photon | The Photon 2.0 project id, `pho_prj_…`. |
+| `PHOTON_API_KEY` | for Photon | Project API key `pho_sk_…` (or account service key `pho_ask_…`) with `project:read`, `project:write` and `platforms:write`. |
+| `PHOTON_WEBHOOK_SECRET` | for Photon | The webhook destination's `whsec_…` signing secret. |
+| `PHOTON_API_BASE` | no | Default `https://api.photon.codes/v1`; tests point it at a local server. |
+| `PHOTON_API_VERSION` | no | Default `2026-07-01`. |
 | `COMMERCE_API_URL` | yes | The commerce API base URL (the same one the MCP server takes). |
 | `COMMERCE_API_KEY` | yes | A commerce developer key (20+ characters). Calls this service makes are counted as `bailey`. |
 | `CLERK_SECRET_KEY` | yes | Clerk Backend API key, for minting or finding the person's account. |
@@ -84,10 +113,41 @@ dynamic suffix, never a whole URL, so the real link sits behind a token stored i
 API takes, and `AGENT_PUBLIC_URL=https://… node scripts/templates.ts` prints all of
 them ready to submit. Submitting and getting them approved is an operator step.
 
+## Photon setup (iMessage and WhatsApp, 25-person pilot)
+
+Photon's Free plan includes 25 shared iMessage assignments and 25 shared
+WhatsApp assignments per project; Pro raises both to 100, and dedicated lines
+(one number anyone can text, no invitation) start on Business. That is the
+25-person test: each tester gets a shared number, texts it first, and Bailey
+replies in that chat.
+
+1. Create a project at `app.beta.photon.codes` and an API key with
+   `project:read`, `project:write` and `platforms:write`. Set
+   `PHOTON_PROJECT_ID` and `PHOTON_API_KEY`.
+2. Register the webhook destination and store the signing secret it returns once:
+
+   ```sh
+   PHOTON_PROJECT_ID=pho_prj_… PHOTON_API_KEY=pho_sk_…      node agent/scripts/photon-webhook.ts https://<agent-host>/photon/webhook bailey
+   # → signing secret: whsec_…  → set PHOTON_WEBHOOK_SECRET
+   ```
+3. Give each tester a line (iMessage by default, or `whatsapp`):
+
+   ```sh
+   PHOTON_PROJECT_ID=pho_prj_… PHOTON_API_KEY=pho_sk_…      node agent/scripts/photon-assign.ts +14155550123 imessage
+   # → assigned number: +14155550188
+   ```
+
+   Send them that number and ask them to text it from the same phone number or
+   Apple Account email. Photon only routes their messages after that first text
+   (`optIn.state: received`); the agent can then reply in the Space.
+4. Start the service with the `PHOTON_*` env above. `GET /healthz` lists the
+   channels that are on.
+
 ## Deployment
 
 `agent/Dockerfile` builds the service with the commerce package's dependencies,
 because it imports the commerce source directly. The service needs its own
 Postgres (or `AGENT_DATABASE_URL` pointing at one), its own env above, and a
-webhook URL of `https://<host>/whatsapp/webhook` subscribed in Meta's app
-settings.
+public HTTPS webhook: `https://<host>/whatsapp/webhook` subscribed in Meta's app
+settings, and `https://<host>/photon/webhook` registered as a Photon destination
+for `message.received`.
