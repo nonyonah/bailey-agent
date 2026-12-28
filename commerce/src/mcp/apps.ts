@@ -425,7 +425,7 @@ export const BAILEY_UI_HTML = `<!doctype html>
   }
 
   function routableItemId(id) {
-    return typeof id === 'string' && /^[a-z][a-z0-9_-]*:/i.test(id);
+    return typeof id === 'string' && /^(chowdeck|konga|jumia|supermart|cinema|opencommerce|crossmint):/i.test(id);
   }
 
   function merchantName(id) {

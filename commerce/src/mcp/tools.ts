@@ -721,7 +721,7 @@ export function createToolHandlers(options: {
       try {
         const detail = await options.client.item(input.item_id);
         const variants = detail.variants ?? [];
-        const routable = variants.filter((variant) => /^[a-z][a-z0-9_-]*:/i.test(variant.id));
+        const routable = variants.filter((variant) => /^(chowdeck|konga|jumia|supermart|cinema|opencommerce|crossmint):/i.test(variant.id));
         return ok({
           ...detail,
           next_step: variants.length > 0

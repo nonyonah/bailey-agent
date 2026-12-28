@@ -83,6 +83,41 @@ describe('the Channel3 discovery shelf', () => {
     assert.equal(detail.variants[0]!.available, true);
     assert.equal(detail.variants[1]!.available, false);
     assert.equal(detail.variants[0]!.price.units, 9995);
+    // The variant id is informational: no merchant prefix, so it is never quoted as an item id.
+    assert.equal(/^(chowdeck|konga|jumia|supermart|cinema|opencommerce|crossmint):/i.test(detail.variants[0]!.id), false);
+    assert.equal(detail.variants[0]!.id, 'Color=Black');
+  });
+
+  it('never compares offers in different currencies directly', () => {
+    const item = channel3Item({
+      title: 'Mixed currency',
+      offers: [
+        { url: 'https://shop.example/ngn', price: { price: 50000, currency: 'NGN' }, availability: 'InStock' },
+        { url: 'https://shop.example/usd', price: { price: 100, currency: 'USD' }, availability: 'InStock' },
+      ],
+    });
+    assert.ok(item);
+    // USD is preferred (the API converts it at the market rate); the naira offer is not compared by raw units.
+    assert.equal(item!.id, 'crossmint:https://shop.example/usd');
+    assert.equal(item!.price.currency, 'USD');
+    const nairaOnly = channel3Item({
+      title: 'Naira only',
+      offers: [
+        { url: 'https://shop.example/ngn-1', price: { price: 50000, currency: 'NGN' }, availability: 'InStock' },
+        { url: 'https://shop.example/ngn-2', price: { price: 45000, currency: 'NGN' }, availability: 'InStock' },
+      ],
+    });
+    assert.equal(nairaOnly!.id, 'crossmint:https://shop.example/ngn-2');
+    assert.equal(nairaOnly!.price.currency, 'NGN');
+  });
+
+  it('keeps the raw shopper reference out of the Channel3 request', async () => {
+    const { seen, impl } = fakeFetch(PRODUCTS);
+    const adapter = new Channel3Adapter({ client: new Channel3Client({ apiKey: 'ch3_test_key', fetchImpl: impl }) });
+    await adapter.search({ query: 'anker', limit: 5 }, { ...CONTEXT, userRef: 'ada@example.com' });
+    assert.equal(seen[0]!.headers['x-user-id'], 'dev_1');
+    assert.equal(seen[0]!.headers['x-conversation-id'], undefined);
+    assert.equal(JSON.stringify(seen[0]!.headers).includes('ada@example.com'), false);
   });
 
   it('skips products with no offer in a currency Bailey can quote', () => {

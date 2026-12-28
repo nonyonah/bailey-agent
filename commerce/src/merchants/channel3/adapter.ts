@@ -45,9 +45,14 @@ function imageOf(images: unknown): string {
   return '';
 }
 
-/** The offer a person would buy: in stock when one is, and the cheapest of those. */
+/**
+ * The offer a person would buy: in stock when one is, and the cheapest of those
+ * in the same currency. Amounts in different currencies are never compared
+ * directly — the API converts a USD price to naira at the market rate, so a
+ * USD offer is preferred when one exists and naira is the fallback.
+ */
 function bestOffer(offers: readonly Channel3Offer[] | undefined): { url: string; price: Money } | null {
-  let best: { url: string; price: Money; score: number } | null = null;
+  const byCurrency = new Map<string, { url: string; price: Money; score: number }>();
   for (const offer of offers ?? []) {
     const url = text(offer?.url);
     if (url === '') continue;
@@ -63,11 +68,13 @@ function bestOffer(offers: readonly Channel3Offer[] | undefined): { url: string;
     }
     const availability = text(offer?.availability);
     const score = availability === 'InStock' ? 0 : availability === 'LimitedAvailability' ? 1 : availability === 'PreOrder' ? 2 : 3;
-    if (best === null || score < best.score || (score === best.score && price.units < best.price.units)) {
-      best = { url, price, score };
+    const best = byCurrency.get(currency);
+    if (best === undefined || score < best.score || (score === best.score && price.units < best.price.units)) {
+      byCurrency.set(currency, { url, price, score });
     }
   }
-  return best === null ? null : { url: best.url, price: best.price };
+  const preferred = byCurrency.get('USD') ?? byCurrency.get('NGN') ?? [...byCurrency.values()][0];
+  return preferred === undefined ? null : { url: preferred.url, price: preferred.price };
 }
 
 export function channel3Item(product: Channel3Product): SearchItem | null {
@@ -90,7 +97,7 @@ export function channel3Item(product: Channel3Product): SearchItem | null {
   };
 }
 
-function variantsOf(product: Channel3Product, productUrl: string, price: Money): readonly Variant[] {
+function variantsOf(product: Channel3Product, price: Money): readonly Variant[] {
   const options = product?.variants?.options;
   if (!Array.isArray(options)) return [];
   const variants: Variant[] = [];
@@ -99,10 +106,11 @@ function variantsOf(product: Channel3Product, productUrl: string, price: Money):
       const label = text(value?.label);
       if (label === '') continue;
       const name = text(option?.name);
-      // A Channel3 variant names a style; its own product id is not a store URL,
-      // so the checkout still asks for the style and the chip stays informational.
+      // A Channel3 variant names a style, not a store URL: the id carries no
+      // merchant prefix, so the checkout still asks for the style and the chip
+      // stays informational.
       variants.push({
-        id: `${productUrl}#${encodeURIComponent(name || 'style')}=${encodeURIComponent(label)}`,
+        id: `${encodeURIComponent(name || 'style')}=${encodeURIComponent(label)}`,
         title: name ? `${name}: ${label}` : label,
         price,
         available: value?.available !== false && text(value?.available) !== 'OutOfStock' && text(value?.available) !== 'SoldOut',
@@ -124,8 +132,8 @@ export class Channel3Adapter implements MerchantAdapter {
   readonly allowlist: readonly string[] = [];
   readonly baskets = false;
   readonly #client: Channel3Client;
-  /** The last shelf per person, so an item read shows what the search showed. */
-  readonly #shelves = new Map<string, readonly Channel3Product[]>();
+  /** Products seen in recent searches, by offer url, so an item read needs no shopper context. */
+  readonly #products = new Map<string, Channel3Product>();
 
   constructor(options: Channel3AdapterOptions) {
     this.#client = options.client;
@@ -133,17 +141,23 @@ export class Channel3Adapter implements MerchantAdapter {
 
   async search(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
     const limit = Math.min(Math.max(input.limit || 10, 1), 30);
+    // The salted user id is the only identity Channel3 sees; the raw reference
+    // (an email or phone) never leaves this service.
     const products = await this.#client.search({
       query: input.query,
       limit,
       ...(context.userId ? { userId: context.userId } : {}),
-      ...(context.userRef ? { conversationId: context.userRef.slice(0, 64) } : {}),
     });
-    if (this.#shelves.size > 200) {
-      const oldest = this.#shelves.keys().next().value;
-      if (oldest !== undefined) this.#shelves.delete(oldest);
+    for (const product of products) {
+      for (const offer of product.offers ?? []) {
+        const url = text(offer?.url);
+        if (url !== '') this.#products.set(url, product);
+      }
     }
-    this.#shelves.set(context.userId || 'guest', products);
+    if (this.#products.size > 2000) {
+      const oldest = this.#products.keys().next().value;
+      if (oldest !== undefined) this.#products.delete(oldest);
+    }
     const items = products.map(channel3Item).filter((item): item is SearchItem => item !== null).slice(0, limit);
     return {
       items,
@@ -154,10 +168,9 @@ export class Channel3Adapter implements MerchantAdapter {
     };
   }
 
-  async item(id: string, context: MerchantContext): Promise<ItemDetail> {
+  async item(id: string, _context: MerchantContext): Promise<ItemDetail> {
     const url = id.startsWith('crossmint:') ? id.slice('crossmint:'.length) : id;
-    const shelf = this.#shelves.get(context.userId || 'guest') ?? [];
-    const product = shelf.find((entry) => (entry.offers ?? []).some((offer) => text(offer?.url) === url));
+    const product = this.#products.get(url);
     if (!product) {
       throw new CommerceError('not_found', 'Channel3 has not listed this product in a recent search; search for it again', { url });
     }
@@ -170,7 +183,7 @@ export class Channel3Adapter implements MerchantAdapter {
       price: mapped.price,
       image: mapped.image,
       url: mapped.url,
-      variants: variantsOf(product, url, mapped.price),
+      variants: variantsOf(product, mapped.price),
       addOns: [],
     };
   }
