@@ -1219,6 +1219,9 @@ export function createApiServer(options: ApiOptions) {
           return;
         }
         if (!vault) throw new CommerceError('merchant_unsupported', 'the card vault is not configured on this deployment');
+        // Crossmint registers a card for Order Intents with the buyer's country:
+        // the one they saved here is the one to offer on the page.
+        const location = await store.userLocation(link.userRefHash).catch(() => null);
         send(response, 200, {
           client_key: vault.clientKey,
           jwt: await vault.userToken(link.userRefHash),
@@ -1226,6 +1229,7 @@ export function createApiServer(options: ApiOptions) {
           // The URL the Crossmint console's custom JWT auth must point at, so a
           // page that cannot verify the token can name it instead of guessing.
           jwks_url: `${originOf(request)}/.well-known/jwks.json`,
+          ...(location && /^[A-Za-z]{2}$/.test(location.country) ? { country_code: location.country.toUpperCase() } : {}),
         });
         return;
       }
@@ -3844,9 +3848,7 @@ export function createApiServer(options: ApiOptions) {
                 }
               : terms.paymentMethod === 'vaulted_card'
                 ? {
-                    next_step: terms.merchant === 'konga' && mode === 'browser'
-                      ? 'The vault card pays this order at Konga\'s own checkout: call POST /v1/orders/:id/pay-card, which drives Konga\'s checkout and returns the vault\'s own approval link when one is needed. Send that link to the person; nothing is charged before they approve it there.'
-                      : 'The vault card pays this order and the vault approves it: call POST /v1/orders/:id/pay-vault, which drives the store and returns the vault\'s own approval link. Send that link to the person; nothing is charged before they approve it there.',
+                    next_step: 'The vault card pays this order and the vault approves it: call POST /v1/orders/:id/pay-vault, which drives the store and returns the vault\'s own approval link. Send that link to the person; nothing is charged before they approve it there.',
                   }
                 : {
                     next_step: 'No approval page is opened for this order: call POST /v1/orders/:id/place to place it. The person pays from their own account or on the provider\'s own page; nothing is charged before they do.',
@@ -4017,8 +4019,9 @@ export function createApiServer(options: ApiOptions) {
       const id = payCardMatch[1] as string;
       const order = await store.order(developer.id, id);
       assertOpen(order, 'be paid');
-      if (order.merchant === 'jumia') {
-        throw new CommerceError('merchant_unsupported', 'Jumia is paid by the person on its own page: call POST /v1/orders/:id/place to fill the cart, then send them the cart link to log in and pay there.', {
+      if (order.merchant === 'konga' || order.merchant === 'jumia') {
+        const label = order.merchant === 'konga' ? 'Konga' : 'Jumia';
+        throw new CommerceError('merchant_unsupported', `${label} is paid by the person on its own page: call POST /v1/orders/:id/place to fill the cart, then send them the cart link to log in and pay there.`, {
           order_id: id,
         });
       }
@@ -4376,13 +4379,9 @@ export function createApiServer(options: ApiOptions) {
 
       const body = await readBody(request);
       if (method === 'POST') assertOpen(order, 'be paid');
-      if (method === 'POST' && order.merchant === 'jumia') {
-        throw new CommerceError('merchant_unsupported', 'Jumia is paid by the person on its own page: call POST /v1/orders/:id/place to fill the cart, then send them the cart link to log in and pay there.', {
-          order_id: id,
-        });
-      }
-      if (method === 'POST' && order.merchant === 'konga') {
-        throw new CommerceError('merchant_unsupported', 'Konga is paid by the person on its own page (handoff) or by card at its own checkout (browser): call POST /v1/orders/:id/pay-card for a browser order, or POST /v1/orders/:id/place for a handoff cart.', {
+      if (method === 'POST' && (order.merchant === 'konga' || order.merchant === 'jumia')) {
+        const label = order.merchant === 'konga' ? 'Konga' : 'Jumia';
+        throw new CommerceError('merchant_unsupported', `${label} is paid by the person on its own page: call POST /v1/orders/:id/place to fill the cart, then send them the cart link to log in and pay there.`, {
           order_id: id,
         });
       }
