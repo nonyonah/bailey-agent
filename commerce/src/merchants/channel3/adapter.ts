@@ -155,6 +155,8 @@ export class Channel3Adapter implements MerchantAdapter {
       query: input.query,
       limit,
       ...(context.userId ? { userId: context.userId } : {}),
+      ...(context.country ? { country: context.country } : {}),
+      ...(context.currency ? { currency: context.currency } : {}),
     });
     for (const product of products) {
       for (const offer of product.offers ?? []) {

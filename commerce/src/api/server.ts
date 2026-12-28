@@ -516,13 +516,55 @@ export function createApiServer(options: ApiOptions) {
     ref: string | null,
     city?: string,
     device: 'desktop' | 'mobile' = 'desktop',
+    extra: { country?: string; currency?: string; address?: string } = {},
   ): MerchantContext => ({
     userId: store.userRefHash(ref ?? developerId, options.userSalt),
     city: city ?? 'Lagos',
     device,
+    ...(extra.country ? { country: extra.country } : {}),
+    ...(extra.currency ? { currency: extra.currency } : {}),
+    ...(extra.address ? { address: extra.address } : {}),
     // Named in a refusal, never in a read: what a connection was filed under.
     userRef: ref,
   });
+
+  // A country as a person says it ("Nigeria", "NG") to the ISO code the shelves
+  // and the global catalogue read. Unknown names stay empty rather than guessed.
+  const COUNTRY_CODES: Record<string, string> = {
+    nigeria: 'NG', ghana: 'GH', kenya: 'KE', 'south africa': 'ZA', egypt: 'EG', tanzania: 'TZ', uganda: 'UG',
+    rwanda: 'RW', cameroon: 'CM', 'ivory coast': 'CI', "côte d'ivoire": 'CI', senegal: 'SN', ethiopia: 'ET',
+    zambia: 'ZM', zimbabwe: 'ZW', botswana: 'BW', namibia: 'NA', malawi: 'MW', mozambique: 'MZ', angola: 'AO',
+    'united states': 'US', 'united states of america': 'US', usa: 'US', 'united kingdom': 'GB', uk: 'GB',
+    'great britain': 'GB', england: 'GB', canada: 'CA', australia: 'AU', 'new zealand': 'NZ', ireland: 'IE',
+    germany: 'DE', france: 'FR', netherlands: 'NL', spain: 'ES', italy: 'IT', portugal: 'PT', belgium: 'BE',
+    switzerland: 'CH', austria: 'AT', sweden: 'SE', norway: 'NO', denmark: 'DK', finland: 'FI', poland: 'PL',
+    'czech republic': 'CZ', czechia: 'CZ', greece: 'GR', turkey: 'TR', 'türkiye': 'TR', russia: 'RU', ukraine: 'UA',
+    'united arab emirates': 'AE', uae: 'AE', 'saudi arabia': 'SA', india: 'IN', pakistan: 'PK', bangladesh: 'BD',
+    china: 'CN', japan: 'JP', 'south korea': 'KR', singapore: 'SG', malaysia: 'MY', indonesia: 'ID',
+    philippines: 'PH', thailand: 'TH', vietnam: 'VN', brazil: 'BR', mexico: 'MX', argentina: 'AR', chile: 'CL',
+    colombia: 'CO', peru: 'PE',
+  };
+  const countryCodeOf = (value: string): string => {
+    const raw = value.trim().toLowerCase();
+    if (raw === '') return '';
+    if (/^[a-z]{2}$/.test(raw)) return raw.toUpperCase();
+    return COUNTRY_CODES[raw] ?? '';
+  };
+  // The money a country spends, for the shelves that price in a local currency.
+  // An unknown country leaves it empty so the shelf infers it from the country.
+  const CURRENCY_BY_COUNTRY: Record<string, string> = {
+    NG: 'NGN', GH: 'GHS', KE: 'KES', ZA: 'ZAR', EG: 'EGP', TZ: 'TZS', UG: 'UGX', RW: 'RWF', CM: 'XAF', CI: 'XOF',
+    SN: 'XOF', ET: 'ETB', ZM: 'ZMW', ZW: 'USD', BW: 'BWP', NA: 'NAD', MW: 'MWK', MZ: 'MZN', AO: 'AOA',
+    US: 'USD', GB: 'GBP', CA: 'CAD', AU: 'AUD', NZ: 'NZD', IE: 'EUR', DE: 'EUR', FR: 'EUR', NL: 'EUR', ES: 'EUR',
+    IT: 'EUR', PT: 'EUR', BE: 'EUR', AT: 'EUR', FI: 'EUR', GR: 'EUR', CH: 'CHF', SE: 'SEK', NO: 'NOK', DK: 'DKK',
+    PL: 'PLN', CZ: 'CZK', TR: 'TRY', RU: 'RUB', UA: 'UAH', AE: 'AED', SA: 'SAR', IN: 'INR', PK: 'PKR', BD: 'BDT',
+    CN: 'CNY', JP: 'JPY', KR: 'KRW', SG: 'SGD', MY: 'MYR', ID: 'IDR', PH: 'PHP', TH: 'THB', VN: 'VND',
+    BR: 'BRL', MX: 'MXN', AR: 'ARS', CL: 'CLP', CO: 'COP', PE: 'PEN',
+  };
+  const currencyOf = (code: string): string => CURRENCY_BY_COUNTRY[code] ?? '';
+  // The shelves that deliver inside Nigeria only: a person elsewhere is not
+  // shown their empty results, and naming one says why instead.
+  const NIGERIAN_SHELVES = new Set(['chowdeck', 'konga', 'supermart', 'cinema', 'jumia']);
 
   /**
    * The context an order was made in, read from the order itself: its own
@@ -732,6 +774,9 @@ export function createApiServer(options: ApiOptions) {
   // One-time password relay for browser sign-ins: memory only, five minutes, one claim.
   const signin = new SigninRelay();
   const storeSignin = new StoreSigninRelay();
+  // Jumia is switched off on this deployment until its bot wall is solved: it is
+  // not registered, not searched, and its sign-in links are refused.
+  const jumiaEnabled = (): boolean => (process.env.JUMIA_ENABLED ?? '').trim().toLowerCase() === 'true';
   // Swaps wait here between quote and signature: a base64 transaction and ten minutes.
   const swaps = new JupiterSwaps();
   // When a Privy Solana wallet is configured the agent signs; otherwise the person's own wallet does.
@@ -1012,12 +1057,17 @@ export function createApiServer(options: ApiOptions) {
     const storeSigninCreate = /^\/v1\/sessions\/(konga|jumia)\/signin$/.exec(path);
     if (method === 'POST' && storeSigninCreate) {
       const merchant = storeSigninCreate[1] as StoreSigninMerchant;
+      if (merchant === 'jumia' && !jumiaEnabled()) {
+        throw new CommerceError('merchant_blocked', 'Jumia is switched off on this deployment while its bot wall is unsolved');
+      }
       const label = merchant === 'konga' ? 'Konga' : 'Jumia';
       const body = await readBody(request);
       const ref = userRefOf(body, true) as string;
       const userRefHash = store.userRefHash(ref, options.userSalt);
       const city = typeof body.city === 'string' && body.city.trim() !== '' ? body.city.trim().slice(0, 80) : 'Lagos';
-      const device = body.device === 'mobile' ? 'mobile' : 'desktop';
+      // A store login belongs to the account, not a viewport: the sign-in runs on
+      // the desktop site and the saved session resumes on any device or city.
+      const device = 'desktop' as const;
       const entry = storeSignin.create({ merchant, token: randomBytes(16).toString('hex'), userRefHash, city, device, at });
       send(response, 200, {
         merchant,
@@ -1030,6 +1080,9 @@ export function createApiServer(options: ApiOptions) {
     const storeSigninMatch = /^\/signin\/(konga|jumia)\/([a-f0-9]{32})(\/data)?$/.exec(path);
     if (storeSigninMatch) {
       const merchant = storeSigninMatch[1] as StoreSigninMerchant;
+      if (merchant === 'jumia' && !jumiaEnabled()) {
+        throw new CommerceError('merchant_blocked', 'Jumia is switched off on this deployment while its bot wall is unsolved');
+      }
       const label = merchant === 'konga' ? 'Konga' : 'Jumia';
       const token = storeSigninMatch[2] as string;
       // The page itself is the React app; it reads the link's state from /data.
@@ -3153,7 +3206,7 @@ export function createApiServer(options: ApiOptions) {
       // Jumia stays out of the rotation until its bot wall is solved: every browser
       // profile we have is challenged, so it answers with a wall rather than a shelf.
       // Set JUMIA_ENABLED=true to put it back in.
-      if (merchant === 'jumia' && (process.env.JUMIA_ENABLED ?? '').trim().toLowerCase() !== 'true') {
+      if (merchant === 'jumia' && !jumiaEnabled()) {
         throw new CommerceError('merchant_blocked', 'Jumia is switched off on this deployment while its bot wall is unsolved; searching Chowdeck instead', { merchant: 'chowdeck' });
       }
       const ref = userRefOf(body, false);
@@ -3165,7 +3218,73 @@ export function createApiServer(options: ApiOptions) {
       // a city alone is an outline it prices nothing against.
       const address = typeof body.address === 'string' ? body.address.trim() : '';
       if (address.length > 200) throw new CommerceError('invalid_input', 'address must be 200 characters or fewer');
-      if (merchant === 'supermart') {
+      const country = typeof body.country === 'string' ? body.country.trim() : '';
+      if (country.length > 60) throw new CommerceError('invalid_input', 'country must be 60 characters or fewer');
+      const state = typeof body.state === 'string' ? body.state.trim() : '';
+      if (state.length > 80) throw new CommerceError('invalid_input', 'state must be 80 characters or fewer');
+      const area = typeof body.area === 'string' ? body.area.trim() : '';
+      if (area.length > 120) throw new CommerceError('invalid_input', 'area must be 120 characters or fewer');
+      // The person's location is remembered per salted user hash, so a later search
+      // does not ask again. What they pass now wins over what was saved.
+      const userHash = ref ? store.userRefHash(ref, options.userSalt) : null;
+      const saved = userHash ? await store.userLocation(userHash).catch(() => null) : null;
+      if (userHash && (country !== '' || city !== '' || state !== '' || area !== '' || address !== '')) {
+        await store
+          .saveUserLocation({ userRefHash: userHash, location: { country, city, state, area, address }, at })
+          .catch(() => undefined);
+      }
+      const where = {
+        country: country || saved?.country || '',
+        city: city || saved?.city || '',
+        state: state || saved?.state || '',
+        area: area || saved?.area || '',
+        address: address || saved?.address || '',
+      };
+      const countryCode = countryCodeOf(where.country);
+      const outsideNigeria = countryCode !== '' && countryCode !== 'NG';
+      const currency = currencyOf(countryCode);
+      // A search without a location would have to guess Lagos, and a guess is wrong
+      // everywhere else. Ask once, remember the answer, and never run unlocalized.
+      if (!flight && !hotel) {
+        if (where.city === '' && where.country === '') {
+          if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
+          send(response, 200, {
+            items: [],
+            cached: false,
+            merchant,
+            location_required: true,
+            missing: ['location'],
+            ask: 'Where are you located (city and country, plus street/area if you want local delivery)?',
+            next_step:
+              'Ask the person where they are located — city and country, plus their street and area if they want local delivery — then call search again with city, country and address. Do not assume Lagos or any other city.',
+          });
+          return;
+        }
+        if (outsideNigeria && NIGERIAN_SHELVES.has(asked)) {
+          throw new CommerceError(
+            'merchant_blocked',
+            `${asked} delivers in Nigeria only, and the person's location is outside Nigeria; search the global shelf instead`,
+            { merchant: 'crossmint' },
+          );
+        }
+        // The local shelves deliver inside Nigeria, so a city is needed before they
+        // run; a global-only search needs no city.
+        const localAsked = asked === '' || NIGERIAN_SHELVES.has(asked);
+        if (localAsked && !outsideNigeria && where.city === '') {
+          if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
+          send(response, 200, {
+            items: [],
+            cached: false,
+            merchant,
+            location_required: true,
+            missing: ['city'],
+            ask: 'Which city are you in?',
+            next_step: 'Ask which city the person is in, then call search again with city. Do not assume Lagos or any other city.',
+          });
+          return;
+        }
+      }
+      if (merchant === 'supermart' && !outsideNigeria) {
         const result = await searchSupermart(query, typeof body.limit === 'number' ? body.limit : 10);
         if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
         send(response, 200, {
@@ -3183,16 +3302,20 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
-      // A missing city stays missing for a cinema. Filling Lagos here would list
-      // Lagos branches before the adapter can ask which city they meant.
-      const context = contextOf(developer.id, ref, city === '' ? (merchant === 'cinema' ? '' : undefined) : city);
+      // The location travels with every shelf: the local ones deliver to it, and the
+      // global ones use the country and currency so offers match where they are.
+      const context = contextOf(developer.id, ref, where.city, 'desktop', {
+        ...(countryCode ? { country: countryCode } : {}),
+        ...(currency ? { currency } : {}),
+        ...(where.address ? { address: where.address } : {}),
+      });
       const searchInput = {
         query: flight || hotel
           ? travelAsk({ query, origin, destination, departureDate, adults, city, checkIn, checkOut })
           : query,
         category: typeof body.category === 'string' ? body.category : undefined,
         limit: typeof body.limit === 'number' ? body.limit : 10,
-        ...(address !== '' ? { address } : {}),
+        ...(where.address !== '' ? { address: where.address } : {}),
         ...(origin !== '' ? { origin } : {}),
         ...(destination !== '' ? { destination } : {}),
         ...(departureDate !== '' ? { departureDate } : {}),
@@ -3223,14 +3346,19 @@ export function createApiServer(options: ApiOptions) {
           ? options.registry.get(farMerchant).search(searchInput, context)
           : viaQueue(farMerchant, () => options.registry.get(farMerchant).search(searchInput, context));
         const ratePromise = ngnPerUsd();
+        // A person outside Nigeria is not shown the Nigerian shelves: their local
+        // shelf is the global one.
+        const localWork = outsideNigeria
+          ? Promise.resolve(null)
+          : viaQueue(merchant, () => options.registry.get(merchant).search(searchInput, context)).catch(() => null);
         const [local, far] = await Promise.all([
-          viaQueue(merchant, () => options.registry.get(merchant).search(searchInput, context)).catch(() => null),
+          localWork,
           within(farWork, Number.isFinite(budget) && budget > 0 ? budget : 15_000),
         ]);
         // The local shelf states the money the person actually spends, so its
         // currency is what the global shelf is converted into. The store's own
         // number travels beside it, so nothing is hidden by the conversion.
-        const localCurrency = local?.items[0]?.price.currency ?? 'NGN';
+        const localCurrency = local?.items[0]?.price.currency ?? (currency || 'NGN');
         const rate = await ratePromise;
         const priced = (item: SearchItem): { item: SearchItem; original?: Money } => {
           if (item.price.currency !== 'USD' || localCurrency !== 'NGN' || !Number.isFinite(rate) || rate <= 0) {
@@ -3245,7 +3373,8 @@ export function createApiServer(options: ApiOptions) {
           ...(local?.items ?? []).map((item) => ({ item })),
           ...(far.ok ? far.value.items.map(priced) : []),
         ];
-        if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
+        const answeredBy = outsideNigeria ? farMerchant : merchant;
+        if (ref) report(developer.id, client, ref, 'search', answeredBy, null, null);
         send(response, 200, {
           items: merged.map(({ item, original }) => ({
             id: item.id,
@@ -3257,9 +3386,11 @@ export function createApiServer(options: ApiOptions) {
             url: item.url,
           })),
           cached: (local?.cached ?? false) || (far.ok ? far.value.cached : false),
-          merchant,
+          merchant: answeredBy,
           sources: [
-            { merchant, count: local?.items.length ?? 0, ...(local === null ? { failed: true } : {}) },
+            ...(outsideNigeria
+              ? []
+              : [{ merchant, count: local?.items.length ?? 0, ...(local === null ? { failed: true } : {}) }]),
             { merchant: farMerchant, count: far.ok ? far.value.items.length : 0, ...(far.ok ? {} : { timed_out: true }) },
           ],
           ...(merged.length === 0 ? { note: 'neither shelf matched that query; try a product word (rice, milk, tomatoes) or name the store' } : {}),

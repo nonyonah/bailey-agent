@@ -300,6 +300,15 @@ export class Run {
   async saveSession(ttlSeconds: number, options: { signedIn?: boolean } = {}): Promise<boolean> {
     if (options.signedIn !== undefined) this.#signedIn = options.signedIn;
     if (!this.#store || !this.contextInfo.saveSession) return false;
+    // A guest run must never overwrite a login the person already saved: the
+    // guest cart is not theirs and would cost them the signed-in session.
+    if (!this.#signedIn) {
+      const existing = await this.#store.load(this.contextInfo.userId).catch(() => null);
+      if (existing?.signedIn === true) {
+        await this.audit('session_save_skipped', { reason: 'a signed-in session is already saved' });
+        return false;
+      }
+    }
     const state = await this.context.storageState();
     await this.#store.save(this.contextInfo.userId, {
       state,
@@ -394,10 +403,14 @@ export class PlaywrightProvider implements BrowserProvider {
     let browserContext: BrowserContext | undefined;
     try {
       const saved = this.#options.store && context.saveSession ? await this.#options.store.load(context.userId) : null;
-      if (saved && (saved.city !== context.city || saved.device !== context.device)) {
+      // A login belongs to the person's account, not to a viewport or a city: a
+      // signed-in session is resumed wherever they are. A guest cart is per city
+      // and device, so a guest session that does not match is dropped.
+      const usable =
+        saved && (saved.signedIn === true || (saved.city === context.city && saved.device === context.device)) ? saved : null;
+      if (saved && usable === null) {
         await this.#options.store?.delete(context.userId);
       }
-      const usable = saved && saved.city === context.city && saved.device === context.device ? saved : null;
       browserContext = await browser.newContext({
         ...DEVICE[context.device],
         locale: 'en-NG',

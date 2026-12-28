@@ -34,6 +34,9 @@ function fakePage(options: { outcome: Outcome; startUrl?: string }) {
     },
     async waitForLoadState() {},
     async waitForTimeout() {},
+    async waitForFunction() {
+      return true;
+    },
     locator(selector: string) {
       const self = this;
       const isCode = selector.includes('one-time-code');
@@ -350,27 +353,40 @@ describe('the Konga sign-in link over the API', async () => {
     assert.equal(last?.input.resumeUrl, 'https://www.konga.com/account/login/otp');
   });
 
-  it('makes a Jumia sign-in link on the same page and signs in with it', async () => {
+  it('refuses a Jumia sign-in link while Jumia is switched off', async () => {
     const made = await post('/v1/sessions/jumia/signin', { user_ref: 'photon:+2348000000000' });
-    assert.equal(made.status, 200);
-    const link = (await made.json()) as { merchant: string; signin_url: string; instruction: string };
-    assert.equal(link.merchant, 'jumia');
-    assert.match(link.signin_url, /^https:\/\/review\.bailey\.test\/signin\/jumia\/[a-f0-9]{32}$/);
-    assert.match(link.instruction, /Jumia/);
-    const token = link.signin_url.split('/').pop() as string;
+    assert.equal(made.status, 403);
+    const body = (await made.json()) as { error: string; message: string };
+    assert.equal(body.error, 'merchant_blocked');
+    assert.match(body.message, /Jumia is switched off/);
+  });
 
-    const page = await fetch(`${baseUrl}/signin/jumia/${token}`);
-    assert.equal(page.status, 200);
-    assert.match(await page.text(), /<div id="root">/);
+  it('makes a Jumia sign-in link on the same page and signs in with it when Jumia is turned on', async () => {
+    process.env.JUMIA_ENABLED = 'true';
+    try {
+      const made = await post('/v1/sessions/jumia/signin', { user_ref: 'photon:+2348000000000' });
+      assert.equal(made.status, 200);
+      const link = (await made.json()) as { merchant: string; signin_url: string; instruction: string };
+      assert.equal(link.merchant, 'jumia');
+      assert.match(link.signin_url, /^https:\/\/review\.bailey\.test\/signin\/jumia\/[a-f0-9]{32}$/);
+      assert.match(link.instruction, /Jumia/);
+      const token = link.signin_url.split('/').pop() as string;
 
-    const signed = await post(`/signin/jumia/${token}`, { username: 'ada@example.com', password: 'secret' });
-    assert.equal(signed.status, 200);
-    const body = (await signed.json()) as { signed_in: boolean; merchant: string };
-    assert.equal(body.signed_in, true);
-    assert.equal(body.merchant, 'jumia');
-    const last = calls.at(-1);
-    assert.equal(last?.input.username, 'ada@example.com');
-    assert.equal(last?.context.city, 'Lagos');
+      const page = await fetch(`${baseUrl}/signin/jumia/${token}`);
+      assert.equal(page.status, 200);
+      assert.match(await page.text(), /<div id="root">/);
+
+      const signed = await post(`/signin/jumia/${token}`, { username: 'ada@example.com', password: 'secret' });
+      assert.equal(signed.status, 200);
+      const body = (await signed.json()) as { signed_in: boolean; merchant: string };
+      assert.equal(body.signed_in, true);
+      assert.equal(body.merchant, 'jumia');
+      const last = calls.at(-1);
+      assert.equal(last?.input.username, 'ada@example.com');
+      assert.equal(last?.context.city, 'Lagos');
+    } finally {
+      delete process.env.JUMIA_ENABLED;
+    }
   });
 
   it('refuses wrong details and expired links', async () => {

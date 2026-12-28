@@ -1,6 +1,7 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -9,8 +10,10 @@ import { chromium, type Browser } from 'playwright';
 import { KongaAdapter, kongaItemFromUrl } from '../src/merchants/konga/adapter.ts';
 import { kongaItemId, kongaProductPath, parseCard, parseCart, parseProduct } from '../src/merchants/konga/parse.ts';
 import { PlaywrightProvider, SessionStore } from '../src/browser/session.ts';
-import { MemorySearchCache } from '../src/core/merchant.ts';
+import { AdapterRegistry, MemorySearchCache } from '../src/core/merchant.ts';
 import { parseMoney } from '../src/core/money.ts';
+import { Store } from '../src/core/store.ts';
+import { createApiServer } from '../src/api/server.ts';
 import type { CardVault } from '../src/payments/vault.ts';
 import type { StoredOrder } from '../src/core/store.ts';
 
@@ -70,6 +73,20 @@ const checkoutPage = () =>
     </form>
   </body></html>`;
 
+const loginPage = () =>
+  `<!doctype html><html><head><title>Login | Konga</title></head><body>
+    <form method="post" action="/account/login">
+      <input id="username" name="username" autocomplete="username" />
+      <input id="password" name="password" type="password" autocomplete="current-password" />
+      <button type="submit">Login</button>
+    </form>
+  </body></html>`;
+
+const accountPage = () =>
+  `<!doctype html><html><head><title>My Account | Konga</title></head><body>
+    <div>My Account</div><div>Sign out</div>
+  </body></html>`;
+
 function adapter(cache = new MemorySearchCache()) {
   return new KongaAdapter({ provider, origin, cache, cacheTtlSeconds: 900, readTimeoutMs: 2_000, productTimeoutMs: 2_000 });
 }
@@ -127,6 +144,18 @@ before(async () => {
     const signedIn = (request.headers.cookie ?? '').includes('konga-session=yes');
     if (url.pathname === '/cart') return send(cartPage(!signedIn));
     if (url.pathname === '/checkout') return send(checkoutPage());
+    if (url.pathname === '/account/login') {
+      if (request.method === 'POST') {
+        response.writeHead(302, {
+          'set-cookie': 'konga-session=yes; Path=/; HttpOnly; SameSite=Lax',
+          location: '/account',
+        });
+        response.end();
+        return;
+      }
+      return send(loginPage());
+    }
+    if (url.pathname === '/account') return send(accountPage());
     if (url.pathname.startsWith('/product/')) {
       if (url.pathname.includes('out-of-stock')) {
         return send(
@@ -633,5 +662,81 @@ describe('konga adapter over a local store', async () => {
     assert.match(konga.loginHandoff().url, /\/account\/login$/);
     assert.match(konga.loginHandoff().instructions, /Never send a password, PIN or one-time code/i);
     assert.doesNotMatch(konga.loginHandoff().instructions, /export the browser storage state/i);
+  });
+});
+
+describe('konga sign-in through the API', async () => {
+  it('resumes a session signed in on mobile for a desktop handoff buy', async () => {
+    const konga = adapter();
+    const registry = new AdapterRegistry();
+    registry.register(konga);
+    const db = new Store(path.join(directory, 'api.db'));
+    const developer = await db.registerDeveloper({ name: 'Konga API', testMode: true });
+    const caps = {
+      perOrder: parseMoney('500000.00', 'NGN'),
+      daily: parseMoney('1000000.00', 'NGN'),
+      weekly: parseMoney('2000000.00', 'NGN'),
+      monthly: parseMoney('5000000.00', 'NGN'),
+    };
+    const api = createApiServer({
+      store: db,
+      registry,
+      userSalt: 'u'.repeat(40),
+      approvalSecret: 'a'.repeat(40),
+      reviewBaseUrl: 'https://review.bailey.test',
+      caps: () => caps,
+    });
+    await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
+    const post = (pathname: string, body: unknown) =>
+      fetch(`${base}${pathname}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': developer.apiKey },
+        body: JSON.stringify(body),
+      });
+    try {
+      const userRef = 'photon:+2348000000000';
+      // The sign-in link is made with device: 'mobile' and a city the buy will not
+      // name; the login belongs to the account, so the desktop handoff buy resumes it.
+      const made = await post('/v1/sessions/konga/signin', { user_ref: userRef, city: 'Lagos', device: 'mobile' });
+      assert.equal(made.status, 200, await made.clone().text());
+      const link = (await made.json()) as { signin_url: string };
+      const token = link.signin_url.split('/').pop() as string;
+      const signed = await post(`/signin/konga/${token}`, { username: 'ada@example.com', password: 'secret' });
+      const signedText = await signed.clone().text();
+      assert.equal(signed.status, 200, signedText);
+      assert.equal((JSON.parse(signedText) as { signed_in: boolean }).signed_in, true);
+
+      const quoted = await post('/v1/quote', {
+        item_id: 'konga:qasa-high-power-blender-and-grinder-2l-6665365',
+        mode: 'handoff',
+        delivery: { type: 'coordinates', latitude: 6.5, longitude: 7.5 },
+        user_ref: userRef,
+      });
+      const quotedText = await quoted.clone().text();
+      assert.equal(quoted.status, 200, quotedText);
+      const quote = JSON.parse(quotedText) as { quote_id: string };
+
+      const ordered = await post('/v1/orders', {
+        quote_id: quote.quote_id,
+        max_spend: { amount: '500000.00', currency: 'NGN' },
+        idempotency_key: 'konga-signin-mobile-1',
+        user_ref: userRef,
+      });
+      const orderedText = await ordered.clone().text();
+      assert.equal(ordered.status, 201, orderedText);
+      const order = JSON.parse(orderedText) as { order_id: string };
+
+      const placed = await post(`/v1/orders/${order.order_id}/place`, {});
+      const placedText = await placed.clone().text();
+      assert.equal(placed.status, 200, placedText);
+      const placedBody = JSON.parse(placedText) as { status: string; cart_url?: string; login_required?: boolean };
+      assert.equal(placedBody.login_required, undefined, 'the signed-in session was resumed, not refused');
+      assert.equal(placedBody.status, 'awaiting_payment');
+      assert.equal(placedBody.cart_url, `${origin}/cart`);
+    } finally {
+      await new Promise<void>((resolve) => api.close(() => resolve()));
+      await db.close();
+    }
   });
 });

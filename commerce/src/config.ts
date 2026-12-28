@@ -376,17 +376,22 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
 
   const affiliate = jforceFromEnv(env);
   const registry = new AdapterRegistry();
-  registry.register(
-    new JumiaAdapter({
-      provider,
-      origin: env.COMMERCE_JUMIA_ORIGIN ?? 'https://www.jumia.com.ng',
-      cacheTtlSeconds: Number(env.COMMERCE_SEARCH_CACHE_SECONDS ?? 900),
-      quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
-      screenshotsDir: path.join(root, 'screenshots'),
-      sessionTtlSeconds: Number(env.COMMERCE_SESSION_TTL_SECONDS ?? 43_200),
-      affiliate,
-    }),
-  );
+  // Jumia stays out of the registry until its bot wall is solved: every browser
+  // profile we have is challenged, so it is not offered, searched, quoted or
+  // ordered. Set JUMIA_ENABLED=true to put it back in.
+  if ((env.JUMIA_ENABLED ?? '').trim().toLowerCase() === 'true') {
+    registry.register(
+      new JumiaAdapter({
+        provider,
+        origin: env.COMMERCE_JUMIA_ORIGIN ?? 'https://www.jumia.com.ng',
+        cacheTtlSeconds: Number(env.COMMERCE_SEARCH_CACHE_SECONDS ?? 900),
+        quoteTtlSeconds: Number(env.COMMERCE_QUOTE_TTL_SECONDS ?? 90),
+        screenshotsDir: path.join(root, 'screenshots'),
+        sessionTtlSeconds: Number(env.COMMERCE_SESSION_TTL_SECONDS ?? 43_200),
+        affiliate,
+      }),
+    );
+  }
   // Konga ships nationwide, which is what a person outside Lagos needs. It is
   // handoff-only: the person pays on Konga's own checkout.
   registry.register(

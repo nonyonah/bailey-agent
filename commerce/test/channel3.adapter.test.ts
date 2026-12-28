@@ -71,6 +71,18 @@ describe('the Channel3 discovery shelf', () => {
     assert.equal(item.url, 'https://www.amazon.com/dp/B0ANKER');
   });
 
+  it('passes the person’s country and currency so offers match where they are', async () => {
+    const { seen, impl } = fakeFetch(PRODUCTS);
+    const client = new Channel3Client({ apiKey: 'ch3_test_key', fetchImpl: impl });
+    const adapter = new Channel3Adapter({ client });
+    await adapter.search({ query: 'anker power bank', limit: 5 }, { ...CONTEXT, country: 'NG', currency: 'NGN' });
+    assert.deepEqual(seen[0]!.body, {
+      query: 'anker power bank',
+      limit: 5,
+      config: { country: 'NG', currency: 'NGN' },
+    });
+  });
+
   it('reads an item from the last shelf with its variants', async () => {
     const { impl } = fakeFetch(PRODUCTS);
     const client = new Channel3Client({ apiKey: 'ch3_test_key', fetchImpl: impl });

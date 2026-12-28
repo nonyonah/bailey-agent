@@ -12,6 +12,13 @@ import { chooseRail, offerFromUrl, type PayRail } from '../merchants/payrail.ts'
 import { isFlightSearch, isHotelSearch } from '../merchants/travel.ts';
 import type { CommerceClient } from '../sdk/client.ts';
 
+/** Jumia is off unless the operator turns it on: it is not offered, searched or routed to. */
+const JUMIA_ON = (process.env.JUMIA_ENABLED ?? '').trim().toLowerCase() === 'true';
+const STORE_LIST = JUMIA_ON
+  ? 'chowdeck, supermart, jumia, konga, cinema, crossmint, channel3 or opencommerce'
+  : 'chowdeck, supermart, konga, cinema, crossmint, channel3 or opencommerce';
+const ROUTABLE_ID = new RegExp(`^(chowdeck|konga|${JUMIA_ON ? 'jumia|' : ''}supermart|cinema|opencommerce|crossmint):`, 'i');
+
 export const deliverySchema = z
   .object({
     latitude: z.number().min(-90).max(90).optional(),
@@ -53,7 +60,7 @@ export const travelerSchema = z
 
 /** What a mode means, for the person choosing: the same words in quote and buy. */
 const MODE_DESCRIPTION =
-  'How the person pays. Omit it unless the person picked one: quote answers with say_this, which names every way this store takes payment. handoff means Bailey places the order and the person pays either from their own account in the store’s app (Chowdeck, Konga) or, at the stores opencommerce reaches, with the card in their vault: Bailey builds the cart at the real store, then sends one link where they approve the payment with their passkey. browser means Bailey drives the store’s own website and pays with the card in the vault; only Konga and Jumia are paid that way, and it needs the person signed in at the store once. Never pass a mode the quote did not offer.';
+  `How the person pays. Omit it unless the person picked one: quote answers with say_this, which names every way this store takes payment. handoff means Bailey places the order and the person pays either from their own account in the store’s app (Chowdeck, Konga) or, at the stores opencommerce reaches, with the card in their vault: Bailey builds the cart at the real store, then sends one link where they approve the payment with their passkey. browser means Bailey drives the store’s own website and pays with the card in the vault; only ${JUMIA_ON ? 'Konga and Jumia are' : 'Konga is'} paid that way, and it needs the person signed in at the store once. Never pass a mode the quote did not offer.`;
 
 /** Answers to the questions a store's own checkout asked, by the field key the quote named. */
 const answersSchema = z
@@ -63,7 +70,7 @@ const answersSchema = z
 export const schemas = {
   search: {
     description:
-      'Search for what the person wants to buy, with prices read from the stores themselves. An unqualified product search asks both shelves at once: the local shops that deliver to the person (Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu) and the global stores (Amazon, Walmart, Target, Best Buy and the rest). Both come back in one list, each item tagged with its merchant, and the global prices are converted into the money the person spends with the store’s own price beside them. The local shelf answers first; the global one gets a short budget, so a search is never held up by a slow store. Global items are bought when the card vault is ready: their id is the store’s product link (a crossmint: id), and quote runs the store’s own checkout and pays with the card in the vault. Without the vault they are opencommerce items. A flight is not mixed into that list: it is opencommerce alone, and it waits for the fare. Wakanow is not the flight path until its API key is configured. A hotel is opencommerce too, not Booking.com. Ask the city, check-in, check-out and how many guests, and pass only what they said. Do not assume Lagos. When the person gives a link instead — a Booking.com or Expedia hotel page, a Wakanow or airline flight page, or any other store’s page — do not search for it: quote the link directly as crossmint:<url>; it runs that page’s own checkout, including flights and hotels. Search matches what a shop sells, so give a product search a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category. Pass city whenever you know where they are. Name a store only when the person names one. Jumia is switched off while its bot wall is solved and says so instead of pretending the shelf is empty. Rental cars, event tickets, fitness classes and restaurant tables that are not a cinema or a hotel stay on opencommerce: pass merchant: "opencommerce" and put the whole request in the query.',
+      'Search for what the person wants to buy, with prices read from the stores themselves. The person’s location is required before the first search: if you do not know where they are, ask (city and country, plus street/area if they want local delivery) and pass city, country and address. It is remembered for later searches, so you do not ask again. A search with no known location answers location_required with the question to ask; ask it and search again with their answer. Never assume Lagos or any other city. A person outside Nigeria is shown the global shelf only. An unqualified product search asks both shelves at once: the local shops that deliver to the person (Chowdeck answers groceries, restaurant food, pharmacy and local markets around Lagos and Enugu) and the global stores (Amazon, Walmart, Target, Best Buy and the rest). Both come back in one list, each item tagged with its merchant, and the global prices are converted into the money the person spends with the store’s own price beside them. The local shelf answers first; the global one gets a short budget, so a search is never held up by a slow store. Global items are bought when the card vault is ready: their id is the store’s product link (a crossmint: id), and quote runs the store’s own checkout and pays with the card in the vault. Without the vault they are opencommerce items. A flight is not mixed into that list: it is opencommerce alone, and it waits for the fare. Wakanow is not the flight path until its API key is configured. A hotel is opencommerce too, not Booking.com. Ask the city, check-in, check-out and how many guests, and pass only what they said. Do not assume Lagos. When the person gives a link instead — a Booking.com or Expedia hotel page, a Wakanow or airline flight page, or any other store’s page — do not search for it: quote the link directly as crossmint:<url>; it runs that page’s own checkout, including flights and hotels. Search matches what a shop sells, so give a product search a product word ("rice", "milk", "tomatoes", "malaria tablets") rather than a category. Pass city, country and address whenever you know where they are. Name a store only when the person names one. ' + (JUMIA_ON ? 'Jumia is available when the person names it. ' : '') + 'Rental cars, event tickets, fitness classes and restaurant tables that are not a cinema or a hotel stay on opencommerce: pass merchant: "opencommerce" and put the whole request in the query.',
     inputSchema: z.object({
       query: z.string().min(1).max(200).describe('What the person wants. A shop matches a product word ("rice", "milk", "tomatoes"), not a category. A hotel, rental car, event ticket, class or restaurant table is the exception: pass the whole request, including the city and the dates.'),
       merchant: z
@@ -71,19 +78,37 @@ export const schemas = {
         .min(1)
         .max(40)
         .optional()
-        .describe('Which store to ask — chowdeck, supermart, jumia, konga, cinema, crossmint, channel3 or opencommerce. Omit it for a product: the local shops and the global shelf are searched together. Name one only when the person names one. cinema is Genesis and Viva, picked from their city. merchant crossmint or channel3 searches the global shelf and returns crossmint: item ids to quote; the quote and the order run on the store’s own checkout. A flight, a hotel, a rental car, an event ticket, a class or a restaurant table is opencommerce. Do not pass flights or booking: Wakanow is not connected, and Booking.com is not used for search — but when the person gives a Booking.com, Expedia, Wakanow or airline link, quote it directly as crossmint:<url>. Ask the route, date and adults, or the city, check-in, check-out and guests, and pass only what they said.'),
+        .describe(`Which store to ask — ${STORE_LIST}. Omit it for a product: the local shops and the global shelf are searched together. Name one only when the person names one. cinema is Genesis and Viva, picked from their city. merchant crossmint or channel3 searches the global shelf and returns crossmint: item ids to quote; the quote and the order run on the store’s own checkout. A flight, a hotel, a rental car, an event ticket, a class or a restaurant table is opencommerce. Do not pass flights or booking: Wakanow is not connected, and Booking.com is not used for search — but when the person gives a Booking.com, Expedia, Wakanow or airline link, quote it directly as crossmint:<url>. Ask the route, date and adults, or the city, check-in, check-out and guests, and pass only what they said.`),
       city: z
         .string()
         .min(1)
         .max(80)
         .optional()
-        .describe('Where the person is, such as "Lekki" or "Enugu". Decides the address, availability and delivery price, so ask once rather than assuming Lagos.'),
+        .describe('Where the person is, such as "Lekki" or "Enugu". Decides the address, availability and delivery price, so ask once rather than assuming Lagos. Saved with their profile, so later searches remember it.'),
+      country: z
+        .string()
+        .min(1)
+        .max(60)
+        .optional()
+        .describe('The country the person is in, such as "Nigeria" or "NG". Saved with their city; a person outside Nigeria is shown the global shelf only.'),
+      state: z
+        .string()
+        .min(1)
+        .max(80)
+        .optional()
+        .describe('Their state or region, such as "Enugu". Saved with their location when they name it.'),
+      area: z
+        .string()
+        .min(1)
+        .max(120)
+        .optional()
+        .describe('Their neighbourhood or area, such as "Lekki Phase 1". Saved with their location when they name it.'),
       address: z
         .string()
         .min(1)
         .max(200)
         .optional()
-        .describe('Their street and area, such as "Ogui Road, Enugu". Chowdeck prices against a real address; a bare city is an outline it delivers nothing to, so pass this whenever you know it.'),
+        .describe('Their street and area, such as "Ogui Road, Enugu". Chowdeck prices against a real address; a bare city is an outline it delivers nothing to, so pass this whenever you know it. Saved with their profile, so later searches remember it.'),
       category: z.string().max(80).optional(),
       limit: z.number().int().min(1).max(20).optional(),
       origin: z.string().min(1).max(40).optional().describe('Where the flight leaves from, as they said it. Ask. Do not assume Lagos.'),
@@ -106,7 +131,7 @@ export const schemas = {
     description:
       'Empty the cart a store is holding for this person, so a basket from an earlier quote is not priced into the next one. A store cart belongs to one shop, so name the shop: pass item_id (any item from that shop, such as one a search returned) or vendor_id. opencommerce has no shop id: pass merchant "opencommerce" and nothing else. Answers how many lines were removed, or how many open purchases were dropped.',
     inputSchema: z.object({
-      merchant: z.string().min(1).max(40).describe('Which store — chowdeck, konga, supermart, jumia or opencommerce.'),
+      merchant: z.string().min(1).max(40).describe(`Which store — ${JUMIA_ON ? 'chowdeck, konga, supermart, jumia or opencommerce' : 'chowdeck, konga, supermart or opencommerce'}.`),
       item_id: z.string().min(1).max(200).optional().describe('Any item from the shop whose cart should be emptied; the shop is read from it.'),
       vendor_id: z.number().int().positive().optional().describe('The shop id, when it is already known.'),
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
@@ -128,12 +153,11 @@ export const schemas = {
   },
   store_login: {
     description:
-      'Send a link where the person signs in to Konga or Jumia themselves. The store needs their own session to fill the cart and check out, and the link is the only place the password is typed: Bailey signs in with it and keeps the session. Returns signin_url; send it as a message of its own. Never ask for the password, PIN or one-time code in chat.',
+      'Send a link where the person signs in to Konga themselves. The store needs their own session to fill the cart and check out, and the link is the only place the password is typed: Bailey signs in with it and keeps the session. Returns signin_url; send it as a message of its own. Never ask for the password, PIN or one-time code in chat.',
     inputSchema: z.object({
-      store: z.enum(['konga', 'jumia']),
+      store: z.enum(['konga']),
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
       city: z.string().min(1).max(80).optional().describe('Where they are, as they said it. Ask once; do not assume Lagos.'),
-      device: z.enum(['desktop', 'mobile']).optional().describe('Which store site to sign in on. Defaults to desktop.'),
     }),
   },
   quote: {
@@ -621,6 +645,9 @@ export function createToolHandlers(options: {
       limit?: number;
       user_ref?: string;
       city?: string;
+      country?: string;
+      state?: string;
+      area?: string;
       address?: string;
       merchant?: string;
       origin?: string;
@@ -637,6 +664,9 @@ export function createToolHandlers(options: {
           limit: input.limit,
           ...(input.merchant ? { merchant: input.merchant } : {}),
           ...(input.city ? { city: input.city } : {}),
+          ...(input.country ? { country: input.country } : {}),
+          ...(input.state ? { state: input.state } : {}),
+          ...(input.area ? { area: input.area } : {}),
           ...(input.address ? { address: input.address } : {}),
           ...(input.origin ? { origin: input.origin } : {}),
           ...(input.destination ? { destination: input.destination } : {}),
@@ -646,6 +676,18 @@ export function createToolHandlers(options: {
           ...(input.check_out ? { checkOut: input.check_out } : {}),
           ...(userRef ? { userRef } : {}),
         });
+        // A search with no known location answers with the question to ask; the
+        // person's answer is passed back on the next search and remembered.
+        if (found.location_required) {
+          return ok({
+            location_required: true,
+            missing: found.missing ?? ['location'],
+            ask: found.ask ?? 'Where are you located (city and country, plus street/area if you want local delivery)?',
+            next_step:
+              found.next_step ??
+              'Ask the person where they are located — city and country, plus their street and area if they want local delivery — then call search again with city, country and address. Do not assume Lagos or any other city.',
+          });
+        }
         // Choosing is the person's job, and it happens here rather than on a page of
         // its own: the items come back with what a picker needs, and the basket goes
         // back through quote with the lines they chose.
@@ -711,7 +753,7 @@ export function createToolHandlers(options: {
       try {
         const detail = await options.client.item(input.item_id);
         const variants = detail.variants ?? [];
-        const routable = variants.filter((variant) => /^(chowdeck|konga|jumia|supermart|cinema|opencommerce|crossmint):/i.test(variant.id));
+        const routable = variants.filter((variant) => ROUTABLE_ID.test(variant.id));
         return ok({
           ...detail,
           next_step: variants.length > 0
@@ -804,23 +846,20 @@ export function createToolHandlers(options: {
     },
 
     async storeLogin(input: {
-      store: 'konga' | 'jumia';
+      store: 'konga';
       user_ref?: string;
       city?: string;
-      device?: 'desktop' | 'mobile';
     }): Promise<ToolResult> {
       try {
         const userRef = who(input.user_ref);
         const started = await options.client.storeSignin(input.store, {
           userRef,
           ...(input.city ? { city: input.city } : {}),
-          ...(input.device ? { device: input.device } : {}),
         });
-        const label = input.store === 'konga' ? 'Konga' : 'Jumia';
         return ok({
           ...started,
           next_step:
-            `Send signin_url to the person as a message of its own. They type their ${label} email or phone and password there; Bailey signs in and keeps the session. Never ask for the password, PIN or one-time code in chat. When they say they are signed in, continue with what they asked for.`,
+            'Send signin_url to the person as a message of its own. They type their Konga email or phone and password there; Bailey signs in and keeps the session. Never ask for the password, PIN or one-time code in chat. When they say they are signed in, continue with what they asked for.',
         });
       } catch (error) {
         return fail(error);
