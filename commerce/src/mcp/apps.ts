@@ -425,7 +425,7 @@ export const BAILEY_UI_HTML = `<!doctype html>
   }
 
   function routableItemId(id) {
-    return typeof id === 'string' && /^[a-z][a-z0-9_-]*:/i.test(id);
+    return typeof id === 'string' && /^(chowdeck|konga|jumia|supermart|cinema|opencommerce|crossmint):/i.test(id);
   }
 
   function merchantName(id) {
@@ -651,7 +651,8 @@ export const BAILEY_UI_HTML = `<!doctype html>
     html += '<h2>' + esc(order.title || 'Your order') + '</h2>';
     html += errorBox();
     if (order.total) html += '<div class="price" style="font-size:18px">' + esc(money(order.total)) + '</div>';
-    if (order.instruction && typeof order.instruction === 'object') {
+    var finished = /^(paid|placed|shipped|confirmed|succeeded|failed|cancelled|refused)$/i.test(String(order.status || ''));
+    if (!finished && order.instruction && typeof order.instruction === 'object') {
       var ins = order.instruction;
       html += '<div class="panel stack" style="gap:6px"><h3>Pay by bank transfer</h3>';
       if (ins.bank) html += '<div class="fee"><span>Bank</span><span>' + esc(ins.bank) + '</span></div>';
@@ -662,7 +663,6 @@ export const BAILEY_UI_HTML = `<!doctype html>
       html += '</div>';
     }
     if (order.order_pin) html += '<div class="stack" style="gap:4px"><h3>Order PIN</h3><div class="pin">' + esc(order.order_pin) + '</div><div class="tiny">Give this to the rider at the door.</div></div>';
-    var finished = /^(paid|placed|confirmed|succeeded|failed|cancelled|refused)$/i.test(String(order.status || ''));
     var links = [];
     if (!finished) {
       if (order.approval_url) links.push({ label: 'Approve payment', url: order.approval_url, primary: true });
@@ -688,7 +688,7 @@ export const BAILEY_UI_HTML = `<!doctype html>
     html += '<div class="panel stack" style="gap:6px">';
     if (buy.spent) html += '<div class="fee"><span>Spent</span><span>' + esc(buy.spent) + ' USDC</span></div>';
     if (buy.received) html += '<div class="fee"><span>Received</span><span>' + esc(buy.received) + ' ' + esc(buy.symbol || '') + '</span></div>';
-    if (buy.txHash) html += '<div class="tiny" style="word-break:break-all">' + esc(buy.txHash) + '</div>';
+    if (buy.txHash || buy.signature) html += '<div class="tiny" style="word-break:break-all">' + esc(buy.txHash || buy.signature) + '</div>';
     html += '</div>';
     if (buy.explorerUrl) html += '<button class="btn block" data-action="open-link" data-value="' + esc(buy.explorerUrl) + '">View on explorer ↗</button>';
     if (payload.next_step) html += '<div class="note">' + esc(payload.next_step) + '</div>';
