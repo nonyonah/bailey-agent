@@ -56,6 +56,7 @@ export const MCP_TOOLS: readonly McpToolRoute[] = [
   { name: 'place_transfer', schema: schemas.place_transfer, handler: 'placeTransfer' },
   { name: 'cancel_order', schema: schemas.cancel_order, handler: 'cancelOrder' },
   { name: 'repeat_grant', title: 'Bailey — let the agent repeat a buy (the person approves with their passkey)', schema: schemas.repeat_grant, handler: 'repeatGrant' },
+  { name: 'pay_card', title: 'Bailey — pay an order with the vault card at the store checkout', schema: schemas.pay_card, handler: 'payCard' },
   { name: 'pay_with_vault', schema: schemas.pay_with_vault, handler: 'payWithVault' },
   { name: 'pay_rail', schema: schemas.pay_rail, handler: 'payRail' },
   { name: 'observe_order', schema: schemas.observe_order, handler: 'observeOrder' },

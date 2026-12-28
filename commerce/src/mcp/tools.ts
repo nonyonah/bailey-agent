@@ -213,6 +213,12 @@ export const schemas = {
         .optional()
         .describe('What they asked the hotel to note. Pass none when they have none. Do not invent one.'),
       answers: answersSchema.optional(),
+      run_id: z
+        .string()
+        .min(1)
+        .max(128)
+        .optional()
+        .describe('The checkout run a pending quote named. Pass it back to keep reading that same checkout instead of starting a new one.'),
       quantity: z.number().int().min(1).max(10).optional(),
       mode: z
         .enum(['handoff', 'browser'])
@@ -271,6 +277,12 @@ export const schemas = {
         .describe('The same cinema showing the quote used. None is an answer for snacks.'),
       special_requests: z.string().max(240).optional().describe('The same hotel note the quote used. Pass none when they have none.'),
       answers: answersSchema.optional(),
+      run_id: z
+        .string()
+        .min(1)
+        .max(128)
+        .optional()
+        .describe('The checkout run a pending quote named. Pass it back to keep reading that same checkout instead of starting a new one.'),
       items: z
         .array(z.object({ item_id: z.string().min(1), quantity: z.number().int().min(1).max(20) }))
         .min(1)
@@ -587,6 +599,30 @@ function fail(error: unknown): ToolResult {
   };
 }
 
+/**
+ * A promise that gives up after `ms`, so a slow shop cannot hold a tool call.
+ * It answers `{ ok: false }` rather than throwing: a timeout is a fact the
+ * caller states, not an error that loses the rest of the answer.
+ */
+async function withBudget<T>(work: Promise<T>, ms: number): Promise<{ ok: true; value: T } | { ok: false }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<{ ok: false }>((resolve) => {
+    timer = setTimeout(() => resolve({ ok: false }), ms);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([
+      work.then((value) => ({ ok: true as const, value })).catch((error: unknown) => {
+        if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) return { ok: false as const };
+        throw error;
+      }),
+      deadline,
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export function createToolHandlers(options: {
   client: CommerceClient;
   /** Optional: also deliver the approval link through the host's own channel. */
@@ -645,6 +681,31 @@ export function createToolHandlers(options: {
                 : paid.next_step ?? 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
     });
   };
+  /**
+   * A store checkout driven in a browser outlives one request: the first answer
+   * is "paying", so wait a little for the run to settle before answering, and
+   * hand back the approval link or the outcome when it does.
+   */
+  const settleCard = async (
+    orderId: string,
+    first: Awaited<ReturnType<CommerceClient['payCard']>>,
+  ): Promise<Awaited<ReturnType<CommerceClient['payCard']>>> => {
+    let paid = first;
+    const budgetMs = Number(process.env.COMMERCE_MCP_CARD_WAIT_MS ?? 12_000);
+    const pollMs = Number(process.env.COMMERCE_MCP_CARD_POLL_MS ?? 1_500);
+    if (!Number.isFinite(budgetMs) || budgetMs <= 0 || !Number.isFinite(pollMs) || pollMs <= 0) return paid;
+    const deadline = Date.now() + budgetMs;
+    while (paid.status === 'paying' && Date.now() + pollMs <= deadline) {
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      // Read the run without starting another: a failed run is not retried here.
+      const next = await Promise.resolve()
+        .then(() => options.client.cardPayment(orderId))
+        .catch(() => null);
+      if (next === null) break;
+      paid = next;
+    }
+    return paid;
+  };
   return {
     async search(input: {
       query: string;
@@ -666,7 +727,9 @@ export function createToolHandlers(options: {
     }): Promise<ToolResult> {
       try {
         const userRef = input.user_ref ?? options.defaultUserRef;
-        const found = await options.client.search(input.query, {
+        const searchBudgetMs = Number(process.env.COMMERCE_MCP_SEARCH_TIMEOUT_MS ?? 30_000);
+        const searchBudget = Number.isFinite(searchBudgetMs) && searchBudgetMs > 0 ? searchBudgetMs : 30_000;
+        const searched = await withBudget(options.client.search(input.query, {
           category: input.category,
           limit: input.limit,
           ...(input.merchant ? { merchant: input.merchant } : {}),
@@ -682,7 +745,17 @@ export function createToolHandlers(options: {
           ...(input.check_in ? { checkIn: input.check_in } : {}),
           ...(input.check_out ? { checkOut: input.check_out } : {}),
           ...(userRef ? { userRef } : {}),
-        });
+        }), searchBudget);
+        if (!searched.ok) {
+          return ok({
+            items: [],
+            cached: false,
+            timed_out: true,
+            sources: [{ merchant: input.merchant ?? 'shelves', count: 0, failed: true, timed_out: true }],
+            next_step: 'The shops did not answer in time. Tell the person plainly and try the search again; nothing was ordered.',
+          });
+        }
+        const found = searched.value;
         // A search with no known location answers with the question to ask; the
         // person's answer is passed back on the next search and remembered.
         if (found.location_required) {
@@ -992,7 +1065,7 @@ export function createToolHandlers(options: {
 
     async payCard(input: { order_id: string }): Promise<ToolResult> {
       try {
-        const paid = await options.client.payCard(input.order_id);
+        const paid = await settleCard(input.order_id, await options.client.payCard(input.order_id));
         const orderPin = paid.order_pin ?? undefined;
         const approvalUrl = paid.approval_url ?? undefined;
         if (approvalUrl !== undefined) await options.deliverLink?.({ orderId: input.order_id, url: approvalUrl });
@@ -1136,7 +1209,7 @@ export function createToolHandlers(options: {
           // (an object that is not an Error, with a card status) may be read as one.
           if (!(byMerchant instanceof Error) && byMerchant !== null && typeof byMerchant === 'object' && 'status' in byMerchant) {
             const paid = byMerchant as Awaited<ReturnType<typeof options.client.payCard>>;
-            if (paid.status !== 'failed') return cardResult(input.order_id, paid);
+            if (paid.status !== 'failed') return cardResult(input.order_id, await settleCard(input.order_id, paid));
           }
           if (byMerchant instanceof Error && (byMerchant as { code?: string }).code === 'approval_required') return fail(byMerchant);
         }
@@ -1179,6 +1252,7 @@ export function createToolHandlers(options: {
       };
       special_requests?: string;
       answers?: Record<string, string>;
+      run_id?: string;
       quantity?: number;
       mode?: 'handoff' | 'browser';
       payment_method?: string;
@@ -1197,6 +1271,7 @@ export function createToolHandlers(options: {
           mode: input.mode,
           ...(basket.length > 0 ? { items: basket } : {}),
           ...(input.payment_method ? { paymentMethod: input.payment_method } : {}),
+          ...(input.run_id ? { runId: input.run_id } : {}),
           ...(input.traveler
             ? {
                 traveler: {
@@ -1214,6 +1289,17 @@ export function createToolHandlers(options: {
           ...(input.answers && Object.keys(input.answers).length > 0 ? { answers: input.answers } : {}),
           ...(ref === '' ? {} : { userRef: ref }),
         });
+        // A store checkout still preparing is a wait, not a failure: the run stays
+        // where it is and the caller reads it again with the same item and delivery
+        // (or its run_id).
+        if (view.pending === true) {
+          return ok({
+            pending: true,
+            run_id: view.run_id,
+            status: view.status,
+            next_step: view.next_step ?? 'The store is still preparing this checkout. Call quote again with the same item and delivery (or pass run_id) to continue reading the same checkout; do not start a new one.',
+          });
+        }
         // The quote knows how this store can be paid and which way this one is being
         // paid; the person is the one who has not been told. Saying it is the tool's job.
         return ok({
@@ -1255,6 +1341,7 @@ export function createToolHandlers(options: {
       };
       special_requests?: string;
       answers?: Record<string, string>;
+      run_id?: string;
       user_ref?: string;
       max_spend: { amount: string; currency: 'NGN' | 'USDC' | 'USD' };
       idempotency_key: string;
@@ -1276,6 +1363,7 @@ export function createToolHandlers(options: {
               mode: input.mode,
               ...(basket.length > 0 ? { items: basket } : {}),
               ...(input.payment_method ? { paymentMethod: input.payment_method } : {}),
+              ...(input.run_id ? { runId: input.run_id } : {}),
               // A seat will not price without the traveler, the same as on quote: the
               // airline asks who is flying before it builds the cart.
               ...(input.traveler
@@ -1295,6 +1383,17 @@ export function createToolHandlers(options: {
               ...(input.answers && Object.keys(input.answers).length > 0 ? { answers: input.answers } : {}),
               userRef: who(input.user_ref),
             });
+        // A store checkout still preparing is a wait, not a failure: nothing was
+        // ordered, and the caller reads the same run again with the same item and
+        // delivery (or its run_id).
+        if (quote !== null && quote.pending === true) {
+          return ok({
+            pending: true,
+            run_id: quote.run_id,
+            status: quote.status,
+            next_step: quote.next_step ?? 'The store is still preparing this checkout. Call buy again with the same item and delivery (or quote again with run_id) to continue; nothing was ordered.',
+          });
+        }
         // A flight, and any opencommerce checkout, pays with a card in the person's
         // name. If the provider already has a page or a decision, stop here and say
         // why — do not open an order nothing can pay. A check that has not started
@@ -1389,7 +1488,8 @@ export function createToolHandlers(options: {
             // The generic card path could not drive this store, so the store's own
             // card step is asked instead: it fills the same vault card into the
             // processor's fields on the merchant's page.
-            const byMerchant = await options.client.payCard(order.order_id).catch(() => null);
+            const started = await options.client.payCard(order.order_id).catch(() => null);
+            const byMerchant = started === null ? null : await settleCard(order.order_id, started);
             if (byMerchant !== null && byMerchant.status !== 'failed') {
               approvalUrl = byMerchant.approval_url ?? undefined;
               if (approvalUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: approvalUrl });

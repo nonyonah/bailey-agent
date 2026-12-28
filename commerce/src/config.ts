@@ -506,7 +506,13 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   // The card vault is read once: the Crossmint adapter creates its order intents
   // through the same vault the card rail uses. The saved card id is Crossmint's
   // own payment method, stored apart from the other vaults' user ids.
-  const vault = vaultFromEnv(env, fetch, fx, async (userRefHash) => (await store.crossmintCard(userRefHash))?.paymentMethodId ?? null);
+  const vault = vaultFromEnv(
+    env,
+    fetch,
+    fx,
+    async (userRefHash) => (await store.crossmintCard(userRefHash))?.paymentMethodId ?? null,
+    publicOrigin(env),
+  );
 
   // The public half of the key our Crossmint user JWTs are signed with: the one
   // URL an operator registers with Crossmint as the auth provider.
@@ -537,7 +543,9 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   const crossmintKey = String(env.CROSSMINT_SERVER_API_KEY ?? '').trim();
   const crossmintClientKey = String(env.CROSSMINT_CLIENT_API_KEY ?? '').trim();
   const crossmintProjectId = String(env.CROSSMINT_PROJECT_ID ?? '').trim();
-  const crossmintTimeoutMs = Number(env.COMMERCE_CROSSMINT_TIMEOUT_MS ?? 130_000);
+  // A Crossmint checkout that is still preparing at the budget answers as a
+  // resumable pending quote, so the wait stays under a caller's own timeout.
+  const crossmintTimeoutMs = Number(env.COMMERCE_CROSSMINT_TIMEOUT_MS ?? 45_000);
   const crossmintQueueTimeoutMs = Number(
     env.COMMERCE_CROSSMINT_QUEUE_TIMEOUT_MS ?? Math.max(crossmintTimeoutMs + 70_000, 300_000),
   );
@@ -585,8 +593,8 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
       ...(catalogue !== undefined ? { catalogue } : {}),
       vault: crossmintVaultReady
         ? new CrossmintVault({
-            serverKey: crossmintKey,
             clientKey: crossmintClientKey,
+            ...(agentOrigin !== '' ? { origin: agentOrigin } : {}),
             jwtFor: (userRefHash) =>
               signCrossmintJwt({ projectId: crossmintProjectId, privateKey: crossmintJwtKey, userId: userRefHash, ...(kid ? { kid } : {}) }),
             paymentMethodFor: async (userRefHash) => (await store.crossmintCard(userRefHash))?.paymentMethodId ?? null,

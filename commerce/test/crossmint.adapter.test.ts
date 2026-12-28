@@ -664,6 +664,62 @@ describe('CrossmintAdapter quote', () => {
     }
   });
 
+  it('answers a still-preparing checkout as a resumable pending quote', async () => {
+    const server = await fixture({ run: { runId: 'run_1', status: 'running' } });
+    try {
+      const adapter = new CrossmintAdapter({
+        client: new CrossmintCheckoutsClient({ serverKey: 'sk_test', baseUrl: server.origin }),
+        vault: readyVault() as never,
+        pollMs: 5,
+        waitMs: 40,
+        now: () => 1_800_000_000_000,
+      });
+      await assert.rejects(
+        () => adapter.quote(quoteRequest(), context),
+        (error: unknown) => {
+          assert.ok(error instanceof CommerceError);
+          assert.equal(error.code, 'store_unavailable');
+          assert.equal(error.details.pending, true);
+          assert.equal(error.details.run_id, 'run_1');
+          assert.equal(error.details.status, 'running');
+          assert.match(String(error.details.next_step), /quote again/i);
+          return true;
+        },
+      );
+      // The run is kept: quoting the same item and delivery reads the same run
+      // again, and naming its run_id does too, without starting a second checkout.
+      server.runs.set('run_1', paymentRun());
+      const terms = await adapter.quote(quoteRequest(), context);
+      assert.equal(terms.total.units, 4250);
+      const named = await adapter.quote(quoteRequest({ runId: 'run_1' }), context);
+      assert.equal(named.total.units, 4250);
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, 1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('refuses a run_id that is not the remembered checkout, or one for another delivery', async () => {
+    const server = await fixture({ run: paymentRun() });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      await assert.rejects(
+        () => adapter.quote(quoteRequest({ runId: 'run_other' }), context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'not_found' && error.details.run_id === 'run_other',
+      );
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, 0);
+      const terms = await adapter.quote(quoteRequest(), context);
+      assert.equal(terms.total.units, 4250);
+      await assert.rejects(
+        () => adapter.quote(quoteRequest({ runId: 'run_1', delivery: { type: 'address', address: { ...address, street: '9 Nike Lake Road' } } }), context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'conflict',
+      );
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, 1);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('refuses to quote a new purchase while a run may already be paying', async () => {
     const server = await fixture({ run: paymentRun() });
     try {

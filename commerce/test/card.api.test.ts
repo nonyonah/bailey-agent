@@ -163,6 +163,54 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(unsupported.body.error, 'merchant_unsupported');
   });
 
+  it('answers a Crossmint approval link while the allowance waits, and resumes once approved', async () => {
+    let approved = false;
+    let runs = 0;
+    const crossmintAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => {
+        runs += 1;
+        if (!approved) return { kind: 'pending', transactionId: 'oi_1', approvalUrl: null };
+        return { kind: 'paid', transactionId: 'oi_1', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } };
+      },
+    };
+    const crossmintVault = {
+      id: 'crossmint' as const,
+      enabled: true,
+      merchantCheck: async () => 'supported',
+      prepare: async () => ({ transactionId: 'oi_1', nextAction: 'verification_required' }),
+      placeholder: async () => ({ number: '4242424242424242', expMonth: '12', expYear: '2028', cvc: '123', injectionRef: 'oi_1' }),
+      status: async () => 'pending',
+      readIntent: async () => ({
+        orderIntentId: 'oi_1',
+        status: 'active',
+        rails: [{ rail: 'agentic-token', status: approved ? 'active' : 'pending_verification', credentialFormats: ['card'] }],
+      }),
+    } as unknown as CardVault;
+    await startFresh({ adapter: crossmintAdapter, vault: crossmintVault });
+    const orderId = await placedOrder(true);
+    const started = await payCard(orderId);
+    assert.equal(started.status, 200);
+    assert.equal(started.body.status, 'paying');
+    const waiting = await settledCardPayment(orderId);
+    assert.equal(waiting.body.status, 'pending');
+    assert.match(String(waiting.body.approval_url), /\/crossmint\/verify\?/);
+    assert.match(String(waiting.body.next_step), /approve the card allowance/i);
+    // Asking again while the person has not approved answers the same link and
+    // does not start a second checkout run.
+    const again = await payCard(orderId);
+    assert.equal(again.body.status, 'pending');
+    assert.equal(again.body.approval_url, waiting.body.approval_url);
+    assert.equal(runs, 1);
+    // Once the allowance is approved, the same call resumes the run and pays.
+    approved = true;
+    const resumed = await payCard(orderId);
+    assert.equal(resumed.status, 200);
+    const paid = await settledCardPayment(orderId);
+    assert.equal(paid.body.status, 'paid');
+    assert.equal(runs, 2);
+  });
+
   it('marks the order paid only after the rail says the card was charged', async () => {
     await startFresh({ adapter: paidAdapter(), vault: vault(true) });
 

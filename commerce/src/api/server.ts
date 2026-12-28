@@ -25,7 +25,7 @@ import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import { assertNoChatSecret } from '../core/chatsecret.ts';
 import { DisabledVault, type CardVault } from '../payments/vault.ts';
-import type { CrossmintVault } from '../payments/crossmint.ts';
+import { pickCardRail, type CrossmintVault } from '../payments/crossmint.ts';
 import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { FixedRate, pinnedRate, type FxRate } from '../core/fx.ts';
@@ -758,6 +758,26 @@ export function createApiServer(options: ApiOptions) {
     }
   };
 
+  /**
+   * Like `within`, but says whether the shelf timed out or refused: a slow shelf
+   * is reported as failed and timed out, a broken one only as failed.
+   */
+  const withinShelf = async <T>(work: Promise<T>, ms: number): Promise<{ ok: true; value: T } | { ok: false; timedOut: boolean }> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<{ ok: false; timedOut: true }>((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false, timedOut: true }), ms);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([
+        work.then((value) => ({ ok: true as const, value })).catch(() => ({ ok: false as const, timedOut: false })),
+        deadline,
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
   const notify = async (order: StoredOrder) => {
     const developer = await store.developerById(order.developerId);
     if (!developer.webhookUrl) return;
@@ -810,6 +830,8 @@ export function createApiServer(options: ApiOptions) {
     order_intent_id?: string | null;
     /** What the store said, so the caller can relay it instead of inventing a next step. */
     reply?: string | null;
+    /** The store's checkout run, when the store is still preparing it. */
+    run_id?: string | null;
   };
   const vaultPayments = new Map<string, VaultPaymentView>();
 
@@ -3357,7 +3379,11 @@ export function createApiServer(options: ApiOptions) {
           ? 'opencommerce'
           : null;
       if (asked === '' && merchant !== 'opencommerce' && farMerchant !== null) {
-        const budget = Number(process.env.COMMERCE_OPENCOMMERCE_SEARCH_SECONDS ?? 15) * 1000;
+        const startedAt = Date.now();
+        const shelfRaw = Number(process.env.COMMERCE_SEARCH_SHELF_SECONDS ?? process.env.COMMERCE_OPENCOMMERCE_SEARCH_SECONDS ?? 15) * 1000;
+        const shelfBudget = Number.isFinite(shelfRaw) && shelfRaw > 0 ? shelfRaw : 15_000;
+        const overallRaw = Number(process.env.COMMERCE_SEARCH_SECONDS ?? 25) * 1000;
+        const overallBudget = Number.isFinite(overallRaw) && overallRaw > 0 ? overallRaw : 25_000;
         // The discovery catalogues (Channel3, Shopify's Global Catalog) are plain
         // HTTP reads, so they are not queued: a Crossmint quote still running must
         // not hold a search behind it.
@@ -3369,16 +3395,31 @@ export function createApiServer(options: ApiOptions) {
         // shelf is the global one.
         const localWork = outsideNigeria
           ? Promise.resolve(null)
-          : viaQueue(merchant, () => options.registry.get(merchant).search(searchInput, context)).catch(() => null);
-        const [local, far] = await Promise.all([
-          localWork,
-          within(farWork, Number.isFinite(budget) && budget > 0 ? budget : 15_000),
+          : viaQueue(merchant, () => options.registry.get(merchant).search(searchInput, context));
+        // Each shelf gets its own budget and the whole search gets an overall one:
+        // a slow shop is reported as failed and timed out instead of holding the
+        // answer, and the other shelf's results still come back.
+        const shelves = Promise.all([
+          outsideNigeria ? Promise.resolve({ ok: true as const, value: null }) : withinShelf(localWork, shelfBudget),
+          withinShelf(farWork, shelfBudget),
+        ]).then(([local, far]) => ({ local, far }));
+        const settled = await Promise.race([
+          shelves,
+          new Promise<null>((resolve) => {
+            const timer = setTimeout(() => resolve(null), overallBudget);
+            timer.unref?.();
+          }),
         ]);
+        const localSettled = settled?.local ?? { ok: false as const, timedOut: true };
+        const farSettled = settled?.far ?? { ok: false as const, timedOut: true };
+        const local = localSettled.ok ? localSettled.value : null;
+        const far = farSettled;
         // The local shelf states the money the person actually spends, so its
         // currency is what the global shelf is converted into. The store's own
         // number travels beside it, so nothing is hidden by the conversion.
         const localCurrency = local?.items[0]?.price.currency ?? (currency || 'NGN');
-        const rate = await ratePromise;
+        const rateRead = await within(ratePromise, Math.max(500, overallBudget - (Date.now() - startedAt)));
+        const rate = rateRead.ok ? rateRead.value : NaN;
         const priced = (item: SearchItem): { item: SearchItem; original?: Money } => {
           if (item.price.currency !== 'USD' || localCurrency !== 'NGN' || !Number.isFinite(rate) || rate <= 0) {
             return { item };
@@ -3409,8 +3450,16 @@ export function createApiServer(options: ApiOptions) {
           sources: [
             ...(outsideNigeria
               ? []
-              : [{ merchant, count: local?.items.length ?? 0, ...(local === null ? { failed: true } : {}) }]),
-            { merchant: farMerchant, count: far.ok ? far.value.items.length : 0, ...(far.ok ? {} : { timed_out: true }) },
+              : [{
+                  merchant,
+                  count: local?.items.length ?? 0,
+                  ...(localSettled.ok ? {} : { failed: true, ...(localSettled.timedOut ? { timed_out: true } : {}) }),
+                }]),
+            {
+              merchant: farMerchant,
+              count: far.ok ? far.value.items.length : 0,
+              ...(far.ok ? {} : { failed: true, ...(far.timedOut ? { timed_out: true } : {}) }),
+            },
           ],
           ...(merged.length === 0 ? { note: 'neither shelf matched that query; try a product word (rice, milk, tomatoes) or name the store' } : {}),
         });
@@ -3418,12 +3467,15 @@ export function createApiServer(options: ApiOptions) {
       }
       const result = await viaQueue(merchant, () => options.registry.get(merchant).search(searchInput, context));
       if (ref) report(developer.id, client, ref, 'search', merchant, null, null);
-      // The person spends naira: a shelf priced in dollars is shown in naira at the
-      // market rate, with the store's own price beside it.
-      const rate = await ngnPerUsd();
+      // The person spends the money of where they are: a shelf priced in dollars
+      // is shown in naira only for a person in Nigeria (or with no country known),
+      // with the store's own price beside it. Outside Nigeria the store's own
+      // currency stands.
+      const convertToNaira = !outsideNigeria && (currency === '' || currency === 'NGN');
+      const rate = convertToNaira ? await ngnPerUsd() : NaN;
       send(response, 200, {
         items: result.items.map((item) => {
-          const local = nairaAt(item.price, rate);
+          const local = convertToNaira ? nairaAt(item.price, rate) : null;
           return {
             id: item.id,
             merchant: item.merchant,
@@ -3514,10 +3566,11 @@ export function createApiServer(options: ApiOptions) {
           )
         : undefined;
       const ref = userRefOf(body, false);
+      const runId = typeof body.run_id === 'string' && body.run_id.trim() !== '' ? body.run_id.trim() : undefined;
       // A searched item from a store we reach through the browser answers with its
       // own page's price: the id a search returns is the id a quote takes, so a
       // caller never has to translate one into the other.
-      const terms: QuoteTerms = isSupermartItemId(itemId)
+      const quoted: QuoteTerms | { pending: true; run_id: string; status: string; next_step: string } = isSupermartItemId(itemId)
         ? await (options.supermartQuote ?? supermartQuote)({
             provider: options.provider ?? null,
             userId: developer.id,
@@ -3539,25 +3592,53 @@ export function createApiServer(options: ApiOptions) {
             if (items.length > 1 && adapter.baskets !== true) {
               throw new CommerceError('merchant_unsupported', `${merchant} quotes one item at a time`);
             }
-            return viaQueue(merchant, () => adapter.quote(
-              {
-                itemId: first,
-                quantity: typeof body.quantity === 'number' ? body.quantity : 1,
-                ...(items.length > 1 ? { items } : {}),
-                delivery,
-                ...(traveler === undefined ? {} : { traveler }),
-                ...(guest === undefined ? {} : { guest }),
-                ...(showing === undefined ? {} : { showing }),
-                mode,
-                ...(typeof body.payment_method === 'string' && body.payment_method.trim() !== ''
-                  ? { paymentMethod: body.payment_method.trim() }
-                  : {}),
-                ...(answers !== undefined && Object.keys(answers).length > 0 ? { answers } : {}),
-                ...(typeof body.special_requests === 'string' ? { requests: body.special_requests } : {}),
-              },
-              contextOf(developer.id, ref, delivery.type === 'address' ? delivery.address.city : undefined),
-            ));
+            try {
+              return await viaQueue(merchant, () => adapter.quote(
+                {
+                  itemId: first,
+                  quantity: typeof body.quantity === 'number' ? body.quantity : 1,
+                  ...(items.length > 1 ? { items } : {}),
+                  delivery,
+                  ...(traveler === undefined ? {} : { traveler }),
+                  ...(guest === undefined ? {} : { guest }),
+                  ...(showing === undefined ? {} : { showing }),
+                  mode,
+                  ...(typeof body.payment_method === 'string' && body.payment_method.trim() !== ''
+                    ? { paymentMethod: body.payment_method.trim() }
+                    : {}),
+                  ...(answers !== undefined && Object.keys(answers).length > 0 ? { answers } : {}),
+                  ...(typeof body.special_requests === 'string' ? { requests: body.special_requests } : {}),
+                  ...(runId === undefined ? {} : { runId }),
+                },
+                contextOf(developer.id, ref, delivery.type === 'address' ? delivery.address.city : undefined),
+              ));
+            } catch (error) {
+              // A checkout still preparing is a wait, not a failure: the run stays
+              // where it is and the caller reads it again by quoting the same item
+              // and delivery (or passing its run_id).
+              if (error instanceof CommerceError && error.details.pending === true && typeof error.details.run_id === 'string') {
+                return {
+                  pending: true as const,
+                  run_id: error.details.run_id,
+                  status: typeof error.details.status === 'string' ? error.details.status : 'running',
+                  next_step: typeof error.details.next_step === 'string'
+                    ? error.details.next_step
+                    : 'The store is still preparing this checkout. Call quote again with the same item and delivery (or pass run_id) to continue reading the same checkout; do not start a new one.',
+                };
+              }
+              throw error;
+            }
           })();
+      if ('pending' in quoted) {
+        send(response, 200, {
+          pending: true,
+          run_id: quoted.run_id,
+          status: quoted.status,
+          next_step: quoted.next_step,
+        });
+        return;
+      }
+      const terms: QuoteTerms = quoted;
       const quoteId = `qte_${hashTerms({ itemId: first, quantity: terms.quantity, mode: terms.mode, total: terms.total, at }).slice(0, 24)}`;
       await store.rememberQuote(developer.id, quoteId, terms, at);
       if (ref) report(developer.id, client, ref, 'quote', terms.merchant, terms.total, null);
@@ -3954,10 +4035,52 @@ export function createApiServer(options: ApiOptions) {
       }
       // A Crossmint card allowance is approved on the vault's own page, and the
       // card still has to be minted and filled into the checkout afterwards: a
-      // pending run with a link is resumed here, not answered with the same link.
-      const crossmintResume = vault?.id === 'crossmint'
-        && running?.status === 'pending'
-        && (typeof running.approval_url === 'string' || typeof running.add_card_url === 'string');
+      // pending run is answered with its link while the person has not approved,
+      // and resumed once they have. A charge already in flight is never filled
+      // twice.
+      const crossmintVault = vault?.id === 'crossmint' ? (vault as CrossmintVault) : null;
+      let crossmintResume = false;
+      if (crossmintVault !== null && running?.status === 'pending') {
+        if (typeof running.add_card_url === 'string') {
+          const saved = await store.crossmintCard(order.userRefHash).catch(() => null);
+          if (saved === null) {
+            send(response, 200, {
+              order_id: id,
+              ...running,
+              next_step: typeof running.next_step === 'string'
+                ? running.next_step
+                : 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_card with this order id again to pay the store.',
+            });
+            return;
+          }
+          crossmintResume = true;
+        } else {
+          const intentId = typeof running.card_transaction === 'string' ? running.card_transaction : '';
+          const intent = intentId === '' ? null : await crossmintVault.readIntent(order.userRefHash, intentId).catch(() => null);
+          const spent = Number(intent?.amount?.spent ?? '0');
+          const reserved = Number(intent?.amount?.reserved ?? '0');
+          const chargeInFlight = (Number.isFinite(spent) && spent > 0) || (Number.isFinite(reserved) && reserved > 0);
+          if (typeof running.approval_url === 'string' && (intent === null || pickCardRail(intent) === null)) {
+            send(response, 200, {
+              order_id: id,
+              ...running,
+              next_step: typeof running.next_step === 'string'
+                ? running.next_step
+                : 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call pay_card with this order id again to pay the store. Nothing is paid before that.',
+            });
+            return;
+          }
+          if (chargeInFlight) {
+            send(response, 200, {
+              order_id: id,
+              ...running,
+              next_step: 'The card payment is still pending at the store. Call pay_card with this order id again in a few seconds to read the outcome; do not say it is paid until it says paid.',
+            });
+            return;
+          }
+          crossmintResume = intent !== null;
+        }
+      }
       if (running && (running.status === 'paid' || (typeof running.approval_url === 'string' && !crossmintResume))) {
         send(response, 200, {
           order_id: id,
@@ -4051,7 +4174,6 @@ export function createApiServer(options: ApiOptions) {
       // The run is started and answered at once: a browser payment outlives any
       // caller's patience, and a caller that gave up must not be told it failed.
       const payByCard = adapter.payByCard.bind(adapter);
-      const crossmintVault = vault?.id === 'crossmint' ? (vault as CrossmintVault) : null;
       const origin = originOf(request);
       const priorApprovalUrl = typeof running?.approval_url === 'string' ? running.approval_url : undefined;
       const priorAddCardUrl = typeof running?.add_card_url === 'string' ? running.add_card_url : undefined;
@@ -4097,12 +4219,19 @@ export function createApiServer(options: ApiOptions) {
           }
           // A Crossmint order intent waiting for the person's passkey has no
           // approval link of its own: the vault's verify page is the link, minted
-          // here for this person and this intent.
-          const crossmintApprovalUrl = result.kind === 'pending'
-            ? (result.approvalUrl ?? (crossmintVault !== null
-                ? (priorApprovalUrl ?? crossmintVerifyLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, orderIntentId: result.transactionId, now: at }).url)
-                : undefined))
-            : undefined;
+          // here for this person and this intent. An intent whose rail is already
+          // active has been approved; a pending charge there is not a new approval.
+          let crossmintApprovalUrl: string | undefined;
+          if (result.kind === 'pending') {
+            if (result.approvalUrl) {
+              crossmintApprovalUrl = result.approvalUrl;
+            } else if (crossmintVault !== null) {
+              const intent = await crossmintVault.readIntent(order.userRefHash, result.transactionId).catch(() => null);
+              if (intent !== null && pickCardRail(intent) === null) {
+                crossmintApprovalUrl = priorApprovalUrl ?? crossmintVerifyLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, orderIntentId: result.transactionId, now: at }).url;
+              }
+            }
+          }
           // The person may take longer than the quote's ninety seconds to approve
           // the card allowance: keep the terms readable while the link is open.
           if (crossmintVault !== null && result.kind === 'pending' && typeof crossmintApprovalUrl === 'string' && terms !== null) {
@@ -4129,6 +4258,11 @@ export function createApiServer(options: ApiOptions) {
             ...(!selfPays && result.kind === 'pending' && crossmintVault !== null && typeof crossmintApprovalUrl === 'string'
               ? {
                   next_step: 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call pay_card with this order id again to pay the store. Nothing is paid before that.',
+                }
+              : {}),
+            ...(!selfPays && result.kind === 'pending' && crossmintVault !== null && crossmintApprovalUrl === undefined
+              ? {
+                  next_step: 'The card payment is still pending at the store. Call pay_card with this order id again in a few seconds to read the outcome; do not say it is paid until it says paid.',
                 }
               : {}),
             settled_at: Date.now(),
@@ -4493,16 +4627,21 @@ export function createApiServer(options: ApiOptions) {
             });
             return;
           }
-          if (error instanceof CommerceError && error.code === 'outcome_unknown') {
-            // The vault's own rule paid and the store is placing the order: no link
-            // to send, no order number yet, and nothing to ask the person again.
+          const stillPreparing = error instanceof CommerceError && error.code === 'store_unavailable' && error.details.pending === true;
+          if (error instanceof CommerceError && (error.code === 'outcome_unknown' || stillPreparing)) {
+            // The vault's own rule paid and the store is placing the order, or the
+            // store's checkout is still preparing: no link to send, no order number
+            // yet, and nothing to ask the person again.
             const placingReply = typeof error.details.reply === 'string' ? error.details.reply : null;
-            Object.assign(entry, { status: 'placing', reason: null, reply: placingReply });
+            const runId = typeof error.details.run_id === 'string' ? error.details.run_id : null;
+            Object.assign(entry, { status: 'placing', reason: null, reply: placingReply, ...(runId === null ? {} : { run_id: runId }) });
             send(response, 200, {
               order_id: id,
               ...entry,
               next_step: relay(
-                'The store is placing the order. Call pay_with_vault with this order id again in a few seconds to read the outcome; do not ask the person to approve again.',
+                stillPreparing
+                  ? 'The store is still preparing the checkout. Call pay_with_vault with this order id again in a few seconds to read the outcome; do not ask the person to approve again.'
+                  : 'The store is placing the order. Call pay_with_vault with this order id again in a few seconds to read the outcome; do not ask the person to approve again.',
                 placingReply,
               ),
             });

@@ -202,6 +202,11 @@ export interface QuoteRequest {
    * asked again with them here.
    */
   readonly answers?: Readonly<Record<string, string>>;
+  /**
+   * Optional: the checkout run a pending quote named. Passing it back keeps
+   * reading that same run instead of starting a new one.
+   */
+  readonly runId?: string;
 }
 
 export interface QuoteFees {
