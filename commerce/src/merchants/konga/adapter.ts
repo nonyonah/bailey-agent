@@ -131,7 +131,7 @@ function readCart(): RawCart {
 
 export class KongaAdapter implements MerchantAdapter {
   readonly id = 'konga';
-  readonly modes: readonly OrderMode[] = ['handoff'];
+  readonly modes: readonly OrderMode[] = ['handoff', 'browser'];
   /** Konga takes the payment on its own checkout; no processor holds a charge for it. */
   readonly rails: readonly MerchantRailId[] = ['bank_transfer'];
   readonly allowlist: readonly string[] = ['www.konga.com', 'konga.com'];

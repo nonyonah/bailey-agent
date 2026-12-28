@@ -26,7 +26,7 @@ export const deliverySchema = z
     address: z
       .object({
         name: z.string().min(1).max(120),
-        phone: z.string().regex(/^\+234\d{10}$/),
+        phone: z.string().regex(/^\+[1-9]\d{7,14}$/).describe('Phone in international form: + and the country code, such as +2348012345678 for Nigeria or +12125550199 for the US.'),
         street: z.string().min(1).max(200),
         city: z.string().min(1).max(80),
         state: z.string().min(1).max(80),
@@ -382,7 +382,7 @@ export const schemas = {
   },
   pay_card: {
     description:
-      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid. For a Viva cinema, it creates the booking and fills the vault card into the cinema\'s own payment page; the vault approval link, when one is returned, is the only link to send. For Genesis it pays with the card in the vault: the booking is made and paid by the card, and the order reads paid when it does.',
+      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid. For a Viva cinema, it creates the booking and fills the vault card into the cinema\'s own payment page; the vault approval link, when one is returned, is the only link to send. For a Konga browser order, it fills the vault card into Konga\'s own checkout. For Genesis it pays with the card in the vault: the booking is made and paid by the card, and the order reads paid when it does.',
     inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
   },
   cancel_order: {
@@ -624,18 +624,25 @@ export function createToolHandlers(options: {
   const cardResult = async (orderId: string, paid: Awaited<ReturnType<CommerceClient['payCard']>>): Promise<ToolResult> => {
     const approvalUrl = paid.approval_url ?? undefined;
     if (approvalUrl !== undefined) await options.deliverLink?.({ orderId, url: approvalUrl });
+    const addCardUrl = paid.add_card_url ?? undefined;
+    if (addCardUrl !== undefined) await options.deliverLink?.({ orderId, url: addCardUrl });
     const orderPin = paid.order_pin ?? undefined;
     return ok({
       ...paid,
       ...(approvalUrl === undefined ? {} : { approval_url: approvalUrl }),
+      ...(addCardUrl === undefined ? {} : { add_card_url: addCardUrl }),
       ...(orderPin === undefined ? {} : { order_pin: orderPin }),
       next_step: paid.status === 'paying'
         ? 'The card is paying the store on its own checkout. Call pay_card with this order id in a few seconds to read the outcome; do not tell the person it is paid until it says paid.'
         : approvalUrl !== undefined
           ? (paid.next_step ?? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in the vault, and the card pays the store then; nothing is paid before that.')
-          : orderPin !== undefined
-            ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, in the same message as the confirmation — the rider asks for it at the door.`
-            : paid.next_step ?? 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+          : addCardUrl !== undefined
+            ? (paid.next_step ?? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_card with this order id again to pay the store.')
+            : orderPin !== undefined
+              ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, in the same message as the confirmation — the rider asks for it at the door.`
+              : paid.status === 'pending'
+                ? (paid.next_step ?? 'The card payment is waiting on the person or the store. Call pay_card with this order id again to read the outcome; do not say it is paid until it says paid.')
+                : paid.next_step ?? 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
     });
   };
   return {
@@ -989,10 +996,13 @@ export function createToolHandlers(options: {
         const orderPin = paid.order_pin ?? undefined;
         const approvalUrl = paid.approval_url ?? undefined;
         if (approvalUrl !== undefined) await options.deliverLink?.({ orderId: input.order_id, url: approvalUrl });
+        const addCardUrl = paid.add_card_url ?? undefined;
+        if (addCardUrl !== undefined) await options.deliverLink?.({ orderId: input.order_id, url: addCardUrl });
         return ok({
           ...paid,
           ...(orderPin === undefined ? {} : { order_pin: orderPin }),
           ...(approvalUrl === undefined ? {} : { approval_url: approvalUrl }),
+          ...(addCardUrl === undefined ? {} : { add_card_url: addCardUrl }),
           next_step: paid.status === 'paying'
             ? 'The card is paying the store. Call pay_card again with this order id in a few seconds; do not tell the person it is paid until it says paid.'
             : paid.status === 'paid'
@@ -1000,7 +1010,9 @@ export function createToolHandlers(options: {
                 ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, with the confirmation — the rider asks for it at the door.`
                 : 'The vault card paid the store. Read the order to see it placed, and do not say the money moved until the order says paid.'
               : paid.status === 'pending'
-                ? (paid.next_step ?? 'Send this payment page to the person as a message of its own. They finish the card payment there; nothing is paid until they do.')
+                ? (paid.next_step ?? (addCardUrl !== undefined
+                    ? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_card with this order id again to pay the store.'
+                    : 'Send this payment page to the person as a message of its own. They finish the card payment there; nothing is paid until they do.'))
                 : 'The card payment failed. Say so plainly, name the reason, and do not claim the order is placed.',
         });
       } catch (error) {
@@ -1120,7 +1132,9 @@ export function createToolHandlers(options: {
           // own card step is asked instead, filling the same vault card into the
           // store's checkout, and the run is read back through pay_card.
           const byMerchant = await options.client.payCard(input.order_id).catch((cardError: unknown) => cardError);
-          if (byMerchant !== null && typeof byMerchant === 'object' && 'status' in byMerchant) {
+          // An ApiError carries a numeric status too, so only a real card answer
+          // (an object that is not an Error, with a card status) may be read as one.
+          if (!(byMerchant instanceof Error) && byMerchant !== null && typeof byMerchant === 'object' && 'status' in byMerchant) {
             const paid = byMerchant as Awaited<ReturnType<typeof options.client.payCard>>;
             if (paid.status !== 'failed') return cardResult(input.order_id, paid);
           }
@@ -1316,10 +1330,11 @@ export function createToolHandlers(options: {
         // the person gets. Any other rail keeps the order's own approval page.
         let approvalUrl = order.approval_url;
         let vault: Awaited<ReturnType<typeof options.client.payVault>> | null = null;
-        // Jumia and Konga are paid by the person on the store's own page: the cart
-        // is filled in their session and they log in and pay there. No approval
-        // page of ours stands in front of it.
-        if (approvalUrl === undefined && (merchant === 'jumia' || merchant === 'konga')) {
+        // Jumia and Konga handoff orders are paid by the person on the store's own
+        // page: the cart is filled in their session and they log in and pay there.
+        // A Konga browser order is paid by the vault card at Konga's own checkout
+        // instead, so it falls through to the card path below.
+        if (approvalUrl === undefined && (merchant === 'jumia' || (merchant === 'konga' && paymentMethod !== 'vaulted_card'))) {
           const placed = await options.client.placeOrder(order.order_id);
           const cartUrl = placed.cart_url ?? undefined;
           if (cartUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: cartUrl });
@@ -1378,11 +1393,14 @@ export function createToolHandlers(options: {
             if (byMerchant !== null && byMerchant.status !== 'failed') {
               approvalUrl = byMerchant.approval_url ?? undefined;
               if (approvalUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: approvalUrl });
+              const addCardUrl = byMerchant.add_card_url ?? undefined;
+              if (addCardUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: addCardUrl });
               const orderPin = byMerchant.order_pin ?? undefined;
               return ok({
                 ...order,
                 card_transaction: byMerchant.card_transaction,
                 ...(approvalUrl === undefined ? {} : { approval_url: approvalUrl }),
+                ...(addCardUrl === undefined ? {} : { add_card_url: addCardUrl }),
                 ...(orderPin === undefined ? {} : { order_pin: orderPin }),
                 next_step: byMerchant.status === 'paying'
                   // The store's checkout is driven in a browser and outlives a request:
@@ -1390,11 +1408,15 @@ export function createToolHandlers(options: {
                   ? 'The card is paying the store on its own checkout. Call pay_card with this order id in a few seconds to read the outcome; do not tell the person it is paid until it says paid.'
                   : approvalUrl !== undefined
                     ? 'Send this link to the person as a message of its own. They approve the store and the amount with their passkey in the vault, and the card pays the store then; nothing is paid before that.'
-                    : orderPin !== undefined
-                      // The PIN is what the rider asks for at the door: an order without
-                      // it is one the person cannot receive.
-                      ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, in the same message as the confirmation — the rider asks for it at the door.`
-                      : 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+                    : addCardUrl !== undefined
+                      ? (byMerchant.next_step ?? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_card with this order id again to pay the store.')
+                      : orderPin !== undefined
+                        // The PIN is what the rider asks for at the door: an order without
+                        // it is one the person cannot receive.
+                        ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, in the same message as the confirmation — the rider asks for it at the door.`
+                        : byMerchant.status === 'pending'
+                          ? (byMerchant.next_step ?? 'The card payment is waiting on the person or the store. Call pay_card with this order id again to read the outcome; do not say it is paid until it says paid.')
+                          : 'The vault card paid the store. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
               });
             }
             // Neither card route can drive this store. The basket is built and priced,

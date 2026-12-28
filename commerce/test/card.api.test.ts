@@ -21,14 +21,14 @@ let developerId: string;
 let server: ReturnType<typeof createApiServer>;
 
 const paidAdapter = (): MerchantAdapter => ({
-  id: 'jumia',
+  id: 'konga',
   modes: ['handoff', 'browser'],
   rails: ['card_vault'],
-  allowlist: ['www.jumia.com.ng'],
+  allowlist: ['www.konga.com'],
   search: async () => ({ items: [], cached: false }) as never,
   item: async () => ({}) as never,
   quote: async () => ({}) as never,
-  startOrder: async () => ({ merchantOrderId: 'x', url: 'https://www.jumia.com.ng/checkout/' }),
+  startOrder: async () => ({ merchantOrderId: 'x', url: 'https://www.konga.com/checkout/' }),
   getStatus: async () => null,
   payByCard: async () => ({ kind: 'paid', transactionId: 'card_1', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } }),
 });
@@ -67,7 +67,7 @@ async function placedOrder(approved: boolean): Promise<string> {
   const created = await db.createOrder(
     {
       developerId,
-      merchant: 'jumia',
+      merchant: 'konga',
       quoteId: 'qte_' + 'a'.repeat(24),
       termsHash: 't'.repeat(32),
       title: 'Generic Notebook A5',
@@ -145,13 +145,16 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(result.body.error, 'rail_unavailable');
   });
 
-  it('refuses an order nobody approved, and one whose merchant has no card step', async () => {
+  it('starts the card step for an order the vault will approve, and refuses a merchant with no card step', async () => {
     await startFresh({ adapter: paidAdapter(), vault: vault(true) });
 
+    // A card order is approved where the card is: the vault asks the person for
+    // their passkey over this exact total, so the order carries no page of ours.
     const unapproved = await placedOrder(false);
-    const refused = await payCard(unapproved);
-    assert.equal(refused.status, 409);
-    assert.equal(refused.body.error, 'approval_required');
+    const started = await payCard(unapproved);
+    assert.equal(started.status, 200);
+    assert.equal(started.body.status, 'paying');
+    assert.equal((await settledCardPayment(unapproved)).body.status, 'paid');
 
     const { payByCard: _drop, ...withoutCard } = paidAdapter();
     await startFresh({ adapter: withoutCard as MerchantAdapter, vault: vault(true) });

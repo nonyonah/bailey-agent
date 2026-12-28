@@ -718,6 +718,8 @@ export class CommerceClient {
       readonly status: 'paying' | 'paid' | 'pending' | 'failed';
       readonly card_transaction?: string;
       readonly approval_url?: string;
+      /** When the vault has no card for the person yet: where they add one. */
+      readonly add_card_url?: string;
       readonly filled?: readonly string[];
       /** The store's own delivery PIN, when it states one after taking the money. */
       readonly order_pin?: string;

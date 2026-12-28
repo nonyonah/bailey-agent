@@ -354,13 +354,15 @@ export function vaultFromEnv(
   paymentMethodFor?: (userRefHash: string) => Promise<string | null>,
 ): CardVault {
   if (env.COMMERCE_CARD_VAULT === 'crossmint') {
+    const serverKey = String(env.CROSSMINT_SERVER_API_KEY ?? '').trim();
     const clientKey = String(env.CROSSMINT_CLIENT_API_KEY ?? '').trim();
     const projectId = String(env.CROSSMINT_PROJECT_ID ?? '').trim();
     const jwtKey = String(env.CROSSMINT_JWT_PRIVATE_KEY ?? '').trim();
-    if (clientKey === '' || projectId === '' || jwtKey === '') return new DisabledVault();
+    if (serverKey === '' || clientKey === '' || projectId === '' || jwtKey === '') return new DisabledVault();
     const encryptedKey = String(env.CROSSMINT_ENCRYPTED_CARD_PRIVATE_KEY ?? '').trim();
     const kid = String(env.CROSSMINT_JWT_KID ?? '').trim();
     return new CrossmintVault({
+      serverKey,
       clientKey,
       jwtFor: (userRefHash) =>
         signCrossmintJwt({ projectId, privateKey: jwtKey, userId: userRefHash, ...(kid ? { kid } : {}) }),

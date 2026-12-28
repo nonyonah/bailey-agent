@@ -152,7 +152,7 @@ describe('CrossmintOrderIntentsClient', () => {
       json(response, 404, { message: 'not found' });
     });
     try {
-      const client = new CrossmintOrderIntentsClient({ clientKey: 'ck_1', baseUrl: server.origin });
+      const client = new CrossmintOrderIntentsClient({ serverKey: 'sk_1', baseUrl: server.origin });
       const created = await client.createOrderIntent('jwt_1', {
         paymentMethodId: 'pm_1',
         amount: { value: '42.50', currency: 'usd' },
@@ -163,7 +163,7 @@ describe('CrossmintOrderIntentsClient', () => {
       assert.equal(created.orderIntentId, 'oi_1');
       assert.equal(created.rails.length, 2);
       const call = server.calls[0]!;
-      assert.equal(call.headers['x-api-key'], 'ck_1');
+      assert.equal(call.headers['x-api-key'], 'sk_1');
       assert.equal(call.headers.authorization, 'Bearer jwt_1');
       assert.deepEqual(call.body, {
         paymentMethodId: 'pm_1',
@@ -193,7 +193,7 @@ describe('CrossmintOrderIntentsClient', () => {
       json(response, 404, {});
     });
     try {
-      const client = new CrossmintOrderIntentsClient({ clientKey: 'ck_1', baseUrl: server.origin });
+      const client = new CrossmintOrderIntentsClient({ serverKey: 'sk_1', baseUrl: server.origin });
       const network = await client.mintCredential('jwt_1', 'oi_1', {
         rail: 'agentic-token',
         provider: 'vic',
@@ -237,7 +237,7 @@ describe('CrossmintOrderIntentsClient', () => {
       json(response, 401, { error: true, code: 'unauthorized', message: 'Invalid JWT' });
     });
     try {
-      const client = new CrossmintOrderIntentsClient({ clientKey: 'ck_1', baseUrl: server.origin });
+      const client = new CrossmintOrderIntentsClient({ serverKey: 'sk_1', baseUrl: server.origin });
       await assert.rejects(
         () => client.mintCredential('jwt_1', 'oi_cvc', { rail: 'encrypted-card', amount: { value: '1.00', currency: 'USD' } }),
         (error: unknown) => {
@@ -283,6 +283,7 @@ describe('Crossmint rail choice', () => {
 describe('CrossmintVault', () => {
   function vaultFor(origin: string, options: { paymentMethod?: string | null; privateKey?: string } = {}) {
     return new CrossmintVault({
+      serverKey: 'sk_1',
       clientKey: 'ck_1',
       baseUrl: origin,
       jwtFor: (userRefHash) => signCrossmintJwt({ projectId: 'proj_123', privateKey: SIGNING_PEM, userId: userRefHash }),
@@ -612,19 +613,24 @@ describe('CrossmintVault', () => {
 describe('vaultFromEnv for Crossmint', () => {
   const base = {
     COMMERCE_CARD_VAULT: 'crossmint',
+    CROSSMINT_SERVER_API_KEY: 'sk_1',
     CROSSMINT_CLIENT_API_KEY: 'ck_1',
     CROSSMINT_PROJECT_ID: 'proj_123',
     CROSSMINT_JWT_PRIVATE_KEY: SIGNING_PEM,
   };
 
-  it('is off until the key, the project and the signing key are all set', () => {
+  it('is off until the server key, the client key, the project and the signing key are all set', () => {
     assert.equal(vaultFromEnv({}).id, 'none');
     assert.equal(vaultFromEnv({ COMMERCE_CARD_VAULT: 'crossmint' }).id, 'none');
+    assert.equal(vaultFromEnv({ ...base, CROSSMINT_SERVER_API_KEY: '' }).id, 'none');
+    assert.equal(vaultFromEnv({ ...base, CROSSMINT_CLIENT_API_KEY: '' }).id, 'none');
     assert.equal(vaultFromEnv({ ...base, CROSSMINT_PROJECT_ID: '' }).id, 'none');
     assert.equal(vaultFromEnv({ ...base, CROSSMINT_JWT_PRIVATE_KEY: '' }).id, 'none');
     const vault = vaultFromEnv(base);
     assert.equal(vault.id, 'crossmint');
     assert.ok(vault instanceof CrossmintVault);
+    // The browser SDK gets the public client key; the order-intents API is called with the server key.
+    assert.equal(vault.clientKey, 'ck_1');
     assert.equal(vaultFromEnv({ ...base, COMMERCE_CARD_VAULT: 'none' }) instanceof DisabledVault, true);
   });
 });
