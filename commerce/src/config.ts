@@ -564,7 +564,9 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     provider,
     registry,
     queue: new MerchantQueue({
-      concurrency: Number(env.COMMERCE_QUEUE_CONCURRENCY ?? 2),
+      // A Crossmint quote is a long HTTP wait (up to two minutes), so the ceiling
+      // leaves room for other merchants' work while one or two are running.
+      concurrency: Number(env.COMMERCE_QUEUE_CONCURRENCY ?? 4),
       timeoutMs: Number(env.COMMERCE_QUEUE_TIMEOUT_MS ?? 60_000),
       timeouts: { opencommerce: opencommerceQueueTimeoutMs, crossmint: crossmintQueueTimeoutMs },
     }),

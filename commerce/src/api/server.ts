@@ -3201,12 +3201,12 @@ export function createApiServer(options: ApiOptions) {
         ...(checkOut !== '' ? { checkOut } : {}),
       };
       // A plain search asks both shelves at once: the shop that delivers to this
-      // person, and the millions of stores opencommerce reaches. The local answer is
-      // awaited because it is the fast one and it is what "local" means; the global
-      // one gets a budget, because it is a shopping call that runs 25–40s and nobody
-      // should wait that long to see rice. When the Crossmint vault is ready, the
-      // global shelf is quoted through Crossmint Agent Checkouts: the catalogue is
-      // opencommerce's, the checkout is Crossmint's.
+      // person, and the global stores. Both start together, so a search takes the
+      // slower of the two rather than the sum; the global one gets a budget,
+      // because it is a shopping call that runs 25–40s and nobody should wait that
+      // long to see rice. When the Crossmint vault is ready, the global shelf is
+      // quoted through Crossmint Agent Checkouts: the catalogue is opencommerce's
+      // or Channel3's, the checkout is Crossmint's.
       // Channel3 is the discovery shelf the global answer now comes from: it runs
       // through the Crossmint adapter's catalogue, so its items are crossmint:
       // links. opencommerce stays the far shelf only when neither is set up.
@@ -3216,18 +3216,22 @@ export function createApiServer(options: ApiOptions) {
           ? 'opencommerce'
           : null;
       if (asked === '' && merchant !== 'opencommerce' && farMerchant !== null) {
-        const local = await viaQueue(merchant, () => options.registry.get(merchant).search(searchInput, context))
-          .catch(() => null);
         const budget = Number(process.env.COMMERCE_OPENCOMMERCE_SEARCH_SECONDS ?? 15) * 1000;
-        const far = await within(
-          viaQueue(farMerchant, () => options.registry.get(farMerchant).search(searchInput, context)),
-          Number.isFinite(budget) && budget > 0 ? budget : 15_000,
-        );
+        // The Channel3 catalogue is a plain HTTP read, so it is not queued: a
+        // Crossmint quote still running must not hold a search behind it.
+        const farWork = farMerchant === 'crossmint' && options.registry.has('channel3')
+          ? options.registry.get(farMerchant).search(searchInput, context)
+          : viaQueue(farMerchant, () => options.registry.get(farMerchant).search(searchInput, context));
+        const ratePromise = ngnPerUsd();
+        const [local, far] = await Promise.all([
+          viaQueue(merchant, () => options.registry.get(merchant).search(searchInput, context)).catch(() => null),
+          within(farWork, Number.isFinite(budget) && budget > 0 ? budget : 15_000),
+        ]);
         // The local shelf states the money the person actually spends, so its
         // currency is what the global shelf is converted into. The store's own
         // number travels beside it, so nothing is hidden by the conversion.
         const localCurrency = local?.items[0]?.price.currency ?? 'NGN';
-        const rate = await ngnPerUsd();
+        const rate = await ratePromise;
         const priced = (item: SearchItem): { item: SearchItem; original?: Money } => {
           if (item.price.currency !== 'USD' || localCurrency !== 'NGN' || !Number.isFinite(rate) || rate <= 0) {
             return { item };
