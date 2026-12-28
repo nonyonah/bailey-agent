@@ -8,7 +8,7 @@
  */
 import path from 'node:path';
 import { mkdirSync } from 'node:fs';
-import { AdapterRegistry } from './core/merchant.ts';
+import { AdapterRegistry, type MerchantContext, type SearchInput } from './core/merchant.ts';
 import { assertCaps, type Caps } from './core/limits.ts';
 import { parseMoney, type Money } from './core/money.ts';
 import { Store } from './core/store.ts';
@@ -28,6 +28,10 @@ import { CrossmintAdapter } from './merchants/crossmint/adapter.ts';
 import { CrossmintCheckoutsClient } from './merchants/crossmint/client.ts';
 import { Channel3Adapter } from './merchants/channel3/adapter.ts';
 import { Channel3Client } from './merchants/channel3/client.ts';
+import { ShopifyCatalogAdapter } from './merchants/shopify/adapter.ts';
+import { ShopifyCatalogClient } from './merchants/shopify/catalog.ts';
+import { combinedCatalogue, type CatalogueSource } from './merchants/catalogue.ts';
+import { AGENT_PROFILE_PATH } from './merchants/ucp/profile.ts';
 import { CrossmintVault } from './payments/crossmint.ts';
 import { DisabledVault } from './payments/vault.ts';
 import { crossmintJwks as crossmintJwksDocument, signCrossmintJwt } from './payments/crossmintjwt.ts';
@@ -313,6 +317,20 @@ function reviewBase(env: NodeJS.ProcessEnv): string {
   return own !== '' ? own : stated;
 }
 
+/**
+ * The service's own public https origin, when the host states one. A UCP store
+ * or catalog fetches our agent profile from it, so a local address is no use.
+ */
+function publicOrigin(env: NodeJS.ProcessEnv): string {
+  const stated = String(env.COMMERCE_MCP_PUBLIC_URL ?? '').trim().replace(/\/+$/, '');
+  if (/^https:\/\/\S+$/.test(stated)) return stated;
+  const render = (env.RENDER_EXTERNAL_URL ?? '').trim().replace(/\/+$/, '');
+  if (/^https:\/\/\S+$/.test(render)) return render;
+  const railwayDomain = (env.RAILWAY_PUBLIC_DOMAIN ?? '').trim();
+  const railway = railwayDomain === '' ? '' : /^https?:\/\//.test(railwayDomain) ? railwayDomain.replace(/\/+$/, '') : `https://${railwayDomain}`;
+  return /^https:\/\/\S+$/.test(railway) ? railway : '';
+}
+
 export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig {
   /**
    * Postgres is the deployment: a host that scales to zero keeps no file. A local
@@ -523,6 +541,20 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   const crossmintQueueTimeoutMs = Number(
     env.COMMERCE_CROSSMINT_QUEUE_TIMEOUT_MS ?? Math.max(crossmintTimeoutMs + 70_000, 300_000),
   );
+  // Shopify's Global Catalog is a second discovery shelf beside Channel3: it needs
+  // no key, only our agent profile at a public https URL, and its items are
+  // crossmint:<url> links so Crossmint Agent Checkouts quotes and buys them.
+  const agentOrigin = publicOrigin(env);
+  let shopifyAdapter: ShopifyCatalogAdapter | null = null;
+  if (crossmintKey !== '' && agentOrigin !== '') {
+    shopifyAdapter = new ShopifyCatalogAdapter({
+      client: new ShopifyCatalogClient({
+        agentProfile: `${agentOrigin}${AGENT_PROFILE_PATH}`,
+        ...(env.SHOPIFY_CATALOG_URL ? { baseUrl: env.SHOPIFY_CATALOG_URL } : {}),
+      }),
+    });
+    registry.register(shopifyAdapter);
+  }
   // The checkout runs on the server key alone, so quoting works before the card
   // vault is fully wired; paying needs the client key, the project id and the
   // JWT signing key, and until they are set the vault is the disabled one.
@@ -531,20 +563,26 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     const crossmintEncryptedKey = String(env.CROSSMINT_ENCRYPTED_CARD_PRIVATE_KEY ?? '').trim();
     const crossmintVaultReady =
       crossmintClientKey !== '' && crossmintProjectId !== '' && crossmintJwtKey !== '';
+    // Channel3 and Shopify's Global Catalog run alongside each other: both find
+    // products and return crossmint:<url> items, so the catalogue asks both and
+    // merges what they find. opencommerce is the fallback when neither is set up.
+    const catalogues: CatalogueSource[] = [
+      ...(channel3Adapter !== null ? [(input: SearchInput, context: MerchantContext) => channel3Adapter!.search(input, context)] : []),
+      ...(shopifyAdapter !== null ? [(input: SearchInput, context: MerchantContext) => shopifyAdapter!.search(input, context)] : []),
+    ];
+    const catalogue: CatalogueSource | undefined =
+      catalogues.length > 0
+        ? combinedCatalogue(catalogues)
+        : opencommerceAdapter === null
+          ? undefined
+          : (input: SearchInput, context: MerchantContext) => opencommerceAdapter.search(input, context);
     crossmintAdapter = new CrossmintAdapter({
       client: new CrossmintCheckoutsClient({
         serverKey: crossmintKey,
         ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
         timeoutMs: Number(env.COMMERCE_CROSSMINT_HTTP_TIMEOUT_MS ?? 30_000),
       }),
-      // Channel3 is the discovery shelf Crossmint buys from; the opencommerce
-      // catalogue is the fallback when Channel3 is not configured. Without
-      // either, Crossmint still quotes a link the person gives.
-      ...(channel3Adapter !== null
-        ? { catalogue: (input, context) => channel3Adapter.search(input, context) }
-        : opencommerceAdapter === null
-          ? {}
-          : { catalogue: (input, context) => opencommerceAdapter.search(input, context) }),
+      ...(catalogue !== undefined ? { catalogue } : {}),
       vault: crossmintVaultReady
         ? new CrossmintVault({
             clientKey: crossmintClientKey,

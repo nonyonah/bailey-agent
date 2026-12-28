@@ -59,6 +59,24 @@ export interface Channel3SearchInput {
   readonly currency?: string;
 }
 
+/**
+ * The markets Channel3 prices for (its CountryCode list). Nigeria is not one of
+ * them, so a person there is searched as the US in dollars and the API converts
+ * the dollar price into naira itself.
+ */
+export const CHANNEL3_COUNTRIES: ReadonlySet<string> = new Set([
+  'US', 'GB', 'EU', 'AU', 'CA', 'IE', 'DE', 'AT', 'FR', 'BE', 'IT', 'ES', 'NL', 'SE', 'FI', 'PT', 'CZ', 'GR', 'RO', 'CH', 'PL',
+]);
+
+/**
+ * Channel3's config for a person's country: a market it supports, always in
+ * dollars — the only currency it prices in that Bailey can quote.
+ */
+export function channel3Market(country?: string): { readonly country: string; readonly currency: string } {
+  const code = String(country ?? '').trim().toUpperCase();
+  return { country: CHANNEL3_COUNTRIES.has(code) ? code : 'US', currency: 'USD' };
+}
+
 export interface Channel3ClientOptions {
   readonly apiKey: string;
   readonly baseUrl?: string;

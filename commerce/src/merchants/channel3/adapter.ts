@@ -24,7 +24,7 @@ import type {
 import { CommerceError } from '../../core/errors.ts';
 import { isCurrency, parseMoney, type Money } from '../../core/money.ts';
 import { crossmintItemId, CROSSMINT_MERCHANT } from '../crossmint/adapter.ts';
-import type { Channel3Client, Channel3Offer, Channel3Product } from './client.ts';
+import { channel3Market, type Channel3Client, type Channel3Offer, type Channel3Product } from './client.ts';
 
 export const CHANNEL3_MERCHANT = 'channel3';
 
@@ -151,12 +151,14 @@ export class Channel3Adapter implements MerchantAdapter {
     const limit = Math.min(Math.max(input.limit || 10, 1), 30);
     // The salted user id is the only identity Channel3 sees; the raw reference
     // (an email or phone) never leaves this service.
+    // Channel3 prices for a fixed set of markets and currencies; Nigeria is not
+    // one of them. A person elsewhere is searched as the US in dollars, and the
+    // API converts the dollar price into the money they spend.
     const products = await this.#client.search({
       query: input.query,
       limit,
       ...(context.userId ? { userId: context.userId } : {}),
-      ...(context.country ? { country: context.country } : {}),
-      ...(context.currency ? { currency: context.currency } : {}),
+      ...channel3Market(context.country),
     });
     for (const product of products) {
       for (const offer of product.offers ?? []) {

@@ -318,6 +318,34 @@ describe('a plain search asks both shelves', async () => {
     });
   });
 
+  it('keeps the saved country and address when a later search names only the city', async () => {
+    const seen: Array<{ city: string; country?: string; address?: string }> = [];
+    const local = shelf('chowdeck', LOCAL);
+    const searchLocal = local.search.bind(local);
+    local.search = async (input, context) => {
+      seen.push({
+        city: context.city,
+        ...(context.country ? { country: context.country } : {}),
+        ...(context.address ? { address: context.address } : {}),
+      });
+      return searchLocal(input, context);
+    };
+    await withApi([local, shelf('opencommerce', GLOBAL)], async (base) => {
+      await search(base, {
+        query: 'rice',
+        city: 'Enugu',
+        country: 'Nigeria',
+        address: '9 Ogui Road, Enugu',
+        user_ref: 'location-user-6',
+      });
+      const second = await search(base, { query: 'milk', city: 'Abuja', user_ref: 'location-user-6' });
+      const body = (await second.json()) as Record<string, any>;
+      assert.equal(second.status, 200, JSON.stringify(body));
+      assert.equal(body.location_required, undefined);
+      assert.deepEqual(seen[1], { city: 'Abuja', country: 'NG', address: '9 Ogui Road, Enugu' });
+    });
+  });
+
   it('asks for the city when only the country is known', async () => {
     await withApi([shelf('chowdeck', LOCAL), shelf('opencommerce', GLOBAL)], async (base) => {
       const response = await search(base, { query: 'rice', country: 'Nigeria', user_ref: 'location-user-3' });

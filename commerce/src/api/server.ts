@@ -3230,7 +3230,17 @@ export function createApiServer(options: ApiOptions) {
       const saved = userHash ? await store.userLocation(userHash).catch(() => null) : null;
       if (userHash && (country !== '' || city !== '' || state !== '' || area !== '' || address !== '')) {
         await store
-          .saveUserLocation({ userRefHash: userHash, location: { country, city, state, area, address }, at })
+          .saveUserLocation({
+            userRefHash: userHash,
+            location: {
+              ...(country !== '' ? { country } : {}),
+              ...(city !== '' ? { city } : {}),
+              ...(state !== '' ? { state } : {}),
+              ...(area !== '' ? { area } : {}),
+              ...(address !== '' ? { address } : {}),
+            },
+            at,
+          })
           .catch(() => undefined);
       }
       const where = {
@@ -3340,9 +3350,10 @@ export function createApiServer(options: ApiOptions) {
           : null;
       if (asked === '' && merchant !== 'opencommerce' && farMerchant !== null) {
         const budget = Number(process.env.COMMERCE_OPENCOMMERCE_SEARCH_SECONDS ?? 15) * 1000;
-        // The Channel3 catalogue is a plain HTTP read, so it is not queued: a
-        // Crossmint quote still running must not hold a search behind it.
-        const farWork = farMerchant === 'crossmint' && options.registry.has('channel3')
+        // The discovery catalogues (Channel3, Shopify's Global Catalog) are plain
+        // HTTP reads, so they are not queued: a Crossmint quote still running must
+        // not hold a search behind it.
+        const farWork = farMerchant === 'crossmint' && (options.registry.has('channel3') || options.registry.has('shopify'))
           ? options.registry.get(farMerchant).search(searchInput, context)
           : viaQueue(farMerchant, () => options.registry.get(farMerchant).search(searchInput, context));
         const ratePromise = ngnPerUsd();
