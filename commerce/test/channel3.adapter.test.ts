@@ -111,6 +111,28 @@ describe('the Channel3 discovery shelf', () => {
     assert.equal(nairaOnly!.price.currency, 'NGN');
   });
 
+  it('prefers an in-stock naira offer over an out-of-stock dollar one', () => {
+    const item = channel3Item({
+      title: 'Availability first',
+      offers: [
+        { url: 'https://shop.example/ngn', price: { price: 50000, currency: 'NGN' }, availability: 'InStock' },
+        { url: 'https://shop.example/usd', price: { price: 89.99, currency: 'USD' }, availability: 'OutOfStock' },
+      ],
+    });
+    assert.ok(item);
+    assert.equal(item!.id, 'crossmint:https://shop.example/ngn');
+    assert.equal(item!.price.currency, 'NGN');
+    const preorder = channel3Item({
+      title: 'Preorder loses to in stock',
+      offers: [
+        { url: 'https://shop.example/usd-pre', price: { price: 89.99, currency: 'USD' }, availability: 'PreOrder' },
+        { url: 'https://shop.example/ngn-2', price: { price: 50000, currency: 'NGN' }, availability: 'InStock' },
+      ],
+    });
+    assert.ok(preorder);
+    assert.equal(preorder!.id, 'crossmint:https://shop.example/ngn-2');
+  });
+
   it('keeps the raw shopper reference out of the Channel3 request', async () => {
     const { seen, impl } = fakeFetch(PRODUCTS);
     const adapter = new Channel3Adapter({ client: new Channel3Client({ apiKey: 'ch3_test_key', fetchImpl: impl }) });

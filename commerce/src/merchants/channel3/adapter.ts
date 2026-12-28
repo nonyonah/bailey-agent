@@ -46,13 +46,14 @@ function imageOf(images: unknown): string {
 }
 
 /**
- * The offer a person would buy: in stock when one is, and the cheapest of those
- * in the same currency. Amounts in different currencies are never compared
- * directly — the API converts a USD price to naira at the market rate, so a
- * USD offer is preferred when one exists and naira is the fallback.
+ * The offer a person would buy: the best availability across every offer
+ * first, then the cheapest of those in the preferred currency. Amounts in
+ * different currencies are never compared directly — the API converts a USD
+ * price to naira at the market rate, so a USD offer is preferred when one is
+ * in the best-availability tier and naira is the fallback.
  */
 function bestOffer(offers: readonly Channel3Offer[] | undefined): { url: string; price: Money } | null {
-  const byCurrency = new Map<string, { url: string; price: Money; score: number }>();
+  const candidates: Array<{ url: string; price: Money; currency: string; score: number }> = [];
   for (const offer of offers ?? []) {
     const url = text(offer?.url);
     if (url === '') continue;
@@ -68,13 +69,20 @@ function bestOffer(offers: readonly Channel3Offer[] | undefined): { url: string;
     }
     const availability = text(offer?.availability);
     const score = availability === 'InStock' ? 0 : availability === 'LimitedAvailability' ? 1 : availability === 'PreOrder' ? 2 : 3;
-    const best = byCurrency.get(currency);
-    if (best === undefined || score < best.score || (score === best.score && price.units < best.price.units)) {
-      byCurrency.set(currency, { url, price, score });
-    }
+    candidates.push({ url, price, currency, score });
   }
-  const preferred = byCurrency.get('USD') ?? byCurrency.get('NGN') ?? [...byCurrency.values()][0];
-  return preferred === undefined ? null : { url: preferred.url, price: preferred.price };
+  if (candidates.length === 0) return null;
+  const bestScore = Math.min(...candidates.map((candidate) => candidate.score));
+  const tier = candidates.filter((candidate) => candidate.score === bestScore);
+  const preferredCurrency = tier.some((candidate) => candidate.currency === 'USD')
+    ? 'USD'
+    : tier.some((candidate) => candidate.currency === 'NGN')
+      ? 'NGN'
+      : tier[0]!.currency;
+  const preferred = tier
+    .filter((candidate) => candidate.currency === preferredCurrency)
+    .reduce((best, candidate) => (candidate.price.units < best.price.units ? candidate : best));
+  return { url: preferred.url, price: preferred.price };
 }
 
 export function channel3Item(product: Channel3Product): SearchItem | null {
