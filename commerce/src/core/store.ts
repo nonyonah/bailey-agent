@@ -1909,7 +1909,7 @@ export class Store {
   }
 
   /**
-   * A Crossmint saved card (a `pm_...` payment method) a person linked, kept apart
+   * A Crossmint saved card (the payment method id Crossmint returned) a person linked, kept apart
    * from the other vaults' user ids. Every card the person saved is kept in
    * `crossmint_payment_methods`; `crossmint_cards` names the one to pay with next,
    * so the newest card is the default and an older one can be picked again.

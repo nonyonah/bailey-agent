@@ -192,6 +192,11 @@ const CONSOLE_NOTICES: Record<string, string> = {
 const CLIENT_SOURCES = new Set(['bailey', 'mcp', 'sdk', 'rest']);
 const APPROVAL_WINDOW_SECONDS = 120;
 /**
+ * The id Crossmint gives a saved card: a UUID today, and the older `pm_…` form
+ * some of its docs still show. Anything else is not a payment method id.
+ */
+const PAYMENT_METHOD_ID = /^(?:pm_[A-Za-z0-9_-]{4,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+/**
  * How long a quote stays readable once a link has been handed to the person.
  *
  * A quote is short-lived because a price is only good for minutes, but the person
@@ -1148,8 +1153,8 @@ export function createApiServer(options: ApiOptions) {
           return;
         }
         const paymentMethodId = typeof body.payment_method_id === 'string' ? body.payment_method_id.trim() : '';
-        if (!/^pm_[A-Za-z0-9_-]{4,}$/.test(paymentMethodId)) {
-          throw new CommerceError('invalid_input', 'payment_method_id must be the pm_ id Crossmint returned when the card was saved');
+        if (!PAYMENT_METHOD_ID.test(paymentMethodId)) {
+          throw new CommerceError('invalid_input', 'payment_method_id must be the id Crossmint returned when the card was saved');
         }
         await store.linkCrossmintCard({ userRefHash: link.userRefHash, paymentMethodId, at });
         const cards = await store.crossmintCards(link.userRefHash);
@@ -2985,8 +2990,8 @@ export function createApiServer(options: ApiOptions) {
       const body = await readBody(request);
       const userRefHash = store.userRefHash(userRefOf(body, true) as string, options.userSalt);
       const paymentMethodId = typeof body.payment_method_id === 'string' ? body.payment_method_id.trim() : '';
-      if (!/^pm_[A-Za-z0-9_-]{4,}$/.test(paymentMethodId)) {
-        throw new CommerceError('invalid_input', 'payment_method_id must be the pm_ id Crossmint returned when the card was saved');
+      if (!PAYMENT_METHOD_ID.test(paymentMethodId)) {
+        throw new CommerceError('invalid_input', 'payment_method_id must be the id Crossmint returned when the card was saved');
       }
       await store.linkCrossmintCard({ userRefHash, paymentMethodId, at });
       const cards = await store.crossmintCards(userRefHash);
@@ -3996,7 +4001,7 @@ export function createApiServer(options: ApiOptions) {
               : running.status === 'needs_card'
                 ? running.add_card_url
                   ? addCardNextStep
-                  : 'No card is saved in the Crossmint vault for this person: POST /v1/crossmint/cards with the pm_ id from their Crossmint save-card flow, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
+                  : 'No card is saved in the Crossmint vault for this person: POST /v1/crossmint/cards with the payment method id from their Crossmint save-card flow, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
                 : running.status === 'awaiting_verification'
                   ? running.order_intent_id
                     ? running.verification_url
@@ -4220,7 +4225,7 @@ export function createApiServer(options: ApiOptions) {
               order_id: id,
               ...entry,
               ...(retrying ? { already: true } : {}),
-              next_step: 'No card is saved in the Crossmint vault for this person: the person saves it themselves in Crossmint, then POST /v1/crossmint/cards with the pm_ id that flow returned, then call POST /v1/orders/:id/pay-vault again. Never ask for card details; nothing is ordered before that.',
+              next_step: 'No card is saved in the Crossmint vault for this person: the person saves it themselves in Crossmint, then POST /v1/crossmint/cards with the payment method id that flow returned, then call POST /v1/orders/:id/pay-vault again. Never ask for card details; nothing is ordered before that.',
             });
             return;
           }

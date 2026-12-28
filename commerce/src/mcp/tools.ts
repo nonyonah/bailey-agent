@@ -508,19 +508,10 @@ export const schemas = {
   },
 } as const;
 
-export type ToolResult = {
-  content: Array<{ type: 'text'; text: string }>;
-  /** The same answer as data, for an MCP Apps view: the text stays what the model reads. */
-  structuredContent?: Record<string, unknown>;
-  isError?: boolean;
-};
+export type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
-function ok(value: unknown, structured?: Record<string, unknown>): ToolResult {
-  const payload = structured ?? (typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined);
-  return {
-    content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
-    ...(payload === undefined ? {} : { structuredContent: payload }),
-  };
+function ok(value: unknown): ToolResult {
+  return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] };
 }
 
 /**
@@ -709,9 +700,8 @@ export function createToolHandlers(options: {
                   'Nothing on this shelf matched. Say so plainly, then try one more search with a product word the shop would use (for example "rice" or "phone case") or name another shop — do not fall back to a web search for prices.',
               }),
         };
-        // The model reads the list without store links; the view gets the full
-        // items, url included, so a card opens the product on the store.
-        return ok({ ...answer, items: choices }, answer);
+        // The model reads the list without store links.
+        return ok({ ...answer, items: choices });
       } catch (error) {
         return fail(error);
       }

@@ -333,7 +333,7 @@ export interface CrossmintVaultOptions {
   readonly clientKey: string;
   /** The user's Crossmint JWT, minted by us for the user-ref hash. */
   readonly jwtFor: (userRefHash: string) => Promise<string> | string;
-  /** The user's saved card id in Crossmint (a `pm_...` payment method). */
+  /** The user's saved card id in Crossmint (the payment method id Crossmint returned). */
   readonly paymentMethodFor: (userRefHash: string) => Promise<string | null> | string | null;
   /** The RSA private key for the encrypted-card rail; its public half goes to Crossmint. */
   readonly privateKey?: string;
