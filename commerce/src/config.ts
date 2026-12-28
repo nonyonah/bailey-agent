@@ -301,7 +301,10 @@ function isPlaceholderHost(value: string): boolean {
  */
 function reviewBase(env: NodeJS.ProcessEnv): string {
   const stated = (env.COMMERCE_REVIEW_BASE_URL ?? '').trim();
-  const own = (env.RENDER_EXTERNAL_URL ?? '').trim();
+  const render = (env.RENDER_EXTERNAL_URL ?? '').trim();
+  const railwayDomain = (env.RAILWAY_PUBLIC_DOMAIN ?? '').trim();
+  const railway = railwayDomain === '' ? '' : /^https?:\/\//.test(railwayDomain) ? railwayDomain : `https://${railwayDomain}`;
+  const own = render !== '' ? render : railway;
   if (stated !== '' && !isPlaceholderHost(stated)) return stated;
   return own !== '' ? own : stated;
 }

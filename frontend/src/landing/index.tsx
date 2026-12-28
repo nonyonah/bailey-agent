@@ -4,7 +4,7 @@ import { CopyEndpoint } from "./copy";
 import { LandingBody } from "./body";
 import { Receipt } from "./receipt";
 
-const ENDPOINT = "https://bailey-agent.onrender.com/mcp";
+const ENDPOINT = "https://bailey-commerce-production.up.railway.app/mcp";
 const TITLE = "Bailey: tokenized stocks, bought by an agent that shows its work";
 const DESCRIPTION =
   "Bailey buys tokenized stocks on Solana and Base from a sentence in chat. Coinbase’s stocks on Base, Coingecko’s xStocks on Solana. Caps live in code, and every refusal has a reason.";

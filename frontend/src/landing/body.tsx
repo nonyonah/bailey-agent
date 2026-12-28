@@ -236,7 +236,7 @@ export function LandingBody({
                 <h4>Copy the endpoint</h4>
                 <p>This is the address your app connects to. It handles the sign-in for you.</p>
                 <div className="endpoint">
-                  <span id="endpoint-text">https://bailey-agent.onrender.com/mcp</span>
+                  <span id="endpoint-text">https://bailey-commerce-production.up.railway.app/mcp</span>
                   {copyButton}
                 </div>
               </div>
@@ -261,7 +261,7 @@ export function LandingBody({
               <span>same URL</span>
             </div>
             <div className="panel-body">
-              <pre className="code">{"{"}{"\n"}{"  "}<span className="g">"mcpServers"</span>: {"{"}{"\n"}{"    "}<span className="g">"bailey"</span>: {"{"}{"\n"}{"      "}<span className="g">"url"</span>: <span className="y">"https://bailey-agent.onrender.com/mcp"</span>{"\n"}{"    "}{"}"}{"\n"}{"  "}{"}"}{"\n"}{"}"}{"\n"}{"\n"}<span className="c"># or from a terminal, no client at all</span>{"\n"}K=$(curl -s -X POST https://bailey-agent.onrender.com/v1/signup \{"\n"}{"      "}-H <span className="y">'content-type: application/json'</span> \{"\n"}{"      "}-d <span className="y">'{"{"}"name":"judge"{"}"}'</span> | jq -r .api_key){"\n"}{"\n"}curl -s <span className="y">"https://bailey-agent.onrender.com/v1/stocks?chain=solana"</span> \{"\n"}{"     "}-H <span className="y">"x-api-key: $K"</span></pre>
+              <pre className="code">{"{"}{"\n"}{"  "}<span className="g">"mcpServers"</span>: {"{"}{"\n"}{"    "}<span className="g">"bailey"</span>: {"{"}{"\n"}{"      "}<span className="g">"url"</span>: <span className="y">"https://bailey-commerce-production.up.railway.app/mcp"</span>{"\n"}{"    "}{"}"}{"\n"}{"  "}{"}"}{"\n"}{"}"}{"\n"}{"\n"}<span className="c"># or from a terminal, no client at all</span>{"\n"}K=$(curl -s -X POST https://bailey-commerce-production.up.railway.app/v1/signup \{"\n"}{"      "}-H <span className="y">'content-type: application/json'</span> \{"\n"}{"      "}-d <span className="y">'{"{"}"name":"judge"{"}"}'</span> | jq -r .api_key){"\n"}{"\n"}curl -s <span className="y">"https://bailey-commerce-production.up.railway.app/v1/stocks?chain=solana"</span> \{"\n"}{"     "}-H <span className="y">"x-api-key: $K"</span></pre>
             </div>
           </div>
         </div>
