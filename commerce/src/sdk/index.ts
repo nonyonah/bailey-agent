@@ -38,7 +38,20 @@ export function buyTool(options: BuyToolOptions) {
   const client = new CommerceClient(options);
 
   return {
-    search(query: string, searchOptions: { category?: string; limit?: number; userRef?: string } = {}) {
+    search(
+      query: string,
+      searchOptions: {
+        category?: string;
+        limit?: number;
+        userRef?: string;
+        city?: string;
+        address?: string;
+        country?: string;
+        state?: string;
+        area?: string;
+        merchant?: string;
+      } = {},
+    ) {
       return client.search(query, searchOptions);
     },
 

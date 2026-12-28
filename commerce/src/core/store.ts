@@ -173,6 +173,10 @@ CREATE TABLE IF NOT EXISTS repeat_grants (
   status TEXT NOT NULL, approved_at BIGINT, approval_challenge TEXT,
   created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, revoked_at BIGINT);
 CREATE INDEX IF NOT EXISTS repeat_grants_user ON repeat_grants(user_ref_hash, created_at);
+CREATE TABLE IF NOT EXISTS user_locations (
+  user_ref_hash TEXT PRIMARY KEY, country TEXT NOT NULL DEFAULT '', city TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT '', area TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '',
+  updated_at BIGINT NOT NULL);
 `;
 
 const ROW_ORDER =
@@ -256,6 +260,15 @@ export interface StockPlan {
  * the agent can ask for one and spend it, never approve it. Every repeat order
  * counts against maxRuns, and it stops at its expiry or when it is revoked.
  */
+/** Where a person is: the country and city they named, plus any street or area. */
+export interface UserLocation {
+  readonly country: string;
+  readonly city: string;
+  readonly state: string;
+  readonly area: string;
+  readonly address: string;
+}
+
 export interface RepeatGrant {
   readonly id: string;
   readonly userRefHash: string;
@@ -2066,6 +2079,34 @@ export class Store {
       'INSERT INTO webhook_events(id,source,received_at) VALUES($1,$2,$3) ON CONFLICT (id) DO NOTHING',
       [id, source, now],
     );
+  }
+
+  /** Where a person is, remembered between searches so they are not asked again. */
+  async userLocation(userRefHash: string): Promise<UserLocation | null> {
+    const row = await this.#one<{ country: string; city: string; state: string; area: string; address: string }>(
+      'SELECT country,city,state,area,address FROM user_locations WHERE user_ref_hash=$1',
+      [userRefHash],
+    );
+    if (!row) return null;
+    return { country: row.country, city: row.city, state: row.state, area: row.area, address: row.address };
+  }
+
+  /** Save what the person said about where they are; fields they did not name keep their saved value. */
+  async saveUserLocation(input: { userRefHash: string; location: Partial<UserLocation>; at?: number }): Promise<UserLocation> {
+    const current = (await this.userLocation(input.userRefHash)) ?? { country: '', city: '', state: '', area: '', address: '' };
+    const next: UserLocation = {
+      country: (input.location.country ?? current.country).trim(),
+      city: (input.location.city ?? current.city).trim(),
+      state: (input.location.state ?? current.state).trim(),
+      area: (input.location.area ?? current.area).trim(),
+      address: (input.location.address ?? current.address).trim(),
+    };
+    await this.#all(
+      `INSERT INTO user_locations(user_ref_hash,country,city,state,area,address,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7)
+       ON CONFLICT (user_ref_hash) DO UPDATE SET country=excluded.country,city=excluded.city,state=excluded.state,area=excluded.area,address=excluded.address,updated_at=excluded.updated_at`,
+      [input.userRefHash, next.country, next.city, next.state, next.area, next.address, input.at ?? Date.now()],
+    );
+    return next;
   }
 }
 

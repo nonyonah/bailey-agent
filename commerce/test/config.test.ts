@@ -61,17 +61,25 @@ describe('runtime config', async () => {
 
   it('builds the same system for the api and the worker', async () => {
     const config = boot(await env());
-    assert.deepEqual(config.registry.list().map((adapter) => adapter.id), ['jumia', 'konga', 'cinema']);
+    assert.deepEqual(config.registry.list().map((adapter) => adapter.id), ['konga', 'cinema']);
     assert.equal(config.caps.perOrder.units, 5_000_000);
     assert.equal(config.host, '127.0.0.1');
     assert.equal(config.port, 8787);
     assert.equal(config.affiliate, null);
     // Nothing local may be opened in a browser unless the operator asks for it.
-    assert.equal(config.registry.get('jumia').allowlist.length > 0, true);
+    assert.equal(config.registry.get('konga').allowlist.length > 0, true);
     // Konga takes payment on its own checkout: the cart is filled for the person
     // and they log in and pay there.
     assert.deepEqual(config.registry.get('konga').rails, ['bank_transfer']);
     assert.deepEqual(config.registry.get('konga').modes, ['handoff']);
+  });
+
+  it('keeps Jumia out of the registry until the operator turns it on', async () => {
+    const off = boot(await env());
+    assert.equal(off.registry.has('jumia'), false);
+    const on = boot(await env({ JUMIA_ENABLED: 'true' }));
+    assert.deepEqual(on.registry.list().map((adapter) => adapter.id), ['jumia', 'konga', 'cinema']);
+    assert.equal(on.registry.get('jumia').allowlist.length > 0, true);
   });
 
   it('runs on Base alone until the operator turns Solana on', async () => {

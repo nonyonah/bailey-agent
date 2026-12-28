@@ -704,7 +704,27 @@ export class KongaAdapter implements MerchantAdapter {
         const login = run.page.getByRole('button', { name: /^login$/i }).first();
         await login.click({ timeout: 10_000 });
       }
-      await run.page.waitForTimeout(6_000);
+      // Konga's login is a single-page app: the redirect or the form clearing can
+      // take well over six seconds. Wait for the page to settle on one of the
+      // outcomes — signed in, a one-time code asked for, or a stated error —
+      // instead of guessing a sleep.
+      await run.page
+        .waitForFunction(
+          () => {
+            const path = location.pathname;
+            const password = document.querySelector('input[type="password"]');
+            const otp = document.querySelector(
+              'input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[name*="code" i], input[id*="code" i], input[inputmode="numeric"][maxlength]',
+            );
+            const error = /invalid|incorrect|wrong password|not recognised|not recognized|does not match|try again/i.test(
+              document.body?.innerText ?? '',
+            );
+            return !/\/account\/login/i.test(path) || !password || Boolean(otp) || error;
+          },
+          undefined,
+          { timeout: 30_000 },
+        )
+        .catch(() => undefined);
       const stillPassword = await run.page.locator('input[type="password"]').count().catch(() => 0);
       const codeVisible = await codeField.isVisible().catch(() => false);
       const needsCode = stillPassword === 0 && codeVisible;

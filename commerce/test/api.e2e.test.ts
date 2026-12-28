@@ -101,7 +101,7 @@ describe('the quickstart, end to end', async () => {
     const links: Array<{ orderId: string; url: string }> = [];
     const tool = buyTool({ baseUrl, apiKey, sendLink: (link) => void links.push({ orderId: link.orderId, url: link.url }) });
 
-    const found = await tool.search('notebook', { limit: 5, userRef: 'photon:+2348000000000' });
+    const found = await tool.search('notebook', { limit: 5, userRef: 'photon:+2348000000000', city: 'Lagos' });
     assert.equal(found.items.length, 1);
     const item = found.items[0];
     assert.ok(item);
@@ -125,7 +125,7 @@ describe('the quickstart, end to end', async () => {
 
   it('refuses a browser card quote for Jumia: the store is paid on its own page', async () => {
     const client = new CommerceClient({ baseUrl, apiKey, client: 'sdk' });
-    const found = await client.search('notebook');
+    const found = await client.search('notebook', { city: 'Lagos' });
     const item = found.items[0];
     assert.ok(item);
     await assert.rejects(
@@ -136,7 +136,7 @@ describe('the quickstart, end to end', async () => {
 
   it('reuses the order for a repeated idempotency key and refuses another developer’s order', async () => {
     const client = new CommerceClient({ baseUrl, apiKey });
-    const found = await client.search('notebook');
+    const found = await client.search('notebook', { city: 'Lagos' });
     const item = found.items[0];
     assert.ok(item);
     const quote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 });
@@ -161,7 +161,7 @@ describe('the quickstart, end to end', async () => {
 
   it('refuses a quote without delivery, an address_id, and a mode the store does not offer', async () => {
     const client = new CommerceClient({ baseUrl, apiKey });
-    const found = await client.search('notebook');
+    const found = await client.search('notebook', { city: 'Lagos' });
     const item = found.items[0];
     assert.ok(item);
     const call = (body: unknown) =>
@@ -180,7 +180,7 @@ describe('the quickstart, end to end', async () => {
 
   it('tells the person how the store can be paid, naming who pays rather than the code path', async () => {
     const client = new CommerceClient({ baseUrl, apiKey });
-    const found = await client.search('notebook');
+    const found = await client.search('notebook', { city: 'Lagos' });
     const item = found.items[0];
     assert.ok(item);
     const quote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 });
@@ -211,7 +211,7 @@ describe('the quickstart, end to end', async () => {
 
   it('advances a handed-off order only from what the merchant page shows', async () => {
     const client = new CommerceClient({ baseUrl, apiKey });
-    const found = await client.search('notebook');
+    const found = await client.search('notebook', { city: 'Lagos' });
     const item = found.items[0];
     assert.ok(item);
     const quote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 });
@@ -259,7 +259,7 @@ describe('the quickstart, end to end', async () => {
 
   it('refuses to advance when the merchant total disagrees with the order', async () => {
     const client = new CommerceClient({ baseUrl, apiKey });
-    const found = await client.search('notebook');
+    const found = await client.search('notebook', { city: 'Lagos' });
     const item = found.items[0];
     assert.ok(item);
     const quote = await client.quote(item.id, { type: 'coordinates', latitude: 6.5, longitude: 3.3 });
@@ -289,7 +289,7 @@ describe('the quickstart, end to end', async () => {
   it('exposes the same four steps to MCP callers', async () => {
     const client = new CommerceClient({ baseUrl, apiKey, client: 'mcp' });
     const tools = createToolHandlers({ client });
-    const search = await tools.search({ query: 'notebook', limit: 3 });
+    const search = await tools.search({ query: 'notebook', limit: 3, city: 'Lagos' });
     assert.equal(search.isError, undefined);
     const parsed = JSON.parse(search.content[0]?.text ?? '{}') as { items: Array<{ id: string }> };
     const item = parsed.items[0];

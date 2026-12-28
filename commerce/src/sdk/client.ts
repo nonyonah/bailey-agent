@@ -416,6 +416,9 @@ export class CommerceClient {
       userRef?: string;
       city?: string;
       address?: string;
+      country?: string;
+      state?: string;
+      area?: string;
       merchant?: string;
       origin?: string;
       destination?: string;
@@ -425,7 +428,16 @@ export class CommerceClient {
       checkOut?: string;
     } = {},
   ) {
-    return this.#call<{ items: SearchItem[]; cached: boolean; merchant?: string; note?: string }>('/v1/search', {
+    return this.#call<{
+      items: SearchItem[];
+      cached: boolean;
+      merchant?: string;
+      note?: string;
+      location_required?: boolean;
+      missing?: string[];
+      ask?: string;
+      next_step?: string;
+    }>('/v1/search', {
       method: 'POST',
       body: JSON.stringify({
         query,
@@ -434,6 +446,9 @@ export class CommerceClient {
         user_ref: options.userRef,
         city: options.city,
         address: options.address,
+        country: options.country,
+        state: options.state,
+        area: options.area,
         merchant: options.merchant,
         origin: options.origin,
         destination: options.destination,

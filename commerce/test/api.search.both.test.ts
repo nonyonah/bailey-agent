@@ -235,7 +235,7 @@ describe('a plain search asks both shelves', async () => {
 
   it('asks one shop when the person names one', async () => {
     await withApi([shelf('chowdeck', LOCAL), shelf('opencommerce', GLOBAL)], async (base) => {
-      const response = await search(base, { query: 'rice', merchant: 'opencommerce' });
+      const response = await search(base, { query: 'rice', merchant: 'opencommerce', city: 'Enugu' });
       const body = (await response.json()) as Record<string, any>;
       assert.equal(response.status, 200, JSON.stringify(body));
       assert.equal(body.items.length, 1);
@@ -259,6 +259,129 @@ describe('a plain search asks both shelves', async () => {
       assert.equal(body.items[1].merchant, 'crossmint');
       assert.equal(body.items[1].id, 'crossmint:https://amazon.test/dp/1');
       assert.deepEqual(body.sources.map((source: { merchant: string }) => source.merchant), ['chowdeck', 'crossmint']);
+    });
+  });
+
+  it('asks for a location on the first search instead of guessing Lagos', async () => {
+    let calls = 0;
+    const local = shelf('chowdeck', LOCAL);
+    const searchLocal = local.search.bind(local);
+    local.search = async (input, context) => {
+      calls += 1;
+      return searchLocal(input, context);
+    };
+    await withApi([local, shelf('opencommerce', GLOBAL)], async (base) => {
+      const response = await search(base, { query: 'rice', user_ref: 'location-user-1' });
+      const body = (await response.json()) as Record<string, any>;
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.equal(body.location_required, true);
+      assert.deepEqual(body.missing, ['location']);
+      assert.match(body.ask, /Where are you located/);
+      assert.match(body.ask, /city and country/);
+      assert.equal(body.items.length, 0);
+      assert.equal(calls, 0, 'no shelf runs without a location');
+    });
+  });
+
+  it('remembers the location passed on search, so the next search needs none', async () => {
+    const seen: Array<{ city: string; country?: string; currency?: string; address?: string }> = [];
+    const local = shelf('chowdeck', LOCAL);
+    const searchLocal = local.search.bind(local);
+    local.search = async (input, context) => {
+      seen.push({
+        city: context.city,
+        ...(context.country ? { country: context.country } : {}),
+        ...(context.currency ? { currency: context.currency } : {}),
+        ...(context.address ? { address: context.address } : {}),
+      });
+      return searchLocal(input, context);
+    };
+    await withApi([local, shelf('opencommerce', GLOBAL)], async (base) => {
+      const first = await search(base, {
+        query: 'rice',
+        city: 'Enugu',
+        country: 'Nigeria',
+        address: '9 Ogui Road, Enugu',
+        user_ref: 'location-user-2',
+      });
+      const firstBody = (await first.json()) as Record<string, any>;
+      assert.equal(first.status, 200, JSON.stringify(firstBody));
+      assert.equal(firstBody.items.length, 2);
+      assert.equal(firstBody.location_required, undefined);
+      const second = await search(base, { query: 'rice', user_ref: 'location-user-2' });
+      const secondBody = (await second.json()) as Record<string, any>;
+      assert.equal(second.status, 200, JSON.stringify(secondBody));
+      assert.equal(secondBody.location_required, undefined);
+      assert.equal(secondBody.items.length, 2);
+      assert.deepEqual(seen[0], { city: 'Enugu', country: 'NG', currency: 'NGN', address: '9 Ogui Road, Enugu' });
+      assert.deepEqual(seen[1], { city: 'Enugu', country: 'NG', currency: 'NGN', address: '9 Ogui Road, Enugu' });
+    });
+  });
+
+  it('asks for the city when only the country is known', async () => {
+    await withApi([shelf('chowdeck', LOCAL), shelf('opencommerce', GLOBAL)], async (base) => {
+      const response = await search(base, { query: 'rice', country: 'Nigeria', user_ref: 'location-user-3' });
+      const body = (await response.json()) as Record<string, any>;
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.equal(body.location_required, true);
+      assert.deepEqual(body.missing, ['city']);
+      assert.match(body.ask, /Which city/);
+    });
+  });
+
+  it('skips the Nigerian shelves outside Nigeria and passes the country and currency to the global shelf', async () => {
+    let localCalls = 0;
+    const local = shelf('chowdeck', LOCAL);
+    const searchLocal = local.search.bind(local);
+    local.search = async (input, context) => {
+      localCalls += 1;
+      return searchLocal(input, context);
+    };
+    let farContext: { city: string; country?: string; currency?: string } | null = null;
+    const far = shelf('opencommerce', GLOBAL);
+    const searchFar = far.search.bind(far);
+    far.search = async (input, context) => {
+      farContext = {
+        city: context.city,
+        ...(context.country ? { country: context.country } : {}),
+        ...(context.currency ? { currency: context.currency } : {}),
+      };
+      return searchFar(input, context);
+    };
+    await withApi([local, far], async (base) => {
+      const response = await search(base, {
+        query: 'rice',
+        city: 'Austin',
+        country: 'United States',
+        user_ref: 'location-user-4',
+      });
+      const body = (await response.json()) as Record<string, any>;
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.equal(localCalls, 0, 'the Nigerian shelf is not searched for a person in the United States');
+      assert.deepEqual(farContext, { city: 'Austin', country: 'US', currency: 'USD' });
+      assert.equal(body.merchant, 'opencommerce');
+      assert.equal(body.items.length, 1);
+      assert.equal(body.items[0].merchant, 'opencommerce');
+      // The dollar price is not converted into naira for a person spending dollars.
+      assert.deepEqual(body.items[0].price, { amount: '139.99', currency: 'USD' });
+      assert.equal(body.items[0].price_original, undefined);
+      assert.deepEqual(body.sources.map((source: { merchant: string }) => source.merchant), ['opencommerce']);
+    });
+  });
+
+  it('refuses a Nigerian shelf when the person is outside Nigeria', async () => {
+    await withApi([shelf('chowdeck', LOCAL), shelf('opencommerce', GLOBAL)], async (base) => {
+      const response = await search(base, {
+        query: 'rice',
+        merchant: 'chowdeck',
+        city: 'Austin',
+        country: 'US',
+        user_ref: 'location-user-5',
+      });
+      const body = (await response.json()) as Record<string, any>;
+      assert.equal(response.status, 403, JSON.stringify(body));
+      assert.equal(body.error, 'merchant_blocked');
+      assert.match(body.message, /Nigeria only/);
     });
   });
 });

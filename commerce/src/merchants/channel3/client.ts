@@ -53,6 +53,10 @@ export interface Channel3SearchInput {
   readonly userId?: string;
   /** Groups the searches of one shopper conversation. */
   readonly conversationId?: string;
+  /** ISO 3166-1 alpha-2 country code, so offers match where the person is. */
+  readonly country?: string;
+  /** ISO 4217 currency code, so prices come in the money they spend. */
+  readonly currency?: string;
 }
 
 export interface Channel3ClientOptions {
@@ -94,7 +98,18 @@ export class Channel3Client {
           ...(input.userId ? { 'x-user-id': input.userId.slice(0, 128) } : {}),
           ...(input.conversationId ? { 'x-conversation-id': input.conversationId.slice(0, 64) } : {}),
         },
-        body: JSON.stringify({ query, limit }),
+        body: JSON.stringify({
+          query,
+          limit,
+          ...(input.country || input.currency
+            ? {
+                config: {
+                  ...(input.country ? { country: input.country } : {}),
+                  ...(input.currency ? { currency: input.currency } : {}),
+                },
+              }
+            : {}),
+        }),
         signal: controller.signal,
       });
     } catch (error) {

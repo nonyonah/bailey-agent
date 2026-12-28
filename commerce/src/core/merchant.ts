@@ -36,6 +36,12 @@ export interface MerchantContext {
   readonly city: string;
   readonly device: 'desktop' | 'mobile';
   readonly coordinates?: Coordinates;
+  /** ISO 3166-1 alpha-2 country code, when the person's location is known. */
+  readonly country?: string;
+  /** The currency the person spends in, when known (for example NGN). */
+  readonly currency?: string;
+  /** Their street and area, when they gave one. */
+  readonly address?: string;
   /**
    * The reference the caller named this person by, before it was hashed.
    *

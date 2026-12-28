@@ -11,8 +11,9 @@ import type { CommerceClient } from '../src/sdk/client.ts';
 import { createToolHandlers } from '../src/mcp/tools.ts';
 
 /** A client that records what each call was asked to act for. */
-function recorder() {
+function recorder(overrides: { search?: Record<string, unknown> } = {}) {
   const seen: Array<{ tool: string; userRef?: string; args?: unknown }> = [];
+  const searches: Array<{ query: string; options: Record<string, unknown> }> = [];
   const client = {
     async quote(itemId: string, delivery: Record<string, unknown>, options: Record<string, unknown>) {
       seen.push({ tool: 'quote', args: { itemId, delivery, options } });
@@ -88,9 +89,18 @@ function recorder() {
         note: '',
       };
     },
-    async search(query: string, options: { merchant?: string; city?: string; userRef?: string } = {}) {
-      seen.push({ tool: 'search', userRef: options.userRef ?? '' });
-      return { items: [], cached: false, merchant: options.merchant ?? 'supermart', city: options.city ?? null, query };
+    async search(query: string, options: Record<string, unknown> = {}) {
+      seen.push({ tool: 'search', userRef: String(options.userRef ?? '') });
+      searches.push({ query, options });
+      return (
+        overrides.search ?? {
+          items: [],
+          cached: false,
+          merchant: options.merchant ?? 'supermart',
+          city: options.city ?? null,
+          query,
+        }
+      );
     },
     async startStoreConnection(provider: string, userRef: string) {
       seen.push({ tool: 'startStoreConnection', userRef });
@@ -133,7 +143,7 @@ function recorder() {
       return { provider, disconnected: true };
     },
   };
-  return { seen, client: client as unknown as CommerceClient };
+  return { seen, searches, client: client as unknown as CommerceClient };
 }
 
 const text = (result: { content: Array<{ text: string }> }) => JSON.parse(result.content[0]?.text ?? '{}') as Record<string, unknown>;
@@ -973,6 +983,50 @@ describe('a search asked where the person is', async () => {
     const body = text(await handlers.search({ query: 'rice' })) as { merchant: string; city: string | null };
     assert.equal(body.merchant, 'supermart');
     assert.equal(body.city, null);
+  });
+
+  it('passes the country, state, area and address through so the location is remembered', async () => {
+    const { searches, client } = recorder();
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
+    await handlers.search({
+      query: 'rice',
+      city: 'Enugu',
+      country: 'Nigeria',
+      state: 'Enugu',
+      area: 'Ogui',
+      address: '9 Ogui Road, Enugu',
+    });
+    assert.deepEqual(searches[0]?.options, {
+      category: undefined,
+      limit: undefined,
+      city: 'Enugu',
+      country: 'Nigeria',
+      state: 'Enugu',
+      area: 'Ogui',
+      address: '9 Ogui Road, Enugu',
+      userRef: 'person-7',
+    });
+  });
+
+  it('returns the location question when search says a location is required', async () => {
+    const { client } = recorder({
+      search: {
+        items: [],
+        cached: false,
+        location_required: true,
+        missing: ['location'],
+        ask: 'Where are you located (city and country, plus street/area if you want local delivery)?',
+        next_step: 'Ask the person where they are located, then search again with their answer.',
+      },
+    });
+    const handlers = createToolHandlers({ client });
+    const result = await handlers.search({ query: 'rice' });
+    assert.equal((result as { isError?: boolean }).isError, undefined);
+    const body = text(result) as { location_required: boolean; missing: string[]; ask: string; next_step: string };
+    assert.equal(body.location_required, true);
+    assert.deepEqual(body.missing, ['location']);
+    assert.match(body.ask, /Where are you located/);
+    assert.match(body.next_step, /Ask the person/);
   });
 });
 
