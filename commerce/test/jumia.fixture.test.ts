@@ -13,6 +13,7 @@ import { startStore, type FakeStore } from './fixtures/store.ts';
 let store: FakeStore;
 let directory: string;
 let provider: PlaywrightProvider;
+let sessionStore: SessionStore;
 let key: Buffer;
 let browser: Browser;
 
@@ -22,15 +23,33 @@ function adapter(cache = new MemorySearchCache()) {
   return new JumiaAdapter({ provider, origin: store.origin, cache, cacheTtlSeconds: 900, screenshotsDir: directory });
 }
 
+/** The cookie the fixture store treats as a signed-in Jumia account. */
+const sessionFor = (value: string) => ({
+  cookies: [
+    {
+      name: 'sess',
+      value,
+      domain: new URL(store.origin).hostname,
+      path: '/',
+      expires: -1,
+      httpOnly: true,
+      secure: false,
+      sameSite: 'Lax' as const,
+    },
+  ],
+  origins: [],
+});
+
 before(async () => {
   store = await startStore();
   directory = await mkdtemp(path.join(tmpdir(), 'commerce-'));
   key = randomBytes(32);
   browser = await chromium.launch({ headless: true });
+  sessionStore = new SessionStore(path.join(directory, 'sessions'), key);
   provider = new PlaywrightProvider({
     launch: async () => browser,
     auditDir: path.join(directory, 'audit'),
-    store: new SessionStore(path.join(directory, 'sessions'), key),
+    store: sessionStore,
     headless: true,
     allowLocalhttp: true,
   });
@@ -172,20 +191,103 @@ describe('jumia adapter over a local store', async () => {
     assert.equal(await jumia.unlinkSession(user), true);
   });
 
-  it('fills the cart and hands the cart url over, and refuses browser checkout without a session', async () => {
+  it('hands the login over instead of filling a guest cart in handoff mode', async () => {
     const jumia = adapter();
     const itemId = jumiaItemId(`${store.origin}/generic-notebook-a5-123456789.html`);
     const terms = await jumia.quote(
       { itemId, quantity: 1, mode: 'handoff', delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 3.3 } } },
       context,
     );
+    await assert.rejects(
+      jumia.startOrder(
+        { terms, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: terms.total, userRefHash: 'u_hash' },
+        context,
+      ),
+      (error: Error & { code?: string; details?: { login_required?: boolean; reconnect_url?: string; needs?: string } }) => {
+        assert.equal(error.code, 'approval_required');
+        assert.equal(error.details?.login_required, true);
+        assert.equal(error.details?.needs, 'signin');
+        assert.match(error.details?.reconnect_url ?? '', /\/customer\/account\/login\/\?return=/);
+        return true;
+      },
+    );
+  });
+
+  it('fills the cart in the linked session and hands the cart url over', async () => {
+    const jumia = adapter();
+    const user = { ...context, userId: 'handoff-cart-user' };
+    await jumia.linkSession(sessionFor('yes'), user);
+    const itemId = jumiaItemId(`${store.origin}/generic-notebook-a5-123456789.html`);
+    const terms = await jumia.quote(
+      { itemId, quantity: 1, mode: 'handoff', delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 3.3 } } },
+      user,
+    );
     const ref = await jumia.startOrder(
       { terms, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: terms.total, userRefHash: 'u_hash' },
-      context,
+      user,
     );
     assert.match(ref.merchantOrderId, /^cart_/);
     assert.equal(ref.url, `${store.origin}/cart/`);
+    assert.equal(await jumia.unlinkSession(user), true);
+  });
 
+  it('hands the login over when the linked session is logged out on Jumia', async () => {
+    const jumia = adapter();
+    const user = { ...context, userId: 'stale-session-user' };
+    // A session the store no longer treats as signed in: the account page asks for login.
+    await jumia.linkSession(sessionFor('no'), user);
+    const itemId = jumiaItemId(`${store.origin}/generic-notebook-a5-123456789.html`);
+    const terms = await jumia.quote(
+      { itemId, quantity: 1, mode: 'handoff', delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 3.3 } } },
+      user,
+    );
+    await assert.rejects(
+      jumia.startOrder(
+        { terms, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: terms.total, userRefHash: 'u_hash' },
+        user,
+      ),
+      (error: Error & { code?: string; details?: { login_required?: boolean } }) => {
+        assert.equal(error.code, 'approval_required');
+        assert.equal(error.details?.login_required, true);
+        return true;
+      },
+    );
+    assert.equal(await jumia.unlinkSession(user), true);
+  });
+
+  it('hands the login over when only a guest session was saved earlier', async () => {
+    const jumia = adapter();
+    const user = { ...context, userId: 'guest-session-user' };
+    // A session saved by a guest cart run (or before sign-in tracking existed):
+    // it resumes, but it is not a login and must not be treated as one.
+    await sessionStore.save(user.userId, {
+      state: { cookies: [], origins: [] },
+      expiresAt: Date.now() + 3_600_000,
+      city: user.city,
+      device: user.device,
+    });
+    const itemId = jumiaItemId(`${store.origin}/generic-notebook-a5-123456789.html`);
+    const terms = await jumia.quote(
+      { itemId, quantity: 1, mode: 'handoff', delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 3.3 } } },
+      user,
+    );
+    await assert.rejects(
+      jumia.startOrder(
+        { terms, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: terms.total, userRefHash: 'u_hash' },
+        user,
+      ),
+      (error: Error & { code?: string; details?: { login_required?: boolean } }) => {
+        assert.equal(error.code, 'approval_required');
+        assert.equal(error.details?.login_required, true);
+        return true;
+      },
+    );
+    await jumia.unlinkSession(user);
+  });
+
+  it('refuses browser checkout without a session', async () => {
+    const jumia = adapter();
+    const itemId = jumiaItemId(`${store.origin}/generic-notebook-a5-123456789.html`);
     // A browser quote keeps the cart and login for the next run, under its own key.
     const browserTerms = await jumia.quote(
       { itemId, quantity: 1, mode: 'browser', delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 3.3 } } },

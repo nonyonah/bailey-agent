@@ -342,8 +342,13 @@ export class JumiaAdapter implements MerchantAdapter {
     const url = jumiaUrlFromItemId(request.terms.itemId, this.#host);
     if (request.terms.mode === 'handoff') {
       // The person completes on Jumia's own page: the cart is filled in their
-      // session and they log in and pay there.
+      // own signed-in session and they pay there. A guest cart on the server is
+      // not theirs — opening /cart/ on their phone would show an empty cart — so
+      // without a linked session this is a login handoff, never a guest cart.
       return this.#provider.run(this.#scope(context, true), async (run) => {
+        if (!run.signedIn) {
+          throw this.#loginRequired('Jumia keeps a cart only for a signed-in account; the person signs in and links that session');
+        }
         await run.open(url);
         await dismissConsent(run);
         await run.page.waitForLoadState('load').catch(() => undefined);
@@ -358,6 +363,16 @@ export class JumiaAdapter implements MerchantAdapter {
         // Jumia adds to the cart over XHR; navigating immediately can beat the write.
         await run.page.waitForTimeout(2_500);
         await run.audit('cart_item_added', { sku: jumiaProductId(url, this.#host), quantity: request.terms.quantity });
+        await run.open(`${this.#origin}/cart/`);
+        await dismissConsent(run);
+        await run.page.waitForTimeout(800);
+        const cart = await run.page.evaluate(extractCart);
+        if (cart.empty) {
+          throw this.#loginRequired('Jumia did not keep the cart for this session; the person signs in and links that session');
+        }
+        if (!(await this.#signedIn(run))) {
+          throw this.#loginRequired('the Jumia session is no longer signed in; the person signs in again and links that session');
+        }
         await run.saveSession(this.#sessionTtl);
         return { merchantOrderId: `cart_${hashTerms(request.terms).slice(0, 20)}`, url: `${this.#origin}/cart/` };
       });
@@ -365,6 +380,28 @@ export class JumiaAdapter implements MerchantAdapter {
     return this.#provider.run(this.#scope(context, true), async (run) => {
       const url = await this.#reachCheckout(run);
       return { merchantOrderId: `browser_${hashTerms(request.terms).slice(0, 20)}`, url };
+    });
+  }
+
+  /** True when the run's session is signed in on Jumia: the account page opens instead of the login form. */
+  async #signedIn(run: Run): Promise<boolean> {
+    await run.open(`${this.#origin}/customer/account/`);
+    await run.page.waitForLoadState('domcontentloaded').catch(() => undefined);
+    await run.page.waitForTimeout(800);
+    return !/\/customer\/account\/login|\/login/i.test(new URL(run.page.url()).pathname);
+  }
+
+  #loginRequired(detail: string, observedUrl?: string): CommerceError {
+    const handoff = this.loginHandoff();
+    return new CommerceError('approval_required', detail, {
+      login_required: true,
+      needs: 'signin',
+      ask: 'Jumia will not keep a cart or take payment until they are signed in. Ask which email or phone Jumia should use, and type only that. Send the sign-in link as its own message. They enter the password or code on that link. Never ask for a password, PIN or code in chat, and never invent the email or phone.',
+      login_url: handoff.url,
+      reconnect_url: handoff.url,
+      signin: { tool: 'bailey_browse', open: handoff.url, then: 'signin', finish: 'signin_finish' },
+      link_session: { method: 'POST', path: `/v1/sessions/${this.id}`, body: { storage_state: '<Playwright storage state from the signed-in browser>' } },
+      ...(observedUrl ? { observed_url: observedUrl } : {}),
     });
   }
 
@@ -408,14 +445,7 @@ export class JumiaAdapter implements MerchantAdapter {
     await run.page.waitForTimeout(2_000);
     const landing = new URL(run.page.url());
     if (/\/customer\/account\/login|\/login/i.test(landing.pathname)) {
-      const handoff = this.loginHandoff();
-      throw new CommerceError('approval_required', 'the store needs a signed-in session before checkout', {
-        login_required: true,
-        login_url: handoff.url,
-        reconnect_url: handoff.url,
-        link_session: { method: 'POST', path: `/v1/sessions/${this.id}`, body: { storage_state: '<Playwright storage state from the signed-in browser>' } },
-        observed_url: run.page.url(),
-      });
+      throw this.#loginRequired('the store needs a signed-in session before checkout', run.page.url());
     }
     await run.audit('checkout_reached', { observed_url: run.page.url() });
     return run.page.url();
@@ -521,7 +551,7 @@ export class JumiaAdapter implements MerchantAdapter {
       const codeVisible = await codeField.isVisible().catch(() => false);
       const needsCode = stillPassword === 0 && codeVisible;
       const signedIn = stillPassword === 0 && !needsCode && !/\/customer\/account\/login/i.test(run.page.url());
-      if (signedIn) await run.saveSession(this.#sessionTtl);
+      if (signedIn) await run.saveSession(this.#sessionTtl, { signedIn: true });
       await run.audit('jumia_signin', { signed_in: signedIn, needs_code: needsCode });
       return { signedIn, needsCode, resumeUrl: needsCode ? run.page.url() : null };
     });

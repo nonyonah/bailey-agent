@@ -92,7 +92,12 @@ function fakePage(options: { outcome: Outcome; startUrl?: string }) {
 }
 
 function providerFor(page: ReturnType<typeof fakePage>) {
-  const state = { saved: [] as number[], audits: [] as Array<{ action: string; detail: Record<string, unknown> }>, opened: [] as string[] };
+  const state = {
+    saved: [] as number[],
+    savedSignedIn: [] as boolean[],
+    audits: [] as Array<{ action: string; detail: Record<string, unknown> }>,
+    opened: [] as string[],
+  };
   const provider = {
     run: async <T,>(_context: RunContext, work: (run: Run) => Promise<T>): Promise<T> => {
       const run = {
@@ -101,8 +106,9 @@ function providerFor(page: ReturnType<typeof fakePage>) {
           state.opened.push(url);
           page.current = url;
         },
-        saveSession: async (ttl: number) => {
+        saveSession: async (ttl: number, options?: { signedIn?: boolean }) => {
           state.saved.push(ttl);
+          state.savedSignedIn.push(options?.signedIn === true);
           return true;
         },
         audit: async (action: string, detail: Record<string, unknown> = {}) => {
@@ -127,6 +133,7 @@ describe('konga signIn', async () => {
     assert.equal(page.filled['#username'], 'ada@example.com');
     assert.equal(page.filled['#password'], 'secret');
     assert.equal(state.saved.length, 1);
+    assert.deepEqual(state.savedSignedIn, [true], 'a session saved after signing in is marked signed in');
     assert.ok(state.audits.some((entry) => entry.action === 'konga_signin' && entry.detail.signed_in === true));
     // The password is never written to the audit line.
     assert.ok(!JSON.stringify(state.audits).includes('secret'));

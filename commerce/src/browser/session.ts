@@ -50,6 +50,12 @@ export interface SavedState {
   readonly expiresAt: number;
   readonly city: string;
   readonly device: Device;
+  /**
+   * True only when the person linked this session or signed in to produce it.
+   * A session saved by a guest cart run is not a login and must never be treated
+   * as one.
+   */
+  readonly signedIn?: boolean;
 }
 
 /**
@@ -230,12 +236,14 @@ export class Run {
   readonly contextInfo: RunContext;
   /** True when a saved session for this person was loaded into the run. */
   readonly resumed: boolean;
+  /** True when the run's session is a signed-in one: linked by the person or saved after a sign-in. */
+  #signedIn: boolean;
   readonly #store: SessionVault | null;
   readonly #auditFile: string;
   readonly #allowLocalhttp: boolean;
   #heavyBlocked = false;
 
-  constructor(page: Page, context: BrowserContext, info: RunContext, store: SessionVault | null, auditFile: string, allowLocalhttp = false, resumed = false) {
+  constructor(page: Page, context: BrowserContext, info: RunContext, store: SessionVault | null, auditFile: string, allowLocalhttp = false, resumed = false, signedIn = false) {
     this.#allowLocalhttp = allowLocalhttp;
     this.page = page;
     this.context = context;
@@ -243,6 +251,11 @@ export class Run {
     this.#store = store;
     this.#auditFile = auditFile;
     this.resumed = resumed;
+    this.#signedIn = signedIn;
+  }
+
+  get signedIn(): boolean {
+    return this.#signedIn;
   }
 
   async audit(action: string, detail: Record<string, unknown> = {}): Promise<void> {
@@ -280,8 +293,12 @@ export class Run {
     return file;
   }
 
-  /** Persist the login for this user, encrypted and with a hard expiry. */
-  async saveSession(ttlSeconds: number): Promise<boolean> {
+  /**
+   * Persist the login for this user, encrypted and with a hard expiry. A run that
+   * resumed a signed-in session keeps that mark; a guest run saves as a guest.
+   */
+  async saveSession(ttlSeconds: number, options: { signedIn?: boolean } = {}): Promise<boolean> {
+    if (options.signedIn !== undefined) this.#signedIn = options.signedIn;
     if (!this.#store || !this.contextInfo.saveSession) return false;
     const state = await this.context.storageState();
     await this.#store.save(this.contextInfo.userId, {
@@ -289,8 +306,9 @@ export class Run {
       expiresAt: Date.now() + ttlSeconds * 1000,
       city: this.contextInfo.city,
       device: this.contextInfo.device,
+      signedIn: this.#signedIn,
     });
-    await this.audit('session_saved', { ttl_seconds: ttlSeconds });
+    await this.audit('session_saved', { ttl_seconds: ttlSeconds, signed_in: this.#signedIn });
     return true;
   }
 
@@ -342,7 +360,7 @@ export class PlaywrightProvider implements BrowserProvider {
     const savedAt = Date.now();
     const seconds = Number.isFinite(ttlSeconds) ? Math.floor(ttlSeconds) : 1_800;
     const expiresAt = savedAt + Math.min(Math.max(seconds, 60), 7 * 24 * 60 * 60) * 1000;
-    await store.save(context.userId, { state: clean, expiresAt, city: context.city, device: context.device }, savedAt);
+    await store.save(context.userId, { state: clean, expiresAt, city: context.city, device: context.device, signedIn: true }, savedAt);
     await mkdir(this.#options.auditDir, { recursive: true, mode: 0o700 });
     const file = path.join(this.#options.auditDir, `${new Date(savedAt).toISOString().slice(0, 10)}.jsonl`);
     await appendFile(
@@ -393,7 +411,7 @@ export class PlaywrightProvider implements BrowserProvider {
       const page = await browserContext.newPage();
       await mkdir(this.#options.auditDir, { recursive: true, mode: 0o700 });
       const auditFile = path.join(this.#options.auditDir, `${new Date().toISOString().slice(0, 10)}.jsonl`);
-      const run = new Run(page, browserContext, context, this.#options.store ?? null, auditFile, this.#options.allowLocalhttp === true, Boolean(usable));
+      const run = new Run(page, browserContext, context, this.#options.store ?? null, auditFile, this.#options.allowLocalhttp === true, Boolean(usable), usable?.signedIn === true);
       await browserContext.route('**/*', async (route) => {
         const request = route.request();
         const url = request.url();
@@ -406,7 +424,7 @@ export class PlaywrightProvider implements BrowserProvider {
         if (run.heavyBlocked && ['image', 'font', 'media'].includes(request.resourceType())) return route.abort('blockedbyclient');
         return route.continue();
       });
-      await run.audit('run_started', { city: context.city, device: context.device, resumed: Boolean(usable) });
+      await run.audit('run_started', { city: context.city, device: context.device, resumed: Boolean(usable), signed_in: usable?.signedIn === true });
       return await work(run);
     } finally {
       await browserContext?.close().catch(() => undefined);
