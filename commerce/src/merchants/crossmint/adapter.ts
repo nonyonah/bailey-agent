@@ -347,7 +347,7 @@ export class CrossmintAdapter implements MerchantAdapter {
     this.#quoteTtlSeconds = options.quoteTtlSeconds ?? 90;
     this.#now = options.now ?? Date.now;
     this.#waitMs = options.waitMs ?? 120_000;
-    this.#pollMs = options.pollMs ?? 2_000;
+    this.#pollMs = options.pollMs ?? 750;
     this.#maxCost = {
       USD: options.maxCost?.USD ?? DEFAULT_MAX_COST.USD,
       NGN: options.maxCost?.NGN ?? DEFAULT_MAX_COST.NGN,
@@ -630,7 +630,7 @@ export class CrossmintAdapter implements MerchantAdapter {
     for (let step = 0; step < 12; step += 1) {
       if (isFinalCheckout(run.status)) return run;
       if (run.status !== 'awaiting_input') {
-        run = await this.#waitFor(userId, entry.runId, deadline, (current) => current.status !== 'queued' && current.status !== 'running', entry.paymentSubmitted === true);
+        run = await this.#waitFor(userId, entry.runId, deadline, (current) => current.status !== 'queued' && current.status !== 'running', entry.paymentSubmitted === true, run);
         continue;
       }
       const action = run.requiredAction;
@@ -645,7 +645,7 @@ export class CrossmintAdapter implements MerchantAdapter {
           if (current.status !== 'awaiting_input') return false;
           const id = current.requiredAction?.requestId;
           return id !== undefined && id !== requestId && !entry.answered.has(id);
-        }, entry.paymentSubmitted === true);
+        }, entry.paymentSubmitted === true, run);
         continue;
       }
       if (isPaymentInteraction(interaction)) return run;
@@ -685,7 +685,7 @@ export class CrossmintAdapter implements MerchantAdapter {
         if (current.status !== 'awaiting_input') return false;
         const id = current.requiredAction?.requestId;
         return id !== undefined && id !== requestId && !entry.answered.has(id);
-      }, entry.paymentSubmitted === true);
+      }, entry.paymentSubmitted === true, run);
     }
     return run;
   }
@@ -701,8 +701,9 @@ export class CrossmintAdapter implements MerchantAdapter {
     deadline: number,
     until: (run: CrossmintCheckoutRun) => boolean,
     pending = false,
+    known?: CrossmintCheckoutRun,
   ): Promise<CrossmintCheckoutRun> {
-    let run = await this.#client.getCheckout(userId, runId);
+    let run = known ?? await this.#client.getCheckout(userId, runId);
     while (!until(run)) {
       if (Date.now() >= deadline) {
         throw new CommerceError(
