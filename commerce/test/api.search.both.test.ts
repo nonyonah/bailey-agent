@@ -130,10 +130,62 @@ describe('a plain search asks both shelves', async () => {
         assert.equal(body.items.length, 1);
         assert.equal(body.items[0].merchant, 'chowdeck');
         assert.equal(body.sources[1].timed_out, true);
+        assert.deepEqual(body.sources[1], { merchant: 'opencommerce', count: 0, failed: true, timed_out: true });
       });
     } finally {
       delete process.env.COMMERCE_OPENCOMMERCE_SEARCH_SECONDS;
     }
+  });
+
+  it('marks a slow local shelf as failed and timed out, and still answers from the global one', async () => {
+    process.env.COMMERCE_SEARCH_SHELF_SECONDS = '0.05';
+    try {
+      await withApi([shelf('chowdeck', LOCAL, 5_000), shelf('opencommerce', GLOBAL)], async (base) => {
+        const started = Date.now();
+        const response = await search(base, { query: 'rice', city: 'Enugu' });
+        const body = (await response.json()) as Record<string, any>;
+        assert.equal(response.status, 200, JSON.stringify(body));
+        assert.ok(Date.now() - started < 3_000, 'the slow local shelf did not hold the search');
+        assert.equal(body.items.length, 1);
+        assert.equal(body.items[0].merchant, 'opencommerce');
+        assert.deepEqual(body.sources[0], { merchant: 'chowdeck', count: 0, failed: true, timed_out: true });
+        assert.deepEqual(body.sources[1], { merchant: 'opencommerce', count: 1 });
+      });
+    } finally {
+      delete process.env.COMMERCE_SEARCH_SHELF_SECONDS;
+    }
+  });
+
+  it('answers within the overall search budget when both shelves are slow', async () => {
+    process.env.COMMERCE_SEARCH_SHELF_SECONDS = '5';
+    process.env.COMMERCE_SEARCH_SECONDS = '0.05';
+    try {
+      await withApi([shelf('chowdeck', LOCAL, 5_000), shelf('opencommerce', GLOBAL, 5_000)], async (base) => {
+        const started = Date.now();
+        const response = await search(base, { query: 'rice', city: 'Enugu' });
+        const body = (await response.json()) as Record<string, any>;
+        assert.equal(response.status, 200, JSON.stringify(body));
+        assert.ok(Date.now() - started < 3_000, 'the overall budget did not hold the search');
+        assert.equal(body.items.length, 0);
+        assert.deepEqual(body.sources[0], { merchant: 'chowdeck', count: 0, failed: true, timed_out: true });
+        assert.deepEqual(body.sources[1], { merchant: 'opencommerce', count: 0, failed: true, timed_out: true });
+      });
+    } finally {
+      delete process.env.COMMERCE_SEARCH_SHELF_SECONDS;
+      delete process.env.COMMERCE_SEARCH_SECONDS;
+    }
+  });
+
+  it('keeps the store currency for a named shelf outside Nigeria', async () => {
+    process.env.COMMERCE_NGN_PER_USD = '1600';
+    await withApi([shelf('opencommerce', GLOBAL)], async (base) => {
+      const response = await search(base, { query: 'mug', merchant: 'opencommerce', city: 'London', country: 'United Kingdom' });
+      const body = (await response.json()) as Record<string, any>;
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.equal(body.items.length, 1);
+      assert.deepEqual(body.items[0].price, { amount: '139.99', currency: 'USD' });
+      assert.equal(body.items[0].price_original, undefined);
+    });
   });
 
   it('asks opencommerce alone for a flight, and not the grocery shelf', async () => {

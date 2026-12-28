@@ -346,7 +346,7 @@ export class CrossmintAdapter implements MerchantAdapter {
     if (options.catalogue !== undefined) this.#catalogue = options.catalogue;
     this.#quoteTtlSeconds = options.quoteTtlSeconds ?? 90;
     this.#now = options.now ?? Date.now;
-    this.#waitMs = options.waitMs ?? 120_000;
+    this.#waitMs = options.waitMs ?? 45_000;
     this.#pollMs = options.pollMs ?? 750;
     this.#maxCost = {
       USD: options.maxCost?.USD ?? DEFAULT_MAX_COST.USD,
@@ -410,8 +410,19 @@ export class CrossmintAdapter implements MerchantAdapter {
       request.showing && request.showing.tickets >= 1 ? request.showing.tickets : request.quantity,
     ));
     const taskHash = hashTerms({ quantity, delivery: request.delivery, guest: request.guest ?? null, showing: request.showing ?? null });
+    const wantedRun = typeof request.runId === 'string' && request.runId.trim() !== '' ? request.runId.trim() : null;
     let entry = this.#runs.get(key);
+    if (wantedRun !== null && (entry === undefined || entry.runId !== wantedRun)) {
+      throw new CommerceError('not_found', 'that checkout run is no longer here; quote the link again to start a fresh one', {
+        run_id: wantedRun,
+      });
+    }
     if (entry && entry.taskHash !== taskHash) {
+      if (wantedRun !== null) {
+        throw new CommerceError('conflict', 'that checkout run was started for a different delivery or quantity; quote again without run_id to start a new one', {
+          run_id: wantedRun,
+        });
+      }
       // A run whose payment was answered may already be charging: cancelling it
       // and starting another could pay twice, so the caller reads that order first.
       if (entry.paymentSubmitted) {
@@ -706,13 +717,21 @@ export class CrossmintAdapter implements MerchantAdapter {
     let run = known ?? await this.#client.getCheckout(userId, runId);
     while (!until(run)) {
       if (Date.now() >= deadline) {
-        throw new CommerceError(
-          pending ? 'outcome_unknown' : 'store_unavailable',
-          pending
-            ? 'the checkout is still running after the payment was submitted; read the order again before trying anything else'
-            : 'the checkout did not reach the next step in time; read it again shortly',
-          { run_id: runId, status: run.status },
-        );
+        if (pending) {
+          throw new CommerceError(
+            'outcome_unknown',
+            'the checkout is still running after the payment was submitted; read the order again before trying anything else',
+            { run_id: runId, status: run.status },
+          );
+        }
+        // The run is still preparing: it stays in #runs, and quoting the same
+        // item and delivery (or passing its run_id) reads the same run again.
+        throw new CommerceError('store_unavailable', 'the checkout is still preparing; quote the same item and delivery again to keep reading it', {
+          run_id: runId,
+          status: run.status,
+          pending: true,
+          next_step: 'The store is still preparing this checkout. Call quote again with the same item and delivery (or pass run_id) to continue reading the same checkout; do not start a new one.',
+        });
       }
       await sleep(this.#pollMs);
       run = await this.#client.getCheckout(userId, runId);

@@ -103,6 +103,11 @@ export interface QuoteView {
   /** Which way this one is being paid, said plainly. */
   readonly paying?: string;
   readonly expires_at: string;
+  /** Set when the store's checkout is still preparing: quote again with the same item and delivery (or run_id). */
+  readonly pending?: boolean;
+  readonly run_id?: string;
+  readonly status?: string;
+  readonly next_step?: string;
 }
 
 export interface OrderView {
@@ -437,6 +442,8 @@ export class CommerceClient {
       missing?: string[];
       ask?: string;
       next_step?: string;
+      timed_out?: boolean;
+      sources?: ReadonlyArray<{ merchant: string; count: number; failed?: boolean; timed_out?: boolean }>;
     }>('/v1/search', {
       method: 'POST',
       body: JSON.stringify({
@@ -502,15 +509,18 @@ export class CommerceClient {
       specialRequests?: string;
       /** Answers to the store's own checkout questions, by the field key the quote named. */
       answers?: Record<string, string>;
+      /** The checkout run a pending quote named, to keep reading that same run. */
+      runId?: string;
     } = {},
   ) {
-    const { paymentMethod, userRef, items, traveler, guest, showing, specialRequests, ...rest } = options;
+    const { paymentMethod, userRef, items, traveler, guest, showing, specialRequests, runId, ...rest } = options;
     return this.#call<QuoteView>('/v1/quote', {
       method: 'POST',
       body: JSON.stringify({
         item_id: itemId,
         delivery,
         ...rest,
+        ...(runId ? { run_id: runId } : {}),
         ...(items && items.length > 0 ? { items: items.map((line) => ({ item_id: line.itemId, quantity: line.quantity })) } : {}),
         ...(traveler
           ? {
@@ -761,8 +771,12 @@ export class CommerceClient {
       status: 'paying' | 'paid' | 'pending' | 'failed';
       card_transaction?: string;
       approval_url?: string;
+      /** When the vault has no card for the person yet: where they add one. */
+      add_card_url?: string;
       filled?: readonly string[];
       order_pin?: string;
+      merchant_order_ref?: string;
+      next_step?: string;
       reason?: string;
     }>(`/v1/orders/${encodeURIComponent(orderId)}/pay-card`);
   }

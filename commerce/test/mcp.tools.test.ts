@@ -769,16 +769,21 @@ describe('the store path tools', () => {
       },
     } as unknown as typeof client;
     const handlers = createToolHandlers({ client: konga, defaultUserRef: 'photon:+2348000000000' });
-    const bought = text(await handlers.buy({
-      item_id: 'konga:earbuds',
-      delivery: { address: ADDRESS },
-      max_spend: { amount: '10000.00', currency: 'NGN' },
-      idempotency_key: 'k-konga-browser',
-    }));
-    assert.equal(bought.cart_url, undefined);
-    assert.match(String(bought.next_step), /call pay_card/i);
-    assert.equal(seen.some((entry) => entry.tool === 'payCard'), true);
-    assert.equal(seen.some((entry) => entry.tool === 'placeOrder'), false);
+    process.env.COMMERCE_MCP_CARD_WAIT_MS = '0';
+    try {
+      const bought = text(await handlers.buy({
+        item_id: 'konga:earbuds',
+        delivery: { address: ADDRESS },
+        max_spend: { amount: '10000.00', currency: 'NGN' },
+        idempotency_key: 'k-konga-browser',
+      }));
+      assert.equal(bought.cart_url, undefined);
+      assert.match(String(bought.next_step), /call pay_card/i);
+      assert.equal(seen.some((entry) => entry.tool === 'payCard'), true);
+      assert.equal(seen.some((entry) => entry.tool === 'placeOrder'), false);
+    } finally {
+      delete process.env.COMMERCE_MCP_CARD_WAIT_MS;
+    }
   });
 
   it('drives the store own card step from pay_with_vault when the generic checkout cannot', async () => {
@@ -794,10 +799,15 @@ describe('the store path tools', () => {
       },
     } as unknown as typeof client;
     const handlers = createToolHandlers({ client: driving, defaultUserRef: 'photon:+2348000000000' });
-    const paid = text(await handlers.payWithVault({ order_id: 'ord_000000000000000000000001', delivery: { address: ADDRESS } }));
-    assert.equal(paid.status, 'paying');
-    assert.match(String(paid.next_step), /call pay_card/i);
-    assert.ok(seen.some((entry) => entry.tool === 'payCard'));
+    process.env.COMMERCE_MCP_CARD_WAIT_MS = '0';
+    try {
+      const paid = text(await handlers.payWithVault({ order_id: 'ord_000000000000000000000001', delivery: { address: ADDRESS } }));
+      assert.equal(paid.status, 'paying');
+      assert.match(String(paid.next_step), /call pay_card/i);
+      assert.ok(seen.some((entry) => entry.tool === 'payCard'));
+    } finally {
+      delete process.env.COMMERCE_MCP_CARD_WAIT_MS;
+    }
   });
 
   it('reads the store page and passes on the waybill without overclaiming', async () => {
@@ -1081,6 +1091,76 @@ describe('a search asked where the person is', async () => {
       address: '9 Ogui Road, Enugu',
       userRef: 'person-7',
     });
+  });
+
+  it('answers a slow search as timed out instead of hanging the tool call', async () => {
+    const { client } = recorder();
+    const slow = {
+      ...client,
+      search: () => new Promise(() => undefined),
+    } as unknown as typeof client;
+    process.env.COMMERCE_MCP_SEARCH_TIMEOUT_MS = '0.05';
+    try {
+      const handlers = createToolHandlers({ client: slow });
+      const result = await handlers.search({ query: 'rice', city: 'Enugu' });
+      assert.equal((result as { isError?: boolean }).isError, undefined);
+      const body = text(result) as { timed_out: boolean; items: unknown[]; sources: Array<Record<string, unknown>>; next_step: string };
+      assert.equal(body.timed_out, true);
+      assert.deepEqual(body.items, []);
+      assert.deepEqual(body.sources, [{ merchant: 'shelves', count: 0, failed: true, timed_out: true }]);
+      assert.match(body.next_step, /try the search again/i);
+    } finally {
+      delete process.env.COMMERCE_MCP_SEARCH_TIMEOUT_MS;
+    }
+  });
+
+  it('passes a pending quote through with its run_id and next step', async () => {
+    const { client, seen } = recorder();
+    const pending = {
+      ...client,
+      async quote(itemId: string, delivery: Record<string, unknown>, options: Record<string, unknown>) {
+        seen.push({ tool: 'quote', args: { itemId, delivery, options } });
+        return { pending: true, run_id: 'run_1', status: 'running', next_step: 'Call quote again with the same item and delivery (or pass run_id) to continue reading the same checkout.' };
+      },
+    } as unknown as typeof client;
+    const handlers = createToolHandlers({ client: pending, defaultUserRef: 'person-7' });
+    const result = await handlers.quote({
+      item_id: 'crossmint:https://shop.example.com/products/sticker-pack',
+      delivery: { address: { name: 'Nonso Onah', phone: '+2348012345678', street: '12 Admiralty Way', city: 'Lekki', state: 'Lagos' } },
+      run_id: 'run_1',
+    });
+    assert.equal((result as { isError?: boolean }).isError, undefined);
+    const body = text(result) as { pending: boolean; run_id: string; status: string; next_step: string };
+    assert.equal(body.pending, true);
+    assert.equal(body.run_id, 'run_1');
+    assert.equal(body.status, 'running');
+    assert.match(body.next_step, /quote again/i);
+    const sent = seen[0]?.args as { options: Record<string, unknown> };
+    assert.equal(sent.options.runId, 'run_1');
+  });
+
+  it('passes a pending buy quote through without creating an order', async () => {
+    const { client, seen } = recorder();
+    const pending = {
+      ...client,
+      async quote(itemId: string, delivery: Record<string, unknown>, options: Record<string, unknown>) {
+        seen.push({ tool: 'quote', args: { itemId, delivery, options } });
+        return { pending: true, run_id: 'run_2', status: 'queued', next_step: 'Call buy again with the same item and delivery (or quote again with run_id) to continue; nothing was ordered.' };
+      },
+    } as unknown as typeof client;
+    const handlers = createToolHandlers({ client: pending, defaultUserRef: 'person-7' });
+    const result = await handlers.buy({
+      item_id: 'crossmint:https://shop.example.com/products/sticker-pack',
+      delivery: { address: { name: 'Nonso Onah', phone: '+2348012345678', street: '12 Admiralty Way', city: 'Lekki', state: 'Lagos' } },
+      max_spend: { amount: '50.00', currency: 'USD' },
+      idempotency_key: 'k-pending',
+    });
+    assert.equal((result as { isError?: boolean }).isError, undefined);
+    const body = text(result) as { pending: boolean; run_id: string; status: string; next_step: string };
+    assert.equal(body.pending, true);
+    assert.equal(body.run_id, 'run_2');
+    assert.equal(body.status, 'queued');
+    assert.equal(seen.some((entry) => entry.tool === 'createOrder'), false);
   });
 
   it('returns the location question when search says a location is required', async () => {

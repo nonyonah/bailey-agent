@@ -32,6 +32,8 @@ export interface BuyRequest {
   readonly maxSpend: { readonly amount: string; readonly currency: string };
   /** Reuse this for retries of the same purchase; never for a different one. */
   readonly idempotencyKey: string;
+  /** The checkout run a pending quote named, to keep reading that same run. */
+  readonly runId?: string;
 }
 
 export function buyTool(options: BuyToolOptions) {
@@ -59,7 +61,7 @@ export function buyTool(options: BuyToolOptions) {
       return client.item(id);
     },
 
-    quote(itemId: string, delivery: Delivery, quoteOptions: { quantity?: number; mode?: 'handoff' | 'browser'; userRef?: string } = {}) {
+    quote(itemId: string, delivery: Delivery, quoteOptions: { quantity?: number; mode?: 'handoff' | 'browser'; userRef?: string; runId?: string } = {}) {
       return client.quote(itemId, delivery, quoteOptions);
     },
 
@@ -69,7 +71,11 @@ export function buyTool(options: BuyToolOptions) {
         quantity: request.quantity ?? 1,
         mode: request.mode ?? 'handoff',
         userRef: request.userRef,
+        ...(request.runId ? { runId: request.runId } : {}),
       });
+      if (quote.pending === true) {
+        throw new Error(quote.next_step ?? 'the store is still preparing this checkout; quote again with the same item and delivery (or its run_id)');
+      }
       const order = await client.createOrder({
         quoteId: quote.quote_id,
         mode: request.mode ?? 'handoff',
