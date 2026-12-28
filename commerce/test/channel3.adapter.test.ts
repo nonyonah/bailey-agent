@@ -56,7 +56,7 @@ describe('the Channel3 discovery shelf', () => {
     assert.equal(seen[0]!.url, 'https://api.trychannel3.com/v1/search');
     assert.equal(seen[0]!.headers['x-api-key'], 'ch3_test_key');
     assert.equal(seen[0]!.headers['x-user-id'], 'dev_1');
-    assert.deepEqual(seen[0]!.body, { query: 'anker power bank', limit: 5 });
+    assert.deepEqual(seen[0]!.body, { query: 'anker power bank', limit: 5, config: { country: 'US', currency: 'USD' } });
     // One item: the GBP-only offer is not a price Bailey can quote.
     assert.equal(found.items.length, 1);
     const item = found.items[0]!;
@@ -71,15 +71,24 @@ describe('the Channel3 discovery shelf', () => {
     assert.equal(item.url, 'https://www.amazon.com/dp/B0ANKER');
   });
 
-  it('passes the person’s country and currency so offers match where they are', async () => {
+  it('sends a market Channel3 supports, falling back to the US in dollars for Nigeria', async () => {
     const { seen, impl } = fakeFetch(PRODUCTS);
     const client = new Channel3Client({ apiKey: 'ch3_test_key', fetchImpl: impl });
     const adapter = new Channel3Adapter({ client });
+    // Nigeria is not in Channel3's CountryCode list: search the US in dollars and
+    // let the API convert the price to naira itself.
     await adapter.search({ query: 'anker power bank', limit: 5 }, { ...CONTEXT, country: 'NG', currency: 'NGN' });
     assert.deepEqual(seen[0]!.body, {
       query: 'anker power bank',
       limit: 5,
-      config: { country: 'NG', currency: 'NGN' },
+      config: { country: 'US', currency: 'USD' },
+    });
+    // A market it does support keeps its country, still priced in dollars.
+    await adapter.search({ query: 'anker power bank', limit: 5 }, { ...CONTEXT, country: 'GB', currency: 'GBP' });
+    assert.deepEqual(seen[1]!.body, {
+      query: 'anker power bank',
+      limit: 5,
+      config: { country: 'GB', currency: 'USD' },
     });
   });
 

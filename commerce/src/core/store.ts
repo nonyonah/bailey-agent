@@ -2094,12 +2094,16 @@ export class Store {
   /** Save what the person said about where they are; fields they did not name keep their saved value. */
   async saveUserLocation(input: { userRefHash: string; location: Partial<UserLocation>; at?: number }): Promise<UserLocation> {
     const current = (await this.userLocation(input.userRefHash)) ?? { country: '', city: '', state: '', area: '', address: '' };
+    const pick = (next: string | undefined, saved: string): string => {
+      const value = (next ?? '').trim();
+      return value === '' ? saved : value;
+    };
     const next: UserLocation = {
-      country: (input.location.country ?? current.country).trim(),
-      city: (input.location.city ?? current.city).trim(),
-      state: (input.location.state ?? current.state).trim(),
-      area: (input.location.area ?? current.area).trim(),
-      address: (input.location.address ?? current.address).trim(),
+      country: pick(input.location.country, current.country),
+      city: pick(input.location.city, current.city),
+      state: pick(input.location.state, current.state),
+      area: pick(input.location.area, current.area),
+      address: pick(input.location.address, current.address),
     };
     await this.#all(
       `INSERT INTO user_locations(user_ref_hash,country,city,state,area,address,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7)

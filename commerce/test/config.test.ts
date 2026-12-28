@@ -82,6 +82,23 @@ describe('runtime config', async () => {
     assert.equal(on.registry.get('jumia').allowlist.length > 0, true);
   });
 
+  it('registers the Shopify Global Catalog beside Channel3 when Crossmint is configured', async () => {
+    const config = boot(
+      await env({
+        CROSSMINT_SERVER_API_KEY: 'sk_test_123',
+        CHANNEL3_API_KEY: 'ch3_test_key',
+        RAILWAY_PUBLIC_DOMAIN: 'bailey.example.test',
+      }),
+    );
+    const ids = config.registry.list().map((adapter) => adapter.id);
+    assert.ok(ids.includes('channel3'));
+    assert.ok(ids.includes('shopify'));
+    assert.ok(ids.includes('crossmint'));
+    // Without a public origin the agent profile cannot be fetched, so the catalog stays off.
+    const local = boot(await env({ CROSSMINT_SERVER_API_KEY: 'sk_test_123', CHANNEL3_API_KEY: 'ch3_test_key' }));
+    assert.equal(local.registry.has('shopify'), false);
+  });
+
   it('runs on Base alone until the operator turns Solana on', async () => {
     const baseOnly = boot(await env());
     assert.equal(baseOnly.stocks.solanaEnabled, false);
