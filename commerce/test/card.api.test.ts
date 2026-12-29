@@ -364,7 +364,7 @@ describe('paying an approved order with the card vault', async () => {
     for (const dead of ['cancelled', 'expired-status', 'past-expiry'] as const) {
       mode = 'read-error';
       const orderId = await placedOrder(true);
-      const prior = runs;
+      const prior: number = runs;
       await payCard(orderId);
       await settledCardPayment(orderId);
       assert.equal(runs, prior + 1, 'the first run is pending');
