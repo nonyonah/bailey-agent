@@ -209,6 +209,7 @@ describe('paying an approved order with the card vault', async () => {
       readIntent: async () => ({
         orderIntentId: 'oi_1',
         status: 'active',
+        amount: { total: '6700.00', spent: '0.00', reserved: '0.00', available: '6700.00', currency: 'NGN' },
         rails: [{ rail: 'agentic-token', status: approved ? 'active' : 'pending_verification', credentialFormats: ['card'] }],
       }),
     } as unknown as CardVault;

@@ -17,7 +17,7 @@ import { isSupermartItemId, supermartQuote, type SupermartQuoteInput } from '../
 import { readDelivery } from '../merchants/browser/shipping.ts';
 import { CHOWDECK_CALLBACK_PATH, clientMetadataDocument } from '../merchants/chowdeck/oauth.ts';
 import type { ChowdeckConnections } from '../merchants/chowdeck/connection.ts';
-import type { AdapterRegistry, MerchantContext, OrderMode, QuoteTerms, SearchItem, Traveler } from '../core/merchant.ts';
+import type { AdapterRegistry, MerchantAdapter, MerchantContext, OrderMode, QuoteTerms, SearchItem, Traveler } from '../core/merchant.ts';
 import { processorRail, type PayoutRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
 import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
@@ -399,7 +399,7 @@ export function createApiServer(options: ApiOptions) {
     if (order.merchant === 'konga' || order.merchant === 'jumia') return null;
     const terms = await store.quoteForOrder(order.developerId, order.quoteId).catch(() => null);
     if (terms === null) return null;
-    const selfPays = options.registry.has(order.merchant) && options.registry.get(order.merchant).selfPays === true;
+    const selfPays = adapterFor(order.merchant)?.selfPays === true;
     // A vault card order is charged by the vault wherever it lives; a cinema
     // card order is only charged here while the vault is on, and otherwise the
     // person pays on the cinema's own page.
@@ -414,6 +414,16 @@ export function createApiServer(options: ApiOptions) {
       termsHash: order.termsHash,
       now: now(),
     });
+  };
+
+  /** The adapter for a merchant, when this deployment has one registered. */
+  const adapterFor = (merchant: string): MerchantAdapter | null => {
+    if (typeof options.registry.has === 'function' && !options.registry.has(merchant)) return null;
+    try {
+      return options.registry.get(merchant) ?? null;
+    } catch {
+      return null;
+    }
   };
 
   /** An order of this developer, and of this person when the caller names one. */
@@ -4292,9 +4302,7 @@ export function createApiServer(options: ApiOptions) {
       // transfer is not a card order: its own refusal below points at the transfer.
       if (vault?.enabled === true && order.approval === null) {
         const earlyTerms = await store.quoteForOrder(developer.id, order.quoteId).catch(() => null);
-        const accountOrder = options.registry.has(order.merchant)
-          && options.registry.get(order.merchant).selfPays === true
-          && earlyTerms?.paymentMethod === 'account';
+        const accountOrder = adapterFor(order.merchant)?.selfPays === true && earlyTerms?.paymentMethod === 'account';
         if (!accountOrder) requireOrderApproval(order, originOf(request), 'pay-card');
       }
       // Asking again answers the run already in flight rather than paying twice.
