@@ -666,7 +666,10 @@ export class CommerceClient {
 
   /** Cancel an order that has not been paid. Refused once money has moved. */
   cancelOrder(orderId: string, userRef?: string) {
-    return this.#call<OrderView>(`/v1/orders/${encodeURIComponent(orderId)}/cancel`, { method: 'POST' });
+    return this.#call<OrderView>(`/v1/orders/${encodeURIComponent(orderId)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify(userRef ? { user_ref: userRef } : {}),
+    });
   }
 
   /** Ask the store's own checkout whether it delivers to an address, and what it charges. */
@@ -705,7 +708,7 @@ export class CommerceClient {
       next_step: string;
     }>(`/v1/orders/${encodeURIComponent(orderId)}/place-transfer`, {
       method: 'POST',
-      body: JSON.stringify({ address: delivery }),
+      body: JSON.stringify({ address: delivery, ...(userRef ? { user_ref: userRef } : {}) }),
     });
   }
 

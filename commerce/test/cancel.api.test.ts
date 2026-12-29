@@ -140,7 +140,7 @@ async function approve(orderId: string): Promise<void> {
 describe('cancelling an order nothing has moved on', () => {
   it('cancels a quoted order and says nothing was charged', async () => {
     const id = await newOrder('buyer-cancel-quoted');
-    const cancelled = await call('POST', `/v1/orders/${id}/cancel`);
+    const cancelled = await call('POST', `/v1/orders/${id}/cancel`, { user_ref: 'buyer-cancel-quoted' });
     assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
     assert.equal(cancelled.body.status, 'cancelled');
     assert.equal(cancelled.body.receipt, null);
@@ -151,16 +151,34 @@ describe('cancelling an order nothing has moved on', () => {
 
   it('will not cancel it twice, nor pay it afterwards', async () => {
     const id = await newOrder('buyer-cancel-twice');
-    assert.equal((await call('POST', `/v1/orders/${id}/cancel`)).status, 200);
-    const again = await call('POST', `/v1/orders/${id}/cancel`);
+    assert.equal((await call('POST', `/v1/orders/${id}/cancel`, { user_ref: 'buyer-cancel-twice' })).status, 200);
+    const again = await call('POST', `/v1/orders/${id}/cancel`, { user_ref: 'buyer-cancel-twice' });
     assert.equal(again.status, 409, JSON.stringify(again.body));
     assert.equal(again.body.error, 'conflict');
     assert.match(String(again.body.message), /cannot be cancelled/);
   });
 
   it('refuses an order that has no such id', async () => {
-    const missing = await call('POST', '/v1/orders/ord_000000000000000000000000/cancel');
+    const missing = await call('POST', '/v1/orders/ord_000000000000000000000000/cancel', { user_ref: 'buyer-cancel-missing' });
     assert.equal(missing.status, 404);
+  });
+
+  it('requires proof of ownership: no user_ref or another person cannot cancel the order', async () => {
+    const id = await newOrder('buyer-cancel-owner');
+    // A key shared by many people is not proof of whose order this is.
+    const anonymous = await call('POST', `/v1/orders/${id}/cancel`);
+    assert.equal(anonymous.status, 400, JSON.stringify(anonymous.body));
+    assert.equal(anonymous.body.error, 'invalid_input');
+    assert.match(String(anonymous.body.message), /user_ref is required/);
+    const someoneElse = await call('POST', `/v1/orders/${id}/cancel`, { user_ref: 'buyer-cancel-someone-else' });
+    assert.equal(someoneElse.status, 404, JSON.stringify(someoneElse.body));
+    assert.equal(someoneElse.body.error, 'not_found');
+    const order = await apiStore.order(developer.id, id);
+    assert.notEqual(order.status, 'cancelled', 'a refused cancel leaves the order untouched');
+    // The owner's own call cancels it.
+    const owner = await call('POST', `/v1/orders/${id}/cancel`, { user_ref: 'buyer-cancel-owner' });
+    assert.equal(owner.status, 200, JSON.stringify(owner.body));
+    assert.equal(owner.body.status, 'cancelled');
   });
 });
 
@@ -169,7 +187,7 @@ describe('cancelling an order money has moved on', () => {
     const id = await newOrder('buyer-cancel-paid');
     await approve(id);
     await apiStore.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, { receipt: 'ps_1' });
-    const refused = await call('POST', `/v1/orders/${id}/cancel`);
+    const refused = await call('POST', `/v1/orders/${id}/cancel`, { user_ref: 'buyer-cancel-paid' });
     assert.equal(refused.status, 409, JSON.stringify(refused.body));
     assert.match(String(refused.body.message), /a paid order cannot be cancelled/);
   });
@@ -183,7 +201,7 @@ describe('cancelling an order money has moved on', () => {
     assert.equal(started.status, 200, JSON.stringify(started.body));
     assert.equal(started.body.status, 'awaiting_approval');
 
-    const refused = await call('POST', `/v1/orders/${id}/cancel`);
+    const refused = await call('POST', `/v1/orders/${id}/cancel`, { user_ref: userRef });
     assert.equal(refused.status, 409, JSON.stringify(refused.body));
     assert.match(String(refused.body.message), /card approval is open/);
     assert.equal(refused.body.approval_url, 'https://vault.agentcard.sh/approve/coa_1');

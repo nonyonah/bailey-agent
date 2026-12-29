@@ -399,6 +399,21 @@ export function intentCharge(intent: CrossmintOrderIntent | null): { spent: numb
   return { spent, reserved };
 }
 
+/**
+ * Whether an order intent could still charge: it has not been cancelled or
+ * expired, and the expiry it states has not passed. An intent that is neither
+ * is live, whatever else its status says.
+ */
+export function intentLive(intent: CrossmintOrderIntent | null, at: number): boolean {
+  if (intent === null || intent === undefined) return false;
+  if (intent.status === 'expired' || intent.status === 'cancelled') return false;
+  if (typeof intent.expiresAt === 'string' && intent.expiresAt.trim() !== '') {
+    const expiresAt = Date.parse(intent.expiresAt);
+    if (Number.isFinite(expiresAt) && expiresAt <= at) return false;
+  }
+  return true;
+}
+
 /** The public JWK Crossmint encrypts to, derived from the private key that decrypts. */
 export function crossmintEncryptionPublicKey(privateKey: string): { kty: string; n: string; e: string } {
   const key = createPublicKey(createPrivateKey(normalizeKey(privateKey)));

@@ -1089,7 +1089,7 @@ export function createToolHandlers(options: {
 
     async placeTransfer(input: { order_id: string; delivery: DeliveryInput; user_ref?: string }): Promise<ToolResult> {
       try {
-        const placed = await options.client.placeTransfer(input.order_id, addressOf(input.delivery), ownerRef(input.user_ref));
+        const placed = await options.client.placeTransfer(input.order_id, addressOf(input.delivery), who(input.user_ref));
         return ok({
           ...placed,
           next_step: placed.payment_url
@@ -1154,7 +1154,7 @@ export function createToolHandlers(options: {
 
     async cancelOrder(input: { order_id: string; user_ref?: string }): Promise<ToolResult> {
       try {
-        const cancelled = await options.client.cancelOrder(input.order_id, ownerRef(input.user_ref));
+        const cancelled = await options.client.cancelOrder(input.order_id, who(input.user_ref));
         return ok({
           ...cancelled,
           next_step: 'The order is cancelled: nothing will be paid for it and nothing will be ordered. Say so plainly; do not promise a refund, because nothing was charged.',
@@ -1566,7 +1566,7 @@ export function createToolHandlers(options: {
             // so the person pays it in the store's own app — and the order is ended so
             // what it held against the person's caps is released instead of leaving an
             // order nothing can pay.
-            await options.client.cancelOrder(order.order_id).catch(() => undefined);
+            await options.client.cancelOrder(order.order_id, who(input.user_ref)).catch(() => undefined);
             throw new CommerceError(
               'merchant_unsupported',
               `the basket is built and priced at ${merchant ?? order.merchant}, but its checkout is not one the card path can drive, so nothing was paid and nothing was ordered; send the person to ${merchant ?? order.merchant}'s own app to pay it there`,

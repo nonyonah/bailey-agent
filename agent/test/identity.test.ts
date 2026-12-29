@@ -54,7 +54,8 @@ async function fakeClerk(initial: {
           if (entry === undefined) return send(200, []);
           const id = typeof entry === 'string' ? entry : entry.id;
           const verified = typeof entry === 'string' ? true : entry.verified;
-          return send(200, [{ id, phone_numbers: [{ phone_number: phone, verified }] }]);
+          // Clerk's own shape: each number carries `verification.status`.
+          return send(200, [{ id, phone_numbers: [{ phone_number: phone, verification: { status: verified ? 'verified' : 'unverified' } }] }]);
         }
         return send(200, []);
       }

@@ -25,7 +25,7 @@ import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import { assertNoChatSecret } from '../core/chatsecret.ts';
 import { DisabledVault, type CardVault } from '../payments/vault.ts';
-import { cardRailReady, intentCharge, type CrossmintVault } from '../payments/crossmint.ts';
+import { cardRailReady, intentCharge, intentLive, type CrossmintVault } from '../payments/crossmint.ts';
 import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { FixedRate, pinnedRate, type FxRate } from '../core/fx.ts';
@@ -426,10 +426,17 @@ export function createApiServer(options: ApiOptions) {
     }
   };
 
-  /** An order of this developer, and of this person when the caller names one. */
-  const assertOrderOwner = (order: StoredOrder, userRef: unknown): void => {
+  /**
+   * An order of this developer, and of this person when the caller names one.
+   * Endpoints that always act for one person (`required`) refuse a call that
+   * names nobody: a key shared by many people is not proof of whose order it is.
+   */
+  const assertOrderOwner = (order: StoredOrder, userRef: unknown, required = false): void => {
     const ref = typeof userRef === 'string' ? userRef.trim() : '';
-    if (ref === '') return;
+    if (ref === '') {
+      if (required) throw new CommerceError('invalid_input', 'user_ref is required: this order belongs to one person, and only their own call may act on it');
+      return;
+    }
     if (store.userRefHash(ref, options.userSalt) !== order.userRefHash) {
       throw new CommerceError('not_found', 'no such order');
     }
@@ -4275,8 +4282,11 @@ export function createApiServer(options: ApiOptions) {
       const body = await readBody(request);
       // One setup at a time per order: the claim is taken before the first await
       // and held until the run is registered, so two concurrent calls never both
-      // reach the card step.
+      // reach the card step. A call that finds the claim already taken still
+      // proves the order is its own before it may read that run's state.
       if (cardStarts.has(id)) {
+        const starting = await store.order(developer.id, id);
+        assertOrderOwner(starting, body.user_ref);
         const running = cardPayments.get(id);
         send(response, 200, {
           order_id: id,
@@ -4374,8 +4384,9 @@ export function createApiServer(options: ApiOptions) {
           }
           const chargeInFlight = charge !== null && charge.reserved > 0;
           // A live intent whose amounts could not be read may already be charging:
-          // answer pending rather than start a second run.
-          const unreadableLive = intent !== null && charge === null && intent.status === 'active';
+          // answer pending rather than start a second run. Every intent that has
+          // not expired or been cancelled is live, whatever its status says.
+          const unreadableLive = intent !== null && charge === null && intentLive(intent, at);
           if (chargeInFlight || unreadableLive) {
             send(response, 200, {
               order_id: id,
@@ -5252,7 +5263,7 @@ export function createApiServer(options: ApiOptions) {
       const id = placeTransferMatch[1] as string;
       const body = await readBody(request);
       const order = await store.order(developer.id, id);
-      assertOrderOwner(order, body.user_ref);
+      assertOrderOwner(order, body.user_ref, true);
       assertOpen(order, 'be placed');
       // A browser store order has no adapter: its merchant is the store's own host.
       const adapter = options.registry.has(order.merchant) ? options.registry.get(order.merchant) : null;
@@ -5592,7 +5603,7 @@ export function createApiServer(options: ApiOptions) {
       if (method === 'POST' && action === '/cancel') {
         const body = await readBody(request);
         const order = await store.order(developer.id, id);
-        assertOrderOwner(order, body.user_ref);
+        assertOrderOwner(order, body.user_ref, true);
         if (!['quoted', 'awaiting_user'].includes(order.status)) {
           throw new CommerceError('conflict', `a ${order.status} order cannot be cancelled`);
         }

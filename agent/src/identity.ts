@@ -40,7 +40,12 @@ function usersFrom(data: unknown): ClerkUser[] {
       ? row.phone_numbers.flatMap((phone): ClerkPhone[] => {
           const item = typeof phone === 'object' && phone !== null ? (phone as Record<string, unknown>) : {};
           const phoneNumber = typeof item.phone_number === 'string' ? item.phone_number : '';
-          return phoneNumber === '' ? [] : [{ phoneNumber, verified: item.verified === true }];
+          // Clerk states a number's state under `verification.status`, not a
+          // boolean: a number is proven only when Clerk says it is verified.
+          const verification = typeof item.verification === 'object' && item.verification !== null
+            ? (item.verification as Record<string, unknown>)
+            : {};
+          return phoneNumber === '' ? [] : [{ phoneNumber, verified: verification.status === 'verified' }];
         })
       : [];
     return id === '' ? [] : [{ id, phones }];

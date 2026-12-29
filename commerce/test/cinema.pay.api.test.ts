@@ -714,7 +714,7 @@ describe('the cinema API pays on the cinema page with consent', () => {
       assert.equal(order.statusUrl, BASKET_URL);
 
       const account = await orderFor('account', 'cinema-handoff-2', '25000.00');
-      const placed = await call(`/v1/orders/${account.orderId}/place-transfer`, {});
+      const placed = await call(`/v1/orders/${account.orderId}/place-transfer`, { user_ref: USER_REF });
       assert.equal(placed.status, 200, JSON.stringify(placed.body));
       assert.equal(placed.body.payment_url, BASKET_URL);
       assert.equal(placed.body.instruction, undefined);
@@ -742,7 +742,7 @@ describe('the cinema API pays on the cinema page with consent', () => {
 
   it('returns the bank account details for an account order, with no approval page, and advances it when the page says paid', async () => {
     const { orderId } = await orderFor('account', 'cinema-account-1');
-    const placed = await call(`/v1/orders/${orderId}/place-transfer`, {});
+    const placed = await call(`/v1/orders/${orderId}/place-transfer`, { user_ref: USER_REF });
     assert.equal(placed.status, 200, JSON.stringify(placed.body));
     assert.equal(placed.body.status, 'awaiting_payment');
     assert.equal(placed.body.merchant_order_ref, 'bk_1');
@@ -797,13 +797,13 @@ describe('the cinema API pays on the cinema page with consent', () => {
     const { orderId } = await orderFor('account', 'cinema-retry-1');
     transferFails = 1;
     const before = transferCalls;
-    const failed = await call(`/v1/orders/${orderId}/place-transfer`, {});
+    const failed = await call(`/v1/orders/${orderId}/place-transfer`, { user_ref: USER_REF });
     assert.equal(failed.status, 503, JSON.stringify(failed.body));
     assert.equal(failed.body.error, 'store_unavailable');
     let order = await db.order(developerId, orderId);
     assert.equal(order.merchantOrderRef, 'bk_1', 'the booking the cinema already numbered stays on the order');
     assert.equal(order.statusUrl, 'https://checkout.nomba.com/pay/abc12345');
-    const retried = await call(`/v1/orders/${orderId}/place-transfer`, {});
+    const retried = await call(`/v1/orders/${orderId}/place-transfer`, { user_ref: USER_REF });
     assert.equal(retried.status, 200, JSON.stringify(retried.body));
     assert.equal(transferCalls - before, 2);
     order = await db.order(developerId, orderId);
@@ -813,14 +813,14 @@ describe('the cinema API pays on the cinema page with consent', () => {
   it('refuses a cinema checkout above the approved ceiling and keeps the stored total when the basket differs within it', async () => {
     const { orderId } = await orderFor('account', 'cinema-cap-1', '25000.00');
     transferAmount = naira('26000.00');
-    const over = await call(`/v1/orders/${orderId}/place-transfer`, {});
+    const over = await call(`/v1/orders/${orderId}/place-transfer`, { user_ref: USER_REF });
     assert.equal(over.status, 402, JSON.stringify(over.body));
     assert.equal(over.body.error, 'spend_cap');
     let order = await db.order(developerId, orderId);
     assert.equal(order.total.units, 2_000_000, 'the stored total is unchanged when the checkout is refused');
     // A basket that adds a booking fee within the ceiling is what the person pays.
     transferAmount = naira('20200.00');
-    const within = await call(`/v1/orders/${orderId}/place-transfer`, {});
+    const within = await call(`/v1/orders/${orderId}/place-transfer`, { user_ref: USER_REF });
     assert.equal(within.status, 200, JSON.stringify(within.body));
     order = await db.order(developerId, orderId);
     assert.equal(order.total.units, 2_020_000);
@@ -851,7 +851,7 @@ describe('the cinema API pays on the cinema page with consent', () => {
     const card = await call(`/v1/orders/${orderId}/pay-card`, {});
     assert.equal(card.status, 409, JSON.stringify(card.body));
     assert.equal(card.body.error, 'conflict');
-    const transfer = await call(`/v1/orders/${orderId}/place-transfer`, {});
+    const transfer = await call(`/v1/orders/${orderId}/place-transfer`, { user_ref: USER_REF });
     assert.equal(transfer.status, 409, JSON.stringify(transfer.body));
     assert.equal(transfer.body.error, 'conflict');
   });

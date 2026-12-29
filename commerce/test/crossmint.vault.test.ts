@@ -20,6 +20,7 @@ import {
   crossmintEncryptionPublicKey,
   decryptCrossmintCard,
   intentCharge,
+  intentLive,
   pendingCardRail,
   pickCardRail,
   type CrossmintOrderIntent,
@@ -304,6 +305,18 @@ describe('Crossmint rail choice', () => {
     assert.equal(intentCharge(intent({ amount: { spent: 'three', reserved: '0.00' } as never })), null);
     assert.equal(intentCharge(intent({ amount: undefined as never })), null);
     assert.equal(intentCharge(null), null);
+  });
+
+  it('treats every intent that has not expired or been cancelled as live', () => {
+    const at = 1_800_000_000_000;
+    assert.equal(intentLive(intent(), at), true, 'an active intent with no expiry is live');
+    assert.equal(intentLive(intent({ status: 'pending_verification' }), at), true, 'any other open status is live too');
+    assert.equal(intentLive(intent({ status: 'cancelled' }), at), false);
+    assert.equal(intentLive(intent({ status: 'expired' }), at), false);
+    assert.equal(intentLive(intent({ expiresAt: new Date(at + 60_000).toISOString() }), at), true);
+    assert.equal(intentLive(intent({ expiresAt: new Date(at - 1).toISOString() }), at), false, 'a passed expiry is not live');
+    assert.equal(intentLive(intent({ expiresAt: 'not a date' }), at), true, 'an unreadable expiry leaves the open status standing');
+    assert.equal(intentLive(null, at), false);
   });
 });
 

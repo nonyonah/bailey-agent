@@ -186,7 +186,7 @@ const createOrder = (body: Record<string, unknown>) =>
     }),
   });
 
-const placeTransfer = (id: string, body: Record<string, unknown> = { address: ADDRESS }) =>
+const placeTransfer = (id: string, body: Record<string, unknown> = { address: ADDRESS, user_ref: 'buyer-1' }) =>
   fetch(`${api.base}/v1/orders/${id}/place-transfer`, {
     method: 'POST',
     headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
@@ -233,6 +233,28 @@ describe('a transfer order the person pays themselves', () => {
     assert.equal(body.already, true);
     assert.equal(body.merchant_order_ref, '#1008');
     assert.equal(placedRequests, 1, 'the store was asked once, not twice');
+  });
+
+  it('requires proof of ownership before placing the transfer', async () => {
+    const created = await createOrder({});
+    const fresh = (await created.json()) as Record<string, any>;
+    const id = String(fresh.order_id);
+    const before = placedRequests;
+    // No user_ref: a key shared by many people is not proof of whose order it is.
+    const anonymous = await fetch(`${api.base}/v1/orders/${id}/place-transfer`, {
+      method: 'POST',
+      headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
+      body: JSON.stringify({ address: ADDRESS }),
+    });
+    assert.equal(anonymous.status, 400, await anonymous.clone().text());
+    const anonymousBody = (await anonymous.json()) as Record<string, any>;
+    assert.equal(anonymousBody.error, 'invalid_input');
+    assert.match(String(anonymousBody.message), /user_ref is required/);
+    // Another person's user_ref is not this order.
+    const someoneElse = await placeTransfer(id, { address: ADDRESS, user_ref: 'buyer-2' });
+    assert.equal(someoneElse.status, 404, await someoneElse.clone().text());
+    assert.equal(((await someoneElse.json()) as Record<string, any>).error, 'not_found');
+    assert.equal(placedRequests, before, 'nothing was placed without the owner');
   });
 
   it('refuses a checkout that grew past the approved ceiling', async () => {

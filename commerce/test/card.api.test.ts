@@ -116,11 +116,11 @@ async function startFresh(options: { adapter: MerchantAdapter; vault?: CardVault
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 }
 
-async function payCard(orderId: string) {
+async function payCard(orderId: string, body: Record<string, unknown> = {}) {
   const response = await fetch(`${base}/v1/orders/${orderId}/pay-card`, {
     method: 'POST',
     headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
-    body: '{}',
+    body: JSON.stringify(body),
   });
   return { status: response.status, body: (await response.json()) as Record<string, unknown> };
 }
@@ -261,6 +261,120 @@ describe('paying an approved order with the card vault', async () => {
     const paid = await settledCardPayment(orderId);
     assert.equal(paid.body.status, 'paid');
     assert.equal(runs, 1);
+  });
+
+  it('checks the order and its owner before answering a run that is already starting', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const slowAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => {
+        await gate;
+        return { kind: 'paid', transactionId: 'card_owner', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } };
+      },
+    };
+    await startFresh({ adapter: slowAdapter, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    const owner = 'photon:+2348000000000';
+    // Hold the first call inside the claim window, after it took the order.
+    const original = db.order.bind(db);
+    let holdFirst = true;
+    db.order = async (developerId: string, id: string) => {
+      if (holdFirst) {
+        holdFirst = false;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+      return original(developerId, id);
+    };
+    try {
+      const first = payCard(orderId, { user_ref: owner });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      // Someone else cannot read the starting run's state.
+      const intruder = await payCard(orderId, { user_ref: 'photon:+2348999999999' });
+      assert.equal(intruder.status, 404, JSON.stringify(intruder.body));
+      assert.equal(intruder.body.error, 'not_found');
+      // The owner can: the run is already starting.
+      const seenByOwner = await payCard(orderId, { user_ref: owner });
+      assert.equal(seenByOwner.status, 200, JSON.stringify(seenByOwner.body));
+      assert.equal(seenByOwner.body.status, 'paying');
+      const started = await first;
+      assert.equal(started.status, 200, JSON.stringify(started.body));
+      release();
+      const paid = await settledCardPayment(orderId);
+      assert.equal(paid.body.status, 'paid');
+    } finally {
+      delete (db as unknown as { order?: unknown }).order;
+      release();
+    }
+  });
+
+  it('keeps an unreadable intent pending until it expires or is cancelled, then starts a fresh run', async () => {
+    let mode: 'read-error' | 'active' | 'pending-verification' | 'future-expiry' | 'cancelled' | 'expired-status' | 'past-expiry' = 'read-error';
+    let runs = 0;
+    const runsByOrder = new Map<string, number>();
+    const crossmintAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async (order) => {
+        runs += 1;
+        const count = (runsByOrder.get(order.id) ?? 0) + 1;
+        runsByOrder.set(order.id, count);
+        if (count === 1) return { kind: 'pending', transactionId: 'oi_1', approvalUrl: null };
+        return { kind: 'paid', transactionId: 'oi_2', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } };
+      },
+    };
+    const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const crossmintVault = {
+      id: 'crossmint' as const,
+      enabled: true,
+      merchantCheck: async () => 'supported',
+      prepare: async () => ({ transactionId: 'oi_1', nextAction: 'verification_required' }),
+      placeholder: async () => ({ number: '4242424242424242', expMonth: '12', expYear: '2028', cvc: '123', injectionRef: 'oi_1' }),
+      status: async () => 'pending',
+      readIntent: async () => {
+        if (mode === 'read-error') throw new Error('Crossmint could not be reached');
+        const amount = {};
+        if (mode === 'active') return { orderIntentId: 'oi_1', status: 'active', amount, rails: [] };
+        if (mode === 'pending-verification') return { orderIntentId: 'oi_1', status: 'pending_verification', amount, rails: [] };
+        if (mode === 'future-expiry') return { orderIntentId: 'oi_1', status: 'active', amount, expiresAt: future, rails: [] };
+        if (mode === 'cancelled') return { orderIntentId: 'oi_1', status: 'cancelled', amount, rails: [] };
+        if (mode === 'expired-status') return { orderIntentId: 'oi_1', status: 'expired', amount, rails: [] };
+        return { orderIntentId: 'oi_1', status: 'active', amount, expiresAt: new Date(Date.now() - 60_000).toISOString(), rails: [] };
+      },
+    } as unknown as CardVault;
+    await startFresh({ adapter: crossmintAdapter, vault: crossmintVault });
+
+    // Every unreadable intent that has not expired or been cancelled is live:
+    // the payment stays pending and no second run starts.
+    const live = await placedOrder(true);
+    await payCard(live);
+    await settledCardPayment(live);
+    assert.equal(runs, 1);
+    for (const unreadable of ['active', 'pending-verification', 'future-expiry'] as const) {
+      mode = unreadable;
+      const read = await payCard(live);
+      assert.equal(read.status, 200, JSON.stringify(read.body));
+      assert.equal(read.body.status, 'pending', `${unreadable} with unreadable amounts stays pending`);
+      assert.equal(runs, 1, `${unreadable} never starts a second run`);
+    }
+
+    // Cancelled, expired by status, or past its expiry: nothing can charge, so
+    // the same order resumes with a fresh run.
+    for (const dead of ['cancelled', 'expired-status', 'past-expiry'] as const) {
+      mode = 'read-error';
+      const orderId = await placedOrder(true);
+      const prior = runs;
+      await payCard(orderId);
+      await settledCardPayment(orderId);
+      assert.equal(runs, prior + 1, 'the first run is pending');
+      mode = dead;
+      const resumed = await payCard(orderId);
+      assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+      const paid = await settledCardPayment(orderId);
+      assert.equal(paid.body.status, 'paid', `${dead} frees the order for a fresh run`);
+      assert.equal(runs, prior + 2);
+    }
   });
 
   it('keeps a pending card payment pending while the intent is unreadable, reserving or spent, and pays once it clears', async () => {
