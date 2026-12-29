@@ -415,22 +415,41 @@ export function pendingCardRail(intent: CrossmintOrderIntent): CrossmintOrderInt
 }
 
 /**
- * The rail a charge may use right now. The encrypted-card fallback is only used
- * when no card-network rail is waiting on the person's verification: that rail
- * charges without asking, which would skip the passkey approval the network rail
- * exists to require.
+ * When the encrypted-card fallback may stand in for a card-network rail that is
+ * still waiting on the network's own verification.
  */
-function usableCardRail(intent: CrossmintOrderIntent): { rail: CrossmintOrderIntentRail | null; pending: boolean } {
+export interface CardRailChoice {
+  /**
+   * The person already approved this exact order and total with their passkey.
+   * The network rail's verification would be a second approval of the same
+   * charge, so the saved card's encrypted rail may carry it instead.
+   */
+  readonly passkeyApproved?: boolean;
+  /** Whether this deployment holds the key that decrypts an encrypted card. */
+  readonly encryptedCard?: boolean;
+}
+
+/**
+ * The rail a charge may use right now. The encrypted-card fallback is only used
+ * when no card-network rail is waiting on the person's verification — that rail
+ * charges without asking, which would skip the passkey approval the network rail
+ * exists to require — unless the person already gave that approval over this
+ * exact order with their passkey.
+ */
+function usableCardRail(intent: CrossmintOrderIntent, choice: CardRailChoice = {}): { rail: CrossmintOrderIntentRail | null; pending: boolean } {
   const active = pickCardRail(intent);
   const pending = pendingCardRail(intent);
   if (active !== null && active.rail !== 'encrypted-card') return { rail: active, pending: pending !== null };
-  if (pending !== null) return { rail: null, pending: true };
+  if (pending !== null) {
+    if (choice.passkeyApproved === true && choice.encryptedCard === true && active !== null) return { rail: active, pending: true };
+    return { rail: null, pending: true };
+  }
   return { rail: active, pending: false };
 }
 
 /** True when the intent has a card rail that can charge without waiting on the person. */
-export function cardRailReady(intent: CrossmintOrderIntent): boolean {
-  return usableCardRail(intent).rail !== null;
+export function cardRailReady(intent: CrossmintOrderIntent, choice: CardRailChoice = {}): boolean {
+  return usableCardRail(intent, choice).rail !== null;
 }
 
 /**
@@ -553,6 +572,8 @@ export class CrossmintVault implements CardVault {
   readonly #owners = new Map<string, string>();
   /** The order intent one purchase already created, so a retry resumes it instead of minting a second allowance. */
   readonly #intents = new Map<string, string>();
+  /** Intents an order passkey approval let charge from the encrypted-card rail. */
+  readonly #approvedFallback = new Set<string>();
 
   constructor(options: CrossmintVaultOptions) {
     this.#clientKey = options.clientKey;
@@ -616,7 +637,7 @@ export class CrossmintVault implements CardVault {
         && Number(existing.amount.total) === Number(wanted.value)
       ) {
         this.#remember(existing.orderIntentId, userRefHash);
-        return this.#prepared(existing);
+        return this.#prepared(existing, purchase.passkeyApproved === true);
       }
       this.#intents.delete(idempotencyKey);
     }
@@ -646,18 +667,28 @@ export class CrossmintVault implements CardVault {
         if (oldest !== undefined) this.#intents.delete(oldest);
       }
     }
-    return this.#prepared(intent);
+    return this.#prepared(intent, purchase.passkeyApproved === true);
   }
 
-  #prepared(intent: CrossmintOrderIntent): { transactionId: string; nextAction: string } {
+  /** Whether this intent can charge an order the person already approved with their passkey. */
+  railReadyForApprovedOrder(intent: CrossmintOrderIntent): boolean {
+    return cardRailReady(intent, { passkeyApproved: true, encryptedCard: this.#privateKey !== null });
+  }
+
+  #prepared(intent: CrossmintOrderIntent, passkeyApproved = false): { transactionId: string; nextAction: string } {
     if (intent.status !== 'active') {
       throw new CommerceError('merchant_unsupported', `the Crossmint order intent is ${intent.status}`, { vault: 'crossmint' });
     }
-    const { rail, pending } = usableCardRail(intent);
+    const { rail, pending } = usableCardRail(intent, {
+      passkeyApproved: passkeyApproved && this.#privateKey !== null,
+      encryptedCard: this.#privateKey !== null,
+    });
     if (rail !== null) {
+      if (rail.rail === 'encrypted-card' && pending) this.#rememberFallback(intent.orderIntentId);
       return { transactionId: intent.orderIntentId, nextAction: 'payment_ready' };
     }
     if (pending) {
+      this.#approvedFallback.delete(intent.orderIntentId);
       return { transactionId: intent.orderIntentId, nextAction: 'verification_required' };
     }
     throw new CommerceError('merchant_unsupported', 'the saved card has no usable rail for this purchase', {
@@ -673,7 +704,10 @@ export class CrossmintVault implements CardVault {
     }
     const jwt = await this.#jwtFor(userRefHash);
     const intent = await this.#client.getOrderIntent(jwt, orderIntentId);
-    const { rail, pending } = usableCardRail(intent);
+    const { rail, pending } = usableCardRail(intent, {
+      passkeyApproved: this.#approvedFallback.has(orderIntentId),
+      encryptedCard: this.#privateKey !== null,
+    });
     if (!rail) {
       if (pending) {
         throw new CommerceError('approval_required', 'the person has not approved this card allowance yet', {
@@ -744,6 +778,14 @@ export class CrossmintVault implements CardVault {
   /** Delete one saved card from the vault as its owner. */
   async deletePaymentMethod(userRefHash: string, paymentMethodId: string): Promise<void> {
     await this.#client.deletePaymentMethod(await this.#jwtFor(userRefHash), paymentMethodId);
+  }
+
+  #rememberFallback(orderIntentId: string): void {
+    this.#approvedFallback.add(orderIntentId);
+    if (this.#approvedFallback.size > 500) {
+      const oldest = this.#approvedFallback.values().next().value;
+      if (oldest !== undefined) this.#approvedFallback.delete(oldest);
+    }
   }
 
   #remember(orderIntentId: string, userRefHash: string): void {

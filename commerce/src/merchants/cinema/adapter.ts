@@ -35,7 +35,7 @@ import { formatMoney, parseMoney, type Money } from '../../core/money.ts';
 import { askFor, CINEMA_GUEST_FIELDS, CINEMA_PAY_FIELDS, GENESIS_PAY_FIELDS, SHOWING_FIELDS, type AskedField } from '../ask.ts';
 import { branchById, branchesNear, type CinemaBranch } from './branches.ts';
 import { filmhouseLocationId, readFilmhouseQuote, readFilmhouseWeek, type FilmhouseShow, type StatedLine } from './filmhouse.ts';
-import { genesisBasketTotal, genesisCinemaId, genesisSessionId, readGenesisQuote, readGenesisWeek, type GenesisTicket } from './genesis.ts';
+import { GENESIS_BOOKING_FEE, genesisBasketTotal, genesisCinemaId, genesisSessionId, readGenesisQuote, readGenesisWeek, type GenesisTicket } from './genesis.ts';
 import {
   createVivaBooking,
   lagosLabel,
@@ -421,6 +421,20 @@ export class CinemaAdapter implements MerchantAdapter {
       throw new CommerceError('merchant_unsupported', `Genesis no longer lists ${missing.join(', ')} for that showing; nothing was booked and nothing was paid`);
     }
     await tickets.locator('#post-book-form-button2').click({ timeout: 10_000 });
+    // A combo ticket (Festival's BLOCKBUSTERS COMBO, for one) passes through a
+    // products step before the guest details: nothing extra is added there, so
+    // the step is skipped rather than selling a second popcorn.
+    const afterTickets = await this.#genesisStep(run, ['enter_details', 'sell_concessions']);
+    if (afterTickets.marker === 'sell_concessions') {
+      const next = afterTickets.frame.locator('#sell-concessions-next-button');
+      await next.waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined);
+      if ((await next.count().catch(() => 0)) > 0) {
+        await next.click({ timeout: 10_000 }).catch(() => undefined);
+      } else {
+        const skip = afterTickets.frame.getByText(/skip this step/i).first();
+        if ((await skip.count().catch(() => 0)) > 0) await skip.click({ timeout: 10_000 }).catch(() => undefined);
+      }
+    }
     const details = await this.#genesisFrame(run, 'enter_details');
     await details.locator('#contact-name').waitFor({ state: 'visible', timeout: 30_000 });
     await details.locator('#contact-name').fill(`${booking.guest.firstName} ${booking.guest.lastName}`.trim());
@@ -450,9 +464,16 @@ export class CinemaAdapter implements MerchantAdapter {
   }
 
   async #genesisFrame(run: Run, marker: string): Promise<Frame> {
+    return (await this.#genesisStep(run, [marker])).frame;
+  }
+
+  /** The next Genesis booking frame to appear, whichever of the steps comes first. */
+  async #genesisStep(run: Run, markers: readonly string[]): Promise<{ marker: string; frame: Frame }> {
     for (let attempt = 0; attempt < 60; attempt += 1) {
-      const frame = run.page.frames().find((row) => row.url().includes('internet-ticketing') && row.url().includes(marker));
-      if (frame) return frame;
+      for (const marker of markers) {
+        const frame = run.page.frames().find((row) => row.url().includes('internet-ticketing') && row.url().includes(marker));
+        if (frame) return { marker, frame };
+      }
       await run.page.waitForTimeout(500);
     }
     throw new CommerceError('store_unavailable', 'the Genesis booking page did not reach its next step; nothing was paid');
@@ -578,14 +599,19 @@ export class CinemaAdapter implements MerchantAdapter {
     }
     const catalog = read.tickets.map((line) => ({ keys: [line.name], naira: line.naira, label: line.name }));
     const tickets = this.#ticketPicks(request, branch, showing, catalog, 'Continue as guest. Do not send a cinema link.');
+    // Genesis's review basket adds a flat booking fee the ticket step does not
+    // state: the quote carries it so the total the person approves is the total
+    // the basket asks them to pay, and the approved ceiling covers it.
+    const bookingFee = parseMoney(GENESIS_BOOKING_FEE, 'NGN');
     return this.#priced(
       request,
       branch,
       showing,
       tickets,
       [],
-      'Continue as guest. They accept the cinema terms on that step. The review basket states the final total before payment. Genesis cannot be paid by bank transfer from here; card is the only way, paid through Crossmint with the card in the Crossmint vault. Nothing is paid until the card pays.',
+      `Continue as guest. They accept the cinema terms on that step. The total includes the ₦${formatMoney(bookingFee)} booking fee Genesis adds at its review basket; the basket states the same final total before payment. Genesis cannot be paid by bank transfer from here; card is the only way, paid through Crossmint with the card in the Crossmint vault. Nothing is paid until the card pays.`,
       { perfcode: read.perfcode, bookUrl: read.bookUrl },
+      [bookingFee],
     );
   }
 
@@ -714,11 +740,12 @@ export class CinemaAdapter implements MerchantAdapter {
     snacks: readonly PricedPick[],
     afterYes = '',
     source: { showtimeId?: string; perfcode?: string; bookUrl?: string } = {},
+    fees: readonly Money[] = [],
   ): QuoteTerms {
     const guest = this.#missingGuest(request.guest);
     const ticketMoney = sumPriced(tickets);
     const snackMoney = sumPriced(snacks);
-    const total = add(ticketMoney, snackMoney);
+    const total = add(add(ticketMoney, snackMoney), fees.reduce(add, zeroMoney()));
     const lines = describePicks(tickets, snacks);
     if (guest.length > 0) {
       throw askFor(
@@ -737,7 +764,7 @@ export class CinemaAdapter implements MerchantAdapter {
         `Summary: ${showing.film}, ${showing.date} ${showing.time}, ${lines}, ${request.guest?.firstName ?? ''} ${request.guest?.lastName ?? ''}, total ${formatMoney(total)} as the page stated. Wait for their yes. ${afterYes} Do not send a cinema or payment link. ${payAsk}`.replace(/\s+/g, ' '),
       );
     }
-    return this.#terms(request, branch, showing, tickets, snacks, source);
+    return this.#terms(request, branch, showing, tickets, snacks, source, fees);
   }
 
   #terms(
@@ -747,11 +774,12 @@ export class CinemaAdapter implements MerchantAdapter {
     tickets: readonly PricedPick[],
     snacks: readonly PricedPick[],
     source: { showtimeId?: string; perfcode?: string; bookUrl?: string } = {},
+    fees: readonly Money[] = [],
   ): QuoteTerms {
     const unit = parseMoney(tickets[0]!.naira, 'NGN');
     const subtotal = sumPriced(tickets);
     const snack = sumPriced(snacks);
-    const total = add(subtotal, snack);
+    const total = add(add(subtotal, snack), fees.reduce(add, zeroMoney()));
     const now = this.#now();
     const quoteLines = [...tickets, ...snacks].map((line) => ({
       itemId: branch.id,
@@ -783,7 +811,7 @@ export class CinemaAdapter implements MerchantAdapter {
       quantity: showing.tickets,
       unitPrice: unit,
       subtotal,
-      fees: { delivery: zeroMoney(), service: snack, other: [] },
+      fees: { delivery: zeroMoney(), service: snack, other: fees },
       total,
       ...(quoteLines.length > 1 ? { lines: quoteLines } : {}),
       totalIsFinal: false,

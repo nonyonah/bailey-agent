@@ -23,6 +23,14 @@ const GENESIS_CINEMA: Readonly<Record<string, string>> = {
 
 const AJAX = 'https://genesiscinemas.com/wp-admin/admin-ajax.php';
 
+/**
+ * The booking fee the Genesis review basket adds, flat per order: the guest
+ * ticket step does not state it, the basket does (read live at Lekki Purple,
+ * Maryland and Festival: one ticket ₦14,000 → ₦14,200, two ₦28,000 → ₦28,200).
+ * The quote carries it so its total is the total the person is asked to pay.
+ */
+export const GENESIS_BOOKING_FEE = '200.00';
+
 export function genesisCinemaId(branchId: string): string | null {
   return GENESIS_CINEMA[branchId] ?? null;
 }
@@ -199,9 +207,14 @@ function clock(value: string): string {
 }
 
 function exactNaira(value: string): string | null {
-  const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(value.trim());
+  // The ticket step writes some prices with trailing zeros (`17000.000000` on
+  // the combo tickets at Festival and Maryland); a price with a fraction of a
+  // kobo is still not exact naira and is left out.
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(value.trim());
   if (!match) return null;
-  const formatted = `${match[1]}.${(match[2] ?? '').padEnd(2, '0')}`;
+  const fraction = (match[2] ?? '').padEnd(2, '0');
+  if (/[^0]/.test(fraction.slice(2))) return null;
+  const formatted = `${match[1]}.${fraction.slice(0, 2)}`;
   return Number(formatted) > 0 ? formatted : null;
 }
 

@@ -361,3 +361,45 @@ describe('one public base URL for approval links, passkey domain and card page',
     assert.equal(already.body.already, true);
   });
 });
+
+describe('a deployment without PUBLIC_BASE_URL still links to the public base', () => {
+  it('builds the approval link from the review base, never the host the call arrived on', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'commerce-origin-'));
+    const store = new Store(path.join(dir, 'origin.db'));
+    const developer = await store.registerDeveloper({ name: 'Origin', testMode: true });
+    const registry = new AdapterRegistry();
+    registry.register(cinemaAdapter);
+    const reviewOnly = createApiServer({
+      store,
+      registry,
+      userSalt,
+      approvalSecret,
+      reviewBaseUrl: 'https://bailey.riftlabs.xyz/approve',
+      caps: () => caps,
+      vault,
+    });
+    await new Promise<void>((resolve) => reviewOnly.listen(0, '127.0.0.1', resolve));
+    const port = (reviewOnly.address() as { port: number }).port;
+    try {
+      const quoteId = `qte_${'origin'.padEnd(24, '0')}`;
+      await store.rememberQuote(developer.id, quoteId, termsFor('card'));
+      const response = await fetch(`http://127.0.0.1:${port}/v1/orders`, {
+        method: 'POST',
+        headers: { 'x-api-key': developer.apiKey, 'content-type': 'application/json' },
+        body: JSON.stringify({ quote_id: quoteId, idempotency_key: 'origin-1', max_spend: { amount: '20000.00', currency: 'NGN' }, user_ref: USER_REF }),
+      });
+      const body = (await response.json()) as Record<string, any>;
+      assert.equal(response.status, 201, JSON.stringify(body));
+      const link = new URL(String(body.approval_url));
+      assert.equal(link.origin, PUBLIC_ORIGIN, 'the link uses the review base, not the loopback host the call arrived on');
+      assert.equal(link.host, PUBLIC_HOST);
+      const read = await fetch(`http://127.0.0.1:${port}/v1/orders/${body.order_id}`, { headers: { 'x-api-key': developer.apiKey } });
+      const readBody = (await read.json()) as Record<string, any>;
+      assert.equal(new URL(String(readBody.approval_url)).host, PUBLIC_HOST, 'the status read answers the same host as the buy');
+    } finally {
+      await new Promise<void>((resolve) => reviewOnly.close(() => resolve()));
+      await store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

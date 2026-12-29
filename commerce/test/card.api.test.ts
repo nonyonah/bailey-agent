@@ -131,6 +131,12 @@ async function readCardPayment(orderId: string) {
   return { status: response.status, body: (await response.json()) as Record<string, unknown> };
 }
 
+/** The order as the status read shows it. */
+async function readOrder(orderId: string) {
+  const response = await fetch(`${base}/v1/orders/${orderId}`, { headers: { 'x-api-key': apiKey } });
+  return { status: response.status, body: (await response.json()) as Record<string, any> };
+}
+
 /** Poll until the run settles, because a browser payment outlives one request. */
 async function settledCardPayment(orderId: string) {
   for (let attempt = 0; attempt < 50; attempt += 1) {
@@ -473,5 +479,84 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(result.body.card_transaction, 'card_1');
     assert.deepEqual(result.body.filled, ['number', 'expiry', 'cvc']);
     assert.equal((await db.order(developerId, orderId)).status, 'paid');
+    const read = await readOrder(orderId);
+    assert.equal(read.body.status, 'paid');
+    assert.equal(read.body.card_payment.status, 'paid');
+  });
+
+  it('keeps a failed card run terminal: the order says failed and asking again never starts another run', async () => {
+    let runs = 0;
+    const failing: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => {
+        runs += 1;
+        return { kind: 'failed', transactionId: 'card_declined' };
+      },
+    };
+    await startFresh({ adapter: failing, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    await payCard(orderId);
+    const failed = await settledCardPayment(orderId);
+    assert.equal(failed.status, 200);
+    assert.equal(failed.body.status, 'failed');
+    assert.equal(runs, 1);
+    const order = await db.order(developerId, orderId);
+    assert.equal(order.status, 'failed');
+    assert.match(String(order.failureReason), /card payment did not go through/);
+    const again = await payCard(orderId);
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(again.body.status, 'failed');
+    assert.equal(runs, 1, 'a terminal failure never starts another run');
+    const read = await readOrder(orderId);
+    assert.equal(read.body.status, 'failed');
+    assert.equal(read.body.card_payment.status, 'failed');
+  });
+
+  it('records a card run that threw as a failed order, not one still awaiting payment', async () => {
+    let runs = 0;
+    const throwing: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => {
+        runs += 1;
+        throw new Error('the card vault refused the card');
+      },
+    };
+    await startFresh({ adapter: throwing, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    await payCard(orderId);
+    const failed = await settledCardPayment(orderId);
+    assert.equal(failed.body.status, 'failed');
+    assert.equal(failed.body.reason, 'the card vault refused the card');
+    const order = await db.order(developerId, orderId);
+    assert.equal(order.status, 'failed');
+    assert.equal(order.failureReason, 'the card vault refused the card');
+    const again = await payCard(orderId);
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(again.body.status, 'failed');
+    assert.equal(runs, 1, 'a terminal failure never starts another run');
+    const read = await readOrder(orderId);
+    assert.equal(read.body.status, 'failed');
+    assert.equal(read.body.card_payment.status, 'failed');
+  });
+
+  it('never charges an order that is already paid when pay-card is asked again', async () => {
+    let runs = 0;
+    const counting: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => {
+        runs += 1;
+        return { kind: 'paid', transactionId: 'card_1', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } };
+      },
+    };
+    await startFresh({ adapter: counting, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    await payCard(orderId);
+    const paid = await settledCardPayment(orderId);
+    assert.equal(paid.body.status, 'paid');
+    assert.equal(runs, 1);
+    const again = await payCard(orderId);
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(again.body.status, 'paid');
+    assert.equal(runs, 1, 'a paid order is never charged a second time');
   });
 });

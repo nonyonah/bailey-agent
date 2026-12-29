@@ -7,7 +7,7 @@
  * Nothing here starts the worker: slow merchant work belongs in its own process
  * (scripts/worker.ts), so a store that takes forty seconds cannot hold a request.
  */
-import { loadRuntimeConfig } from '../src/config.ts';
+import { isPlaceholderHost, loadRuntimeConfig } from '../src/config.ts';
 import { createApiServer } from '../src/api/server.ts';
 import { webAppAt } from '../src/api/web.ts';
 import { createMcpHttp } from '../src/mcp/http.ts';
@@ -60,10 +60,20 @@ if (signIn === 'unregistered') {
 
 // Every link a person opens (an order approval, a passkey, a card page, their
 // limits) and the passkey's own rpID and expected origin come from one public
-// base URL — never from the host an internal call happened to arrive on.
-const publicUrl = (process.env.PUBLIC_BASE_URL ?? '').trim()
-  || (process.env.COMMERCE_PUBLIC_URL ?? '').trim()
-  || config.mcpHttp?.publicUrl
+// base URL — never from the host an internal call happened to arrive on. A
+// placeholder or malformed value is skipped rather than sent to a person.
+const publicBase = (value: string): string => {
+  const trimmed = value.trim();
+  if (trimmed === '' || isPlaceholderHost(trimmed)) return '';
+  try {
+    return new URL(/^https?:\/\//.test(trimmed) ? trimmed : `https://${trimmed}`).origin;
+  } catch {
+    return '';
+  }
+};
+const publicUrl = publicBase(process.env.PUBLIC_BASE_URL ?? '')
+  || publicBase(process.env.COMMERCE_PUBLIC_URL ?? '')
+  || publicBase(config.mcpHttp?.publicUrl ?? '')
   || config.reviewBaseUrl;
 
 // Every domain this deployment serves pages on, so a passkey made on any of

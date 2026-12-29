@@ -291,7 +291,7 @@ function httpsUrl(value: string, name: string): string {
 }
 
 /** A placeholder host is a link that reaches nothing, which mid-payment is worse than none. */
-function isPlaceholderHost(value: string): boolean {
+export function isPlaceholderHost(value: string): boolean {
   try {
     const host = new URL(value).hostname.toLowerCase();
     return host === 'localhost' || host === '127.0.0.1' || /(^|\.)example\.(com|test|org)$/.test(host);

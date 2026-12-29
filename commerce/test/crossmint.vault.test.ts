@@ -294,6 +294,15 @@ describe('Crossmint rail choice', () => {
     assert.equal(cardRailReady(pendingWithFallback), false, 'the fallback would charge without the passkey approval');
     assert.equal(cardRailReady(intent()), true);
     assert.equal(cardRailReady(intent({ rails: [{ rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] }] })), true);
+    // With the person's passkey approval over the order already given, the
+    // encrypted card can carry the charge instead of asking the network again.
+    assert.equal(cardRailReady(pendingWithFallback, { passkeyApproved: true, encryptedCard: true }), true);
+    assert.equal(cardRailReady(pendingWithFallback, { passkeyApproved: true, encryptedCard: false }), false, 'no key, no encrypted card');
+    assert.equal(cardRailReady(pendingWithFallback, { passkeyApproved: false, encryptedCard: true }), false, 'no approval, no fallback');
+    const pendingOnly = intent({
+      rails: [{ rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] }],
+    });
+    assert.equal(cardRailReady(pendingOnly, { passkeyApproved: true, encryptedCard: true }), false, 'nothing but the network rail to charge with');
   });
 
   it('reads spent and reserved defensively and never treats an unreadable amount as zero', () => {
@@ -555,6 +564,69 @@ describe('CrossmintVault', () => {
       assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
         transactionId: 'oi_1',
         nextAction: 'payment_ready',
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('charges the encrypted card for an order the person approved with their passkey while a network rail waits', async () => {
+    const jwe = await encryptedCard();
+    const rails = [
+      { rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] },
+      { rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] },
+    ];
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent({ rails }));
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        json(response, 200, intent({ rails }));
+        return;
+      }
+      if (call.method === 'POST' && call.path === '/order-intents/oi_1/credentials') {
+        json(response, 200, {
+          id: 'cred_3',
+          rail: 'encrypted-card',
+          amount: { value: '42.50', currency: 'USD' },
+          credential: { format: 'card', value: jwe },
+        });
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      // Without the approval the network rail still asks for its own passkey.
+      const asking = vaultFor(server.origin, { privateKey: ENCRYPTION_PEM });
+      assert.deepEqual(await asking.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
+        transactionId: 'oi_1',
+        nextAction: 'verification_required',
+      });
+      assert.equal(asking.railReadyForApprovedOrder(intent({ rails })), true);
+
+      // With the order already approved by passkey, the saved card's encrypted
+      // rail charges it: one approval, not two.
+      const vault = vaultFor(server.origin, { privateKey: ENCRYPTION_PEM });
+      const prepared = await vault.prepare({ ...purchase, passkeyApproved: true }, moneyFromUnits(5000, 'USD'), 'order_2');
+      assert.deepEqual(prepared, { transactionId: 'oi_1', nextAction: 'payment_ready' });
+      const card = await vault.placeholder('oi_1', moneyFromUnits(4250, 'USD'));
+      assert.deepEqual(card, {
+        number: '4242424242424242',
+        expMonth: '12',
+        expYear: '2030',
+        cvc: '123',
+        injectionRef: 'cred_3',
+      });
+      const mint = server.calls.find((call) => call.path === '/order-intents/oi_1/credentials');
+      assert.equal((mint?.body as { rail: string }).rail, 'encrypted-card');
+
+      // A deployment with no decryption key keeps waiting on the network's own passkey.
+      const noKey = vaultFor(server.origin);
+      assert.equal(noKey.railReadyForApprovedOrder(intent({ rails })), false);
+      assert.deepEqual(await noKey.prepare({ ...purchase, passkeyApproved: true }, moneyFromUnits(5000, 'USD'), 'order_3'), {
+        transactionId: 'oi_1',
+        nextAction: 'verification_required',
       });
     } finally {
       await server.close();
