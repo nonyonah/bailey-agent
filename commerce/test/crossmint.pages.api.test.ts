@@ -241,7 +241,9 @@ describe('the Crossmint vault pages', () => {
     assert.equal(sessionBody.expires_in, 600);
     // The page names the JWKS URL the Crossmint console must point at when the
     // token cannot be verified.
-    assert.equal(sessionBody.jwks_url, `${base}/.well-known/jwks.json`);
+    // The JWKS URL a person pastes into the vault's console is the public base,
+    // not the loopback host this test calls the API on.
+    assert.equal(sessionBody.jwks_url, 'https://review.bailey.test/.well-known/jwks.json');
     const health = (await (await fetch(`${base}/healthz`)).json()) as Record<string, unknown>;
     assert.equal(health.crossmint_jwks, false, 'no signing key is configured on this test deployment');
     assert.equal(sessionBody.enrolled, false, 'no passkey exists yet');
@@ -266,8 +268,10 @@ describe('the Crossmint vault pages', () => {
     assert.equal(asked.status, 200, await asked.clone().text());
     const askedBody = (await asked.json()) as Record<string, any>;
     const options = askedBody.options as { challenge: string; rp: { id: string } };
-    assert.equal(options.rp.id, '127.0.0.1');
-    const made = registerPasskey({ challenge: options.challenge, origin: base, rpID: '127.0.0.1' });
+    // A request on the API's own loopback has no page host of its own: the
+    // passkey belongs to the public base URL this deployment links people to.
+    assert.equal(options.rp.id, 'review.bailey.test');
+    const made = registerPasskey({ challenge: options.challenge, origin: 'https://review.bailey.test', rpID: 'review.bailey.test' });
     const verified = await fetch(`${base}/crossmint/passkey/verify`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -411,7 +415,7 @@ describe('the Crossmint vault pages', () => {
     assert.equal(body.order_intent.orderIntentId, 'oi_1');
     assert.equal(body.client_key, 'ck_test_123');
     assert.equal(body.jwt, `jwt_${u}`);
-    assert.equal(body.jwks_url, `${base}/.well-known/jwks.json`);
+    assert.equal(body.jwks_url, 'https://review.bailey.test/.well-known/jwks.json');
     assert.deepEqual(seenIntents.at(-1), { userRefHash: u, orderIntentId: 'oi_1' });
 
     // The same signature does not open a different intent.
@@ -449,7 +453,7 @@ describe('the Crossmint vault pages', () => {
     });
     const askedBody = (await asked.json()) as Record<string, any>;
     const options = askedBody.options as { challenge: string };
-    const made = registerPasskey({ challenge: options.challenge, origin: base, rpID: '127.0.0.1' });
+    const made = registerPasskey({ challenge: options.challenge, origin: 'https://review.bailey.test', rpID: 'review.bailey.test' });
     await fetch(`${base}/crossmint/passkey/verify`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

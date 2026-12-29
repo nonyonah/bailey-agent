@@ -43,6 +43,12 @@ export interface CardVaultPurchase {
   readonly lineItems: ReadonlyArray<{ readonly title: string; readonly quantity: number; readonly unitAmount: string }>;
   /** The user the card belongs to, for a vault that holds a card per person. */
   readonly userRefHash?: string;
+  /**
+   * True when the person already approved this exact order and total with their
+   * passkey. A vault whose card rail would otherwise ask for a second approval
+   * of its own may then charge with the card it already holds.
+   */
+  readonly passkeyApproved?: boolean;
 }
 
 export interface CardVault {

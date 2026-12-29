@@ -96,6 +96,12 @@ describe('cinema branches', () => {
     assert.deepEqual(genesisTickets(`ticket_data[0] = { "tpcode": "7YJ", 'description': "GC  DELUXE ", 'price': 12000.00 }; ticket_data[1] = { "tpcode": "44RT", 'description': "KIDS MOVIES TICKET 1", 'price': 5000.555 };`), [
       { name: 'GC DELUXE', naira: '12000.00', code: '7YJ' },
     ]);
+    // Combo tickets at Festival and Maryland state their price with trailing
+    // zeros (`17000.000000`): exact naira, not a fraction of a kobo.
+    assert.deepEqual(genesisTickets(`ticket_data[0] = { "tpcode": "AVENG", 'description': "BLOCKBUSTERS COMBO", 'price': 17000.000000 }; ticket_data[1] = { "tpcode": "GC1", 'description': "GC COMBO ", 'price': 16000.000000 };`), [
+      { name: 'BLOCKBUSTERS COMBO', naira: '17000.00', code: 'AVENG' },
+      { name: 'GC COMBO', naira: '16000.00', code: 'GC1' },
+    ]);
     assert.equal(formatGenesisDay('cinema:genesis:lekki-purple', '<h3>HEXED</h3><a href="https://genesiscinemas.com/lekki-purple/booknow/16406">09:30 </a>', '2026-12-25')[0]?.perfcode, '16406');
     assert.deepEqual(
       genesisBasketTotal('GC 3 TICKET ONLY\n\t1\t₦8000.00\tX\nBooking Fee\t₦200.00\nGrand Totals\n\t1\t₦8200.00\nTotal to pay by card\n\t\n₦8200.00\nBack\nConfirm'),
@@ -444,7 +450,11 @@ describe('cinema quote', () => {
       },
       context,
     );
-    assert.equal(terms.total.units, 2_400_000);
+    // The quote carries the flat ₦200 booking fee the review basket adds, so
+    // the total the person approves is the total the basket asks them to pay.
+    assert.equal(terms.subtotal.units, 2_400_000);
+    assert.deepEqual(terms.fees.other, [{ currency: 'NGN', units: 20_000 }]);
+    assert.equal(terms.total.units, 2_420_000);
     const { cinema: _booking, ...publicTerms } = terms;
     assert.equal(JSON.stringify(publicTerms).includes('http'), false);
   });

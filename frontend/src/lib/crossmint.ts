@@ -10,5 +10,8 @@ export const explainVault = (message: string, jwksUrl?: string): string => {
     const where = jwksUrl ?? "this deployment's /.well-known/jwks.json";
     return `The card vault could not verify Bailey's token. Point the vault's custom JWT authentication at ${where}, then reload this page.`;
   }
+  if (/verification failed|verification_failed|not supported|VERIFICATION_NOT_SUPPORTED|could not be verified/i.test(message)) {
+    return "Your card network did not finish its passkey check, so nothing was charged. Try once more; if it keeps failing, tell Bailey to pay with the saved card without the network's passkey.";
+  }
   return message.replace(/\bCrossmint\b/g, "The card vault");
 };

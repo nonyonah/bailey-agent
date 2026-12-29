@@ -8,6 +8,8 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { generateKeyPairSync } from 'node:crypto';
+import { CompactEncrypt } from 'jose';
 import type { AddressInfo } from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -18,7 +20,7 @@ import { Store } from '../src/core/store.ts';
 import { parseMoney } from '../src/core/money.ts';
 import { CommerceError } from '../src/core/errors.ts';
 import { DisabledVault, type CardVault, type PlaceholderCard } from '../src/payments/vault.ts';
-import { CrossmintVault } from '../src/payments/crossmint.ts';
+import { crossmintEncryptionPublicKey, CrossmintVault } from '../src/payments/crossmint.ts';
 import type { BrowserProvider, Run } from '../src/browser/session.ts';
 import { CinemaAdapter } from '../src/merchants/cinema/adapter.ts';
 import type { VivaShowtime } from '../src/merchants/cinema/viva.ts';
@@ -295,9 +297,10 @@ describe('the cinema adapter pays on the cinema payment page', () => {
         guest: GUEST,
       },
     });
-    const makeRun = (phase: { step: 'actual_book' | 'enter_details' | 'show_basket'; basket?: string }) => {
+    const makeRun = (phase: { step: 'actual_book' | 'sell_concessions' | 'enter_details' | 'show_basket'; basket?: string; concessions?: boolean }) => {
       const opened: string[] = [];
       const filled: Array<[string, string]> = [];
+      const clicked: string[] = [];
       const page = {
         url: () => 'https://genesiscinemas.com/ibom-tropicana-mall-uyo/booknow/3340/',
         waitForLoadState: async () => undefined,
@@ -322,6 +325,7 @@ describe('the cinema adapter pays on the cinema payment page', () => {
               filled.push([selector, value]);
             },
             click: async () => {
+              clicked.push(selector);
               handlers.click?.[selector]?.();
             },
             evaluate: async () => 'input',
@@ -334,8 +338,14 @@ describe('the cinema adapter pays on the cinema payment page', () => {
       const frames = () => {
         if (phase.step === 'actual_book') {
           return [frame('https://eu.internet-ticketing.com/sales/genuyo/actual_book?perfcode=3340&nodecorators=1', {
-            click: { '#post-book-form-button2': () => { phase.step = 'enter_details'; } },
+            click: { '#post-book-form-button2': () => { phase.step = phase.concessions === true ? 'sell_concessions' : 'enter_details'; } },
             evaluate: () => [],
+          })];
+        }
+        if (phase.step === 'sell_concessions') {
+          return [frame('https://eu.internet-ticketing.com/sales/genuyo/sell_concessions?perfcode=3340&nodecorators=true', {
+            click: { '#sell-concessions-next-button': () => { phase.step = 'enter_details'; } },
+            evaluate: () => '',
           })];
         }
         if (phase.step === 'enter_details') {
@@ -353,7 +363,7 @@ describe('the cinema adapter pays on the cinema payment page', () => {
         },
         audit: async () => undefined,
       } as unknown as Run;
-      return { run, opened, filled };
+      return { run, opened, filled, clicked };
     };
     const providerFor = (run: Run): BrowserProvider => ({ run: async (_context, work) => work(run) });
     const order = {
@@ -387,6 +397,16 @@ describe('the cinema adapter pays on the cinema payment page', () => {
     assert.equal(card.merchantOrderRef, SESSION);
     assert.equal(card.statusUrl, BASKET_URL);
     assert.equal(card.amount?.units, 820_000);
+
+    // A combo ticket (Festival's BLOCKBUSTERS COMBO) passes through a products
+    // step before the guest details: it is skipped, not sold a second time.
+    const comboRun = makeRun({ step: 'actual_book', concessions: true });
+    const combo = await new CinemaAdapter({ provider: providerFor(comboRun.run) })
+      .placeTransfer(order, { userId: 'u', city: 'Uyo', device: 'desktop' }, genesisTerms());
+    assert.equal(combo.handoff?.url, BASKET_URL);
+    assert.equal(combo.handoff?.amount.units, 820_000);
+    assert.ok(comboRun.clicked.includes('#sell-concessions-next-button'), 'the products step was skipped');
+    assert.deepEqual(comboRun.filled.map(([selector]) => selector), ['#contact-name', '#contact-phone', '#contact-email', '#contact-email-check']);
 
     // A basket above the approved ceiling is refused before anything is handed out.
     const over = makeRun({ step: 'actual_book', basket: BASKET.replace(/8200/g, '9000') });
@@ -515,9 +535,15 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
     body: any;
   }
 
-  async function crossmintFixture() {
+  async function crossmintFixture(options: { pendingNetwork?: boolean; encryptedJwe?: string } = {}) {
     const calls: CrossmintCall[] = [];
     let charged = false;
+    const rails = options.pendingNetwork === true
+      ? [
+          { rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] },
+          { rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] },
+        ]
+      : [{ rail: 'agentic-token', provider: 'vic', status: 'active', credentialFormats: ['card', 'network-token'] }];
     const intent = () => ({
       orderIntentId: 'oi_1',
       paymentMethodId: 'pm_1',
@@ -530,7 +556,7 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
         currency: 'NGN',
       },
       merchant: { name: 'cinema', url: 'https://checkout.nomba.com', countryCode: 'NG' },
-      rails: [{ rail: 'agentic-token', provider: 'vic', status: 'active', credentialFormats: ['card', 'network-token'] }],
+      rails,
       expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
     });
     const server = createServer((request, response) => {
@@ -546,6 +572,14 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
         if (request.method === 'POST' && request.url === '/order-intents') return send(200, intent());
         if (request.method === 'POST' && request.url === '/order-intents/oi_1/credentials') {
           charged = true;
+          if (options.encryptedJwe !== undefined) {
+            return send(200, {
+              id: 'cred_enc',
+              rail: 'encrypted-card',
+              amount: { value: '20000.00', currency: 'NGN' },
+              credential: { format: 'card', value: options.encryptedJwe },
+            });
+          }
           return send(200, {
             id: 'cred_1',
             rail: 'agentic-token',
@@ -567,12 +601,13 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
     };
   }
 
-  function crossmintVault(origin: string): CrossmintVault {
+  function crossmintVault(origin: string, privateKey?: string): CrossmintVault {
     return new CrossmintVault({
       clientKey: 'ck_test_1',
       jwtFor: () => 'jwt_1',
       paymentMethodFor: async () => 'pm_1',
       baseUrl: origin,
+      ...(privateKey === undefined ? {} : { privateKey }),
     });
   }
 
@@ -738,6 +773,97 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
       assert.equal(placed.status, 'placed');
       assert.equal(placed.merchantOrderRef, 'bk_1');
       assert.equal(placed.statusUrl, 'https://checkout.nomba.com/pay/abc12345');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await db.close();
+      await rm(directory, { recursive: true, force: true });
+      await fixture.close();
+    }
+  });
+
+  it('pays with the encrypted card after one passkey approval while the network rail waits for its own', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const jwk = crossmintEncryptionPublicKey(pem);
+    const key = await crypto.subtle.importKey(
+      'jwk',
+      { kty: jwk.kty, n: jwk.n, e: jwk.e, alg: 'RSA-OAEP-256', ext: true },
+      { name: 'RSA-OAEP', hash: 'SHA-256' },
+      false,
+      ['encrypt'],
+    );
+    const jwe = await new CompactEncrypt(new TextEncoder().encode(JSON.stringify(CROSSMINT_CARD)))
+      .setProtectedHeader({ alg: 'RSA-OAEP-256', enc: 'A256GCM', typ: 'JWE' })
+      .encrypt(key);
+    const fixture = await crossmintFixture({ pendingNetwork: true, encryptedJwe: jwe });
+    const directory = await mkdtemp(path.join(tmpdir(), 'commerce-cinema-crossmint-'));
+    const db = new Store(path.join(directory, 'cinema.db'));
+    const developer = await db.registerDeveloper({ name: 'Cinema', testMode: true });
+    const developerId = developer.id;
+    const apiKey = developer.apiKey;
+    const filled: Array<[string, string]> = [];
+    const opened: string[] = [];
+    const audits: string[] = [];
+    const run = fakeNombaRun(filled, opened, audits);
+    const provider: BrowserProvider = { run: async (_context, work) => work(run) };
+    const registry = new AdapterRegistry();
+    registry.register(new CinemaAdapter({
+      provider,
+      showtime: async () => SHOWTIME,
+      booking: async () => ({ bookingId: 'bk_1', paymentUrl: 'https://checkout.nomba.com/pay/abc12345' }),
+    }));
+    const server = createApiServer({
+      store: db,
+      registry,
+      userSalt,
+      approvalSecret,
+      reviewBaseUrl: 'https://review.bailey.test/approve',
+      caps: () => caps,
+      vault: crossmintVault(fixture.origin, pem),
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const call = async (route: string, body?: Record<string, unknown>) => {
+      const response = await fetch(`${base}${route}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      return { status: response.status, body: (await response.json()) as Record<string, any> };
+    };
+    try {
+      const quoteId = `qte_${'c'.repeat(24)}`;
+      await db.rememberQuote(developerId, quoteId, termsFor('card'));
+      const created = await call('/v1/orders', {
+        quote_id: quoteId,
+        idempotency_key: 'crossmint-cinema-encrypted-1',
+        max_spend: { amount: '20000.00', currency: 'NGN' },
+        user_ref: USER_REF,
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      const orderId = String(created.body.order_id);
+      const stored = await db.order(developerId, orderId);
+      await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+        approval: { challengeId: 'test_approval', verifiedAt: Date.now(), termsHash: stored.termsHash },
+      });
+      const started = await call(`/v1/orders/${orderId}/pay-card`, {});
+      assert.equal(started.status, 200, JSON.stringify(started.body));
+      let read = started;
+      for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        read = await call(`/v1/orders/${orderId}/pay-card`);
+      }
+      assert.equal(read.body.status, 'paid', JSON.stringify(read.body));
+      assert.equal(read.body.approval_url, undefined, 'no second passkey link: the order passkey approval was the one approval');
+      assert.deepEqual(filled, [
+        ['input[autocomplete="cc-number"]', '4242424242424242'],
+        ['input[autocomplete="cc-exp"]', '12/30'],
+        ['input[autocomplete="cc-csc"]', '123'],
+      ]);
+      const minted = fixture.calls.find((call_) => call_.method === 'POST' && call_.path === '/order-intents/oi_1/credentials');
+      assert.equal(minted?.body.rail, 'encrypted-card');
+      const placed = await db.order(developerId, orderId);
+      assert.equal(placed.status, 'placed');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await db.close();

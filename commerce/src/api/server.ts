@@ -26,7 +26,7 @@ import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import { assertNoChatSecret } from '../core/chatsecret.ts';
 import { DisabledVault, type CardVault } from '../payments/vault.ts';
-import { cardRailReady, intentCharge, intentLive, type CrossmintSavedCard, type CrossmintVault } from '../payments/crossmint.ts';
+import { cardRailReady, intentCharge, intentLive, type CrossmintOrderIntent, type CrossmintSavedCard, type CrossmintVault } from '../payments/crossmint.ts';
 import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { FixedRate, pinnedRate, type FxRate } from '../core/fx.ts';
@@ -287,10 +287,23 @@ async function savedCardsFor(
   });
 }
 
-function orderView(order: StoredOrder, approvalRequired = order.status === 'awaiting_user' && order.approval === null && order.selfPays !== true) {
+function orderView(order: StoredOrder, approvalRequired = order.status === 'awaiting_user' && order.approval === null && order.selfPays !== true, cardPayment?: Record<string, unknown>) {
+  const cardStatus = typeof cardPayment?.status === 'string' ? cardPayment.status : undefined;
   return {
     order_id: order.id,
     status: order.status,
+    // The card run's own state, so a status read says paying, pending, paid or
+    // failed while the order itself waits for the payment to land.
+    ...(cardStatus === undefined
+      ? {}
+      : {
+          card_payment: {
+            status: cardStatus,
+            ...(typeof cardPayment?.reason === 'string' ? { reason: cardPayment.reason } : {}),
+            ...(typeof cardPayment?.started_at === 'number' ? { started_at: new Date(cardPayment.started_at).toISOString() } : {}),
+            ...(typeof cardPayment?.settled_at === 'number' ? { settled_at: new Date(cardPayment.settled_at).toISOString() } : {}),
+          },
+        }),
     merchant: order.merchant,
     title: order.title,
     quantity: order.quantity,
@@ -1034,14 +1047,16 @@ export function createApiServer(options: ApiOptions) {
 
   const web = options.web ?? null;
 
-  // Links a person opens must point at the public origin. A tool calls this API
-  // over loopback, so the request's own host is only the fallback.
+  // Links a person opens must point at the one public origin: the configured
+  // public base wins, then the review base it was built from, so a tool calling
+  // this API over loopback or a platform host never leaks that host into a link.
   const originOf = (request: IncomingMessage): string => {
-    if (options.publicUrl) {
+    for (const candidate of [options.publicUrl, options.reviewBaseUrl]) {
+      if (!candidate) continue;
       try {
-        return new URL(options.publicUrl).origin;
+        return new URL(candidate).origin;
       } catch {
-        // A malformed public URL falls back to the request's own host.
+        // A malformed base falls through to the next one.
       }
     }
     const host = String(request.headers.host ?? 'localhost');
@@ -4624,6 +4639,30 @@ export function createApiServer(options: ApiOptions) {
       try {
       const order = await store.order(developer.id, id);
       assertOrderOwner(order, body.user_ref);
+      // A failed card run is terminal: asking again answers the same failure
+      // instead of starting another charge on an order that already failed.
+      const settled = cardPayments.get(id);
+      if (settled?.status === 'failed') {
+        send(response, 200, {
+          order_id: id,
+          ...settled,
+          next_step: typeof settled.next_step === 'string'
+            ? settled.next_step
+            : 'The card payment failed. Say so plainly, name the reason, and do not claim the booking is placed; nothing was charged and a fresh order is needed to try again.',
+        });
+        return;
+      }
+      // An order already paid is never charged again: asking again answers paid.
+      if (order.status === 'paid' || order.status === 'placed' || order.status === 'shipped') {
+        send(response, 200, {
+          ...(settled?.status === 'paid' ? settled : {}),
+          order_id: id,
+          status: 'paid',
+          ...(order.receipt === null ? {} : { receipt: order.receipt }),
+          next_step: 'This order is already paid. Read the order to see where it stands; nothing is charged twice.',
+        });
+        return;
+      }
       assertOpen(order, 'be paid');
       if (order.merchant === 'konga' || order.merchant === 'jumia') {
         const label = order.merchant === 'konga' ? 'Konga' : 'Jumia';
@@ -4659,6 +4698,12 @@ export function createApiServer(options: ApiOptions) {
       // and resumed once they have. A charge already in flight is never filled
       // twice.
       const crossmintVault = vault?.id === 'crossmint' ? (vault as CrossmintVault) : null;
+      // A vault that can carry an order passkey approval with its encrypted card
+      // says so; one without that rail still waits on the network's own passkey.
+      const railReady = (intent: CrossmintOrderIntent): boolean =>
+        typeof crossmintVault?.railReadyForApprovedOrder === 'function'
+          ? crossmintVault.railReadyForApprovedOrder(intent)
+          : cardRailReady(intent);
       let crossmintResume = false;
       if (crossmintVault !== null && running?.status === 'pending') {
         if (typeof running.add_card_url === 'string') {
@@ -4680,7 +4725,7 @@ export function createApiServer(options: ApiOptions) {
           // The amounts are read defensively: a number, a decimal string or an
           // object carrying `value`. An unreadable amount is not "nothing charged".
           const charge = intentCharge(intent);
-          if (typeof running.approval_url === 'string' && (intent === null || !cardRailReady(intent))) {
+          if (typeof running.approval_url === 'string' && (intent === null || !railReady(intent))) {
             send(response, 200, {
               order_id: id,
               ...running,
@@ -4905,7 +4950,7 @@ export function createApiServer(options: ApiOptions) {
               crossmintApprovalUrl = result.approvalUrl;
             } else if (crossmintVault !== null) {
               const intent = await crossmintVault.readIntent(order.userRefHash, result.transactionId).catch(() => null);
-              if (intent !== null && !cardRailReady(intent)) {
+              if (intent !== null && !railReady(intent)) {
                 // An approval link minted for an earlier intent names that intent,
                 // not this one: only the same intent's link is reused.
                 const sameIntent = typeof priorApprovalUrl === 'string'
@@ -4974,9 +5019,18 @@ export function createApiServer(options: ApiOptions) {
             });
             return;
           }
+          const reason = error instanceof Error ? error.message : 'the card payment could not be driven';
+          // A card run that threw is a failed payment, not an order still waiting:
+          // record it so the order status says failed and no retry charges twice.
+          const latestOrder = await store.order(developer.id, id).catch(() => null);
+          if (latestOrder !== null && latestOrder.status === 'awaiting_user') {
+            const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at, reason }).catch(() => null);
+            if (failed) notify(failed);
+          }
           cardPayments.set(id, {
             status: 'failed',
-            reason: error instanceof Error ? error.message : 'the card payment could not be driven',
+            reason,
+            next_step: 'The card payment failed. Say so plainly, name the reason, and do not claim the booking is placed; nothing was charged and a fresh order is needed to try again.',
             settled_at: Date.now(),
           });
         }
@@ -5839,7 +5893,7 @@ export function createApiServer(options: ApiOptions) {
       const order = await store.order(developer.id, readOrderMatch[1] as string);
       const approval = await pendingOrderApproval(order, originOf(request));
       send(response, 200, {
-        ...orderView(order, await cardApprovalNeeded(order)),
+        ...orderView(order, await cardApprovalNeeded(order), cardPayments.get(order.id)),
         ...(approval === null ? {} : { approval_url: approval.url, approval_expires_at: approval.expires_at }),
         merchant_order_ref: order.merchantOrderRef,
         status_url: order.statusUrl,
@@ -5945,7 +5999,7 @@ export function createApiServer(options: ApiOptions) {
         });
       }
       send(response, 200, {
-        ...orderView(result.order, await cardApprovalNeeded(result.order)),
+        ...orderView(result.order, await cardApprovalNeeded(result.order), cardPayments.get(id)),
         evidence: result.kind === 'advanced' ? result.evidence : null,
       });
       return;
@@ -5960,7 +6014,7 @@ export function createApiServer(options: ApiOptions) {
         const order = await store.order(developer.id, id);
         const approval = await pendingOrderApproval(order, originOf(request));
         send(response, 200, {
-          ...orderView(order, await cardApprovalNeeded(order)),
+          ...orderView(order, await cardApprovalNeeded(order), cardPayments.get(id)),
           ...(approval === null ? {} : { approval_url: approval.url, approval_expires_at: approval.expires_at }),
         });
         return;
