@@ -163,6 +163,13 @@ describe('the order passkey approval gate', () => {
     assert.equal(link.searchParams.get('order'), orderId);
     const stored = await db.order(developerId, orderId);
 
+    // The approval link lives for a day, so the quote's terms are held that long:
+    // the quote's own ninety seconds run out long before the person approves.
+    const held = await db.quoteForOrder(developerId, quoteId);
+    assert.ok(held !== null);
+    assert.ok(held.expiresAt > Date.now() + 20 * 60 * 60 * 1000, 'the quote is held for the approval link');
+    assert.equal((await db.quote(developerId, quoteId, Date.now() + 120_000)).title, 'Generic Notebook A5');
+
     // The link is signed over the person, the order and the order's own terms.
     const params = Object.fromEntries(link.searchParams);
     assert.equal(readOrderApproveLink({
@@ -224,11 +231,58 @@ describe('the order passkey approval gate', () => {
     await approve(orderId);
     const approvedPage = await fetch(`${base}/approve/order/data${link.search}`);
     assert.equal(((await approvedPage.json()) as Record<string, any>).order.approved, true);
+    // A second verify answers "already approved" only because the order carries one.
+    const already = await call('/approve/order/passkey/verify', {
+      kind: 'approve',
+      challenge_id: 'chl_any',
+      response: { id: 'x', rawId: 'x', response: { authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }, type: 'public-key', clientExtensionResults: {} },
+      ...params,
+    });
+    assert.equal(already.status, 200, JSON.stringify(already.body));
+    assert.equal(already.body.approved, true);
+    assert.equal(already.body.already, true);
     const paid = await call(`/v1/orders/${orderId}/pay-vault`, {});
     assert.equal(paid.status, 200, JSON.stringify(paid.body));
     assert.equal(paid.body.status, 'paid');
     assert.equal(paid.body.merchant_order_ref, 'store_order_1');
     assert.equal((await db.order(developerId, orderId)).status, 'placed');
+  });
+
+  it('answers the approval link after the quote would have expired, and refuses approval on a closed order', async () => {
+    const quoteId = 'qte_cardgate00000000000002';
+    await db.rememberQuote(developerId, quoteId, termsFor('vaulted_card'));
+    const created = await call('/v1/orders', {
+      quote_id: quoteId,
+      idempotency_key: 'card-gate-3',
+      max_spend: { amount: '7000.00', currency: 'NGN' },
+      user_ref: USER_REF,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const orderId = String(created.body.order_id);
+    // The quote's ninety seconds pass while the person reads the link.
+    await db.rememberQuote(developerId, quoteId, { ...termsFor('vaulted_card'), expiresAt: Date.now() - 1_000 });
+    const refused = await call(`/v1/orders/${orderId}/pay-vault`, {});
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error, 'approval_required');
+    assert.match(String(refused.body.approval_url), /\/approve\?order=/);
+    const waiting = await db.order(developerId, orderId);
+    assert.equal(waiting.status, 'awaiting_user', 'the order is not failed for an expired quote while it waits on its approval link');
+
+    // A failed order cannot be approved: verify refuses before any ceremony runs.
+    const link = new URL(String(created.body.approval_url));
+    const params = Object.fromEntries(link.searchParams);
+    await db.recordEvent(developerId, orderId, { type: 'failed', actor: 'system' });
+    const closed = await call('/approve/order/passkey/verify', {
+      kind: 'approve',
+      challenge_id: 'chl_whatever',
+      response: { id: 'x', rawId: 'x', response: { authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }, type: 'public-key', clientExtensionResults: {} },
+      ...params,
+    });
+    assert.equal(closed.status, 409, JSON.stringify(closed.body));
+    assert.equal(closed.body.error, 'conflict');
+    assert.match(String(closed.body.message), /failed/);
+    const order = await db.order(developerId, orderId);
+    assert.equal(order.approval, null, 'no approval was recorded on the failed order');
   });
 
   it('pays a card order with pay-card once the approval is recorded', async () => {

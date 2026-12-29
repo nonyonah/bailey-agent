@@ -373,8 +373,20 @@ export function createApiServer(options: ApiOptions) {
   };
 
   /**
+   * Keep a quote's terms readable while the person answers an approval link, for
+   * a day from the order — never longer: asking again does not push the hold out.
+   */
+  const holdQuoteForLink = async (developerId: string, order: StoredOrder, terms: QuoteTerms, at: number): Promise<void> => {
+    const until = Math.max(terms.expiresAt, order.createdAt + LINK_QUOTE_HOLD_MS);
+    if (until <= terms.expiresAt) return;
+    await store.rememberQuote(developerId, order.quoteId, { ...terms, expiresAt: until }, at).catch(() => undefined);
+  };
+
+  /**
    * The approval link a card order waits on, when it waits on one: the person's
    * own passkey over this exact order and total, before any card is charged.
+   * The link lives for a day, so the quote's terms are held for that day too:
+   * the quote's own ninety seconds run out long before the person approves.
    */
   const pendingOrderApproval = async (order: StoredOrder, origin: string): Promise<{ url: string; expires_at: string } | null> => {
     if (order.approval !== null || order.status !== 'awaiting_user') return null;
@@ -387,6 +399,7 @@ export function createApiServer(options: ApiOptions) {
     // person pays on the cinema's own page.
     const cardOrder = terms.paymentMethod === 'vaulted_card' || (selfPays && terms.paymentMethod !== 'account' && options.vault?.enabled === true);
     if (!cardOrder) return null;
+    await holdQuoteForLink(order.developerId, order, terms, now());
     return orderApproveLink({
       secret: options.approvalSecret,
       origin,
@@ -1502,6 +1515,9 @@ export function createApiServer(options: ApiOptions) {
           send(response, 200, { approved: true, already: true, order_id: order.id });
           return;
         }
+        if (order.status !== 'awaiting_user') {
+          throw new CommerceError('conflict', `this order is ${order.status} and can no longer be approved`);
+        }
         await keys.verifyApprovalFor(
           order.userRefHash,
           challengeId,
@@ -1516,6 +1532,14 @@ export function createApiServer(options: ApiOptions) {
           });
         } catch (error) {
           if (!(error instanceof CommerceError && error.code === 'conflict')) throw error;
+          // Another tab may have approved the same order first: answer that only
+          // when the order really carries an approval now, never on a blind conflict.
+          const latest = await store.orderByAnyDeveloper(order.id).catch(() => null);
+          if (latest !== null && latest.approval !== null) {
+            send(response, 200, { approved: true, already: true, order_id: order.id });
+            return;
+          }
+          throw error;
         }
         send(response, 200, { approved: true, order_id: order.id });
         return;
@@ -4570,6 +4594,10 @@ export function createApiServer(options: ApiOptions) {
           order_id: id,
         });
       }
+      // The person's own passkey over this order comes before any card is charged
+      // and before the quote is read: an order waiting on its approval link must
+      // answer that link, not fail on a quote that ran out while they read it.
+      if (method === 'POST') requireOrderApproval(order, originOf(request), 'pay-vault');
       // A card order is approved where the card is: the vault asks the person for
       // their passkey over this exact amount, and that approval is the consent. The
       // ceiling still holds, because the order's total was priced against max_spend
@@ -4594,9 +4622,6 @@ export function createApiServer(options: ApiOptions) {
           throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
         }
       }
-      // The person's own passkey over this order comes before any card is charged:
-      // the vault's approval covers the card, never the order.
-      requireOrderApproval(order, originOf(request), 'pay-vault');
       const known = vaultPayments.get(id);
       if (recorded) {
         send(response, 200, {
