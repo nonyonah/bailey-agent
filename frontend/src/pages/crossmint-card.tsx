@@ -142,6 +142,7 @@ export function CrossmintCardPage() {
   const [confirming, setConfirming] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const [defaulting, setDefaulting] = useState<string | null>(null);
+  const [otherDomains, setOtherDomains] = useState<string[]>([]);
   const menuRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const stored = useRef(new Set<string>());
@@ -174,6 +175,7 @@ export function CrossmintCardPage() {
           email?: string;
           country_code?: string;
           enrolled?: boolean;
+          passkeys?: Array<{ domain: string; current: boolean }>;
           cards?: SavedCard[];
           message?: string;
         };
@@ -189,6 +191,7 @@ export function CrossmintCardPage() {
         setAdding(saved.length === 0);
         if (typeof body.email === "string" && body.email !== "") setEmail(body.email);
         setCountryCode(initialCountry(body.country_code));
+        setOtherDomains((body.passkeys ?? []).filter((entry) => !entry.current).map((entry) => entry.domain));
         setStage(body.enrolled === false ? "passkey" : "cards");
       } catch {
         if (live) {
@@ -434,6 +437,12 @@ export function CrossmintCardPage() {
           lede="Create a passkey with your fingerprint, Face ID or screen lock. It is what approves every payment with your card — no password needed, and it stays on this device."
         >
           {problem ? <FlowProblem>{problem}</FlowProblem> : null}
+          {otherDomains.length > 0 ? (
+            <p className="flow-help">
+              You have a passkey on {otherDomains.join(", ")}. A passkey only works on the address it was made on, so create one here to
+              save a card.
+            </p>
+          ) : null}
           <div className="flow-buttons">
             <FlowButton onClick={() => void createPasskey()} busy={enrolling}>
               Create your passkey

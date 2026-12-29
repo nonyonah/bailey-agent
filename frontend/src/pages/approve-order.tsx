@@ -37,6 +37,7 @@ interface PageData {
   terms_hash: string;
   enrolled: boolean;
   enrolled_at: number | null;
+  passkeys?: Array<{ domain: string; current: boolean }>;
 }
 
 const linkParams = (query: string) => {
@@ -158,6 +159,7 @@ export function ApproveOrderPage() {
   );
 
   const order = data?.order ?? null;
+  const otherDomains = (data?.passkeys ?? []).filter((entry) => !entry.current).map((entry) => entry.domain);
   const closeable = !["approved", "working", "loading", "closed", "cancelled"].includes(stage);
 
   return (
@@ -172,6 +174,12 @@ export function ApproveOrderPage() {
           lede="Create a passkey with your fingerprint, Face ID or screen lock. It is what approves this order — no password needed, and it stays on this device."
         >
           {problem ? <FlowProblem>{problem}</FlowProblem> : null}
+          {otherDomains.length > 0 ? (
+            <p className="flow-help">
+              You have a passkey on {otherDomains.join(", ")}. A passkey only works on the address it was made on, so create one here to
+              approve this order.
+            </p>
+          ) : null}
           <OrderPanel order={order} delivery={data?.delivery} />
           <FlowButtons>
             <FlowButton onClick={() => void passkey("register")}>Create your passkey</FlowButton>

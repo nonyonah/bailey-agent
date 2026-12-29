@@ -72,6 +72,26 @@ describe('cinema branches', () => {
     assert.doesNotMatch(JSON.stringify(result), /https?:/);
   });
 
+  it('lists each Genesis showtime once when the page repeats it in its hidden copy', async () => {
+    const page = [
+      '<h3><a href="http://genesiscinemas.com/lekki-purple/film/2921/avengers-doomsday">AVENGERS: DOOMSDAY</a></h3>',
+      '<div class="jacro-showtime-list"><a class="perfbtn" href="https://genesiscinemas.com/lekki-purple/booknow/16530">14:30  </a><a class="perfbtn" href="https://genesiscinemas.com/lekki-purple/booknow/16531">17:20  </a></div>',
+      '<div class="innercatdived" style="display:none;"><a class="perfbtn" href="https://genesiscinemas.com/lekki-purple/booknow/16530">14:30 </a><a class="perfbtn" href="https://genesiscinemas.com/lekki-purple/booknow/16531">17:20 </a></div>',
+    ].join('');
+    const read = formatGenesisDay('cinema:genesis:lekki-purple', page, '2026-12-29');
+    assert.deepEqual(read.map((row) => row.when), ['Tue 29 Dec 14:30', 'Tue 29 Dec 17:20']);
+    const cinema = new CinemaAdapter({
+      week: async () => [],
+      filmhouse: async () => [],
+      genesis: async (branchId) => formatGenesisDay(branchId, page, '2026-12-29'),
+    });
+    const result = await cinema.search({ query: 'what is showing this week', limit: 10 }, { ...context, city: 'Lekki' });
+    const title = result.items.find((item) => item.title.startsWith('Genesis Lekki Purple'))?.title ?? '';
+    assert.match(title, /14:30/);
+    assert.equal(title.split('14:30').length - 1, 1, 'the 14:30 showing is listed once');
+    assert.equal(title.split('17:20').length - 1, 1, 'the 17:20 showing is listed once');
+  });
+
   it('reads Filmhouse’s page key from their public script and does not keep one here', async () => {
     assert.deepEqual(genesisTickets(`ticket_data[0] = { "tpcode": "7YJ", 'description': "GC  DELUXE ", 'price': 12000.00 }; ticket_data[1] = { "tpcode": "44RT", 'description': "KIDS MOVIES TICKET 1", 'price': 5000.555 };`), [
       { name: 'GC DELUXE', naira: '12000.00', code: '7YJ' },

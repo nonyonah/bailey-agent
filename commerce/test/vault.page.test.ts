@@ -17,7 +17,7 @@ import { AdapterRegistry } from '../src/core/merchant.ts';
 import { createApiServer } from '../src/api/server.ts';
 import { parseMoney } from '../src/core/money.ts';
 import { stockRulesFromEnv } from '../src/stocks/limits.ts';
-import { limitsLink, readVaultPageLink, vaultPageLink } from '../src/api/limitslink.ts';
+import { limitsLink, readLimitsLink, readVaultPageLink, vaultPageLink } from '../src/api/limitslink.ts';
 import { cardPresetName, type VaultPresets } from '../src/payments/vaultpreset.ts';
 import type { StockRuntime } from '../src/config.ts';
 
@@ -386,9 +386,9 @@ describe('the vault page, with a card stored', () => {
     // The card lives in the vault, so the vault's own page is the link a person gets.
     assert.equal(body.page_url, 'https://vault.agentcard.test/v?vs=test');
     // Bailey's own page stays reachable, as the limits page.
-    assert.match(String(body.limits_url), /\/vault\?u=u_/);
+    assert.match(String(body.limits_url), /\/limits\?u=u_/);
     const url = new URL(body.limits_url);
-    const read = readVaultPageLink({
+    const read = readLimitsLink({
       secret: SECRET,
       userRefHash: url.searchParams.get('u'),
       until: url.searchParams.get('until'),
@@ -411,7 +411,7 @@ describe('the vault page, with a card stored', () => {
       assert.equal(body.page_url, null);
       assert.equal(body.page_expires_at, null);
       assert.match(String(body.page_error), /did not open a card page/);
-      assert.match(String(body.limits_url), /\/vault\?u=u_/);
+      assert.match(String(body.limits_url), /\/limits\?u=u_/);
     } finally {
       await api.close();
     }

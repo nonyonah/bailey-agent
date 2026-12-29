@@ -62,6 +62,29 @@ function api(options: { cartRefusal?: string } = {}) {
         headers: { 'content-type': 'application/json' },
       });
     }
+    if (query.includes('product(product_id:')) {
+      const id = /product\(product_id: (\d+)\)/.exec(query)?.[1];
+      return new Response(
+        JSON.stringify({
+          data: {
+            product: id === '6079907'
+              ? {
+                  sku: 6079907,
+                  name: 'Rice - 5kg',
+                  brand: 'Big Bull',
+                  price: 11500,
+                  special_price: 11050,
+                  url_key: 'big-bull-rice-5kg-6079907',
+                  image_thumbnail: 'https://files.example/rice.png',
+                  stock: { in_stock: true, quantity: 4 },
+                  seller: { id: 1, name: 'Official TGI' },
+                }
+              : null,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
     if (query.includes('addItemToCart')) {
       return new Response(
         JSON.stringify({
@@ -138,6 +161,17 @@ describe('konga over its own HTTP surfaces', async () => {
     // The store answers a first add with a refusal, so the read that primes it comes first.
     assert.ok(calls.some((call) => call.includes('getCart')));
     assert.ok(calls.some((call) => call.includes('addItemToCart')));
+  });
+
+  it('reads one product by its id from the store own product field, and null when it is not listed', async () => {
+    const { web } = api();
+    const product = await web.product(6079907);
+    assert.ok(product);
+    assert.equal(product.name, 'Rice - 5kg');
+    assert.deepEqual(product.price, { currency: 'NGN', units: 1_105_000 });
+    assert.equal(product.url, 'https://www.konga.test/product/big-bull-rice-5kg-6079907');
+    assert.equal(product.inStock, true);
+    assert.equal(await web.product(7061854), null);
   });
 
   it('refuses a cart in the store own words', async () => {

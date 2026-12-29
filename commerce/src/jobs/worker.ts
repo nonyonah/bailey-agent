@@ -10,7 +10,7 @@
  * worker run and a caller's poll can never disagree about what an order became.
  */
 import type { AdapterRegistry, MerchantContext } from '../core/merchant.ts';
-import type { Store, StoredOrder } from '../core/store.ts';
+import { EXPIRED_ORDER_REASON, type Store, type StoredOrder } from '../core/store.ts';
 import { orderUpdatedPayload, type WebhookSender } from '../api/webhooks.ts';
 import type { PayoutRail, ProcessorRail } from '../payments/rails.ts';
 import { processorRail } from '../payments/rails.ts';
@@ -99,11 +99,12 @@ export class Worker {
     return { userId: order.userRefHash, city: order.city, device: order.device };
   }
 
-  async #record(order: StoredOrder, type: 'payment_confirmed' | 'failed', usage: 'paid' | 'failed', receipt?: string): Promise<StoredOrder> {
+  async #record(order: StoredOrder, type: 'payment_confirmed' | 'failed', usage: 'paid' | 'failed', receipt?: string, reason?: string): Promise<StoredOrder> {
     const at = this.#now();
     const next = await this.#options.store.recordEvent(order.developerId, order.id, { type, actor: 'rail' }, {
       now: at,
       ...(receipt === undefined ? {} : { receipt }),
+      ...(reason === undefined ? {} : { reason }),
     });
     await this.#options.store.recordUsage(
       {
@@ -144,7 +145,7 @@ export class Worker {
             settled += 1;
           } else if (outcome === 'failed') {
             await this.#options.store.recordPayout(order.developerId, order.id, { ...order.payout, status: 'failed', updatedAt: this.#now() });
-            await this.#record(order, 'failed', 'failed');
+            await this.#record(order, 'failed', 'failed', undefined, 'the payout rail refused the transfer; nothing was paid');
             settled += 1;
           }
           continue;
@@ -160,7 +161,7 @@ export class Worker {
             await this.#record(order, 'payment_confirmed', 'paid');
             settled += 1;
           } else if (outcome === 'failed') {
-            await this.#record(order, 'failed', 'failed');
+            await this.#record(order, 'failed', 'failed', undefined, 'the payment rail reported the payment did not go through');
             settled += 1;
           }
           continue;
@@ -218,7 +219,7 @@ export class Worker {
       try {
         const order = await this.#options.store.order(due.developerId, due.orderId);
         if (order.status !== 'awaiting_user') continue;
-        const next = await this.#options.store.recordEvent(order.developerId, order.id, { type: 'failed', actor: 'system' }, { now: at });
+        const next = await this.#options.store.recordEvent(order.developerId, order.id, { type: 'failed', actor: 'system' }, { now: at, reason: EXPIRED_ORDER_REASON });
         await this.#notify(next);
         ended += 1;
       } catch {

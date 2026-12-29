@@ -111,7 +111,17 @@ function crossmint(): PaymentModeChoice {
   };
 }
 
-function cinema(): PaymentModeChoice {
+function cinema(genesis = false): PaymentModeChoice {
+  if (genesis) {
+    return {
+      mode: 'handoff',
+      name: 'Pay on Genesis\'s own payment page',
+      who_pays: 'you',
+      one_liner: 'You pay on Genesis\'s own payment page by card: Bailey opens that page for you; Genesis takes no bank transfer here.',
+      you_need: 'your card',
+      how_it_ends: 'You pay on Genesis\'s own payment page, and Genesis confirms the booking and sends the tickets.',
+    };
+  }
   return {
     mode: 'handoff',
     name: 'Pay on the cinema\'s own payment page',
@@ -133,13 +143,18 @@ function browser(store: string): PaymentModeChoice {
   };
 }
 
+/** A cinema chain's own rules: Genesis takes cards only, on its own payment page. */
+export interface PaymentModeOptions {
+  readonly genesis?: boolean;
+}
+
 /** The choices this store actually offers, in the order a person would weigh them. */
-export function paymentModeChoices(merchant: string, modes: readonly OrderMode[]): PaymentModeChoice[] {
+export function paymentModeChoices(merchant: string, modes: readonly OrderMode[], options: PaymentModeOptions = {}): PaymentModeChoice[] {
   const store = merchantLabel(merchant);
   const wanted = new Set(modes);
   const choices: PaymentModeChoice[] = [];
   // Paying yourself first: it is the one that always exists, and the cheaper ask.
-  if (wanted.has('handoff')) choices.push(CINEMA_STORES.has(merchant) ? cinema() : CROSSMINT_STORES.has(merchant) ? crossmint() : CARD_VAULT_STORES.has(merchant) ? cardVault() : STORE_HANDOFF_STORES.has(merchant) ? storeHandoff(store) : handoff(store));
+  if (wanted.has('handoff')) choices.push(CINEMA_STORES.has(merchant) ? cinema(options.genesis === true) : CROSSMINT_STORES.has(merchant) ? crossmint() : CARD_VAULT_STORES.has(merchant) ? cardVault() : STORE_HANDOFF_STORES.has(merchant) ? storeHandoff(store) : handoff(store));
   if (wanted.has('browser')) choices.push(browser(store));
   return choices;
 }
@@ -149,14 +164,16 @@ export function paymentModeChoices(merchant: string, modes: readonly OrderMode[]
  * there is something to choose: a person told "which one?" with one option learns
  * to ignore the question.
  */
-export function paymentModesLine(merchant: string, modes: readonly OrderMode[]): string {
+export function paymentModesLine(merchant: string, modes: readonly OrderMode[], options: PaymentModeOptions = {}): string {
   const store = merchantLabel(merchant);
-  const choices = paymentModeChoices(merchant, modes);
+  const choices = paymentModeChoices(merchant, modes, options);
   if (choices.length === 0) return `There is no way to pay ${store} right now.`;
   if (choices.length === 1) {
     const only = choices[0] as PaymentModeChoice;
     if (CINEMA_STORES.has(merchant)) {
-      return 'At the cinema you pay on its own payment page — by card, or by bank transfer to the account that page states.';
+      return options.genesis === true
+        ? 'At Genesis you pay on its own payment page by card — Bailey opens that page for you, and Genesis takes no bank transfer here.'
+        : 'At the cinema you pay on its own payment page — by card, or by bank transfer to the account that page states.';
     }
     if (CARD_VAULT_STORES.has(merchant)) {
       return 'Bailey pays by card from your vault: it places the order at the store and pays with the card in your vault — you approve the payment once with your passkey.';
@@ -184,9 +201,11 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[]):
  * between two things once; every step that follows repeats which one they are in,
  * so nobody has to remember the earlier message to know who is paying.
  */
-export function paymentModeStatement(merchant: string, mode: OrderMode): string {
+export function paymentModeStatement(merchant: string, mode: OrderMode, options: PaymentModeOptions = {}): string {
   if (CINEMA_STORES.has(merchant)) {
-    return 'You are paying the cinema on its own payment page — by card, or by bank transfer to the account that page states.';
+    return options.genesis === true
+      ? 'You are paying Genesis on its own payment page by card — Genesis takes no bank transfer here.'
+      : 'You are paying the cinema on its own payment page — by card, or by bank transfer to the account that page states.';
   }
   if (CARD_VAULT_STORES.has(merchant)) {
     return 'Bailey is paying the store with the card in your vault: you approve the payment once with your passkey on the link Bailey sends, and the order is placed then.';

@@ -25,6 +25,10 @@ import { paymentWatchUrl } from '../payments/pagewatch.ts';
  * so two hours of silence means nothing will pay this order.
  */
 const UNPAID_ORDER_TTL_MS = 2 * 60 * 60_000;
+/** A card order waiting on the person's passkey keeps the day its approval link lives. */
+const APPROVAL_PENDING_TTL_MS = 24 * 60 * 60_000;
+/** Why an unpaid order that ran out of time was closed. */
+export const EXPIRED_ORDER_REASON = 'the order waited too long for payment and was closed; nothing was charged';
 
 export interface Developer {
   readonly id: string;
@@ -98,7 +102,7 @@ CREATE TABLE IF NOT EXISTS orders (
   total_units BIGINT NOT NULL, currency TEXT NOT NULL, max_spend_units BIGINT NOT NULL,
   status TEXT NOT NULL, approval_challenge TEXT, approval_verified_at BIGINT, receipt TEXT,
   user_ref_hash TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
-  payment TEXT, payout TEXT, city TEXT NOT NULL DEFAULT 'Lagos', device TEXT NOT NULL DEFAULT 'desktop',
+  payment TEXT, payout TEXT, failure_reason TEXT, city TEXT NOT NULL DEFAULT 'Lagos', device TEXT NOT NULL DEFAULT 'desktop',
   checkout_url TEXT, merchant_order_ref TEXT, status_url TEXT, observed_at BIGINT,
   self_pays BOOLEAN NOT NULL DEFAULT FALSE,
   UNIQUE(developer_id, idempotency_key));
@@ -144,8 +148,8 @@ CREATE TABLE IF NOT EXISTS stock_positions (
   user_ref_hash TEXT NOT NULL, symbol TEXT NOT NULL, tokens_atomic TEXT NOT NULL, updated_at BIGINT NOT NULL,
   PRIMARY KEY(user_ref_hash, symbol));
 CREATE TABLE IF NOT EXISTS stock_passkeys (
-  user_ref_hash TEXT PRIMARY KEY, credential_id TEXT NOT NULL, public_key BYTEA NOT NULL,
-  counter BIGINT NOT NULL, transports TEXT NOT NULL, created_at BIGINT NOT NULL);
+  user_ref_hash TEXT NOT NULL, rp_id TEXT NOT NULL DEFAULT '', credential_id TEXT NOT NULL, public_key BYTEA NOT NULL,
+  counter BIGINT NOT NULL, transports TEXT NOT NULL, created_at BIGINT NOT NULL, PRIMARY KEY(user_ref_hash, rp_id));
 CREATE TABLE IF NOT EXISTS stock_challenges (
   id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, kind TEXT NOT NULL, challenge TEXT NOT NULL,
   subject TEXT, expires_at BIGINT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
@@ -201,7 +205,7 @@ CREATE TABLE IF NOT EXISTS user_locations (
 const ROW_ORDER =
   'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,' +
   'approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at,payment,city,device,checkout_url,' +
-  'merchant_order_ref,status_url,observed_at,self_pays,payout';
+  'merchant_order_ref,status_url,observed_at,self_pays,payout,failure_reason';
 
 interface OrderRow {
   checkout_url: string | null;
@@ -227,6 +231,7 @@ interface OrderRow {
   updated_at: string | number;
   payment: string | null;
   payout: string | null;
+  failure_reason: string | null;
   city: string;
   device: 'desktop' | 'mobile';
   observed_at: string | number | null;
@@ -242,6 +247,8 @@ export interface StoredOrder extends Order {
   readonly payment: StoredPayment | null;
   /** The payout sent to a merchant's account, once one was sent. */
   readonly payout: StoredPayout | null;
+  /** Why this order failed or was cancelled, when the reason is known. */
+  readonly failureReason: string | null;
   readonly city: string;
   readonly device: 'desktop' | 'mobile';
   /** Where the browser order stopped: the merchant's own checkout page. */
@@ -340,6 +347,31 @@ export interface StoredPasskey {
   counter: number;
   transports: string[];
   createdAt: number;
+  /** The WebAuthn RP ID (the site the passkey was made on). Empty for one saved before domains were recorded. */
+  rpId: string;
+}
+
+interface PasskeyRow {
+  credential_id: string;
+  public_key: Uint8Array | string;
+  counter: string | number;
+  transports: string;
+  created_at: string | number;
+  rp_id: string;
+}
+
+const PASSKEY_COLUMNS = 'credential_id,public_key,counter,transports,created_at,rp_id';
+
+function toPasskey(row: PasskeyRow): StoredPasskey {
+  const key = typeof row.public_key === 'string' ? Buffer.from(row.public_key, 'base64') : Buffer.from(row.public_key);
+  return {
+    credentialId: row.credential_id,
+    publicKey: key,
+    counter: num(row.counter),
+    transports: row.transports.split(',').filter((entry) => entry !== ''),
+    createdAt: num(row.created_at),
+    rpId: row.rp_id ?? '',
+  };
 }
 
 export interface StoredStockLimits {
@@ -549,6 +581,7 @@ function toOrder(row: OrderRow): StoredOrder {
     userRefHash: row.user_ref_hash,
     payment: row.payment ? (JSON.parse(row.payment) as StoredPayment) : null,
     payout: row.payout ? (JSON.parse(row.payout) as StoredPayout) : null,
+    failureReason: row.failure_reason ?? null,
     city: row.city,
     device: row.device,
     checkoutUrl: row.checkout_url ?? null,
@@ -581,6 +614,7 @@ export class Store {
     await this.#db.exec(`
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS payout TEXT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS failure_reason TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS city TEXT NOT NULL DEFAULT 'Lagos';
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS device TEXT NOT NULL DEFAULT 'desktop';
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS checkout_url TEXT;
@@ -600,10 +634,22 @@ export class Store {
       ALTER TABLE developers ADD COLUMN IF NOT EXISTS revoked_at BIGINT;
       ALTER TABLE stock_limits ADD COLUMN IF NOT EXISTS shop_per_order TEXT NOT NULL DEFAULT '50000.00';
       ALTER TABLE stock_limits ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'NGN';
+      ALTER TABLE stock_passkeys ADD COLUMN IF NOT EXISTS rp_id TEXT NOT NULL DEFAULT '';
       INSERT INTO crossmint_payment_methods(user_ref_hash, payment_method_id, linked_at)
         SELECT user_ref_hash, payment_method_id, linked_at FROM crossmint_cards
         ON CONFLICT (user_ref_hash, payment_method_id) DO NOTHING;
     `);
+    // A passkey belongs to one domain now: widen a table made when it was one per person.
+    const passkeyKey = await this.#db.query<{ attname: string }>(
+      `SELECT a.attname FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+        WHERE i.indrelid = 'stock_passkeys'::regclass AND i.indisprimary`,
+    );
+    if (passkeyKey.length === 1 && passkeyKey[0]?.attname === 'user_ref_hash') {
+      await this.#db.exec(`
+        ALTER TABLE stock_passkeys DROP CONSTRAINT stock_passkeys_pkey;
+        ALTER TABLE stock_passkeys ADD PRIMARY KEY (user_ref_hash, rp_id);
+      `);
+    }
   }
 
   async close(): Promise<void> {
@@ -931,18 +977,32 @@ export class Store {
         `SELECT ${ROW_ORDER} FROM orders WHERE developer_id=$1 AND status='awaiting_user' AND updated_at <= $2 ORDER BY updated_at ASC LIMIT $3`,
         [input.developerId, now - afterMs, input.limit ?? 20],
       );
-    return rows
-      .filter((row) => {
-        // A payout the rail is still settling is money on its way: never expire it.
-        if (row.payout !== null) {
-          const payout = JSON.parse(row.payout) as StoredPayout;
-          if (payout.status === 'pending' || payout.status === 'paid') return false;
-        }
-        if (row.payment === null) return true;
+    const due: Array<{ developerId: string; orderId: string }> = [];
+    for (const row of rows) {
+      // A payout the rail is still settling is money on its way: never expire it.
+      if (row.payout !== null) {
+        const payout = JSON.parse(row.payout) as StoredPayout;
+        if (payout.status === 'pending' || payout.status === 'paid') continue;
+      }
+      if (row.payment !== null) {
         const payment = JSON.parse(row.payment) as StoredPayment;
-        return payment.expiresAt !== null && payment.expiresAt <= now;
-      })
-      .map((row) => ({ developerId: row.developer_id, orderId: row.id }));
+        if (payment.expiresAt === null || payment.expiresAt > now) continue;
+      }
+      // A card order waiting on the person's passkey approval keeps the day its
+      // approval link lives: the link is still good, so the order is not dead.
+      if (await this.#waitsForApproval(row, now)) continue;
+      due.push({ developerId: row.developer_id, orderId: row.id });
+    }
+    return due;
+  }
+
+  /** Whether this is a card order still waiting on the person's passkey approval, with its link still live. */
+  async #waitsForApproval(row: OrderRow, now: number): Promise<boolean> {
+    if (row.approval_verified_at !== null) return false;
+    if (now - num(row.created_at) >= APPROVAL_PENDING_TTL_MS) return false;
+    const terms = await this.quoteForOrder(row.developer_id, row.quote_id).catch(() => null);
+    const method = terms?.paymentMethod ?? '';
+    return method === 'vaulted_card' || method === 'card';
   }
 
   /**
@@ -953,7 +1013,7 @@ export class Store {
   async #expireStale(developerId: string, now: number): Promise<number> {
     let ended = 0;
     for (const due of await this.ordersToExpire({ now, limit: 50, developerId })) {
-      const failed = await this.recordEvent(due.developerId, due.orderId, { type: 'failed', actor: 'system' }, { now }).catch(() => null);
+      const failed = await this.recordEvent(due.developerId, due.orderId, { type: 'failed', actor: 'system' }, { now, reason: EXPIRED_ORDER_REASON }).catch(() => null);
       if (failed) ended += 1;
     }
     return ended;
@@ -997,21 +1057,27 @@ export class Store {
     developerId: string,
     id: string,
     event: OrderEvent,
-    options: { now?: number; approval?: Approval; receipt?: string } = {},
+    options: { now?: number; approval?: Approval; receipt?: string; reason?: string } = {},
   ): Promise<StoredOrder> {
     const now = options.now ?? Date.now();
     return this.#tx(async () => {
       const current = await this.order(developerId, id);
       const next = options.approval ? recordApproval(current, options.approval, now) : transition(current, event, now);
+      // A terminal failure keeps why, so a status read can say it instead of
+      // leaving the person to guess.
+      const failureReason = next.status === 'failed' || next.status === 'cancelled'
+        ? (options.reason ?? current.failureReason ?? null)
+        : current.failureReason;
 
       await this.#all(
-        'UPDATE orders SET status=$1, approval_challenge=$2, approval_verified_at=$3, receipt=$4, updated_at=$5 WHERE id=$6 AND developer_id=$7',
+        'UPDATE orders SET status=$1, approval_challenge=$2, approval_verified_at=$3, receipt=$4, updated_at=$5, failure_reason=$6 WHERE id=$7 AND developer_id=$8',
         [
           next.status,
           next.approval?.challengeId ?? null,
           next.approval?.verifiedAt ?? null,
           options.receipt ?? current.receipt,
           now,
+          failureReason,
           id,
           developerId,
         ],
@@ -1622,28 +1688,47 @@ export class Store {
     return { walletId: row?.wallet_id ?? input.walletId, address: row?.address ?? input.address };
   }
 
-  /** The passkey a person enrolled for approving transfers, if any. */
-  async stockPasskey(userRefHash: string): Promise<StoredPasskey | null> {
-    const row = await this.#one<{
-      credential_id: string;
-      public_key: Uint8Array | string;
-      counter: string | number;
-      transports: string;
-      created_at: string | number;
-    }>('SELECT credential_id,public_key,counter,transports,created_at FROM stock_passkeys WHERE user_ref_hash=$1', [userRefHash]);
-    if (!row) return null;
-    const key = typeof row.public_key === 'string' ? Buffer.from(row.public_key, 'base64') : Buffer.from(row.public_key);
-    return {
-      credentialId: row.credential_id,
-      publicKey: key,
-      counter: num(row.counter),
-      transports: row.transports.split(',').filter((entry) => entry !== ''),
-      createdAt: num(row.created_at),
-    };
+  /**
+   * The passkey a person enrolled for one domain, if any. Without a domain,
+   * any passkey of theirs (one saved before domains were recorded has none).
+   */
+  async stockPasskey(userRefHash: string, rpId?: string): Promise<StoredPasskey | null> {
+    if (rpId === undefined) {
+      const row = await this.#one<PasskeyRow>(
+        `SELECT ${PASSKEY_COLUMNS} FROM stock_passkeys WHERE user_ref_hash=$1 ORDER BY created_at ASC LIMIT 1`,
+        [userRefHash],
+      );
+      return row ? toPasskey(row) : null;
+    }
+    const row = await this.#one<PasskeyRow>(
+      `SELECT ${PASSKEY_COLUMNS} FROM stock_passkeys WHERE user_ref_hash=$1 AND rp_id=$2 ORDER BY created_at ASC LIMIT 1`,
+      [userRefHash, rpId],
+    );
+    return row ? toPasskey(row) : null;
+  }
+
+  /** Every passkey a person has enrolled, one per domain, oldest first. */
+  async stockPasskeys(userRefHash: string): Promise<StoredPasskey[]> {
+    const rows = await this.#all<PasskeyRow>(
+      `SELECT ${PASSKEY_COLUMNS} FROM stock_passkeys WHERE user_ref_hash=$1 ORDER BY created_at ASC`,
+      [userRefHash],
+    );
+    return rows.map(toPasskey);
+  }
+
+  /** The passkey an assertion names, when it belongs to this person. */
+  async stockPasskeyByCredential(userRefHash: string, credentialId: string): Promise<StoredPasskey | null> {
+    const row = await this.#one<PasskeyRow>(
+      `SELECT ${PASSKEY_COLUMNS} FROM stock_passkeys WHERE user_ref_hash=$1 AND credential_id=$2 LIMIT 1`,
+      [userRefHash, credentialId],
+    );
+    return row ? toPasskey(row) : null;
   }
 
   async saveStockPasskey(input: {
     userRefHash: string;
+    /** The site (RP ID) the passkey was made on. Empty only for one saved before domains were recorded. */
+    rpId?: string;
     credentialId: string;
     publicKey: Uint8Array;
     counter: number;
@@ -1651,11 +1736,12 @@ export class Store {
     now?: number;
   }): Promise<void> {
     await this.#all(
-      `INSERT INTO stock_passkeys(user_ref_hash,credential_id,public_key,counter,transports,created_at)
-       VALUES($1,$2,$3,$4,$5,$6)
-       ON CONFLICT (user_ref_hash) DO UPDATE SET credential_id=$2,public_key=$3,counter=$4,transports=$5,created_at=$6`,
+      `INSERT INTO stock_passkeys(user_ref_hash,rp_id,credential_id,public_key,counter,transports,created_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7)
+       ON CONFLICT (user_ref_hash, rp_id) DO UPDATE SET credential_id=$3,public_key=$4,counter=$5,transports=$6,created_at=$7`,
       [
         input.userRefHash,
+        input.rpId ?? '',
         input.credentialId,
         Buffer.from(input.publicKey),
         input.counter,
@@ -1665,9 +1751,47 @@ export class Store {
     );
   }
 
-  /** Keep the counter a passkey reports, so a replayed assertion is refused. */
-  async bumpStockPasskey(userRefHash: string, counter: number): Promise<void> {
-    await this.#all('UPDATE stock_passkeys SET counter=$2 WHERE user_ref_hash=$1', [userRefHash, counter]);
+  /**
+   * Keep the counter a passkey reports, so a replayed assertion is refused.
+   */
+  async bumpStockPasskey(userRefHash: string, counter: number, credentialId?: string): Promise<void> {
+    if (credentialId === undefined) {
+      await this.#all('UPDATE stock_passkeys SET counter=$2 WHERE user_ref_hash=$1', [userRefHash, counter]);
+      return;
+    }
+    await this.#all('UPDATE stock_passkeys SET counter=$2 WHERE user_ref_hash=$1 AND credential_id=$3', [userRefHash, counter, credentialId]);
+  }
+
+  /**
+   * Give the passkeys saved before domains were recorded the domain the
+   * deployment was reachable at when they were made, so they keep working
+   * there and are not counted on any other domain.
+   */
+  async adoptLegacyPasskeys(rpId: string): Promise<number> {
+    if (rpId === '') return 0;
+    const rows = await this.#all<{ credential_id: string }>(
+      `UPDATE stock_passkeys SET rp_id=$1
+        WHERE rp_id='' AND NOT EXISTS (
+          SELECT 1 FROM stock_passkeys other WHERE other.user_ref_hash = stock_passkeys.user_ref_hash AND other.rp_id = $1
+        )
+        RETURNING credential_id`,
+      [rpId],
+    );
+    return rows.length;
+  }
+
+  /** Drop the passkey a person enrolled for one domain, or the one named by its credential. */
+  async removeStockPasskey(userRefHash: string, rpId: string, credentialId?: string): Promise<boolean> {
+    const rows = credentialId === undefined
+      ? await this.#all<{ credential_id: string }>(
+        'DELETE FROM stock_passkeys WHERE user_ref_hash=$1 AND rp_id=$2 RETURNING credential_id',
+        [userRefHash, rpId],
+      )
+      : await this.#all<{ credential_id: string }>(
+        'DELETE FROM stock_passkeys WHERE user_ref_hash=$1 AND credential_id=$2 RETURNING credential_id',
+        [userRefHash, credentialId],
+      );
+    return rows.length > 0;
   }
 
   /** One ceremony in flight, valid for a couple of minutes. */

@@ -1322,6 +1322,51 @@ describe('repeat buys granted by the person', async () => {
     assert.equal(seen.some((entry) => entry.tool === 'payCard'), true);
   });
 
+  it('buys a Genesis cinema and hands the person payment_url, not an approval link', async () => {
+    const seen: Array<{ tool: string; args: unknown }> = [];
+    const client = {
+      async quote() {
+        throw new Error('buy with a quote_id must not quote again');
+      },
+      async createOrder(input: Record<string, unknown>) {
+        seen.push({ tool: 'createOrder', args: input });
+        return {
+          order_id: 'ord_000000000000000000000007', status: 'awaiting_user', merchant: 'cinema',
+          title: 'Genesis Ibom Tropicana. AVENGERS: DOOMSDAY.', quantity: 1,
+          total: { amount: '8200.00', currency: 'NGN' },
+          approval_required: true, approved: false, receipt: null, updated_at: '2026-12-25T00:00:00.000Z',
+          payment_method: 'card',
+        };
+      },
+      async payCard(orderId: string) {
+        seen.push({ tool: 'payCard', args: orderId });
+        return {
+          order_id: orderId, status: 'pending' as const,
+          payment_url: 'https://eu.internet-ticketing.com/sales/genuyo/show_basket?sessionid_websales=abc12345&nodecorators=true&',
+          merchant_order_ref: 'abc12345',
+          next_step: 'Send payment_url to the person as a message of its own: they pay on Genesis’s own payment page by card. Nothing is paid until they do; do not say it is paid until the order says paid.',
+        };
+      },
+    } as unknown as Parameters<typeof createToolHandlers>[0]['client'];
+    const delivered: string[] = [];
+    const handlers = createToolHandlers({
+      client,
+      defaultUserRef: 'person-9',
+      deliverLink: (link) => { delivered.push(link.url); },
+    });
+    const bought = text(await handlers.buy({
+      quote_id: 'qte_000000000000000000000012',
+      delivery: { address: ADDRESS },
+      max_spend: { amount: '8500.00', currency: 'NGN' },
+      idempotency_key: 'k-genesis-card-handoff',
+    })) as { approval_url?: string; payment_url?: string; next_step?: string };
+    assert.equal(bought.payment_url, 'https://eu.internet-ticketing.com/sales/genuyo/show_basket?sessionid_websales=abc12345&nodecorators=true&');
+    assert.equal(bought.approval_url, undefined);
+    assert.match(String(bought.next_step), /pay on Genesis’s own payment page by card/);
+    assert.deepEqual(delivered, ['https://eu.internet-ticketing.com/sales/genuyo/show_basket?sessionid_websales=abc12345&nodecorators=true&']);
+    assert.equal(seen.some((entry) => entry.tool === 'payCard'), true);
+  });
+
   it('buys a cinema from its quote_id and hands back the bank account for a transfer', async () => {
     const seen: Array<{ tool: string; args: unknown }> = [];
     const client = {
