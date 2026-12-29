@@ -25,7 +25,7 @@ import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import { assertNoChatSecret } from '../core/chatsecret.ts';
 import { DisabledVault, type CardVault } from '../payments/vault.ts';
-import { pickCardRail, type CrossmintVault } from '../payments/crossmint.ts';
+import { cardRailReady, type CrossmintVault } from '../payments/crossmint.ts';
 import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { FixedRate, pinnedRate, type FxRate } from '../core/fx.ts';
@@ -58,7 +58,7 @@ import {
   rulesForPerson,
   sendCaps,
 } from '../stocks/personlimits.ts';
-import { approveLink, crossmintCardLink, crossmintVerifyLink, grantLink, limitsLink, passkeyLink, readApproveLink, readCrossmintCardLink, readCrossmintVerifyLink, readGrantLink, readLimitsLink, readVaultPageLink, vaultPageLink } from './limitslink.ts';
+import { approveLink, crossmintCardLink, crossmintVerifyLink, grantLink, limitsLink, orderApproveLink, passkeyLink, readApproveLink, readCrossmintCardLink, readCrossmintVerifyLink, readGrantLink, readLimitsLink, readOrderApproveLink, readVaultPageLink, vaultPageLink } from './limitslink.ts';
 import { grantSubject, grantTerms, grantTermsHash, grantView, readGrantRequest } from '../core/grants.ts';
 import { CARD_LIMIT, cardPresetName, readCardLimit, type VaultCardView, type VaultPresets } from '../payments/vaultpreset.ts';
 import type { VaultCheckouts } from '../payments/vaultcheckout.ts';
@@ -370,6 +370,49 @@ export function createApiServer(options: ApiOptions) {
     if (TERMINAL_STATUSES.includes(order.status)) {
       throw new CommerceError('conflict', `this order is ${order.status} and cannot ${action}`);
     }
+  };
+
+  /**
+   * The approval link a card order waits on, when it waits on one: the person's
+   * own passkey over this exact order and total, before any card is charged.
+   */
+  const pendingOrderApproval = async (order: StoredOrder, origin: string): Promise<{ url: string; expires_at: string } | null> => {
+    if (order.approval !== null || order.status !== 'awaiting_user') return null;
+    if (order.merchant === 'konga' || order.merchant === 'jumia') return null;
+    const terms = await store.quoteForOrder(order.developerId, order.quoteId).catch(() => null);
+    if (terms === null) return null;
+    const selfPays = options.registry.has(order.merchant) && options.registry.get(order.merchant).selfPays === true;
+    // A vault card order is charged by the vault wherever it lives; a cinema
+    // card order is only charged here while the vault is on, and otherwise the
+    // person pays on the cinema's own page.
+    const cardOrder = terms.paymentMethod === 'vaulted_card' || (selfPays && terms.paymentMethod !== 'account' && options.vault?.enabled === true);
+    if (!cardOrder) return null;
+    return orderApproveLink({
+      secret: options.approvalSecret,
+      origin,
+      userRefHash: order.userRefHash,
+      orderId: order.id,
+      termsHash: order.termsHash,
+      now: now(),
+    });
+  };
+
+  /** Refuse to charge a card for an order the person has not approved with their passkey. */
+  const requireOrderApproval = (order: StoredOrder, origin: string, tool: string): void => {
+    if (order.approval !== null) return;
+    const link = orderApproveLink({
+      secret: options.approvalSecret,
+      origin,
+      userRefHash: order.userRefHash,
+      orderId: order.id,
+      termsHash: order.termsHash,
+      now: now(),
+    });
+    throw new CommerceError(
+      'approval_required',
+      `the person must approve this order with their passkey before the card is charged: send them approval_url as a message of its own, then call ${tool} with this order id again after they approve. Nothing is charged before that.`,
+      { order_id: order.id, approval_url: link.url, expires_at: link.expires_at },
+    );
   };
 
   // The swap page needs a wallet library and one RPC host; every other page stays script-free.
@@ -1364,6 +1407,117 @@ export function createApiServer(options: ApiOptions) {
           at,
         });
         send(response, 200, { approved: true, grant: grantView(approved, at) });
+        return;
+      }
+      send(response, 404, { error: 'not_found', message: 'no such route', status: 404 });
+      return;
+    }
+
+    // A card order's approval page: the person's own passkey over this order and
+    // its exact total, before any card is charged for it. The link is signed over
+    // the order's terms, so a price change closes it.
+    if (path === '/approve/order/data' || path === '/approve/order/passkey/options' || path === '/approve/order/passkey/verify') {
+      const body = method === 'POST' ? await readBody(request) : {};
+      const pick = (name: 'order' | 'u' | 'until' | 'sig'): string => {
+        const fromQuery = url.searchParams.get(name);
+        if (fromQuery !== null) return fromQuery;
+        const fromBody = body[name];
+        return typeof fromBody === 'string' ? fromBody : '';
+      };
+      const orderId = pick('order');
+      const order = /^ord_[0-9a-f]{24}$/.test(orderId)
+        ? await store.orderByAnyDeveloper(orderId).catch(() => null)
+        : null;
+      if (order === null) {
+        send(response, 404, { error: 'not_found', message: 'no such order', status: 404 });
+        return;
+      }
+      const link = readOrderApproveLink({
+        secret: options.approvalSecret,
+        userRefHash: pick('u'),
+        orderId,
+        until: pick('until'),
+        sig: pick('sig'),
+        termsHash: order.termsHash,
+        now: at,
+      });
+      if (!link.ok) {
+        send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
+        return;
+      }
+      if (link.userRefHash !== order.userRefHash) {
+        send(response, 404, { error: 'not_found', message: 'no such order', status: 404 });
+        return;
+      }
+      let keys: Passkeys;
+      try {
+        keys = new Passkeys({ store, origin: passkeyOrigin(originOf(request)) });
+      } catch (error) {
+        throw new CommerceError('rail_unavailable', (error as Error).message);
+      }
+      if (method === 'GET' && path === '/approve/order/data') {
+        const passkey = await store.stockPasskey(order.userRefHash);
+        const terms = await store.quoteForOrder(order.developerId, order.quoteId).catch(() => null);
+        send(response, 200, {
+          order: {
+            order_id: order.id,
+            merchant: order.merchant,
+            title: order.title,
+            quantity: order.quantity,
+            total: asAmount(order.total),
+            max_spend: asAmount(order.maxSpend),
+            status: order.status,
+            approved: order.approval !== null,
+          },
+          ...(terms === null ? {} : { delivery: terms.delivery.summary }),
+          terms_hash: order.termsHash,
+          enrolled: passkey !== null,
+          enrolled_at: passkey?.createdAt ?? null,
+        });
+        return;
+      }
+      if (method === 'POST' && path === '/approve/order/passkey/options') {
+        const kind = body.kind === 'register' ? 'register' : 'approve';
+        if (kind === 'approve') {
+          if (order.approval !== null) throw new CommerceError('conflict', 'this order was already approved');
+          if (order.status !== 'awaiting_user') throw new CommerceError('conflict', `this order is ${order.status} and can no longer be approved`);
+        }
+        const options = kind === 'register'
+          ? await keys.registrationOptions(order.userRefHash)
+          : await keys.approvalOptionsFor(order.userRefHash, order.termsHash);
+        send(response, 200, { kind, ...options });
+        return;
+      }
+      if (method === 'POST' && path === '/approve/order/passkey/verify') {
+        const challengeId = String(body.challenge_id ?? '');
+        const answer = body.response as Record<string, unknown> | undefined;
+        if (!challengeId || !answer) throw new CommerceError('invalid_input', 'a challenge and its answer are required');
+        const kind = body.kind === 'register' ? 'register' : 'approve';
+        if (kind === 'register') {
+          await keys.verifyRegistration(order.userRefHash, challengeId, answer as never);
+          send(response, 201, { enrolled: true });
+          return;
+        }
+        if (order.approval !== null) {
+          send(response, 200, { approved: true, already: true, order_id: order.id });
+          return;
+        }
+        await keys.verifyApprovalFor(
+          order.userRefHash,
+          challengeId,
+          answer as never,
+          order.termsHash,
+          'the order changed since the page was opened; nothing was approved',
+        );
+        try {
+          await store.recordEvent(order.developerId, order.id, { type: 'approval_verified', actor: 'human' }, {
+            now: at,
+            approval: { challengeId, verifiedAt: at, termsHash: order.termsHash },
+          });
+        } catch (error) {
+          if (!(error instanceof CommerceError && error.code === 'conflict')) throw error;
+        }
+        send(response, 200, { approved: true, order_id: order.id });
         return;
       }
       send(response, 404, { error: 'not_found', message: 'no such route', status: 404 });
@@ -3801,7 +3955,11 @@ export function createApiServer(options: ApiOptions) {
       // Jumia and Konga are paid by the person on the store's own page: the cart is
       // filled in their session and they log in and pay there. No approval page of
       // ours stands in front of it.
-      const storeHandoff = terms.paymentMethod === 'merchant_checkout';
+      const storeHandoff = terms.paymentMethod === 'merchant_checkout' || stored.merchant === 'konga' || stored.merchant === 'jumia';
+      // A card is charged only after the person approved this exact order with
+      // their passkey. A repeat grant is that approval already given, so it needs
+      // no link of its own.
+      const orderApproval = storeHandoff || usedGrant !== null ? null : await pendingOrderApproval(stored, originOf(request));
       report(developer.id, client, ref, 'order_created', stored.merchant, stored.total, stored.id);
       report(developer.id, client, ref, 'approval_opened', stored.merchant, stored.total, stored.id);
       notify(stored);
@@ -3812,11 +3970,18 @@ export function createApiServer(options: ApiOptions) {
         ...(usedGrant === null
           ? {}
           : { repeat_grant: grantView(usedGrant, at) }),
-        // A card order is approved where the card is: the vault's own page asks for
-        // the person's passkey over this exact total, so there is no second approval
-        // link here and nothing to open before the card step. A repeat grant is the
-        // person's passkey approval already given for this order, so it needs no link.
-        ...(selfPays
+        ...(orderApproval === null ? {} : { approval_url: orderApproval.url, approval_expires_at: orderApproval.expires_at }),
+        // A card order waits on the person's own passkey over this exact order and
+        // total before the card can be charged; the vault's approval only covers
+        // the card itself. A repeat grant is the person's passkey approval already
+        // given for this order, so it needs no link.
+        ...(orderApproval !== null
+          ? {
+              next_step: selfPays
+                ? 'Send this approval link to the person as a message of its own: they confirm this cinema booking with their passkey (Face ID or fingerprint), and nothing is charged before they do. Once they say they approved, call POST /v1/orders/:id/pay-card with this order id to pay it.'
+                : 'Send this approval link to the person as a message of its own: they confirm this order and its total with their passkey (Face ID or fingerprint), and nothing is charged before they do. Once they say they approved, call POST /v1/orders/:id/pay-vault with this order id to pay it.',
+            }
+          : selfPays
           ? handsOff
             ? {
                 next_step: terms.paymentMethod === 'account'
@@ -3836,15 +4001,15 @@ export function createApiServer(options: ApiOptions) {
               : {
                   next_step: 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to create the booking and get the cinema\'s payment page link. Send that link to the person as a message of its own; they confirm and pay there by card or bank transfer. Nothing is paid until they do.',
                 }
-          : storeHandoff
+          : usedGrant !== null
             ? {
-                next_step: 'No approval page is opened for this store: call POST /v1/orders/:id/place to fill the cart in the person\'s session and get the cart link. Send that link to the person as a message of its own; they log in and pay on the store\'s own page. Nothing is paid until they do.',
+                next_step: terms.paymentMethod === 'vaulted_card'
+                  ? 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/pay-vault to pay it with the vault card.'
+                  : 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/place to place it.',
               }
-            : usedGrant !== null
+            : storeHandoff
               ? {
-                  next_step: terms.paymentMethod === 'vaulted_card'
-                    ? 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/pay-vault to pay it with the vault card.'
-                    : 'The person\'s repeat grant covers this order, so no approval link is needed: call POST /v1/orders/:id/place to place it.',
+                  next_step: 'No approval page is opened for this store: call POST /v1/orders/:id/place to fill the cart in the person\'s session and get the cart link. Send that link to the person as a message of its own; they log in and pay on the store\'s own page. Nothing is paid until they do.',
                 }
               : terms.paymentMethod === 'vaulted_card'
                 ? {
@@ -4026,6 +4191,16 @@ export function createApiServer(options: ApiOptions) {
         });
       }
       const vault = options.vault;
+      // The person's own passkey over this order comes before any card is charged:
+      // the vault's approval covers the card, never the order. A cinema bank
+      // transfer is not a card order: its own refusal below points at the transfer.
+      if (vault?.enabled === true && order.approval === null) {
+        const earlyTerms = await store.quoteForOrder(developer.id, order.quoteId).catch(() => null);
+        const accountOrder = options.registry.has(order.merchant)
+          && options.registry.get(order.merchant).selfPays === true
+          && earlyTerms?.paymentMethod === 'account';
+        if (!accountOrder) requireOrderApproval(order, originOf(request), 'pay-card');
+      }
       // Asking again answers the run already in flight rather than paying twice.
       const running = cardPayments.get(id);
       if (running && running.status === 'paying') {
@@ -4063,7 +4238,7 @@ export function createApiServer(options: ApiOptions) {
           const spent = Number(intent?.amount?.spent ?? '0');
           const reserved = Number(intent?.amount?.reserved ?? '0');
           const chargeInFlight = (Number.isFinite(spent) && spent > 0) || (Number.isFinite(reserved) && reserved > 0);
-          if (typeof running.approval_url === 'string' && (intent === null || pickCardRail(intent) === null)) {
+          if (typeof running.approval_url === 'string' && (intent === null || !cardRailReady(intent))) {
             send(response, 200, {
               order_id: id,
               ...running,
@@ -4161,9 +4336,11 @@ export function createApiServer(options: ApiOptions) {
       if ((!vault || !vault.enabled) && !cinemaHandoff) {
         throw new CommerceError('rail_unavailable', 'the card vault is off; hand the page to the person instead');
       }
-      // The card step reads the approval it needs from the order it is given, so a
-      // card order carries the vault's own approval rather than a page of ours.
-      const approved = order.approval ?? { challengeId: `vault_${order.id}`, verifiedAt: at, termsHash: order.termsHash };
+      // A card charge never runs on an approval the server made up: a vault charge
+      // carries the passkey approval the person gave on the order's own page, and
+      // a vault that is off only hands the person the merchant's payment page.
+      const approved = order.approval;
+      if (approved === null && vault?.enabled === true) requireOrderApproval(order, originOf(request), 'pay-card');
       if (!adapter.payByCard) {
         throw new CommerceError('merchant_unsupported', `${order.merchant} cannot be paid by card`);
       }
@@ -4225,13 +4402,21 @@ export function createApiServer(options: ApiOptions) {
           // here for this person and this intent. An intent whose rail is already
           // active has been approved; a pending charge there is not a new approval.
           let crossmintApprovalUrl: string | undefined;
+          let vaultApprovalLink = false;
           if (result.kind === 'pending') {
             if (result.approvalUrl) {
               crossmintApprovalUrl = result.approvalUrl;
             } else if (crossmintVault !== null) {
               const intent = await crossmintVault.readIntent(order.userRefHash, result.transactionId).catch(() => null);
-              if (intent !== null && pickCardRail(intent) === null) {
-                crossmintApprovalUrl = priorApprovalUrl ?? crossmintVerifyLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, orderIntentId: result.transactionId, now: at }).url;
+              if (intent !== null && !cardRailReady(intent)) {
+                // An approval link minted for an earlier intent names that intent,
+                // not this one: only the same intent's link is reused.
+                const sameIntent = typeof priorApprovalUrl === 'string'
+                  && priorApprovalUrl.includes(`intent=${encodeURIComponent(result.transactionId)}`);
+                crossmintApprovalUrl = sameIntent
+                  ? priorApprovalUrl
+                  : crossmintVerifyLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, orderIntentId: result.transactionId, now: at }).url;
+                vaultApprovalLink = true;
               }
             }
           }
@@ -4251,19 +4436,19 @@ export function createApiServer(options: ApiOptions) {
             ...(result.merchantOrderRef ? { merchant_order_ref: result.merchantOrderRef } : {}),
             ...(selfPays && result.kind === 'pending'
               ? {
-                  next_step: crossmintVault !== null && typeof crossmintApprovalUrl === 'string'
+                  next_step: vaultApprovalLink
                     ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call pay_card with this order id again to pay the cinema. Nothing is paid before that.'
                     : handsOff || (typeof result.approvalUrl === 'string' && result.approvalUrl !== '')
                       ? 'Send this payment page link to the person as a message of its own. They confirm and pay there by card or bank transfer; nothing is paid until they do. Do not say it is paid until the order says paid.'
                       : 'The cinema payment page has not confirmed the card yet. Call observe_order with this order id to read the payment page; never send the payment page link to the person.',
                 }
               : {}),
-            ...(!selfPays && result.kind === 'pending' && crossmintVault !== null && typeof crossmintApprovalUrl === 'string'
+            ...(!selfPays && result.kind === 'pending' && vaultApprovalLink
               ? {
                   next_step: 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call pay_card with this order id again to pay the store. Nothing is paid before that.',
                 }
               : {}),
-            ...(!selfPays && result.kind === 'pending' && crossmintVault !== null && crossmintApprovalUrl === undefined
+            ...(!selfPays && result.kind === 'pending' && !vaultApprovalLink && crossmintApprovalUrl === undefined
               ? {
                   next_step: 'The card payment is still pending at the store. Call pay_card with this order id again in a few seconds to read the outcome; do not say it is paid until it says paid.',
                 }
@@ -4409,6 +4594,9 @@ export function createApiServer(options: ApiOptions) {
           throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
         }
       }
+      // The person's own passkey over this order comes before any card is charged:
+      // the vault's approval covers the card, never the order.
+      requireOrderApproval(order, originOf(request), 'pay-vault');
       const known = vaultPayments.get(id);
       if (recorded) {
         send(response, 200, {
@@ -5049,8 +5237,10 @@ export function createApiServer(options: ApiOptions) {
     const readOrderMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})$/.exec(path);
     if (readOrderMatch && method === 'GET') {
       const order = await store.order(developer.id, readOrderMatch[1] as string);
+      const approval = await pendingOrderApproval(order, originOf(request));
       send(response, 200, {
         ...orderView(order),
+        ...(approval === null ? {} : { approval_url: approval.url, approval_expires_at: approval.expires_at }),
         merchant_order_ref: order.merchantOrderRef,
         status_url: order.statusUrl,
         checkout_url: order.checkoutUrl,
@@ -5167,7 +5357,12 @@ export function createApiServer(options: ApiOptions) {
       const action = match[2] ?? '';
 
       if (method === 'GET' && action === '') {
-        send(response, 200, orderView(await store.order(developer.id, id)));
+        const order = await store.order(developer.id, id);
+        const approval = await pendingOrderApproval(order, originOf(request));
+        send(response, 200, {
+          ...orderView(order),
+          ...(approval === null ? {} : { approval_url: approval.url, approval_expires_at: approval.expires_at }),
+        });
         return;
       }
 

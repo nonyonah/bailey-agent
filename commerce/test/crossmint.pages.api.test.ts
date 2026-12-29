@@ -163,7 +163,13 @@ describe('the Crossmint vault pages', () => {
       user_ref: USER_REF,
     });
     assert.equal(created.status, 201, JSON.stringify(created.body));
-    return String(created.body.order_id);
+    assert.match(String(created.body.approval_url), /\/approve\?order=/, 'the person approves the order before the card is charged');
+    const orderId = String(created.body.order_id);
+    const stored = await db.order(developerId, orderId);
+    await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+      approval: { challengeId: 'test_approval', verifiedAt: Date.now(), termsHash: stored.termsHash },
+    });
+    return orderId;
   }
 
   it('hands out the Crossmint card page from vault_status and vault_link', async () => {

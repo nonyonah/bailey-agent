@@ -14,6 +14,7 @@ import type { AddressInfo } from 'node:net';
 import { createLocalJWKSet, CompactEncrypt, jwtVerify } from 'jose';
 import { generateKeyPairSync } from 'node:crypto';
 import {
+  cardRailReady,
   CrossmintOrderIntentsClient,
   CrossmintVault,
   crossmintEncryptionPublicKey,
@@ -279,6 +280,19 @@ describe('Crossmint rail choice', () => {
     assert.equal(pendingCardRail(pendingOnly)?.rail, 'agentic-token');
     assert.equal(pendingCardRail(intent()), null);
   });
+
+  it('never treats the encrypted-card fallback as ready while a network rail waits for verification', () => {
+    const pendingWithFallback = intent({
+      rails: [
+        { rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] },
+        { rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] },
+      ],
+    });
+    assert.equal(pickCardRail(pendingWithFallback)?.rail, 'encrypted-card');
+    assert.equal(cardRailReady(pendingWithFallback), false, 'the fallback would charge without the passkey approval');
+    assert.equal(cardRailReady(intent()), true);
+    assert.equal(cardRailReady(intent({ rails: [{ rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] }] })), true);
+  });
 });
 
 describe('CrossmintVault', () => {
@@ -480,6 +494,43 @@ describe('CrossmintVault', () => {
         () => vault.placeholder('oi_1', moneyFromUnits(4250, 'USD')),
         (error: unknown) => error instanceof CommerceError && error.code === 'merchant_unsupported',
       );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('asks for verification when a network rail is pending even though the encrypted card is active', async () => {
+    let railStatus = 'pending_verification';
+    const server = await fixture((call, response) => {
+      const rails = [
+        { rail: 'agentic-token', provider: 'vic', status: railStatus, credentialFormats: ['card'] },
+        { rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] },
+      ];
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent({ rails }));
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        json(response, 200, intent({ rails }));
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const vault = vaultFor(server.origin);
+      assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
+        transactionId: 'oi_1',
+        nextAction: 'verification_required',
+      });
+      await assert.rejects(
+        () => vault.placeholder('oi_1', moneyFromUnits(4250, 'USD')),
+        (error: unknown) => error instanceof CommerceError && error.code === 'approval_required' && error.details.next_action === 'verification_required',
+      );
+      railStatus = 'active';
+      assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
+        transactionId: 'oi_1',
+        nextAction: 'payment_ready',
+      });
     } finally {
       await server.close();
     }

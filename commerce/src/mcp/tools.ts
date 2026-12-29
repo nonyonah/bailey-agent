@@ -706,6 +706,24 @@ export function createToolHandlers(options: {
     }
     return paid;
   };
+  /**
+   * A card charge refused because the person has not approved the order yet is a
+   * wait on them, not a failure: the answer carries the link where they approve.
+   */
+  const orderApprovalPending = async (orderId: string, error: unknown, tool: string): Promise<ToolResult | null> => {
+    const refused = error as { code?: string; details?: { approval_url?: unknown; expires_at?: unknown } };
+    if (refused?.code !== 'approval_required' || typeof refused.details?.approval_url !== 'string') return null;
+    const url = refused.details.approval_url;
+    await options.deliverLink?.({ orderId, url });
+    return ok({
+      order_id: orderId,
+      status: 'pending',
+      approval_required: true,
+      approval_url: url,
+      ...(typeof refused.details.expires_at === 'string' ? { approval_expires_at: refused.details.expires_at } : {}),
+      next_step: `Send this link to the person as a message of its own: they approve this order with their passkey (Face ID or fingerprint), and nothing is charged before they do. Once they say they approved, call ${tool} with this order id again.`,
+    });
+  };
   return {
     async search(input: {
       query: string;
@@ -1089,6 +1107,8 @@ export function createToolHandlers(options: {
                 : 'The card payment failed. Say so plainly, name the reason, and do not claim the order is placed.',
         });
       } catch (error) {
+        const waiting = await orderApprovalPending(input.order_id, error, 'pay_card');
+        if (waiting !== null) return waiting;
         return fail(error);
       }
     },
@@ -1199,6 +1219,8 @@ export function createToolHandlers(options: {
                       : 'The vault is paying the store now. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
         });
       } catch (error) {
+        const waiting = await orderApprovalPending(input.order_id, error, 'pay_with_vault');
+        if (waiting !== null) return waiting;
         const refused = error as { code?: string };
         if (refused.code === 'merchant_unsupported') {
           // The generic vault checkout could not drive this store (Konga, Jumia): its
@@ -1482,6 +1504,8 @@ export function createToolHandlers(options: {
             vault = await options.client.payVault(order.order_id, addressOf(input.delivery));
             approvalUrl = vault.approval_url ?? undefined;
           } catch (error) {
+            const waiting = await orderApprovalPending(order.order_id, error, 'pay_with_vault');
+            if (waiting !== null) return waiting;
             const refused = error as { code?: string; message?: string };
             if (refused.code !== 'merchant_unsupported') throw error;
             // The generic card path could not drive this store, so the store's own

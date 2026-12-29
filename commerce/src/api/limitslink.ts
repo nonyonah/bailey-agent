@@ -401,3 +401,73 @@ export function readCrossmintVerifyLink(input: {
   }
   return { ok: true, userRefHash, orderIntentId };
 }
+
+/**
+ * The page where a person approves one order with their passkey before a card
+ * is charged for it.
+ *
+ * The link is bound to the person, to that one order and to the order's exact
+ * terms, so an approval cannot be replayed for a different order or after the
+ * price changed.
+ */
+const ORDER_APPROVE_TTL_SECONDS = 24 * 60 * 60;
+
+function orderApproveSignature(secret: string, userRefHash: string, expiresAt: number, orderId: string, termsHash: string): string {
+  return createHmac('sha256', secret)
+    .update(`order.${userRefHash}.${expiresAt}.${orderId}.${termsHash}`)
+    .digest('hex')
+    .slice(0, 40);
+}
+
+export function orderApproveLink(input: {
+  secret: string;
+  origin: string;
+  userRefHash: string;
+  orderId: string;
+  termsHash: string;
+  now?: number;
+  ttlSeconds?: number;
+}): { url: string; expires_at: string } {
+  const at = input.now ?? Date.now();
+  const expiresAt = Math.floor(at / 1000) + (input.ttlSeconds ?? ORDER_APPROVE_TTL_SECONDS);
+  const sig = orderApproveSignature(input.secret, input.userRefHash, expiresAt, input.orderId, input.termsHash);
+  const query = new URLSearchParams({
+    order: input.orderId,
+    u: input.userRefHash,
+    until: String(expiresAt),
+    sig,
+  });
+  return {
+    url: `${input.origin.replace(/\/$/, '')}/approve?${query.toString()}`,
+    expires_at: new Date(expiresAt * 1000).toISOString(),
+  };
+}
+
+export function readOrderApproveLink(input: {
+  secret: string;
+  userRefHash: string | null;
+  orderId: string | null;
+  until: string | null;
+  sig: string | null;
+  termsHash: string;
+  now?: number;
+}): { ok: true; userRefHash: string; orderId: string } | { ok: false; reason: string } {
+  const userRefHash = String(input.userRefHash ?? '');
+  if (!HASH.test(userRefHash)) return { ok: false, reason: 'This link is missing who it is for.' };
+  const orderId = String(input.orderId ?? '');
+  if (!/^ord_[0-9a-f]{24}$/.test(orderId)) return { ok: false, reason: 'This link is missing which order it approves.' };
+  const expiresAt = Number(input.until ?? '');
+  if (!Number.isSafeInteger(expiresAt)) return { ok: false, reason: 'This link is malformed.' };
+  if (expiresAt * 1000 <= (input.now ?? Date.now())) {
+    return { ok: false, reason: 'This link has expired. Ask Bailey for a fresh one.' };
+  }
+  const presented = String(input.sig ?? '');
+  if (!/^[0-9a-f]{40}$/.test(presented)) return { ok: false, reason: 'This link is malformed.' };
+  const expected = orderApproveSignature(input.secret, userRefHash, expiresAt, orderId, input.termsHash);
+  const a = Buffer.from(presented, 'hex');
+  const b = Buffer.from(expected, 'hex');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { ok: false, reason: 'This link was not made here, or the order changed since it was made.' };
+  }
+  return { ok: true, userRefHash, orderId };
+}
