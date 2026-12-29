@@ -18,6 +18,8 @@ export interface PhotonClientOptions {
   readonly apiKey: string;
   readonly apiBase?: string;
   readonly apiVersion?: string;
+  /** How long one call may hang before it is given up. */
+  readonly timeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -78,6 +80,7 @@ export class PhotonClient {
   readonly #apiKey: string;
   readonly #apiBase: string;
   readonly #apiVersion: string;
+  readonly #timeoutMs: number;
   readonly #fetch: typeof fetch;
 
   constructor(options: PhotonClientOptions) {
@@ -89,7 +92,13 @@ export class PhotonClient {
     this.#apiKey = apiKey;
     this.#apiBase = (options.apiBase ?? PHOTON_API_BASE).replace(/\/+$/, '');
     this.#apiVersion = options.apiVersion ?? PHOTON_API_VERSION;
+    this.#timeoutMs = Number.isFinite(options.timeoutMs) && (options.timeoutMs ?? 0) > 0 ? (options.timeoutMs as number) : 15_000;
     this.#fetch = options.fetchImpl ?? fetch;
+  }
+
+  /** The project this client's key belongs to: every event we accept must name it. */
+  get projectId(): string {
+    return this.#projectId;
   }
 
   async #call<T>(method: string, path: string, body: unknown, headers: Record<string, string> = {}): Promise<{ data: T; location: string | null }> {
@@ -103,6 +112,7 @@ export class PhotonClient {
         ...headers,
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(this.#timeoutMs),
     });
     const raw = await response.text();
     let data: unknown = null;
@@ -167,13 +177,18 @@ export class PhotonClient {
   }
 
   /** Register the webhook destination. The signing secret comes back only in this answer. */
-  async createWebhookDestination(input: { url: string; name: string; events?: readonly string[] }): Promise<PhotonWebhookDestination> {
-    const { data } = await this.#call<Record<string, unknown>>('POST', `/projects/${encodeURIComponent(this.#projectId)}/webhooks/destinations`, {
-      apiVersion: this.#apiVersion,
-      enabledEvents: [...(input.events ?? ['message.received'])],
-      name: input.name,
-      url: input.url,
-    });
+  async createWebhookDestination(input: { url: string; name: string; events?: readonly string[]; idempotencyKey?: string }): Promise<PhotonWebhookDestination> {
+    const { data } = await this.#call<Record<string, unknown>>(
+      'POST',
+      `/projects/${encodeURIComponent(this.#projectId)}/webhooks/destinations`,
+      {
+        apiVersion: this.#apiVersion,
+        enabledEvents: [...(input.events ?? ['message.received'])],
+        name: input.name,
+        url: input.url,
+      },
+      input.idempotencyKey ? { 'idempotency-key': input.idempotencyKey } : {},
+    );
     const row = record(data) ?? {};
     return {
       id: text(row.id),

@@ -19,6 +19,8 @@ import {
   CrossmintVault,
   crossmintEncryptionPublicKey,
   decryptCrossmintCard,
+  intentCharge,
+  intentLive,
   pendingCardRail,
   pickCardRail,
   type CrossmintOrderIntent,
@@ -293,6 +295,29 @@ describe('Crossmint rail choice', () => {
     assert.equal(cardRailReady(intent()), true);
     assert.equal(cardRailReady(intent({ rails: [{ rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] }] })), true);
   });
+
+  it('reads spent and reserved defensively and never treats an unreadable amount as zero', () => {
+    assert.deepEqual(intentCharge(intent()), { spent: 0, reserved: 0 });
+    assert.deepEqual(intentCharge(intent({ amount: { total: '10.00', spent: '10.00', reserved: '0.00', available: '0.00', currency: 'USD' } })), { spent: 10, reserved: 0 });
+    assert.deepEqual(intentCharge(intent({ amount: { total: '10.00', spent: 0, reserved: 2.5, available: '7.50', currency: 'USD' } as never })), { spent: 0, reserved: 2.5 });
+    assert.deepEqual(intentCharge(intent({ amount: { spent: { value: '3.00' }, reserved: { value: '0.00' } } as never })), { spent: 3, reserved: 0 });
+    assert.equal(intentCharge(intent({ amount: {} as never })), null);
+    assert.equal(intentCharge(intent({ amount: { spent: 'three', reserved: '0.00' } as never })), null);
+    assert.equal(intentCharge(intent({ amount: undefined as never })), null);
+    assert.equal(intentCharge(null), null);
+  });
+
+  it('treats every intent that has not expired or been cancelled as live', () => {
+    const at = 1_800_000_000_000;
+    assert.equal(intentLive(intent(), at), true, 'an active intent with no expiry is live');
+    assert.equal(intentLive(intent({ status: 'pending_verification' }), at), true, 'any other open status is live too');
+    assert.equal(intentLive(intent({ status: 'cancelled' }), at), false);
+    assert.equal(intentLive(intent({ status: 'expired' }), at), false);
+    assert.equal(intentLive(intent({ expiresAt: new Date(at + 60_000).toISOString() }), at), true);
+    assert.equal(intentLive(intent({ expiresAt: new Date(at - 1).toISOString() }), at), false, 'a passed expiry is not live');
+    assert.equal(intentLive(intent({ expiresAt: 'not a date' }), at), true, 'an unreadable expiry leaves the open status standing');
+    assert.equal(intentLive(null, at), false);
+  });
 });
 
 describe('CrossmintVault', () => {
@@ -531,6 +556,39 @@ describe('CrossmintVault', () => {
         transactionId: 'oi_1',
         nextAction: 'payment_ready',
       });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('registers a saved card for Order Intents as its owner and maps a refusal', async () => {
+    const server = await fixture((call, response) => {
+      if (call.method === 'PUT' && call.path === '/api/2026-09-16/payment-methods/pm_1/order-intent-registration') {
+        json(response, 200, { ok: true });
+        return;
+      }
+      if (call.method === 'PUT' && call.path === '/api/2026-09-16/payment-methods/pm_other/order-intent-registration') {
+        json(response, 404, { error: true, code: 'not_found', message: 'No such payment method' });
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const client = new CrossmintOrderIntentsClient({ clientKey: 'ck_1', origin: 'https://bailey.example', baseUrl: `${server.origin}/api/unstable` });
+      await client.registerPaymentMethod('jwt_owner', 'pm_1', { email: 'ada@example.com', countryCode: 'ng', languageCode: 'en-GB' });
+      const call = server.calls[0]!;
+      assert.equal(call.headers['x-api-key'], 'ck_1');
+      assert.equal(call.headers.authorization, 'Bearer jwt_owner');
+      assert.equal(call.headers.origin, 'https://bailey.example');
+      assert.deepEqual(call.body, { email: 'ada@example.com', countryCode: 'NG', languageCode: 'en-GB' });
+      await assert.rejects(
+        () => client.registerPaymentMethod('jwt_owner', 'pm_other', { email: 'ada@example.com', countryCode: 'NG' }),
+        (error: unknown) => error instanceof CommerceError && error.code === 'not_found' && /No such payment method/.test(error.message),
+      );
+      await assert.rejects(
+        () => client.registerPaymentMethod('jwt_owner', 'pm_1', { email: 'not-an-email', countryCode: 'NG' }),
+        (error: unknown) => error instanceof CommerceError && error.code === 'invalid_input',
+      );
     } finally {
       await server.close();
     }

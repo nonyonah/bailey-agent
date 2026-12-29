@@ -30,6 +30,8 @@ export interface PhotonConfig {
   readonly webhookSecret: string;
   readonly apiBase: string;
   readonly apiVersion: string;
+  /** Our agent user id in Photon (`receivedBy.id`), when pinned. */
+  readonly senderId?: string;
 }
 
 export interface LlmConfig {
@@ -117,7 +119,8 @@ function photonFromEnv(env: NodeJS.ProcessEnv): PhotonConfig | undefined {
   if (!/^https?:\/\//.test(apiBase)) throw new Error('PHOTON_API_BASE must be an http(s) URL');
   const apiVersion = String(env.PHOTON_API_VERSION ?? '').trim() || '2026-07-01';
   if (!/^\d{4}-\d{2}-\d{2}$/.test(apiVersion)) throw new Error('PHOTON_API_VERSION must look like 2026-07-01');
-  return { projectId, apiKey, webhookSecret, apiBase, apiVersion };
+  const senderId = String(env.PHOTON_SENDER_ID ?? '').trim();
+  return { projectId, apiKey, webhookSecret, apiBase, apiVersion, ...(senderId === '' ? {} : { senderId }) };
 }
 
 export function loadAgentConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {

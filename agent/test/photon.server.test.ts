@@ -66,7 +66,7 @@ class ScriptedModel implements ChatCompleter {
   }
 }
 
-function photonEvent(id: string, text: string, content?: unknown): Record<string, unknown> {
+function photonEvent(id: string, text: string, content?: unknown, space: unknown = { id: 'pho_spc_1', kind: 'direct' }): Record<string, unknown> {
   return {
     apiVersion: '2026-07-01',
     id: `pho_evt_${id}`,
@@ -77,7 +77,7 @@ function photonEvent(id: string, text: string, content?: unknown): Record<string
       object: {
         id,
         platform: 'imessage',
-        space: { id: 'pho_spc_1', kind: 'direct' },
+        space,
         sentBy: { id: 'pho_usr_person', handle: HANDLE, kind: 'human', displayName: 'Sam' },
         receivedBy: { id: 'pho_usr_agent', handle: '+14155550188', kind: 'agent' },
         content: content ?? { type: 'text', format: 'plain', text },
@@ -208,7 +208,7 @@ describe('the Photon door, end to end', () => {
     }
   });
 
-  it('answers a non-text message with the text-only line and sends nothing to the model', async () => {
+  it('ignores a reaction and answers nothing at all, with no model turn', async () => {
     const photon = await fakeHttp(() => ({ status: 202, body: { id: 'pho_msg_out_2' } }));
     const clerk = await fakeHttp((req) => (req.method === 'GET' ? { status: 200, body: [] } : { status: 200, body: { id: 'user_minted_2' } }));
     const commerce = await fakeHttp(() => ({ status: 404, body: { error: 'not_found', message: 'no such route' } }));
@@ -231,9 +231,50 @@ describe('the Photon door, end to end', () => {
       assert.equal(delivered.status, 200);
       await service.queue.idle();
       assert.equal(model.prompts.length, 0);
-      const texts = photon.requests.filter((request) => (request.body.content as { type?: string })?.type === 'text');
-      assert.equal(texts.length, 1);
-      assert.match(String((texts[0]?.body.content as { text?: string })?.text), /I can only read text messages for now/);
+      assert.equal(photon.requests.length, 0, 'a reaction gets no reply and no typing signal');
+      assert.equal(clerk.requests.length, 0, 'and mints no identity');
+    } finally {
+      await service.close();
+      await photon.close();
+      await clerk.close();
+      await commerce.close();
+    }
+  });
+
+  it('ignores a group Space and an event for another project: no turn, no reply, no link', async () => {
+    const photon = await fakeHttp(() => ({ status: 202, body: { id: 'pho_msg_out_3' } }));
+    const clerk = await fakeHttp((req) => (req.method === 'GET' ? { status: 200, body: [] } : { status: 200, body: { id: 'user_minted_3' } }));
+    const commerce = await fakeHttp(() => ({ status: 404, body: { error: 'not_found', message: 'no such route' } }));
+    const model = new ScriptedModel([]);
+    const service = createAgentService({
+      photon: {
+        client: new PhotonClient({ projectId: PROJECT_ID, apiKey: API_KEY, apiBase: `${photon.url}/v1` }),
+        webhookSecret: SECRET,
+        senderId: 'pho_usr_agent',
+      },
+      store,
+      people: new People({ store, clerk: new ClerkPeople({ secretKey: 'sk_test_abc', apiBase: clerk.url }) }),
+      model,
+      commerce: new CommerceClient({ baseUrl: commerce.url, apiKey: 'x'.repeat(24), client: 'bailey' }),
+      log: () => undefined,
+    });
+    const { url } = await service.listen();
+    try {
+      const group = delivery(
+        photonEvent('pho_msg_3', 'what is the total?', undefined, { id: 'pho_spc_group', kind: 'group' }),
+        'pho_evt_3',
+      );
+      const groupDelivered = await fetch(`${url}/photon/webhook`, { method: 'POST', headers: group.headers, body: group.body });
+      assert.equal(groupDelivered.status, 200);
+      const otherProject = photonEvent('pho_msg_4', 'hello');
+      (otherProject.data as { projectId: string }).projectId = 'pho_prj_someone_else';
+      const foreign = delivery(otherProject, 'pho_evt_4');
+      const foreignDelivered = await fetch(`${url}/photon/webhook`, { method: 'POST', headers: foreign.headers, body: foreign.body });
+      assert.equal(foreignDelivered.status, 200);
+      await service.queue.idle();
+      assert.equal(model.prompts.length, 0, 'neither event reached the model');
+      assert.equal(photon.requests.length, 0, 'nothing was sent into the group Space or the foreign project');
+      assert.equal(clerk.requests.length, 0);
     } finally {
       await service.close();
       await photon.close();

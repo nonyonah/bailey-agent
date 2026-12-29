@@ -21,7 +21,11 @@ interface FakeClerk {
   readonly close: () => Promise<void>;
 }
 
-async function fakeClerk(initial: { byExternal?: Record<string, string>; byPhone?: Record<string, string>; refuse?: boolean } = {}): Promise<FakeClerk> {
+async function fakeClerk(initial: {
+  byExternal?: Record<string, string>;
+  byPhone?: Record<string, string | { id: string; verified: boolean }>;
+  refuse?: boolean;
+} = {}): Promise<FakeClerk> {
   const byExternal = new Map(Object.entries(initial.byExternal ?? {}));
   const byPhone = new Map(Object.entries(initial.byPhone ?? {}));
   const calls: ClerkCall[] = [];
@@ -46,8 +50,12 @@ async function fakeClerk(initial: { byExternal?: Record<string, string>; byPhone
           return send(200, id === undefined ? [] : [{ id }]);
         }
         if (phone !== null) {
-          const id = byPhone.get(phone);
-          return send(200, id === undefined ? [] : [{ id }]);
+          const entry = byPhone.get(phone);
+          if (entry === undefined) return send(200, []);
+          const id = typeof entry === 'string' ? entry : entry.id;
+          const verified = typeof entry === 'string' ? true : entry.verified;
+          // Clerk's own shape: each number carries `verification.status`.
+          return send(200, [{ id, phone_numbers: [{ phone_number: phone, verification: { status: verified ? 'verified' : 'unverified' } }] }]);
         }
         return send(200, []);
       }
@@ -113,6 +121,19 @@ describe('who a WhatsApp number is', () => {
       assert.equal(await people.ensure('2348012345679', 1000), 'user_existing');
       assert.equal(clerk.calls.some((call) => call.method === 'POST'), false);
       assert.equal(await store.identity('2348012345679'), 'user_existing');
+    } finally {
+      await clerk.close();
+    }
+  });
+
+  it('never merges into a Clerk user whose phone number is not verified', async () => {
+    const clerk = await fakeClerk({ byPhone: { '+2348012345680': { id: 'user_unverified', verified: false } } });
+    try {
+      const people = new People({ store, clerk: new ClerkPeople({ secretKey: 'sk_test_abc', apiBase: clerk.apiBase }) });
+      const userRef = await people.ensure('2348012345680', 1000);
+      assert.notEqual(userRef, 'user_unverified', 'an unverified number is not proof of who is writing');
+      const minted = clerk.calls.find((call) => call.method === 'POST');
+      assert.deepEqual(minted?.body, { external_id: 'wa:2348012345680' }, 'the new account is minted without the number');
     } finally {
       await clerk.close();
     }

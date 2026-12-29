@@ -33,7 +33,9 @@ const client = new PhotonClient({
   ...(process.env.PHOTON_API_VERSION ? { apiVersion: process.env.PHOTON_API_VERSION } : {}),
 });
 
-const assignment = await client.assign(platform, handle, `assign-${platform}-${handle}-${Date.now()}`);
+// One key per person and platform: rerunning the script reads the same
+// assignment instead of taking a second line out of the pool.
+const assignment = await client.assign(platform, handle, `assign-${platform}-${handle.toLowerCase()}`);
 process.stdout.write(
   [
     `assignment: ${assignment.id}`,

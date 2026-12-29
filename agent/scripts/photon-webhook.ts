@@ -32,6 +32,8 @@ const destination = await client.createWebhookDestination({
   url,
   name: nameArg?.trim() || 'bailey',
   events: ['message.received'],
+  // The same URL is the same destination: a rerun does not mint a second one.
+  idempotencyKey: `webhook-${url}`,
 });
 process.stdout.write(
   [

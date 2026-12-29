@@ -42,6 +42,8 @@ export interface PhotonChannelOptions {
   readonly client: PhotonClient;
   /** The destination's `whsec_…` signing secret. */
   readonly webhookSecret: string;
+  /** Our agent user id in Photon (`receivedBy.id`): an event naming another is refused. */
+  readonly senderId?: string;
 }
 
 export interface AgentServerOptions {
@@ -214,13 +216,15 @@ export function createAgentService(options: AgentServerOptions): AgentService {
     };
   }
 
-  function photonReply(message: PhotonInbound): ReplyChannel {
+  function photonReply(message: PhotonInbound, purpose: 'reply' | 'fallback' = 'reply'): ReplyChannel {
     const photon = options.photon;
     if (!photon) throw new Error('Photon is not configured on this service');
     let sent = 0;
     return {
       sendText: (text) => {
-        const idempotencyKey = `reply-${message.id}-${sent}`;
+        // The fallback line is its own message: it must never share an
+        // idempotency key with the reply the turn was already sending.
+        const idempotencyKey = `${purpose}-${message.id}-${sent}`;
         sent += 1;
         return photon.client.sendText({ spaceId: message.spaceId, senderId: message.senderId, text, idempotencyKey });
       },
@@ -344,10 +348,12 @@ export function createAgentService(options: AgentServerOptions): AgentService {
       // Photon wants its answer at once; the person's reply arrives when the
       // model and the shops are done, not as part of this response.
       sendJson(response, 200, { ok: true });
-      for (const message of parsePhotonInbound(payload, headerOf(request, 'webhook-id') ?? '', now())) {
+      for (const message of parsePhotonInbound(payload, headerOf(request, 'webhook-id') ?? '', now(), {
+        projectId: options.photon.client.projectId,
+        ...(options.photon.senderId === undefined ? {} : { senderId: options.photon.senderId }),
+      })) {
         const alias = photonAlias(message);
-        const reply = photonReply(message);
-        void queue.run(alias, () => handlePhoton(message)).catch((error: unknown) => fail(message.id, alias, reply, error));
+        void queue.run(alias, () => handlePhoton(message)).catch((error: unknown) => fail(message.id, alias, photonReply(message, 'fallback'), error));
       }
       return;
     }

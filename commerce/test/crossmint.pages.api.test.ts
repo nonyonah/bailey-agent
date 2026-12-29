@@ -65,11 +65,20 @@ describe('the Crossmint vault pages', () => {
   let startMode: 'save_card' | 'verify' | 'placed' = 'save_card';
   const seenIntents: Array<{ userRefHash: string; orderIntentId: string }> = [];
 
+  const registered: Array<{ userRefHash: string; paymentMethodId: string; email: string; countryCode: string; languageCode?: string }> = [];
   const vaultStub = {
     id: 'crossmint' as const,
     enabled: true,
     clientKey: 'ck_test_123',
     userToken: async (userRefHash: string) => `jwt_${userRefHash}`,
+    registerPaymentMethod: async (userRefHash: string, paymentMethodId: string, input: { email: string; countryCode: string; languageCode?: string }) => {
+      // Crossmint refuses a card that belongs to another person: the JWT names
+      // whose card it is. This fixture stands in for that refusal.
+      if (paymentMethodId === 'pm_someone_elses') {
+        throw new CommerceError('not_found', 'no such payment method for this user');
+      }
+      registered.push({ userRefHash, paymentMethodId, ...input });
+    },
     readIntent: async (userRefHash: string, orderIntentId: string) => {
       seenIntents.push({ userRefHash, orderIntentId });
       return { orderIntentId, status: 'active', amount: { total: '20000.00', currency: 'NGN' } };
@@ -230,24 +239,54 @@ describe('the Crossmint vault pages', () => {
     const health = (await (await fetch(`${base}/healthz`)).json()) as Record<string, unknown>;
     assert.equal(health.crossmint_jwks, false, 'no signing key is configured on this test deployment');
 
+    // A card is registered for Order Intents as its owner and filed with the
+    // email and country it was registered under.
     const filed = await fetch(`${base}/crossmint/cards`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_abc123' }),
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_abc123', email: 'ada@example.com', country_code: 'ng', language_code: 'en-GB' }),
     });
-    assert.equal(filed.status, 200);
+    assert.equal(filed.status, 200, await filed.clone().text());
     const filedBody = (await filed.json()) as Record<string, any>;
     assert.equal(filedBody.linked, true);
     assert.equal(filedBody.payment_method_id, 'pm_abc123');
     assert.deepEqual(filedBody.cards.map((card: { payment_method_id: string }) => card.payment_method_id), ['pm_abc123']);
     const stored = await db.crossmintCard(u);
     assert.equal(stored?.paymentMethodId, 'pm_abc123');
+    assert.equal(stored?.email, 'ada@example.com');
+    assert.equal(stored?.countryCode, 'NG');
+    assert.deepEqual(registered.at(-1), { userRefHash: u, paymentMethodId: 'pm_abc123', email: 'ada@example.com', countryCode: 'NG', languageCode: 'en-GB' });
+
+    // The card page reads the saved email and country back, so the person does
+    // not type them again for their next card.
+    const sessionAgain = await fetch(`${base}/crossmint/session?${link.searchParams.toString()}`);
+    const sessionAgainBody = (await sessionAgain.json()) as Record<string, any>;
+    assert.equal(sessionAgainBody.email, 'ada@example.com');
+    assert.equal(sessionAgainBody.country_code, 'NG');
+
+    // An email and country are required: Crossmint cannot register a card without them.
+    const noEmail = await fetch(`${base}/crossmint/cards`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_noemail' }),
+    });
+    assert.equal(noEmail.status, 400);
+
+    // A payment method that belongs to someone else is refused by Crossmint and
+    // never filed against this person.
+    const someoneElse = await fetch(`${base}/crossmint/cards`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_someone_elses', email: 'ada@example.com', country_code: 'NG' }),
+    });
+    assert.equal(someoneElse.status, 404, await someoneElse.clone().text());
+    assert.deepEqual((await db.crossmintCards(u)).map((card) => card.paymentMethodId), ['pm_abc123']);
 
     // A second card is kept beside the first and becomes the one to pay with next.
     const second = await fetch(`${base}/crossmint/cards`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_def456' }),
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_def456', email: 'ada@example.com', country_code: 'NG' }),
     });
     assert.equal(second.status, 200);
     const secondBody = (await second.json()) as Record<string, any>;
@@ -259,7 +298,7 @@ describe('the Crossmint vault pages', () => {
     const picked = await fetch(`${base}/crossmint/cards`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_abc123' }),
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_abc123', email: 'ada@example.com', country_code: 'NG' }),
     });
     assert.equal(picked.status, 200);
     assert.equal((await db.crossmintCard(u))?.paymentMethodId, 'pm_abc123');
@@ -277,17 +316,25 @@ describe('the Crossmint vault pages', () => {
     const filedUuid = await fetch(`${base}/crossmint/cards`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ u, until, sig, payment_method_id: uuidCard }),
+      body: JSON.stringify({ u, until, sig, payment_method_id: uuidCard, email: 'ada@example.com', country_code: 'NG' }),
     });
     assert.equal(filedUuid.status, 200);
     const filedUuidBody = (await filedUuid.json()) as Record<string, any>;
     assert.equal(filedUuidBody.payment_method_id, uuidCard);
     assert.equal((await db.crossmintCard(u))?.paymentMethodId, uuidCard);
 
-    // The developer API files a UUID card too.
+    // The developer API files a UUID card too, and registers it when given an email and country.
     const apiCard = await call('/v1/crossmint/cards', { user_ref: USER_REF, payment_method_id: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d' });
     assert.equal(apiCard.status, 200, JSON.stringify(apiCard.body));
     assert.equal(apiCard.body.payment_method_id, 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d');
+    const apiRegistered = await call('/v1/crossmint/cards', {
+      user_ref: USER_REF,
+      payment_method_id: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e',
+      email: 'ada@example.com',
+      country_code: 'NG',
+    });
+    assert.equal(apiRegistered.status, 200, JSON.stringify(apiRegistered.body));
+    assert.deepEqual(registered.at(-1), { userRefHash: u, paymentMethodId: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', email: 'ada@example.com', countryCode: 'NG' });
 
     // A link for another person, a tampered signature, or a missing signature is refused.
     const otherPerson = new URLSearchParams({ u: `u_${'b'.repeat(22)}`, until, sig });
@@ -298,7 +345,7 @@ describe('the Crossmint vault pages', () => {
     const badCard = await fetch(`${base}/crossmint/cards`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ u, until, sig, payment_method_id: 'not-a-pm-id' }),
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'not-a-pm-id', email: 'ada@example.com', country_code: 'NG' }),
     });
     assert.equal(badCard.status, 400);
   });

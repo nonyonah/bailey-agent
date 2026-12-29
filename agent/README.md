@@ -41,18 +41,28 @@ person, session, link policy and commerce tools.
    against the raw body with `PHOTON_WEBHOOK_SECRET`, and a timestamp more than
    five minutes off is refused; a body that is not signed gets 400 before
    anything reads it. Photon gets its 200 at once.
-2. The message id is claimed in Postgres (`wa_messages`): a redelivery is not a
+2. Only a one-to-one Space is read: a group Space is refused before any turn, so
+   no approval or identity link is ever posted where other people can see it.
+   The event must name this project (`data.projectId`), and when
+   `PHOTON_SENDER_ID` is set it must name that agent user (`receivedBy.id`).
+   Reactions, attachments and other non-text messages are ignored — only text
+   becomes a turn.
+3. The message id is claimed in Postgres (`wa_messages`): a redelivery is not a
    second message and never buys twice.
-3. The person is resolved to an account under the alias
+4. The person is resolved to an account under the alias
    `photon:<platform>:<handle>` (for example `photon:imessage:+14155550123`),
-   with the phone number attached when the handle is one. It is the same Clerk
+   with the platform limited to `imessage`/`whatsapp` and the handle normalized
+   (strict E.164 phone, or lower-case iMessage email). It is the same Clerk
    `user_ref` every commerce call is filed under, so a person who wrote on
-   WhatsApp Cloud API before keeps their card, limits and history.
-4. The model runs with the commerce tools and the same link policy as WhatsApp:
+   WhatsApp Cloud API before keeps their card, limits and history. A Clerk
+   account is merged into only when its phone number is verified there.
+5. The model runs with the commerce tools and the same link policy as WhatsApp:
    step links leave as their own message, the model never sees the URL.
-5. The answer goes back into the same Space as the agent user that received it
+6. The answer goes back into the same Space as the agent user that received it
    (`spaceId` = `space.id`, `senderId` = `receivedBy.id`), with an idempotency
-   key per message. A typing signal goes first where the channel shows one.
+   key per message (`reply-<id>-<n>`, and `fallback-<id>-<n>` for the error
+   line so it never collides with the reply). A typing signal goes first where
+   the channel shows one.
 
 ## What is not in this service
 
@@ -62,7 +72,7 @@ person, session, link policy and commerce tools.
   templates, and the window rule (`agent/src/whatsapp/window.ts`) says when a
   template is required, but the commerce webhooks that would trigger an order
   update message are not wired to this service yet.
-- No media: a photo, voice note or reaction gets the text-only line.
+- No media: a photo, voice note or reaction is ignored (no turn, no reply).
 
 ## Env
 
@@ -78,6 +88,7 @@ person, session, link policy and commerce tools.
 | `PHOTON_API_KEY` | for Photon | Project API key `pho_sk_…` (or account service key `pho_ask_…`) with `project:read`, `project:write` and `platforms:write`. |
 | `PHOTON_WEBHOOK_SECRET` | for Photon | The webhook destination's `whsec_…` signing secret. |
 | `PHOTON_API_BASE` | no | Default `https://api.photon.codes/v1`; tests point it at a local server. |
+| `PHOTON_SENDER_ID` | no | Our agent user id in Photon (`receivedBy.id`); an event naming another agent user is refused. |
 | `PHOTON_API_VERSION` | no | Default `2026-07-01`. |
 | `COMMERCE_API_URL` | yes | The commerce API base URL (the same one the MCP server takes). |
 | `COMMERCE_API_KEY` | yes | A commerce developer key (20+ characters). Calls this service makes are counted as `bailey`. |

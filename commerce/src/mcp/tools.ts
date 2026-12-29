@@ -385,22 +385,32 @@ export const schemas = {
     inputSchema: z.object({
       order_id: z.string().min(1).max(64),
       delivery: deliverySchema,
+      user_ref: z.string().min(1).max(256).optional().describe('The person the order belongs to, when this service serves more than one.'),
     }),
   },
   place_order: {
     description:
       'After the person approved an order that pays from their own store account (Chowdeck wallet): place it at the store and return the order number. The store\'s app then asks them for their PIN to release the money, so tell them to expect that prompt. Calling it again answers the same order rather than placing a second one.',
-    inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
+    inputSchema: z.object({
+      order_id: z.string().min(1).max(64),
+      user_ref: z.string().min(1).max(256).optional().describe('The person the order belongs to, when this service serves more than one.'),
+    }),
   },
   pay_card: {
     description:
       'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid. For a Viva cinema, it creates the booking and fills the vault card into the cinema\'s own payment page; the vault approval link, when one is returned, is the only link to send. For Genesis it pays with the card in the vault: the booking is made and paid by the card, and the order reads paid when it does.',
-    inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
+    inputSchema: z.object({
+      order_id: z.string().min(1).max(64),
+      user_ref: z.string().min(1).max(256).optional().describe('The person the order belongs to, when this service serves more than one.'),
+    }),
   },
   cancel_order: {
     description:
       'Cancel an order that has not been paid: a quoted order, or one waiting for the person. It is refused once money has moved, once the store has already placed it, or while a card approval is still open on it — that approval can still pay, so it has to be answered or allowed to expire first. Cancelling is the person’s call: ask them before calling it, and tell them plainly when it is done.',
-    inputSchema: z.object({ order_id: z.string().min(1).max(64) }),
+    inputSchema: z.object({
+      order_id: z.string().min(1).max(64),
+      user_ref: z.string().min(1).max(256).optional().describe('The person the order belongs to, when this service serves more than one.'),
+    }),
   },
   pay_with_vault: {
     description:
@@ -408,6 +418,7 @@ export const schemas = {
     inputSchema: z.object({
       order_id: z.string().min(1).max(64),
       delivery: deliverySchema,
+      user_ref: z.string().min(1).max(256).optional().describe('The person the order belongs to, when this service serves more than one.'),
     }),
   },
   pay_rail: {
@@ -651,6 +662,15 @@ export function createToolHandlers(options: {
       throw new CommerceError('invalid_input', 'this call needs a signed-in person or an explicit user_ref');
     }
     return resolved;
+  };
+
+  /**
+   * The person an order belongs to, when this service knows one. The API scopes
+   * the order to them, so one person's message can never pay or cancel another's.
+   */
+  const ownerRef = (value?: string): string | undefined => {
+    const resolved = (value ?? options.defaultUserRef ?? '').trim();
+    return resolved === '' ? undefined : resolved;
   };
 
   /**
@@ -1067,9 +1087,9 @@ export function createToolHandlers(options: {
       }
     },
 
-    async placeTransfer(input: { order_id: string; delivery: DeliveryInput }): Promise<ToolResult> {
+    async placeTransfer(input: { order_id: string; delivery: DeliveryInput; user_ref?: string }): Promise<ToolResult> {
       try {
-        const placed = await options.client.placeTransfer(input.order_id, addressOf(input.delivery));
+        const placed = await options.client.placeTransfer(input.order_id, addressOf(input.delivery), who(input.user_ref));
         return ok({
           ...placed,
           next_step: placed.payment_url
@@ -1081,9 +1101,9 @@ export function createToolHandlers(options: {
       }
     },
 
-    async payCard(input: { order_id: string }): Promise<ToolResult> {
+    async payCard(input: { order_id: string; user_ref?: string }): Promise<ToolResult> {
       try {
-        const paid = await settleCard(input.order_id, await options.client.payCard(input.order_id));
+        const paid = await settleCard(input.order_id, await options.client.payCard(input.order_id, ownerRef(input.user_ref)));
         const orderPin = paid.order_pin ?? undefined;
         const approvalUrl = paid.approval_url ?? undefined;
         if (approvalUrl !== undefined) await options.deliverLink?.({ orderId: input.order_id, url: approvalUrl });
@@ -1113,9 +1133,9 @@ export function createToolHandlers(options: {
       }
     },
 
-    async placeOrder(input: { order_id: string }): Promise<ToolResult> {
+    async placeOrder(input: { order_id: string; user_ref?: string }): Promise<ToolResult> {
       try {
-        const placed = await options.client.placeOrder(input.order_id);
+        const placed = await options.client.placeOrder(input.order_id, ownerRef(input.user_ref));
         const cartUrl = placed.cart_url ?? undefined;
         if (cartUrl !== undefined) await options.deliverLink?.({ orderId: input.order_id, url: cartUrl });
         return ok({
@@ -1132,9 +1152,9 @@ export function createToolHandlers(options: {
       }
     },
 
-    async cancelOrder(input: { order_id: string }): Promise<ToolResult> {
+    async cancelOrder(input: { order_id: string; user_ref?: string }): Promise<ToolResult> {
       try {
-        const cancelled = await options.client.cancelOrder(input.order_id);
+        const cancelled = await options.client.cancelOrder(input.order_id, who(input.user_ref));
         return ok({
           ...cancelled,
           next_step: 'The order is cancelled: nothing will be paid for it and nothing will be ordered. Say so plainly; do not promise a refund, because nothing was charged.',
@@ -1194,9 +1214,9 @@ export function createToolHandlers(options: {
       }
     },
 
-    async payWithVault(input: { order_id: string; delivery: DeliveryInput }): Promise<ToolResult> {
+    async payWithVault(input: { order_id: string; delivery: DeliveryInput; user_ref?: string }): Promise<ToolResult> {
       try {
-        const paid = await options.client.payVault(input.order_id, addressOf(input.delivery));
+        const paid = await options.client.payVault(input.order_id, addressOf(input.delivery), ownerRef(input.user_ref));
         if (paid.next_step && /pay-card|pay_card/i.test(paid.next_step)) {
           return ok(paid);
         }
@@ -1226,7 +1246,7 @@ export function createToolHandlers(options: {
           // The generic vault checkout could not drive this store (Konga, Jumia): its
           // own card step is asked instead, filling the same vault card into the
           // store's checkout, and the run is read back through pay_card.
-          const byMerchant = await options.client.payCard(input.order_id).catch((cardError: unknown) => cardError);
+          const byMerchant = await options.client.payCard(input.order_id, ownerRef(input.user_ref)).catch((cardError: unknown) => cardError);
           // An ApiError carries a numeric status too, so only a real card answer
           // (an object that is not an Error, with a card status) may be read as one.
           if (!(byMerchant instanceof Error) && byMerchant !== null && typeof byMerchant === 'object' && 'status' in byMerchant) {
@@ -1455,7 +1475,7 @@ export function createToolHandlers(options: {
         // is filled in their session and they log in and pay there. No approval
         // page of ours stands in front of it.
         if (approvalUrl === undefined && (merchant === 'jumia' || merchant === 'konga')) {
-          const placed = await options.client.placeOrder(order.order_id);
+          const placed = await options.client.placeOrder(order.order_id, who(input.user_ref));
           const cartUrl = placed.cart_url ?? undefined;
           if (cartUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: cartUrl });
           const label = merchant === 'jumia' ? 'Jumia' : 'Konga';
@@ -1472,7 +1492,7 @@ export function createToolHandlers(options: {
         // vault; the account details that page states are handed to the person.
         if (approvalUrl === undefined && merchant === 'cinema') {
           if (paymentMethod === 'account') {
-            const placed = await options.client.placeTransfer(order.order_id, addressOf(input.delivery));
+            const placed = await options.client.placeTransfer(order.order_id, addressOf(input.delivery), who(input.user_ref));
             return ok({
               ...order,
               ...placed,
@@ -1481,7 +1501,7 @@ export function createToolHandlers(options: {
                 : 'Hand the person the bank, the account name, the account number and the amount exactly as returned. They pay it from their own bank app; this service never moves the money. Never send the payment page link.',
             });
           }
-          const byMerchant = await options.client.payCard(order.order_id);
+          const byMerchant = await options.client.payCard(order.order_id, who(input.user_ref));
           const cardApproval = byMerchant.approval_url ?? undefined;
           if (cardApproval !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: cardApproval });
           const orderPin = byMerchant.order_pin ?? undefined;
@@ -1501,7 +1521,7 @@ export function createToolHandlers(options: {
         }
         if (approvalUrl === undefined && paymentMethod === 'vaulted_card') {
           try {
-            vault = await options.client.payVault(order.order_id, addressOf(input.delivery));
+            vault = await options.client.payVault(order.order_id, addressOf(input.delivery), who(input.user_ref));
             approvalUrl = vault.approval_url ?? undefined;
           } catch (error) {
             const waiting = await orderApprovalPending(order.order_id, error, 'pay_with_vault');
@@ -1511,7 +1531,7 @@ export function createToolHandlers(options: {
             // The generic card path could not drive this store, so the store's own
             // card step is asked instead: it fills the same vault card into the
             // processor's fields on the merchant's page.
-            const started = await options.client.payCard(order.order_id).catch(() => null);
+            const started = await options.client.payCard(order.order_id, who(input.user_ref)).catch(() => null);
             const byMerchant = started === null ? null : await settleCard(order.order_id, started);
             if (byMerchant !== null && byMerchant.status !== 'failed') {
               approvalUrl = byMerchant.approval_url ?? undefined;
@@ -1546,7 +1566,7 @@ export function createToolHandlers(options: {
             // so the person pays it in the store's own app — and the order is ended so
             // what it held against the person's caps is released instead of leaving an
             // order nothing can pay.
-            await options.client.cancelOrder(order.order_id).catch(() => undefined);
+            await options.client.cancelOrder(order.order_id, who(input.user_ref)).catch(() => undefined);
             throw new CommerceError(
               'merchant_unsupported',
               `the basket is built and priced at ${merchant ?? order.merchant}, but its checkout is not one the card path can drive, so nothing was paid and nothing was ordered; send the person to ${merchant ?? order.merchant}'s own app to pay it there`,

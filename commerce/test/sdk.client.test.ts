@@ -36,4 +36,27 @@ describe('the SDK client', () => {
       },
     );
   });
+
+  it('forwards user_ref on cancelOrder and placeTransfer so the server can prove the owner', async () => {
+    const seen: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      seen.push({ url: String(input), body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> });
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+    const client = new CommerceClient({ baseUrl: 'https://api.bailey.test', apiKey: 'k'.repeat(24), fetchImpl });
+    const address = { name: 'Ada', phone: '+2348012345678', street: '12 Admiralty Way', city: 'Lekki', state: 'Lagos' };
+    await client.cancelOrder('ord_000000000000000000000001', 'photon:+2348000000000');
+    await client.placeTransfer('ord_000000000000000000000001', address, 'photon:+2348000000000');
+
+    assert.equal(seen[0]?.url, 'https://api.bailey.test/v1/orders/ord_000000000000000000000001/cancel');
+    assert.deepEqual(seen[0]?.body, { user_ref: 'photon:+2348000000000' });
+    assert.equal(seen[1]?.url, 'https://api.bailey.test/v1/orders/ord_000000000000000000000001/place-transfer');
+    assert.equal(seen[1]?.body.user_ref, 'photon:+2348000000000');
+    assert.deepEqual(seen[1]?.body.address, address);
+
+    // Without a userRef the body stays empty; the server then refuses those two
+    // endpoints for want of the owner.
+    await client.cancelOrder('ord_000000000000000000000001');
+    assert.deepEqual(seen[2]?.body, {});
+  });
 });
