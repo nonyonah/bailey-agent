@@ -52,6 +52,23 @@ export interface StoredPayment {
   readonly createdAt: number;
 }
 
+/** A payout this platform sent to a merchant's account, kept so it can be verified. */
+export interface StoredPayout {
+  readonly rail: 'paystack' | 'flutterwave';
+  readonly reference: string;
+  /** The processor's own id for the transfer, when it stated one. */
+  readonly id: string | null;
+  readonly bank: string;
+  readonly accountNumber: string;
+  readonly accountName: string | null;
+  readonly amount: Money;
+  readonly status: 'pending' | 'paid' | 'failed';
+  /** True when the processor holds the transfer until somebody gives a code. */
+  readonly needsOtp: boolean;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
 export interface CreateOrderInput {
   readonly developerId: string;
   readonly merchant: string;
@@ -81,7 +98,7 @@ CREATE TABLE IF NOT EXISTS orders (
   total_units BIGINT NOT NULL, currency TEXT NOT NULL, max_spend_units BIGINT NOT NULL,
   status TEXT NOT NULL, approval_challenge TEXT, approval_verified_at BIGINT, receipt TEXT,
   user_ref_hash TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
-  payment TEXT, city TEXT NOT NULL DEFAULT 'Lagos', device TEXT NOT NULL DEFAULT 'desktop',
+  payment TEXT, payout TEXT, city TEXT NOT NULL DEFAULT 'Lagos', device TEXT NOT NULL DEFAULT 'desktop',
   checkout_url TEXT, merchant_order_ref TEXT, status_url TEXT, observed_at BIGINT,
   self_pays BOOLEAN NOT NULL DEFAULT FALSE,
   UNIQUE(developer_id, idempotency_key));
@@ -184,7 +201,7 @@ CREATE TABLE IF NOT EXISTS user_locations (
 const ROW_ORDER =
   'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,' +
   'approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at,payment,city,device,checkout_url,' +
-  'merchant_order_ref,status_url,observed_at,self_pays';
+  'merchant_order_ref,status_url,observed_at,self_pays,payout';
 
 interface OrderRow {
   checkout_url: string | null;
@@ -209,6 +226,7 @@ interface OrderRow {
   created_at: string | number;
   updated_at: string | number;
   payment: string | null;
+  payout: string | null;
   city: string;
   device: 'desktop' | 'mobile';
   observed_at: string | number | null;
@@ -222,6 +240,8 @@ export interface StoredOrder extends Order {
   readonly maxSpend: Money;
   readonly receipt: string | null;
   readonly payment: StoredPayment | null;
+  /** The payout sent to a merchant's account, once one was sent. */
+  readonly payout: StoredPayout | null;
   readonly city: string;
   readonly device: 'desktop' | 'mobile';
   /** Where the browser order stopped: the merchant's own checkout page. */
@@ -528,6 +548,7 @@ function toOrder(row: OrderRow): StoredOrder {
     receipt: row.receipt,
     userRefHash: row.user_ref_hash,
     payment: row.payment ? (JSON.parse(row.payment) as StoredPayment) : null,
+    payout: row.payout ? (JSON.parse(row.payout) as StoredPayout) : null,
     city: row.city,
     device: row.device,
     checkoutUrl: row.checkout_url ?? null,
@@ -559,6 +580,7 @@ export class Store {
     // Additive only: a column a newer build needs on a database an older one made.
     await this.#db.exec(`
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment TEXT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS payout TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS city TEXT NOT NULL DEFAULT 'Lagos';
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS device TEXT NOT NULL DEFAULT 'desktop';
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS checkout_url TEXT;
@@ -860,6 +882,25 @@ export class Store {
   }
 
   /**
+   * Keep the payout sent to a merchant's account, once per order. A second
+   * payout to a different account would be a second payment for one order, so
+   * it is refused; a retry of the same payout updates what the rail said.
+   */
+  async recordPayout(developerId: string, id: string, payout: StoredPayout, now = Date.now()): Promise<StoredOrder> {
+    const order = await this.order(developerId, id);
+    if (order.payout && (order.payout.rail !== payout.rail || order.payout.reference !== payout.reference)) {
+      throw new CommerceError('conflict', 'this order already has a payout');
+    }
+    await this.#all('UPDATE orders SET payout=$1, updated_at=$2 WHERE developer_id=$3 AND id=$4', [
+      JSON.stringify({ ...payout, updatedAt: now }),
+      now,
+      developerId,
+      id,
+    ]);
+    return this.order(developerId, id);
+  }
+
+  /**
    * Orders a worker may look at: approved, and waiting on the person to pay or on
    * the merchant to confirm. Oldest first, so nothing starves.
    */
@@ -892,6 +933,11 @@ export class Store {
       );
     return rows
       .filter((row) => {
+        // A payout the rail is still settling is money on its way: never expire it.
+        if (row.payout !== null) {
+          const payout = JSON.parse(row.payout) as StoredPayout;
+          if (payout.status === 'pending' || payout.status === 'paid') return false;
+        }
         if (row.payment === null) return true;
         const payment = JSON.parse(row.payment) as StoredPayment;
         return payment.expiresAt !== null && payment.expiresAt <= now;

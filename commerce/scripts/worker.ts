@@ -33,6 +33,7 @@ const worker = new Worker({
   userSalt: config.userSalt,
   queue: config.queue,
   webhooks: config.webhooks,
+  ...(config.payout ? { payout: config.payout } : {}),
   batch: Number(process.env.COMMERCE_WORKER_BATCH ?? 20),
   intervalMs: Number(process.env.COMMERCE_WORKER_INTERVAL_MS ?? 30_000),
   stocks: { ...config.stocks, store: config.store, notify },
