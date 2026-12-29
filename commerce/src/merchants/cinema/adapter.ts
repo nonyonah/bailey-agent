@@ -240,10 +240,11 @@ export class CinemaAdapter implements MerchantAdapter {
       });
     }
     const ref = { merchantOrderRef: created.bookingId, statusUrl: paymentUrl };
-    // Viva's payment page is Nomba, which the issued-card vault cannot pause for
-    // its own approval: the booking is created and the person pays on that page.
-    // A vault with its own approval gate fills the card there instead.
-    if (vault.id !== 'sapiom') {
+    // Viva's payment page is Nomba. The issued-card vault (Sapiom) and the
+    // Crossmint vault both fill the card into that form once the person has
+    // approved the order with their passkey; a vault without a card fill hands
+    // the page over instead.
+    if (vault.id !== 'sapiom' && vault.id !== 'crossmint') {
       return {
         kind: 'pending',
         transactionId: `handoff_${created.bookingId}`,

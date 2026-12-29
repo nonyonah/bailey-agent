@@ -7,6 +7,8 @@
  */
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -16,6 +18,7 @@ import { Store } from '../src/core/store.ts';
 import { parseMoney } from '../src/core/money.ts';
 import { CommerceError } from '../src/core/errors.ts';
 import { DisabledVault, type CardVault, type PlaceholderCard } from '../src/payments/vault.ts';
+import { CrossmintVault } from '../src/payments/crossmint.ts';
 import type { BrowserProvider, Run } from '../src/browser/session.ts';
 import { CinemaAdapter } from '../src/merchants/cinema/adapter.ts';
 import type { VivaShowtime } from '../src/merchants/cinema/viva.ts';
@@ -499,6 +502,248 @@ describe('the cinema adapter pays on the cinema payment page', () => {
     assert.equal(result.merchantOrderRef, SESSION);
     assert.equal(result.statusUrl, BASKET_URL);
     assert.equal(vaultCalls, 0, 'the vault card is never prepared, filled or charged for Genesis');
+  });
+});
+
+describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
+  const CROSSMINT_CARD = { number: '4242424242424242', expirationMonth: 12, expirationYear: 2030, cvc: '123' };
+
+  interface CrossmintCall {
+    method: string;
+    path: string;
+    headers: Record<string, string | string[] | undefined>;
+    body: any;
+  }
+
+  async function crossmintFixture() {
+    const calls: CrossmintCall[] = [];
+    let charged = false;
+    const intent = () => ({
+      orderIntentId: 'oi_1',
+      paymentMethodId: 'pm_1',
+      status: 'active',
+      amount: {
+        total: '20000.00',
+        spent: charged ? '20000.00' : '0.00',
+        reserved: '0.00',
+        available: charged ? '0.00' : '20000.00',
+        currency: 'NGN',
+      },
+      merchant: { name: 'cinema', url: 'https://checkout.nomba.com', countryCode: 'NG' },
+      rails: [{ rail: 'agentic-token', provider: 'vic', status: 'active', credentialFormats: ['card', 'network-token'] }],
+      expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+    });
+    const server = createServer((request, response) => {
+      let raw = '';
+      request.on('data', (chunk) => (raw += chunk));
+      request.on('end', () => {
+        const body = raw.trim() === '' ? undefined : (JSON.parse(raw) as unknown);
+        calls.push({ method: request.method ?? 'GET', path: request.url ?? '/', headers: request.headers, body });
+        const send = (status: number, payload: unknown) => {
+          response.writeHead(status, { 'content-type': 'application/json' });
+          response.end(JSON.stringify(payload));
+        };
+        if (request.method === 'POST' && request.url === '/order-intents') return send(200, intent());
+        if (request.method === 'POST' && request.url === '/order-intents/oi_1/credentials') {
+          charged = true;
+          return send(200, {
+            id: 'cred_1',
+            rail: 'agentic-token',
+            provider: 'vic',
+            amount: { value: '20000.00', currency: 'NGN' },
+            credential: { format: 'card', value: CROSSMINT_CARD },
+          });
+        }
+        if (request.method === 'GET' && request.url === '/order-intents/oi_1') return send(200, intent());
+        return send(404, { message: 'not found' });
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    return {
+      origin: `http://127.0.0.1:${port}`,
+      calls,
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  function crossmintVault(origin: string): CrossmintVault {
+    return new CrossmintVault({
+      clientKey: 'ck_test_1',
+      jwtFor: () => 'jwt_1',
+      paymentMethodFor: async () => 'pm_1',
+      baseUrl: origin,
+    });
+  }
+
+  function fakeNombaRun(filled: Array<[string, string]>, opened: string[], audits: string[]): Run {
+    return {
+      page: {
+        url: () => 'https://checkout.nomba.com/pay/abc12345',
+        waitForLoadState: async () => undefined,
+        waitForTimeout: async () => undefined,
+        getByRole: () => ({ first: () => ({ count: async () => 1, click: async () => undefined }) }),
+        getByText: () => ({ first: () => ({ click: async () => undefined }) }),
+        locator: (selector: string) => ({
+          first: () => ({
+            count: async () => (/cc-name|cardholder/i.test(selector) ? 0 : 1),
+            isVisible: async () => !/cc-name|cardholder/i.test(selector),
+            waitFor: async () => undefined,
+            evaluate: async () => 'input',
+            fill: async (value: string) => {
+              filled.push([selector, value]);
+            },
+          }),
+        }),
+        frames: () => [],
+      },
+      open: async (url: string) => {
+        opened.push(url);
+      },
+      audit: async (action: string) => {
+        audits.push(action);
+      },
+    } as unknown as Run;
+  }
+
+  it('fills the Nomba card form with the Crossmint card after the order passkey approval', async () => {
+    const fixture = await crossmintFixture();
+    try {
+      const filled: Array<[string, string]> = [];
+      const opened: string[] = [];
+      const audits: string[] = [];
+      const run = fakeNombaRun(filled, opened, audits);
+      const provider: BrowserProvider = {
+        run: async (context, work) => {
+          assert.ok(context.allowlist.includes('nomba.com'));
+          return work(run);
+        },
+      };
+      let booked = 0;
+      const cinema = new CinemaAdapter({
+        provider,
+        showtime: async () => SHOWTIME,
+        booking: async () => {
+          booked += 1;
+          return { bookingId: 'bk_1', paymentUrl: 'https://checkout.nomba.com/pay/abc12345' };
+        },
+      });
+      const order = {
+        id: `ord_${'e'.repeat(24)}`,
+        merchant: 'cinema',
+        title: 'Viva Enugu. The Angry Birds Movie 3.',
+        quantity: 2,
+        total: naira('20000.00'),
+        maxSpend: naira('20000.00'),
+        userRefHash: 'u'.repeat(43),
+        approval: { challengeId: 'passkey_1', verifiedAt: Date.now(), termsHash: 'h'.repeat(43) },
+      } as unknown as Parameters<CinemaAdapter['payByCard']>[0];
+      const result = await cinema.payByCard(order, { userId: 'u', city: 'Enugu', device: 'desktop' }, crossmintVault(fixture.origin), undefined, termsFor('card'));
+      assert.equal(booked, 1);
+      assert.equal(result.kind, 'paid');
+      assert.equal(result.merchantOrderRef, 'bk_1');
+      assert.equal(result.statusUrl, 'https://checkout.nomba.com/pay/abc12345');
+      assert.deepEqual(opened, ['https://checkout.nomba.com/pay/abc12345']);
+      assert.deepEqual(filled, [
+        ['input[autocomplete="cc-number"]', '4242424242424242'],
+        ['input[autocomplete="cc-exp"]', '12/30'],
+        ['input[autocomplete="cc-csc"]', '123'],
+      ]);
+      assert.ok(audits.includes('card_injected'));
+      const created = fixture.calls.find((call) => call.method === 'POST' && call.path === '/order-intents');
+      assert.ok(created, 'the Crossmint order intent was created');
+      assert.deepEqual(created.body.amount, { value: '20000.00', currency: 'NGN' });
+      assert.equal(created.body.paymentMethodId, 'pm_1');
+      assert.equal(created.headers['x-api-key'], 'ck_test_1');
+      assert.equal(created.headers.authorization, 'Bearer jwt_1');
+      const minted = fixture.calls.find((call) => call.method === 'POST' && call.path === '/order-intents/oi_1/credentials');
+      assert.ok(minted, 'the Crossmint card credential was minted');
+      assert.equal(minted.body.rail, 'agentic-token');
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('pays a Viva card order with the Crossmint card after the person approves the order with their passkey', async () => {
+    const fixture = await crossmintFixture();
+    const directory = await mkdtemp(path.join(tmpdir(), 'commerce-cinema-crossmint-'));
+    const db = new Store(path.join(directory, 'cinema.db'));
+    const developer = await db.registerDeveloper({ name: 'Cinema', testMode: true });
+    const developerId = developer.id;
+    const apiKey = developer.apiKey;
+    const filled: Array<[string, string]> = [];
+    const opened: string[] = [];
+    const audits: string[] = [];
+    const run = fakeNombaRun(filled, opened, audits);
+    const provider: BrowserProvider = { run: async (_context, work) => work(run) };
+    const registry = new AdapterRegistry();
+    registry.register(new CinemaAdapter({
+      provider,
+      showtime: async () => SHOWTIME,
+      booking: async () => ({ bookingId: 'bk_1', paymentUrl: 'https://checkout.nomba.com/pay/abc12345' }),
+    }));
+    const server = createApiServer({
+      store: db,
+      registry,
+      userSalt,
+      approvalSecret,
+      reviewBaseUrl: 'https://review.bailey.test/approve',
+      caps: () => caps,
+      vault: crossmintVault(fixture.origin),
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const call = async (route: string, body?: Record<string, unknown>) => {
+      const response = await fetch(`${base}${route}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      return { status: response.status, body: (await response.json()) as Record<string, any> };
+    };
+    try {
+      const quoteId = `qte_${'c'.repeat(24)}`;
+      await db.rememberQuote(developerId, quoteId, termsFor('card'));
+      const created = await call('/v1/orders', {
+        quote_id: quoteId,
+        idempotency_key: 'crossmint-cinema-1',
+        max_spend: { amount: '20000.00', currency: 'NGN' },
+        user_ref: USER_REF,
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      const orderId = String(created.body.order_id);
+      assert.match(String(created.body.approval_url), /\/approve\?order=/, 'the person approves the order with their passkey first');
+      const refused = await call(`/v1/orders/${orderId}/pay-card`, {});
+      assert.equal(refused.status, 409, JSON.stringify(refused.body));
+      assert.equal(refused.body.error, 'approval_required');
+      assert.equal(filled.length, 0, 'nothing is filled before the passkey approval');
+      const stored = await db.order(developerId, orderId);
+      await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+        approval: { challengeId: 'test_approval', verifiedAt: Date.now(), termsHash: stored.termsHash },
+      });
+      const started = await call(`/v1/orders/${orderId}/pay-card`, {});
+      assert.equal(started.status, 200, JSON.stringify(started.body));
+      let read = started;
+      for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        read = await call(`/v1/orders/${orderId}/pay-card`);
+      }
+      assert.equal(read.body.status, 'paid', JSON.stringify(read.body));
+      assert.deepEqual(filled, [
+        ['input[autocomplete="cc-number"]', '4242424242424242'],
+        ['input[autocomplete="cc-exp"]', '12/30'],
+        ['input[autocomplete="cc-csc"]', '123'],
+      ]);
+      const placed = await db.order(developerId, orderId);
+      assert.equal(placed.status, 'placed');
+      assert.equal(placed.merchantOrderRef, 'bk_1');
+      assert.equal(placed.statusUrl, 'https://checkout.nomba.com/pay/abc12345');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await db.close();
+      await rm(directory, { recursive: true, force: true });
+      await fixture.close();
+    }
   });
 });
 
