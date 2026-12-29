@@ -13,9 +13,13 @@
   --flow-ink-2: #2b2d33;
   --flow-muted: #6b6d72;
   --flow-line: #e0ddd7;
-  --flow-brand: #231bff;
-  --flow-on-brand: #faf9f7;
-  --flow-quiet: #dddddd;
+  --flow-brand: #1d54d6;
+  --flow-on-brand: #ffffff;
+  --flow-focus: #1d54d6;
+  --flow-quiet: #ffffff;
+  --flow-input-bg: #f7f7f7;
+  --flow-input-ink: #282624;
+  --flow-input-muted: #848281;
   --flow-danger: #de3333;
   --flow-danger-text: #faf9f7;
   --flow-ok: #159468;
@@ -48,7 +52,7 @@
 }
 
 .flow :focus-visible {
-  outline: 2px solid var(--flow-brand);
+  outline: 2px solid var(--flow-focus);
   outline-offset: 2px;
 }
 
@@ -250,9 +254,9 @@
   color: var(--flow-muted);
   cursor: pointer;
   transition:
-    background-color 160ms ease,
-    color 160ms ease,
-    transform 160ms var(--flow-ease-out);
+    background-color 140ms var(--flow-ease-out),
+    color 140ms var(--flow-ease-out),
+    transform 140ms var(--flow-ease-out);
 }
 
 .flow-segment button[aria-pressed="true"] {
@@ -268,6 +272,12 @@
 .flow-segment button:disabled {
   cursor: not-allowed;
   opacity: 0.55;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .flow-segment button:hover:not(:disabled):not([aria-pressed="true"]) {
+    color: var(--flow-ink-2);
+  }
 }
 
 .flow-value {
@@ -312,7 +322,218 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Buttons: 44 tall, 10 radius, and they answer a press. */
+/* Saved cards: one quiet panel, each row a card with its options beside it.
+   The menu opens under its own row, in flow, so it never clips at the card's
+   edge and never hides the card it is asking about. */
+.flow-cards {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--flow-radius-field);
+  background: var(--flow-inset);
+  box-shadow: inset 0 0 0 1px var(--flow-line);
+}
+
+.flow-card-item {
+  display: flex;
+  flex-direction: column;
+}
+
+.flow-card-item + .flow-card-item {
+  position: relative;
+}
+
+.flow-card-item + .flow-card-item::before {
+  content: "";
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  top: 0;
+  height: 1px;
+  background: var(--flow-line);
+}
+
+.flow-card-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 6px 6px 12px;
+}
+
+.flow-card-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.flow-card-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  font-variation-settings: "wght" 520, "opsz" 14;
+  color: var(--flow-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--flow-brand) 12%, white);
+  color: var(--flow-brand);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.flow-card-meta {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--flow-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The three-dot trigger: quiet until asked, with a 44px reach on a touch screen. */
+.flow-icon-button {
+  position: relative;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--flow-muted);
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--flow-ease-out),
+    color 140ms var(--flow-ease-out),
+    transform 140ms var(--flow-ease-out);
+}
+
+.flow-icon-button::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+}
+
+.flow-icon-button:active {
+  transform: scale(0.94);
+}
+
+.flow-icon-button[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--flow-ink) 7%, transparent);
+  color: var(--flow-ink);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .flow-icon-button:hover {
+    background: color-mix(in srgb, var(--flow-ink) 6%, transparent);
+    color: var(--flow-ink);
+  }
+}
+
+.flow-menu {
+  margin: 0 6px 8px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--flow-raised);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--flow-ink) 8%, transparent),
+    0 2px 6px -2px color-mix(in srgb, var(--flow-ink) 14%, transparent);
+  transform-origin: top right;
+  animation: flow-menu-in 140ms var(--flow-ease-out) both;
+}
+
+@keyframes flow-menu-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.flow-menu-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 36px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  font-variation-settings: "wght" 520, "opsz" 14;
+  color: var(--flow-ink);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--flow-ease-out);
+}
+
+.flow-menu-item:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.flow-menu-item--danger {
+  color: color-mix(in srgb, var(--flow-danger) 82%, black);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .flow-menu-item:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--flow-ink) 6%, transparent);
+  }
+
+  .flow-menu-item--danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--flow-danger) 8%, white);
+  }
+}
+
+.flow-menu-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 6px 4px;
+}
+
+.flow-menu-note {
+  margin: 0 2px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--flow-ink-2);
+  text-wrap: pretty;
+}
+
+.flow-menu-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.flow-menu-actions .flow-button {
+  flex: 1;
+  align-self: auto;
+}
+
+/* Buttons: 44 tall on a phone-first card, 10 radius, and the paper-button
+   treatment in the product's sky blue: a 1px border in the fill's own colour,
+   a lit top edge, and a soft shadow under it. The sky carries dark ink, so the
+   label reads at any size. */
 .flow-button {
   align-self: stretch;
   display: flex;
@@ -321,17 +542,27 @@
   gap: 8px;
   min-height: 44px;
   padding: 12px;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: var(--flow-radius-control);
   font: inherit;
-  font-size: 14px;
-  line-height: 18px;
-  font-weight: 700;
+  font-size: 13px;
+  line-height: 1.5;
+  font-weight: 500;
+  font-variation-settings: "wght" 540, "opsz" 14;
   cursor: pointer;
   transition:
-    transform 160ms var(--flow-ease-out),
-    background-color 160ms ease,
-    opacity 160ms ease;
+    transform 140ms var(--flow-ease-out),
+    background-color 140ms var(--flow-ease-out),
+    border-color 140ms var(--flow-ease-out),
+    box-shadow 140ms var(--flow-ease-out),
+    opacity 140ms var(--flow-ease-out);
+}
+
+.flow-button svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  opacity: 0.8;
 }
 
 .flow-button:active:not(:disabled) {
@@ -343,31 +574,71 @@
   opacity: 0.55;
 }
 
-.flow-button[data-variant="primary"] {
-  background: var(--flow-brand);
-  color: var(--flow-on-brand);
+.flow-button[data-size="small"] {
+  min-height: 32px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 12px;
 }
 
-.flow-button[data-variant="primary"]:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--flow-brand) 90%, black);
+.flow-button[data-variant="primary"] {
+  background: var(--flow-brand);
+  border-color: var(--flow-brand);
+  color: var(--flow-on-brand);
+  box-shadow:
+    inset 0 1px 0 #ffffff29,
+    0 1px 2px #1d54d63d;
 }
 
 .flow-button[data-variant="quiet"] {
   background: var(--flow-quiet);
+  border-color: var(--flow-line);
   color: var(--flow-ink);
-}
-
-.flow-button[data-variant="quiet"]:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--flow-quiet) 82%, black);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 1px 2px #17181c0f;
 }
 
 .flow-button[data-variant="danger"] {
   background: var(--flow-danger);
+  border-color: var(--flow-danger);
   color: var(--flow-danger-text);
+  box-shadow:
+    inset 0 1px 0 #ffffff29,
+    0 1px 2px #de33333d;
 }
 
-.flow-button[data-variant="danger"]:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--flow-danger) 88%, black);
+@media (hover: hover) and (pointer: fine) {
+  .flow-button[data-variant="primary"]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--flow-brand) 88%, #0b1015);
+    border-color: color-mix(in srgb, var(--flow-brand) 88%, #0b1015);
+  }
+
+  .flow-button[data-variant="quiet"]:hover:not(:disabled) {
+    background: var(--flow-inset);
+  }
+
+  .flow-button[data-variant="danger"]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--flow-danger) 88%, #0b1015);
+    border-color: color-mix(in srgb, var(--flow-danger) 88%, #0b1015);
+  }
+}
+
+.flow-button[data-variant="primary"]:active:not(:disabled) {
+  background: color-mix(in srgb, var(--flow-brand) 82%, #0b1015);
+  border-color: color-mix(in srgb, var(--flow-brand) 82%, #0b1015);
+  box-shadow: inset 0 1px 2px #0b10151f;
+}
+
+.flow-button[data-variant="quiet"]:active:not(:disabled) {
+  background: color-mix(in srgb, var(--flow-inset) 94%, var(--flow-ink));
+  box-shadow: inset 0 1px 2px #0b10150f;
+}
+
+.flow-button[data-variant="danger"]:active:not(:disabled) {
+  background: color-mix(in srgb, var(--flow-danger) 84%, #0b1015);
+  border-color: color-mix(in srgb, var(--flow-danger) 84%, #0b1015);
+  box-shadow: inset 0 1px 2px #0b10151f;
 }
 
 .flow-buttons {
@@ -393,13 +664,16 @@
   padding: 0 11px;
   border: 1px solid var(--flow-line);
   border-radius: var(--flow-radius-field);
-  background: var(--flow-inset);
-  transition: border-color 140ms ease, box-shadow 140ms ease;
+  background: var(--flow-input-bg);
+  border-color: var(--flow-input-bg);
+  transition:
+    border-color 140ms var(--flow-ease-out),
+    box-shadow 140ms var(--flow-ease-out);
 }
 
 .flow-input-shell:focus-within {
-  border-color: color-mix(in srgb, var(--flow-brand) 55%, var(--flow-line));
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--flow-brand) 12%, transparent);
+  border-color: var(--flow-focus);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--flow-brand) 22%, transparent);
 }
 
 .flow-input {
@@ -411,8 +685,12 @@
   font-size: 13px;
   line-height: 16px;
   font-variant-numeric: tabular-nums;
-  color: var(--flow-ink);
+  color: var(--flow-input-ink);
   outline: none;
+}
+
+.flow-input::placeholder {
+  color: var(--flow-input-muted);
 }
 
 /* The shell around the field already draws the focus ring; a second one inside
@@ -424,7 +702,7 @@
 .flow-unit {
   font-size: 12px;
   line-height: 16px;
-  color: var(--flow-muted);
+  color: var(--flow-input-muted);
 }
 
 .flow-help {
@@ -490,7 +768,7 @@
   border-radius: 999px;
   background: color-mix(in srgb, var(--flow-ok) 14%, white);
   color: var(--flow-ok);
-  animation: flow-check-in 320ms var(--flow-ease-out) both;
+  animation: flow-check-in 280ms var(--flow-ease-out) both;
 }
 
 @keyframes flow-check-in {
@@ -512,6 +790,18 @@
   color: color-mix(in srgb, var(--flow-danger) 82%, black);
   font-size: 13px;
   line-height: 17px;
+  animation: flow-problem-in 180ms var(--flow-ease-out) both;
+}
+
+@keyframes flow-problem-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 .flow-foot {
@@ -527,7 +817,7 @@
   border-radius: 999px;
   border: 2px solid currentColor;
   border-right-color: transparent;
-  animation: flow-spin 640ms linear infinite;
+  animation: flow-spin 560ms linear infinite;
 }
 
 @keyframes flow-spin {
@@ -541,13 +831,23 @@
   .flow-check,
   .flow-spinner,
   .flow-scrim,
-  .flow-dialog {
+  .flow-dialog,
+  .flow-problem,
+  .flow-menu {
     animation: none;
   }
 
   .flow-button,
-  .flow-input-shell {
+  .flow-input-shell,
+  .flow-segment button,
+  .flow-icon-button,
+  .flow-menu-item {
     transition: none;
+  }
+
+  .flow-button:active:not(:disabled),
+  .flow-icon-button:active {
+    transform: none;
   }
 }
 

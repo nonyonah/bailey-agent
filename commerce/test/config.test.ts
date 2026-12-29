@@ -134,4 +134,25 @@ describe('runtime config', async () => {
     const missing = await env({ COMMERCE_REVIEW_BASE_URL: undefined });
     assert.throws(() => loadRuntimeConfig(missing as NodeJS.ProcessEnv), /COMMERCE_REVIEW_BASE_URL is required/);
   });
+
+  it('builds every link and the passkey domain from PUBLIC_BASE_URL over the host', async () => {
+    const stated = boot(await env({
+      PUBLIC_BASE_URL: 'https://bailey.riftlabs.xyz/',
+      COMMERCE_REVIEW_BASE_URL: 'https://review.example.com',
+      RAILWAY_PUBLIC_DOMAIN: 'bailey-commerce-production.up.railway.app',
+    }));
+    assert.equal(stated.reviewBaseUrl, 'https://bailey.riftlabs.xyz');
+
+    // A placeholder public base is ignored in favour of the host's own origin.
+    const placeholder = boot(await env({
+      PUBLIC_BASE_URL: 'http://localhost:8787',
+      COMMERCE_REVIEW_BASE_URL: undefined,
+      RAILWAY_PUBLIC_DOMAIN: 'bailey-commerce-production.up.railway.app',
+    }));
+    assert.equal(placeholder.reviewBaseUrl, 'https://bailey-commerce-production.up.railway.app');
+
+    // The public base must still be https: an approval link over http leaks it.
+    const insecure = await env({ COMMERCE_REVIEW_BASE_URL: undefined, PUBLIC_BASE_URL: 'http://bailey.riftlabs.xyz' });
+    assert.throws(() => loadRuntimeConfig(insecure as NodeJS.ProcessEnv), /must be https/);
+  });
 });

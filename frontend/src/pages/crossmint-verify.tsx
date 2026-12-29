@@ -6,12 +6,12 @@ import {
 } from "@crossmint/client-sdk-react-ui";
 import { FlowCard, FlowDone, FlowProblem } from "@/flow/parts";
 import { FlowShell } from "@/flow/shell";
-import { explainCrossmint } from "@/lib/crossmint";
+import { explainVault } from "@/lib/crossmint";
 
 /**
  * The page a person opens to approve one card allowance with their passkey.
  *
- * Crossmint shows its own verification here — a passkey on the person's device,
+ * The vault shows its own verification here — a passkey on the person's device,
  * or the bank's own step — over the exact amount and merchant Bailey asked for.
  * Nothing is charged on this page: approving the allowance lets the order be
  * paid, and the person tells Bailey when it is done.
@@ -91,7 +91,7 @@ export function CrossmintVerifyPage() {
       {stage === "verify" && session !== null ? (
         <FlowCard
           title="Approve this payment"
-          lede="Crossmint asks for your passkey over this exact amount and store. Nothing is charged until you approve."
+          lede="Your card vault asks for your passkey over this exact amount and store. Nothing is charged until you approve."
         >
           <CrossmintProvider apiKey={session.clientKey}>
             <OrderIntentVerification
@@ -102,7 +102,7 @@ export function CrossmintVerifyPage() {
                 setStage("done");
               }}
               onVerificationError={(error) => {
-                setProblem(explainCrossmint(error instanceof Error ? error.message : "The approval did not go through. Try again.", session.jwksUrl));
+                setProblem(explainVault(error instanceof Error ? error.message : "The approval did not go through. Try again.", session.jwksUrl));
               }}
             />
           </CrossmintProvider>

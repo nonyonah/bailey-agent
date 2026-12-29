@@ -54,6 +54,13 @@ describe('the link policy', () => {
     });
   });
 
+  it('lifts a passkey link once even when the result names it as both url and passkey_url', () => {
+    const url = 'https://bailey.riftlabs.xyz/passkey?u=u_1&until=1&sig=abc';
+    const { clean, links } = takeLinks({ url, passkey_url: url, enrolled: false, expires_at: '2027-01-28T00:00:00.000Z' });
+    assert.deepEqual(links, [{ field: 'passkey_url', url }]);
+    assert.deepEqual(clean, { enrolled: false, expires_at: '2027-01-28T00:00:00.000Z', link_sent: true });
+  });
+
   it('does not lift a link field that is empty, null or not a web address', () => {
     const { clean, links } = takeLinks({ approval_url: null, add_card_url: '', page_url: 'not a url' });
     assert.deepEqual(links, []);

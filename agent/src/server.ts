@@ -163,6 +163,7 @@ export function createAgentService(options: AgentServerOptions): AgentService {
     // before the person asks for one and before a store refuses the seat.
     // A missing route, or a person with no card account yet, must not fail the message.
     let identityNote: string | undefined;
+    let passkeyNote: string | undefined;
     if (session.messages.length === 0) {
       const read = await options.commerce.identity(userRef).catch(() => null);
       if (read && read.status !== 'approved') {
@@ -176,6 +177,15 @@ export function createAgentService(options: AgentServerOptions): AgentService {
           identityNote = `This is the person’s first message, and their identity check is not approved. Before you answer anything else, explain why in these words: “${why}” There is no page to send yet; it arrives at the first checkout that needs it. Do not ask for an ID, a selfie or a document in chat.`;
         }
       }
+      // A first open is also the moment to create the passkey that approves
+      // every payment, before a card is saved or an order is paid.
+      const passkey = await options.commerce.passkeyLink(userRef).catch(() => null);
+      if (passkey && passkey.enrolled === false && typeof passkey.url === 'string' && passkey.url !== '') {
+        await turn.reply.sendText(passkey.url).catch((error: unknown) => {
+          log(`passkey link for ${turn.alias} failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
+        passkeyNote = 'This is the person’s first message, and they do not have a passkey yet. The link to create one was already sent as its own message. Tell them in one short line what it is for: it is how they approve every payment and save a card, with Face ID, fingerprint or screen lock, and there is no password. They can create it now or before their first payment. Do not write a URL.';
+      }
     }
     const toolbox = createToolbox({ client: options.commerce, userRef });
     const result = await runAgent({
@@ -186,6 +196,7 @@ export function createAgentService(options: AgentServerOptions): AgentService {
         channel: turn.channel,
         ...(options.solanaEnabled === undefined ? {} : { solanaEnabled: options.solanaEnabled }),
         ...(identityNote === undefined ? {} : { identityNote }),
+        ...(passkeyNote === undefined ? {} : { passkeyNote }),
       }),
       history: trimHistory(session.messages, historyLimit),
       userText: text,

@@ -520,14 +520,14 @@ export const schemas = {
   },
   passkey_link: {
     description:
-      'Give the person a link where they create their passkey, or say they already have one. The passkey is what approves a transfer or a stock buy on mainnet, and it lives on this service’s own domain, so it works whichever client the person is talking through. Send the link as a message of its own and let them complete it themselves: never enrol for them and never ask for a code.',
+      'Give the person a link where they create their passkey, or say they already have one. The passkey is what approves every card charge, transfer or stock buy, and a card cannot be saved without one; it lives on this service’s own domain, so it works whichever client the person is talking through. Send the link as a message of its own and let them complete it themselves: never enrol for them and never ask for a code.',
     inputSchema: z.object({
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
   },
   vault_link: {
     description:
-      'Give the person a link where they store their own card once, so this agent can buy from stores that need one: the card vault\'s own page (where they add a card or pick one they saved). Send it as a message of its own and let them fill it in themselves: never ask for a card number, expiry or CVC here, and never store one. Nothing is charged by this call.',
+      'Give the person a link where they store their own card once, so this agent can buy from stores that need one: the card vault\'s own page (where they create their passkey first, then add a card or pick one they saved). Send it as a message of its own and let them fill it in themselves: never ask for a card number, expiry or CVC here, and never store one. Nothing is charged by this call.',
     inputSchema: z.object({
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
@@ -541,7 +541,7 @@ export const schemas = {
   },
   vault_status: {
     description:
-      'Whether this person already has a card stored in the vault, and which vault user it belongs to. It carries two links, and they are not interchangeable. page_url is the card vault\'s own page, where the person adds the card, sets its rules and turns auto approval on or off (cards lists the cards saved): that is the one to send whenever a card is needed, or when they ask about their card. limits_url is this service\'s page for the Bailey limits, which bound a USDC transfer, a shopping order and a stock buy, and it cannot add a card — never send it for a card purchase. If page_url is null the vault did not open a page, and page_error says so: ask again rather than substituting the limits link. Read this before telling anyone they need to add a card, and say plainly that the card number itself is not visible here.',
+      'Whether this person already has a card stored in the vault, and which vault user it belongs to. It carries two links, and they are not interchangeable. page_url is the card vault\'s own page, where the person creates their passkey first and then adds the card, sets its rules and turns auto approval on or off (cards lists the cards saved): that is the one to send whenever a card is needed, or when they ask about their card. linked says a card is saved; passkey_enrolled says the person has the passkey that approves every charge; ready is true only when both are in place, and a card without a passkey cannot pay. limits_url is this service\'s page for the Bailey limits, which bound a USDC transfer, a shopping order and a stock buy, and it cannot add a card — never send it for a card purchase. If page_url is null the vault did not open a page, and page_error says so: ask again rather than substituting the limits link. Read this before telling anyone they need to add a card, and say plainly that the card number itself is not visible here.',
     inputSchema: z.object({
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
@@ -1719,7 +1719,8 @@ export function createToolHandlers(options: {
 
     async passkeyLink(input: { user_ref?: string }): Promise<ToolResult> {
       try {
-        return ok(await options.client.passkeyLink(who(input.user_ref)));
+        const link = await options.client.passkeyLink(who(input.user_ref));
+        return ok({ ...link, passkey_url: link.url });
       } catch (error) {
         return fail(error);
       }

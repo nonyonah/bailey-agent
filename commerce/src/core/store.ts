@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS crossmint_cards (
   email TEXT, country_code TEXT);
 CREATE TABLE IF NOT EXISTS crossmint_payment_methods (
   user_ref_hash TEXT NOT NULL, payment_method_id TEXT NOT NULL, linked_at BIGINT NOT NULL,
+  brand TEXT, last4 TEXT, exp_month INTEGER, exp_year INTEGER,
   PRIMARY KEY (user_ref_hash, payment_method_id));
 CREATE TABLE IF NOT EXISTS webhook_events (
   id TEXT PRIMARY KEY, source TEXT NOT NULL, received_at BIGINT NOT NULL);
@@ -567,6 +568,10 @@ export class Store {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS self_pays BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE crossmint_cards ADD COLUMN IF NOT EXISTS email TEXT;
       ALTER TABLE crossmint_cards ADD COLUMN IF NOT EXISTS country_code TEXT;
+      ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS brand TEXT;
+      ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS last4 TEXT;
+      ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS exp_month INTEGER;
+      ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS exp_year INTEGER;
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS rule TEXT NOT NULL DEFAULT '{"kind":"always"}';
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
       ALTER TABLE stock_attempts ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
@@ -1937,14 +1942,23 @@ export class Store {
     /** The email and country the card was registered for Order Intents under. */
     email?: string;
     countryCode?: string;
+    /** What the card calls itself, so the person can tell two cards apart. */
+    brand?: string;
+    last4?: string;
+    expMonth?: number;
+    expYear?: number;
   }): Promise<void> {
     const at = input.at ?? Date.now();
     const email = input.email ?? null;
     const countryCode = input.countryCode ?? null;
     await this.#all(
-      `INSERT INTO crossmint_payment_methods(user_ref_hash,payment_method_id,linked_at) VALUES($1,$2,$3)
-       ON CONFLICT (user_ref_hash, payment_method_id) DO UPDATE SET linked_at=excluded.linked_at`,
-      [input.userRefHash, input.paymentMethodId, at],
+      `INSERT INTO crossmint_payment_methods(user_ref_hash,payment_method_id,linked_at,brand,last4,exp_month,exp_year) VALUES($1,$2,$3,$4,$5,$6,$7)
+       ON CONFLICT (user_ref_hash, payment_method_id) DO UPDATE SET linked_at=excluded.linked_at,
+         brand=COALESCE(excluded.brand, crossmint_payment_methods.brand),
+         last4=COALESCE(excluded.last4, crossmint_payment_methods.last4),
+         exp_month=COALESCE(excluded.exp_month, crossmint_payment_methods.exp_month),
+         exp_year=COALESCE(excluded.exp_year, crossmint_payment_methods.exp_year)`,
+      [input.userRefHash, input.paymentMethodId, at, input.brand ?? null, input.last4 ?? null, input.expMonth ?? null, input.expYear ?? null],
     );
     await this.#all(
       `INSERT INTO crossmint_cards(user_ref_hash,payment_method_id,linked_at,email,country_code) VALUES($1,$2,$3,$4,$5)
@@ -1970,12 +1984,76 @@ export class Store {
   }
 
   /** Every card a person saved in the Crossmint vault, newest first. */
-  async crossmintCards(userRefHash: string): Promise<Array<{ paymentMethodId: string; linkedAt: number }>> {
-    const rows = await this.#all<{ payment_method_id: string; linked_at: string | number }>(
-      'SELECT payment_method_id,linked_at FROM crossmint_payment_methods WHERE user_ref_hash=$1 ORDER BY linked_at DESC',
+  async crossmintCards(userRefHash: string): Promise<Array<{
+    paymentMethodId: string;
+    linkedAt: number;
+    brand: string | null;
+    last4: string | null;
+    expMonth: number | null;
+    expYear: number | null;
+  }>> {
+    const rows = await this.#all<{
+      payment_method_id: string;
+      linked_at: string | number;
+      brand: string | null;
+      last4: string | null;
+      exp_month: string | number | null;
+      exp_year: string | number | null;
+    }>(
+      'SELECT payment_method_id,linked_at,brand,last4,exp_month,exp_year FROM crossmint_payment_methods WHERE user_ref_hash=$1 ORDER BY linked_at DESC',
       [userRefHash],
     );
-    return rows.map((row) => ({ paymentMethodId: row.payment_method_id, linkedAt: num(row.linked_at) }));
+    return rows.map((row) => ({
+      paymentMethodId: row.payment_method_id,
+      linkedAt: num(row.linked_at),
+      brand: row.brand ?? null,
+      last4: row.last4 ?? null,
+      expMonth: row.exp_month === null || row.exp_month === undefined ? null : num(row.exp_month),
+      expYear: row.exp_year === null || row.exp_year === undefined ? null : num(row.exp_year),
+    }));
+  }
+
+  /**
+   * Pick which saved card pays next. Only a card already saved for this person
+   * can become the default; anything else changes nothing and says so.
+   */
+  async setCrossmintCard(userRefHash: string, paymentMethodId: string, at = Date.now()): Promise<boolean> {
+    const rows = await this.#all<{ payment_method_id: string }>(
+      `INSERT INTO crossmint_cards(user_ref_hash,payment_method_id,linked_at)
+       SELECT $1,$2,$3 WHERE EXISTS (
+         SELECT 1 FROM crossmint_payment_methods WHERE user_ref_hash=$1 AND payment_method_id=$2
+       )
+       ON CONFLICT (user_ref_hash) DO UPDATE SET payment_method_id=excluded.payment_method_id, linked_at=excluded.linked_at
+       RETURNING payment_method_id`,
+      [userRefHash, paymentMethodId, at],
+    );
+    return rows.length > 0;
+  }
+
+  /**
+   * Remove one saved card from a person's list. If it was the card Bailey paid
+   * with next, the newest card left takes its place; with none left, there is
+   * no default at all.
+   */
+  async unlinkCrossmintCard(userRefHash: string, paymentMethodId: string): Promise<boolean> {
+    const removed = await this.#all<{ payment_method_id: string }>(
+      'DELETE FROM crossmint_payment_methods WHERE user_ref_hash=$1 AND payment_method_id=$2 RETURNING payment_method_id',
+      [userRefHash, paymentMethodId],
+    );
+    if (removed.length === 0) return false;
+    const next = await this.#one<{ payment_method_id: string; linked_at: string | number }>(
+      'SELECT payment_method_id,linked_at FROM crossmint_payment_methods WHERE user_ref_hash=$1 ORDER BY linked_at DESC LIMIT 1',
+      [userRefHash],
+    );
+    if (next === undefined) {
+      await this.#all('DELETE FROM crossmint_cards WHERE user_ref_hash=$1 AND payment_method_id=$2', [userRefHash, paymentMethodId]);
+    } else {
+      await this.#all(
+        'UPDATE crossmint_cards SET payment_method_id=$2, linked_at=$3 WHERE user_ref_hash=$1 AND payment_method_id=$4',
+        [userRefHash, next.payment_method_id, num(next.linked_at), paymentMethodId],
+      );
+    }
+    return true;
   }
 
   /** The cap a person set on their card in the vault: their own number, or nothing yet. */

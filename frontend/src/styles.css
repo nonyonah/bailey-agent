@@ -21,8 +21,8 @@
   --card-foreground: #e9eff5;
   --popover: #121a21;
   --popover-foreground: #e9eff5;
-  --primary: #e9eff5;
-  --primary-foreground: #0b1015;
+  --primary: #1d54d6;
+  --primary-foreground: #ffffff;
   --secondary: #19232c;
   --secondary-foreground: #e9eff5;
   --muted: #19232c;
@@ -117,8 +117,8 @@
   text-decoration-skip-ink: none;
 }
 
-/* The slider keeps the accent even though the primary button is the light one:
-   the teal is what marks a value here, and it is the only colour on the control. */
+/* The slider keeps the accent, the same blue the primary button carries: the
+   colour is what marks a value here, and it is the only one on the control. */
 [data-slot="slider-indicator"] {
   background-color: var(--ring);
 }

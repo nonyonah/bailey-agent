@@ -38,6 +38,7 @@ export function FlowButtons({ children }: { children: React.ReactNode }) {
 
 export function FlowButton({
   variant = "primary",
+  size = "default",
   type = "button",
   onClick,
   disabled,
@@ -45,6 +46,7 @@ export function FlowButton({
   children,
 }: {
   variant?: "primary" | "quiet" | "danger";
+  size?: "default" | "small";
   type?: "button" | "submit";
   onClick?: () => void;
   disabled?: boolean;
@@ -56,6 +58,7 @@ export function FlowButton({
       type={type}
       className="flow-button"
       data-variant={variant}
+      data-size={size}
       onClick={onClick}
       disabled={disabled || busy}
       aria-busy={busy || undefined}

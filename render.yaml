@@ -29,6 +29,10 @@ services:
       #   node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('base64'))"
       - key: COMMERCE_SESSION_KEY
         sync: false
+      # One public base URL for every link a person opens and for the passkey's
+      # own domain (rpID and expected origin). When set it wins over the host.
+      - key: PUBLIC_BASE_URL
+        sync: false
       - key: COMMERCE_REVIEW_BASE_URL
         sync: false
       # Tokenized stocks: the mock network buys nothing real.

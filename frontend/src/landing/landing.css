@@ -16,8 +16,8 @@
     --negative: #e29182;
     --code-bg: #05090d;
     --code-text: #e7eef4;
-    --btn-bg: #e9eff5;
-    --btn-ink: #0b1015;
+    --btn-bg: #1d54d6;
+    --btn-ink: #ffffff;
     --focus: #79bed1;
     --chip: #eef2f6;
     --r-sm: 6px;
@@ -140,7 +140,9 @@
     transition: color 160ms var(--ease), text-decoration-color 160ms var(--ease);
   }
 
-  .nav a:hover { color: var(--text); text-decoration-color: var(--line-strong); }
+  @media (hover: hover) and (pointer: fine) {
+    .nav a:hover { color: var(--text); text-decoration-color: var(--line-strong); }
+  }
   .nav a[aria-current] { color: var(--text); text-decoration-color: var(--text); }
 
   .nav-actions { display: flex; align-items: center; gap: 8px; }
@@ -159,19 +161,40 @@
     font-size: 0.9375rem;
     font-variation-settings: "wght" 540, "opsz" 15;
     cursor: pointer;
-    transition: background 160ms var(--ease), color 160ms var(--ease), border-color 160ms var(--ease), transform 160ms var(--ease);
+    transition:
+      background-color 140ms var(--ease),
+      color 140ms var(--ease),
+      border-color 140ms var(--ease),
+      box-shadow 140ms var(--ease),
+      transform 140ms var(--ease);
   }
 
-  .btn:hover { border-color: var(--text-soft); }
-  .btn:active { transform: translateY(1px); }
+  .btn:active { transform: scale(0.97); }
 
   .btn--primary {
     background: var(--btn-bg);
     color: var(--btn-ink);
     border-color: var(--btn-bg);
+    box-shadow:
+      inset 0 1px 0 #ffffff29,
+      0 1px 2px #1d54d63d;
   }
 
-  .btn--primary:hover { background: color-mix(in srgb, var(--btn-bg) 88%, var(--bg)); border-color: transparent; }
+  .btn svg { width: 16px; height: 16px; opacity: 0.8; }
+
+  @media (hover: hover) and (pointer: fine) {
+    .btn:hover { border-color: var(--text-soft); }
+    .btn--primary:hover {
+      background: color-mix(in srgb, var(--btn-bg) 88%, #0b1015);
+      border-color: color-mix(in srgb, var(--btn-bg) 88%, #0b1015);
+    }
+  }
+
+  .btn--primary:active {
+    background: color-mix(in srgb, var(--btn-bg) 82%, #0b1015);
+    border-color: color-mix(in srgb, var(--btn-bg) 82%, #0b1015);
+    box-shadow: inset 0 1px 2px #0b10151f;
+  }
 
   /* ---------- hero ---------- */
 
@@ -273,7 +296,11 @@
     transition: background 160ms var(--ease), color 160ms var(--ease), border-color 160ms var(--ease);
   }
 
-  .tab:hover { color: var(--text); }
+  @media (hover: hover) and (pointer: fine) {
+    .tab:hover { color: var(--text); }
+  }
+
+  .tab:active { transform: scale(0.97); }
 
   .tab[data-active],
   .tab[aria-selected="true"] {
@@ -833,13 +860,20 @@
     border-radius: var(--r-sm);
     padding: 4px 10px;
     cursor: pointer;
-    transition: background 160ms var(--ease), color 160ms var(--ease), border-color 160ms var(--ease);
+    transition:
+      background-color 140ms var(--ease),
+      color 140ms var(--ease),
+      border-color 140ms var(--ease),
+      transform 140ms var(--ease);
   }
 
   .copy::after { content: ""; position: absolute; inset: -6px; }
-  .copy:hover { background: var(--sunken); color: var(--text); }
-  .copy:active { transform: translateY(1px); }
+  .copy:active { transform: scale(0.97); }
   .copy[data-done="true"] { color: var(--positive); border-color: var(--positive); background: var(--surface); }
+
+  @media (hover: hover) and (pointer: fine) {
+    .copy:hover { background: var(--sunken); color: var(--text); }
+  }
 
   .clients {
     display: grid;
@@ -862,7 +896,9 @@
     transition: background 160ms var(--ease);
   }
 
-  .client:hover { background: color-mix(in srgb, var(--surface) 94%, var(--text)); }
+  @media (hover: hover) and (pointer: fine) {
+    .client:hover { background: color-mix(in srgb, var(--surface) 94%, var(--text)); }
+  }
   .client .name { font-variation-settings: "wght" 540, "opsz" 15; }
   .client .how { color: var(--text-soft); }
   .client .where { font-size: 0.75rem; color: var(--muted); }

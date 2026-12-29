@@ -58,9 +58,13 @@ if (signIn === 'unregistered') {
   process.stdout.write(`sign-in: ${signIn} against ${config.mcpHttp?.clerk.issuer}\n`);
 }
 
-// Links a person opens (their limits) must point at the public origin, not at
-// the loopback address an MCP tool calls in on.
-const publicUrl = (process.env.COMMERCE_PUBLIC_URL ?? '').trim() || config.mcpHttp?.publicUrl || '';
+// Every link a person opens (an order approval, a passkey, a card page, their
+// limits) and the passkey's own rpID and expected origin come from one public
+// base URL — never from the host an internal call happened to arrive on.
+const publicUrl = (process.env.PUBLIC_BASE_URL ?? '').trim()
+  || (process.env.COMMERCE_PUBLIC_URL ?? '').trim()
+  || config.mcpHttp?.publicUrl
+  || config.reviewBaseUrl;
 
 // The compiled web app. It is built from frontend/ into frontend/dist in a
 // checkout, and copied to /app/web in the image.
