@@ -12,7 +12,7 @@
 import type { AdapterRegistry, MerchantContext } from '../core/merchant.ts';
 import type { Store, StoredOrder } from '../core/store.ts';
 import { orderUpdatedPayload, type WebhookSender } from '../api/webhooks.ts';
-import type { ProcessorRail } from '../payments/rails.ts';
+import type { PayoutRail, ProcessorRail } from '../payments/rails.ts';
 import { processorRail } from '../payments/rails.ts';
 import type { MerchantQueue } from './queue.ts';
 import { reconcileOrder } from './reconcile.ts';
@@ -30,6 +30,8 @@ export interface WorkerOptions {
   readonly webhooks?: WebhookSender;
   /** Which rail settles an order, by rail id. Defaults to the processors. */
   readonly rail?: (id: 'paystack' | 'flutterwave') => ProcessorRail | null;
+  /** The rail that sends a merchant payout, when the operator configured one. */
+  readonly payout?: PayoutRail | null;
   readonly batch?: number;
   readonly intervalMs?: number;
   readonly now?: () => number;
@@ -97,9 +99,12 @@ export class Worker {
     return { userId: order.userRefHash, city: order.city, device: order.device };
   }
 
-  async #record(order: StoredOrder, type: 'payment_confirmed' | 'failed', usage: 'paid' | 'failed'): Promise<StoredOrder> {
+  async #record(order: StoredOrder, type: 'payment_confirmed' | 'failed', usage: 'paid' | 'failed', receipt?: string): Promise<StoredOrder> {
     const at = this.#now();
-    const next = await this.#options.store.recordEvent(order.developerId, order.id, { type, actor: 'rail' }, { now: at });
+    const next = await this.#options.store.recordEvent(order.developerId, order.id, { type, actor: 'rail' }, {
+      now: at,
+      ...(receipt === undefined ? {} : { receipt }),
+    });
     await this.#options.store.recordUsage(
       {
         developerId: order.developerId,
@@ -127,6 +132,24 @@ export class Worker {
 
     for (const order of await this.#options.store.ordersToReconcile(batch)) {
       try {
+        // A merchant payout the rail has not settled yet is verified with the
+        // rail: only its own verdict marks the order paid or failed.
+        if (order.status === 'awaiting_user' && order.payout && order.payout.status === 'pending') {
+          const rail = this.#options.payout;
+          if (!rail || order.payout.id === null) continue;
+          const outcome = await rail.status(order.payout.id);
+          if (outcome === 'paid') {
+            await this.#options.store.recordPayout(order.developerId, order.id, { ...order.payout, status: 'paid', updatedAt: this.#now() });
+            await this.#record(order, 'payment_confirmed', 'paid', `transfer:${order.payout.id}`);
+            settled += 1;
+          } else if (outcome === 'failed') {
+            await this.#options.store.recordPayout(order.developerId, order.id, { ...order.payout, status: 'failed', updatedAt: this.#now() });
+            await this.#record(order, 'failed', 'failed');
+            settled += 1;
+          }
+          continue;
+        }
+
         if (order.status === 'awaiting_user' && order.payment && order.payment.rail !== 'bank_transfer') {
           const rail = (this.#options.rail ?? processorRail)(order.payment.rail);
           if (!rail) continue;

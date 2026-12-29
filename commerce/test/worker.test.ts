@@ -10,7 +10,7 @@ import { parseMoney, type Money } from '../src/core/money.ts';
 import type { MerchantStatus, QuoteRequest, SearchInput } from '../src/core/merchant.ts';
 import { Worker } from '../src/jobs/worker.ts';
 import { reconcileOrder } from '../src/jobs/reconcile.ts';
-import type { PaymentOutcome, ProcessorRail } from '../src/payments/rails.ts';
+import type { PaymentOutcome, PayoutOutcome, PayoutRail, PayoutRequest, PayoutResult, ProcessorRail } from '../src/payments/rails.ts';
 import { createApiServer } from '../src/api/server.ts';
 import type { WebhookAttempt } from '../src/api/webhooks.ts';
 
@@ -268,6 +268,48 @@ describe('the worker', async () => {
     assert.ok(report.settled >= 1);
     assert.equal((await store.order(developerId, placed.id)).status, 'paid');
     assert.equal(rail.watches, 2);
+  });
+
+  it('verifies a pending payout with the payout rail before marking the order paid', async () => {
+    const placed = await order();
+    const looked: string[] = [];
+    let outcome: PayoutOutcome = 'pending';
+    const payouts: PayoutRail = {
+      id: 'flutterwave',
+      async pay(_request: PayoutRequest): Promise<PayoutResult> {
+        throw new Error('the worker verifies a payout, it never sends one');
+      },
+      async status(id: string): Promise<PayoutOutcome> {
+        looked.push(id);
+        return outcome;
+      },
+    };
+    await store.recordPayout(developerId, placed.id, {
+      rail: 'flutterwave',
+      reference: `payout_${placed.id}`,
+      id: '9001',
+      bank: '090175',
+      accountNumber: '0690000032',
+      accountName: 'Supermart Ltd',
+      amount: placed.total,
+      status: 'pending',
+      needsOtp: false,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    const worker = new Worker({ store, registry, userSalt, rail: () => new StubRail(), payout: payouts });
+    const idle = await worker.tick();
+    assert.equal(idle.settled, 0);
+    assert.equal((await store.order(developerId, placed.id)).status, 'awaiting_user');
+    assert.deepEqual(looked, ['9001']);
+
+    outcome = 'paid';
+    const report = await worker.tick();
+    assert.ok(report.settled >= 1);
+    const paid = await store.order(developerId, placed.id);
+    assert.equal(paid.status, 'paid');
+    assert.equal(paid.receipt, 'transfer:9001');
+    assert.equal(paid.payout?.status, 'paid');
   });
 
   it('fails an order the rail refuses, and tells the developer', async () => {

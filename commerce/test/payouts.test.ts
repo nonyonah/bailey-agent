@@ -155,10 +155,13 @@ describe('choosing the payout rail', () => {
 class FakePayout implements PayoutRail {
   readonly id = 'flutterwave' as const;
   readonly paid: PayoutRequest[] = [];
+  /** A promise the test releases, to hold a payout in flight while another call arrives. */
+  gate: Promise<void> | null = null;
   result: PayoutResult = { rail: 'flutterwave', reference: 'payout_ord', id: '4242', status: 'paid', needsOtp: false };
 
   async pay(request: PayoutRequest): Promise<PayoutResult> {
     this.paid.push(request);
+    if (this.gate) await this.gate;
     return { ...this.result, reference: request.reference };
   }
 
@@ -227,6 +230,28 @@ const pay = (body: unknown) =>
     body: JSON.stringify(body),
   });
 
+/** A fresh approved order waiting on its transfer, for tests that need their own. */
+async function approvedOrder(key: string): Promise<string> {
+  const developer = (await store.developerByKey(api.key))!;
+  const created = await store.createOrder({
+    developerId: developer.id,
+    merchant: 'jumia',
+    quoteId: `qte_${key.padEnd(24, '0').slice(0, 24)}`,
+    termsHash: `terms-${key}`,
+    title: 'Indomie Instant Noodles Chicken 70 g x40',
+    quantity: 1,
+    total: naira('16699.00'),
+    maxSpend: naira('20000.00'),
+    userRefHash: store.userRefHash('buyer-1', 'payout-salt-0123456789abcdef012345'),
+    idempotencyKey: `payout-order-${key}`,
+  }, CAPS);
+  await store.recordEvent(developer.id, created.id, { type: 'approval_opened', actor: 'system' });
+  await store.recordEvent(developer.id, created.id, { type: 'approval_verified', actor: 'human' }, {
+    approval: { challengeId: `challenge-${key}`, verifiedAt: Date.now(), termsHash: `terms-${key}` },
+  });
+  return created.id;
+}
+
 describe('paying an approved order’s transfer instruction', () => {
   it('pays exactly the order’s total and records the receipt', async () => {
     const answered = await pay({ bank_code: '090175', account_number: '0690000032', account_name: 'Supermart Ltd' });
@@ -259,5 +284,94 @@ describe('paying an approved order’s transfer instruction', () => {
   it('refuses to pay an order twice', async () => {
     const answered = await pay({ bank_code: '090175', account_number: '0690000032' });
     assert.equal(answered.status, 409);
+  });
+
+  it('keeps a held transfer pending, verifies it with the rail, and only then marks the order paid', async () => {
+    const id = await approvedOrder('held1');
+    const developer = (await store.developerByKey(api.key))!;
+    const send = (body: unknown) =>
+      fetch(`${api.base}/v1/orders/${id}/pay-transfer`, {
+        method: 'POST',
+        headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    const details = { bank_code: '090175', account_number: '0690000032', account_name: 'Supermart Ltd' };
+    payout.result = { rail: 'flutterwave', reference: 'payout_ord', id: '9001', status: 'pending', needsOtp: true };
+    const sent = payout.paid.length;
+    try {
+      const held = await send(details);
+      const heldBody = (await held.json()) as Record<string, any>;
+      assert.equal(held.status, 200, JSON.stringify(heldBody));
+      assert.equal(heldBody.status, 'pending');
+      assert.equal(heldBody.transfer.needs_otp, true);
+      assert.equal(heldBody.transfer.transfer_id, '9001');
+      assert.match(String(heldBody.next_step), /one-time code/);
+      assert.equal(payout.paid.length, sent + 1, 'one payout was sent');
+      const waiting = await store.order(developer.id, id);
+      assert.equal(waiting.status, 'awaiting_user', 'a held transfer is not paid');
+      assert.equal(waiting.receipt, null);
+      assert.equal(waiting.payout?.status, 'pending');
+      assert.equal(waiting.payout?.id, '9001');
+
+      // Asking again does not send another payout: the rail is asked what became of it.
+      payout.result = { rail: 'flutterwave', reference: 'payout_ord', id: '9001', status: 'pending', needsOtp: false };
+      const still = await send(details);
+      const stillBody = (await still.json()) as Record<string, any>;
+      assert.equal(still.status, 200);
+      assert.equal(stillBody.status, 'pending');
+      assert.equal(payout.paid.length, sent + 1, 'verification never sends a second payout');
+
+      // A different account for the same order is refused outright.
+      const otherAccount = await send({ bank_code: '090175', account_number: '0690000099' });
+      assert.equal(otherAccount.status, 409);
+      assert.equal(payout.paid.length, sent + 1);
+
+      // The rail confirms: the order becomes paid, and a further call is refused.
+      payout.result = { rail: 'flutterwave', reference: 'payout_ord', id: '9001', status: 'paid', needsOtp: false };
+      const confirmed = await send(details);
+      const confirmedBody = (await confirmed.json()) as Record<string, any>;
+      assert.equal(confirmed.status, 200, JSON.stringify(confirmedBody));
+      assert.equal(confirmedBody.status, 'paid');
+      assert.equal(payout.paid.length, sent + 1, 'verification never sends a second payout');
+      const paid = await store.order(developer.id, id);
+      assert.equal(paid.status, 'paid');
+      assert.equal(paid.receipt, 'transfer:9001');
+      assert.equal(paid.payout?.status, 'paid');
+      const again = await send(details);
+      assert.equal(again.status, 409);
+    } finally {
+      payout.gate = null;
+      payout.result = { rail: 'flutterwave', reference: 'payout_ord', id: '4242', status: 'paid', needsOtp: false };
+    }
+  });
+
+  it('answers a second pay-transfer while one is in flight without sending a second payout', async () => {
+    const id = await approvedOrder('race1');
+    let release!: () => void;
+    payout.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    payout.result = { rail: 'flutterwave', reference: 'payout_ord', id: '9100', status: 'paid', needsOtp: false };
+    const sent = payout.paid.length;
+    const send = () =>
+      fetch(`${api.base}/v1/orders/${id}/pay-transfer`, {
+        method: 'POST',
+        headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
+        body: JSON.stringify({ bank_code: '090175', account_number: '0690000032' }),
+      });
+    try {
+      const first = send();
+      while (payout.paid.length === sent) await new Promise((resolve) => setTimeout(resolve, 5));
+      const second = await send();
+      assert.equal(second.status, 409);
+      release();
+      const firstAnswer = await first;
+      assert.equal(firstAnswer.status, 200, await firstAnswer.clone().text());
+      assert.equal(payout.paid.length, sent + 1, 'only one payout was sent');
+    } finally {
+      release();
+      payout.gate = null;
+      payout.result = { rail: 'flutterwave', reference: 'payout_ord', id: '4242', status: 'paid', needsOtp: false };
+    }
   });
 });

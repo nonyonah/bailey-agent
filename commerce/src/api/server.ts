@@ -403,6 +403,11 @@ export function createApiServer(options: ApiOptions) {
    * for the same order answers the run instead of starting another.
    */
   const cardStarts = new Set<string>();
+  /**
+   * Orders whose transfer payout is being sent right now: the claim is taken
+   * before the rail is called, so a second request cannot send a second payout.
+   */
+  const payTransferStarts = new Set<string>();
 
   const requireApproval = (request: IncomingMessage, body: Record<string, unknown>, userRefHash: string, action: string) => {
     const header = String(request.headers['x-approval-signature'] ?? '');
@@ -5333,37 +5338,123 @@ export function createApiServer(options: ApiOptions) {
       if (order.status === 'paid') {
         throw new CommerceError('conflict', 'this order is already paid; a payout would be a second one');
       }
+      if (order.status === 'failed' || order.status === 'cancelled') {
+        throw new CommerceError('conflict', `this order is ${order.status}; nothing can be paid on it`);
+      }
       const account_name = typeof body.account_name === 'string' && body.account_name.trim() !== '' ? body.account_name.trim() : undefined;
-      const result = await payout.pay({
-        bank: bank_code,
-        accountNumber: account_number,
-        ...(account_name ? { accountName: account_name } : {}),
-        amount: order.total,
-        reference: `payout_${id}`,
-        reason: `${order.merchant} ${order.title}`.slice(0, 100),
-      });
-      if (result.status === 'paid') {
-        const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
-          now: at,
-          receipt: `transfer:${result.id ?? result.reference}`,
+      const heldNextStep = (needsOtp: boolean) =>
+        needsOtp
+          ? 'The rail is holding the transfer for a one-time code: the person completes it with their bank or the processor, then call pay-transfer again to verify; nothing is marked paid until the rail says paid.'
+          : 'The rail has not confirmed the transfer yet; call pay-transfer again to check its status. Nothing is marked paid until the rail says paid.';
+      // A payout already sent for this order is never sent again: the rail is
+      // asked what became of it, and a different account is refused outright.
+      if (order.payout) {
+        const prior = order.payout;
+        if (prior.bank !== bank_code || prior.accountNumber !== account_number) {
+          throw new CommerceError('conflict', 'this order already has a payout to another account; nothing was sent');
+        }
+        if (prior.status === 'paid') {
+          throw new CommerceError('conflict', 'this order is already paid; a payout would be a second one');
+        }
+        if (prior.status === 'failed') {
+          throw new CommerceError('conflict', 'the payout for this order failed; it cannot be sent again');
+        }
+        if (prior.id === null) {
+          throw new CommerceError('conflict', 'a payout for this order was sent without an id to verify it; nothing was sent twice');
+        }
+        const outcome = await payout.status(prior.id);
+        if (outcome === 'paid') {
+          await store.recordPayout(developer.id, id, { ...prior, status: 'paid', updatedAt: at }, at);
+          const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
+            now: at,
+            receipt: `transfer:${prior.id}`,
+          });
+          notify(next);
+          send(response, 200, {
+            order_id: id,
+            status: 'paid',
+            transfer: { rail: prior.rail, reference: prior.reference, transfer_id: prior.id, needs_otp: prior.needsOtp },
+            next_step: 'The rail confirmed the transfer; this order is paid. Nothing else to do.',
+          });
+          return;
+        }
+        if (outcome === 'failed') {
+          await store.recordPayout(developer.id, id, { ...prior, status: 'failed', updatedAt: at }, at);
+          const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
+          notify(next);
+          send(response, 200, {
+            order_id: id,
+            status: 'failed',
+            transfer: { rail: prior.rail, reference: prior.reference, transfer_id: prior.id, needs_otp: prior.needsOtp },
+            next_step: 'The rail refused the transfer; this order is failed. Nothing was paid.',
+          });
+          return;
+        }
+        send(response, 200, {
+          order_id: id,
+          status: 'pending',
+          transfer: { rail: prior.rail, reference: prior.reference, transfer_id: prior.id, needs_otp: prior.needsOtp },
+          next_step: heldNextStep(prior.needsOtp),
         });
-        notify(next);
+        return;
       }
-      if (result.status === 'failed') {
-        const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
-        notify(next);
+      if (order.status !== 'awaiting_user') {
+        throw new CommerceError('conflict', `this order is ${order.status}; nothing can be paid on it`);
       }
-      send(response, 200, {
-        order_id: id,
-        status: result.status,
-        transfer: {
+      // One payout at a time per order: the claim is taken before the rail is
+      // called, so a second request in the same moment cannot send another.
+      if (payTransferStarts.has(id)) {
+        throw new CommerceError('conflict', 'a payout for this order is already in flight; nothing was sent twice');
+      }
+      payTransferStarts.add(id);
+      try {
+        const result = await payout.pay({
+          bank: bank_code,
+          accountNumber: account_number,
+          ...(account_name ? { accountName: account_name } : {}),
+          amount: order.total,
+          reference: `payout_${id}`,
+          reason: `${order.merchant} ${order.title}`.slice(0, 100),
+        });
+        await store.recordPayout(developer.id, id, {
           rail: result.rail,
           reference: result.reference,
-          transfer_id: result.id,
-          needs_otp: result.needsOtp,
-          ...(result.message ? { message: result.message } : {}),
-        },
-      });
+          id: result.id,
+          bank: bank_code,
+          accountNumber: account_number,
+          accountName: account_name ?? null,
+          amount: order.total,
+          status: result.status === 'paid' ? 'paid' : result.status === 'failed' ? 'failed' : 'pending',
+          needsOtp: result.needsOtp,
+          createdAt: at,
+          updatedAt: at,
+        }, at);
+        if (result.status === 'paid') {
+          const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
+            now: at,
+            receipt: `transfer:${result.id ?? result.reference}`,
+          });
+          notify(next);
+        }
+        if (result.status === 'failed') {
+          const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
+          notify(next);
+        }
+        send(response, 200, {
+          order_id: id,
+          status: result.status,
+          transfer: {
+            rail: result.rail,
+            reference: result.reference,
+            transfer_id: result.id,
+            needs_otp: result.needsOtp,
+            ...(result.message ? { message: result.message } : {}),
+          },
+          ...(result.status === 'pending' ? { next_step: heldNextStep(result.needsOtp) } : {}),
+        });
+      } finally {
+        payTransferStarts.delete(id);
+      }
       return;
     }
 
