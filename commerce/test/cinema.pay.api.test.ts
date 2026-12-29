@@ -585,13 +585,24 @@ describe('the cinema API pays on the cinema page with consent', () => {
     });
     assert.equal(created.status, 201, JSON.stringify(created.body));
     assert.equal(created.body.payment_method, paymentMethod);
-    assert.equal(created.body.approval_url, undefined, 'no approval page of ours is opened for a cinema order');
-    return { orderId: String(created.body.order_id), approvalUrl: created.body.approval_url };
+    const orderId = String(created.body.order_id);
+    if (paymentMethod === 'card') {
+      // A card is charged only after the person approved this exact order with
+      // their passkey; the test approves it the way the approval page does.
+      assert.match(String(created.body.approval_url), /\/approve\?order=/, 'a card order opens the order approval page');
+      const stored = await db.order(developerId, orderId);
+      await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+        approval: { challengeId: 'test_approval', verifiedAt: Date.now(), termsHash: stored.termsHash },
+      });
+    } else {
+      assert.equal(created.body.approval_url, undefined, 'no approval page is opened for a bank transfer');
+    }
+    return { orderId, approvalUrl: created.body.approval_url };
   }
 
   it('pays the card on the cinema page with no approval page of ours, and places the booking once it pays', async () => {
     const { orderId, approvalUrl } = await orderFor('card', 'cinema-card-1');
-    assert.equal(approvalUrl, undefined);
+    assert.match(String(approvalUrl), /\/approve\?order=/);
     const started = await call(`/v1/orders/${orderId}/pay-card`, {});
     assert.equal(started.status, 200, JSON.stringify(started.body));
     assert.equal(started.body.status, 'paying');
@@ -686,7 +697,7 @@ describe('the cinema API pays on the cinema page with consent', () => {
     handsOff = true;
     try {
       const { orderId, approvalUrl } = await orderFor('card', 'cinema-handoff-1', '25000.00');
-      assert.equal(approvalUrl, undefined, 'a handoff cinema opens no approval page of ours');
+      assert.match(String(approvalUrl), /\/approve\?order=/);
       const started = await call(`/v1/orders/${orderId}/pay-card`, {});
       assert.equal(started.status, 200, JSON.stringify(started.body));
       let read = started;
@@ -846,7 +857,7 @@ describe('the cinema API pays on the cinema page with consent', () => {
   });
 });
 
-describe('a vault with its own approval gate opens no approval page of ours', () => {
+describe('a vault with its own approval gate still waits on the order passkey approval', () => {
   let db: Store;
   let directory: string;
   let base: string;
@@ -899,7 +910,7 @@ describe('a vault with its own approval gate opens no approval page of ours', ()
     await rm(directory, { recursive: true, force: true });
   });
 
-  it('opens no approval page and pays the card without one', async () => {
+  it('asks for the order passkey approval before the vault card is charged', async () => {
     const quoteId = 'qte_sapiom0000000000000000';
     await db.rememberQuote(developerId, quoteId, termsFor('card'));
     const created = await fetch(`${base}/v1/orders`, {
@@ -909,7 +920,20 @@ describe('a vault with its own approval gate opens no approval page of ours', ()
     });
     const body = (await created.json()) as Record<string, any>;
     assert.equal(created.status, 201, JSON.stringify(body));
-    assert.equal(body.approval_url, undefined, 'the vault asks for the passkey itself');
+    assert.match(String(body.approval_url), /\/approve\?order=/, 'the person approves the order with their passkey first');
+    const refused = await fetch(`${base}/v1/orders/${body.order_id}/pay-card`, {
+      method: 'POST',
+      headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    const refusedBody = (await refused.json()) as Record<string, any>;
+    assert.equal(refused.status, 409, JSON.stringify(refusedBody));
+    assert.equal(refusedBody.error, 'approval_required');
+    assert.match(String(refusedBody.approval_url), /\/approve\?order=/);
+    const stored = await db.order(developerId, String(body.order_id));
+    await db.recordEvent(developerId, stored.id, { type: 'approval_verified', actor: 'human' }, {
+      approval: { challengeId: 'test_approval', verifiedAt: Date.now(), termsHash: stored.termsHash },
+    });
     const started = await fetch(`${base}/v1/orders/${body.order_id}/pay-card`, {
       method: 'POST',
       headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },

@@ -189,9 +189,14 @@ async function orderFor(userRef: string, key: string): Promise<{ orderId: string
     user_ref: userRef,
   });
   assert.equal(created.status, 201, JSON.stringify(created.body));
-  assert.equal(created.body.approval_url, undefined, 'a card order has no approval page of ours');
+  assert.match(String(created.body.approval_url), /\/approve\?order=/, 'the person approves the order before the card is charged');
   assert.match(String(created.body.next_step), /pay-vault/);
-  return { orderId: String(created.body.order_id), quoteId: String(quoted.body.quote_id) };
+  const orderId = String(created.body.order_id);
+  const stored = await apiStore.order(developer.id, orderId);
+  await apiStore.recordEvent(developer.id, orderId, { type: 'approval_verified', actor: 'human' }, {
+    approval: { challengeId: 'test_approval', verifiedAt: Date.now(), termsHash: stored.termsHash },
+  });
+  return { orderId, quoteId: String(quoted.body.quote_id) };
 }
 
 describe('paying an opencommerce order with the vault card', () => {

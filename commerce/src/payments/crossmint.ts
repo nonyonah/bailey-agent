@@ -293,6 +293,25 @@ export function pendingCardRail(intent: CrossmintOrderIntent): CrossmintOrderInt
   );
 }
 
+/**
+ * The rail a charge may use right now. The encrypted-card fallback is only used
+ * when no card-network rail is waiting on the person's verification: that rail
+ * charges without asking, which would skip the passkey approval the network rail
+ * exists to require.
+ */
+function usableCardRail(intent: CrossmintOrderIntent): { rail: CrossmintOrderIntentRail | null; pending: boolean } {
+  const active = pickCardRail(intent);
+  const pending = pendingCardRail(intent);
+  if (active !== null && active.rail !== 'encrypted-card') return { rail: active, pending: pending !== null };
+  if (pending !== null) return { rail: null, pending: true };
+  return { rail: active, pending: false };
+}
+
+/** True when the intent has a card rail that can charge without waiting on the person. */
+export function cardRailReady(intent: CrossmintOrderIntent): boolean {
+  return usableCardRail(intent).rail !== null;
+}
+
 /** The public JWK Crossmint encrypts to, derived from the private key that decrypts. */
 export function crossmintEncryptionPublicKey(privateKey: string): { kty: string; n: string; e: string } {
   const key = createPublicKey(createPrivateKey(normalizeKey(privateKey)));
@@ -471,10 +490,11 @@ export class CrossmintVault implements CardVault {
     if (intent.status !== 'active') {
       throw new CommerceError('merchant_unsupported', `the Crossmint order intent is ${intent.status}`, { vault: 'crossmint' });
     }
-    if (pickCardRail(intent)) {
+    const { rail, pending } = usableCardRail(intent);
+    if (rail !== null) {
       return { transactionId: intent.orderIntentId, nextAction: 'payment_ready' };
     }
-    if (pendingCardRail(intent)) {
+    if (pending) {
       return { transactionId: intent.orderIntentId, nextAction: 'verification_required' };
     }
     throw new CommerceError('merchant_unsupported', 'the saved card has no usable rail for this purchase', {
@@ -490,9 +510,9 @@ export class CrossmintVault implements CardVault {
     }
     const jwt = await this.#jwtFor(userRefHash);
     const intent = await this.#client.getOrderIntent(jwt, orderIntentId);
-    const rail = pickCardRail(intent);
+    const { rail, pending } = usableCardRail(intent);
     if (!rail) {
-      if (pendingCardRail(intent)) {
+      if (pending) {
         throw new CommerceError('approval_required', 'the person has not approved this card allowance yet', {
           vault: 'crossmint',
           next_action: 'verification_required',

@@ -145,16 +145,22 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(result.body.error, 'rail_unavailable');
   });
 
-  it('starts the card step for an order the vault will approve, and refuses a merchant with no card step', async () => {
+  it('refuses a card charge until the person approved the order, then pays it with the vault, and refuses a merchant with no card step', async () => {
     await startFresh({ adapter: paidAdapter(), vault: vault(true) });
 
-    // A card order is approved where the card is: the vault asks the person for
-    // their passkey over this exact total, so the order carries no page of ours.
+    // The person's own passkey over the order comes before any card is charged.
     const unapproved = await placedOrder(false);
-    const started = await payCard(unapproved);
+    const refused = await payCard(unapproved);
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.error, 'approval_required');
+    assert.match(String(refused.body.approval_url), /\/approve\?order=/);
+    assert.equal((await db.order(developerId, unapproved)).status, 'awaiting_user', 'nothing was charged');
+
+    const approved = await placedOrder(true);
+    const started = await payCard(approved);
     assert.equal(started.status, 200);
     assert.equal(started.body.status, 'paying');
-    assert.equal((await settledCardPayment(unapproved)).body.status, 'paid');
+    assert.equal((await settledCardPayment(approved)).body.status, 'paid');
 
     const { payByCard: _drop, ...withoutCard } = paidAdapter();
     await startFresh({ adapter: withoutCard as MerchantAdapter, vault: vault(true) });
