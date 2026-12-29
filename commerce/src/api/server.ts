@@ -10,6 +10,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { CommerceError, asCommerceError } from '../core/errors.ts';
 import { paymentModeChoices, paymentModeStatement, paymentModesLine } from '../core/paymentmodes.ts';
+import { genesisCinemaId } from '../merchants/cinema/genesis.ts';
 import { IDENTITY_WHY, identityNextStep } from '../core/identityprompt.ts';
 import { searchSupermart } from '../merchants/supermart/search.ts';
 import { FLIGHT_NOTE, HOTEL_NOTE, isFlightSearch, isHotelSearch, travelAsk } from '../merchants/travel.ts';
@@ -58,7 +59,7 @@ import {
   rulesForPerson,
   sendCaps,
 } from '../stocks/personlimits.ts';
-import { approveLink, crossmintCardLink, crossmintVerifyLink, grantLink, limitsLink, orderApproveLink, passkeyLink, readApproveLink, readCrossmintCardLink, readCrossmintVerifyLink, readGrantLink, readLimitsLink, readOrderApproveLink, readVaultPageLink, vaultPageLink } from './limitslink.ts';
+import { approveLink, crossmintCardLink, crossmintVerifyLink, grantLink, limitsLink, orderApproveLink, passkeyLink, readApproveLink, readCrossmintCardLink, readCrossmintVerifyLink, readGrantLink, readLimitsLink, readOrderApproveLink, readVaultPageLink } from './limitslink.ts';
 import { grantSubject, grantTerms, grantTermsHash, grantView, readGrantRequest } from '../core/grants.ts';
 import { CARD_LIMIT, cardPresetName, readCardLimit, type VaultCardView, type VaultPresets } from '../payments/vaultpreset.ts';
 import type { VaultCheckouts } from '../payments/vaultcheckout.ts';
@@ -161,6 +162,13 @@ export interface ApiOptions {
    * tool calls over loopback.
    */
   readonly publicUrl?: string;
+  /**
+   * Every origin this deployment serves pages on, for the passkey ceremonies:
+   * a passkey is bound to the site it was made on, so a page opened on any of
+   * these domains asks for a passkey for that same domain. The public URL's
+   * own origin is always included.
+   */
+  readonly passkeyOrigins?: readonly string[];
   /** A store a person connects with OAuth, when the operator configured one. */
   readonly chowdeck?: ChowdeckConnections | null;
   /** The built web app (frontend/dist), when this deployment serves the pages. */
@@ -291,6 +299,7 @@ function orderView(order: StoredOrder, approvalRequired = order.status === 'awai
     approval_required: approvalRequired,
     approved: order.approval !== null,
     receipt: order.receipt,
+    ...(order.failureReason === null ? {} : { failure_reason: order.failureReason }),
     created_at: new Date(order.createdAt).toISOString(),
     updated_at: new Date(order.updatedAt).toISOString(),
   };
@@ -481,6 +490,10 @@ export function createApiServer(options: ApiOptions) {
       now: now(),
     });
   };
+
+  /** Whether these terms are a Genesis cinema booking: cards only, on Genesis's own payment page. */
+  const isGenesisTerms = (terms: QuoteTerms | null | undefined): boolean =>
+    terms?.cinema !== undefined && genesisCinemaId(terms.cinema.branchId) !== null;
 
   /** The adapter for a merchant, when this deployment has one registered. */
   const adapterFor = (merchant: string): MerchantAdapter | null => {
@@ -1037,18 +1050,77 @@ export function createApiServer(options: ApiOptions) {
     return `${proto}://${host}`;
   };
 
+  /** The origin this very request arrived on: the page the browser is on. */
+  const requestOrigin = (request: IncomingMessage): string => {
+    const host = String(request.headers.host ?? 'localhost');
+    const forwarded = String(request.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim();
+    const proto = forwarded || (/^(localhost|127\.|\[::1\])/.test(host) ? 'http' : 'https');
+    return `${proto}://${host}`;
+  };
+
   /**
-   * The passkey ceremonies for this request. The rpID and expected origin come
-   * from the public origin in config (PUBLIC_BASE_URL when set), never from the
-   * host an internal call arrived on: a passkey only works on the domain it was
-   * created on.
+   * The sites this deployment serves pages on, for passkey ceremonies. A passkey
+   * is bound to the domain that made it: a page opened on the Railway host asks
+   * for a passkey for that host, a page on the public domain for that one, and
+   * each is kept beside the other. A host not listed here (an internal call, a
+   * test over loopback) uses the public origin.
+   */
+  const passkeyHosts: ReadonlySet<string> = new Set(
+    [options.publicUrl, options.reviewBaseUrl, ...(options.passkeyOrigins ?? [])]
+      .filter((value): value is string => typeof value === 'string' && value !== '')
+      .flatMap((value) => {
+        try {
+          return [new URL(value).hostname.toLowerCase()];
+        } catch {
+          return [];
+        }
+      }),
+  );
+
+  /** The origin whose site a passkey ceremony on this request belongs to. */
+  const passkeyOriginFor = (request: IncomingMessage): string => {
+    try {
+      const own = new URL(requestOrigin(request));
+      if (passkeyHosts.has(own.hostname.toLowerCase())) return own.origin;
+    } catch {
+      // A malformed host falls back to the public origin.
+    }
+    return originOf(request);
+  };
+
+  /** The RP ID a passkey ceremony on this request belongs to. */
+  const passkeyHostFor = (request: IncomingMessage): string => {
+    try {
+      return new URL(passkeyOriginFor(request)).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  };
+
+  /**
+   * The passkey ceremonies for this request: the rpID and expected origin are
+   * the domain the page is actually served on, so a passkey made on the public
+   * domain and one made on the Railway host each work where they were made.
    */
   const passkeysFor = (request: IncomingMessage): Passkeys => {
     try {
-      return new Passkeys({ store, origin: passkeyOrigin(originOf(request)) });
+      return new Passkeys({ store, origin: passkeyOrigin(passkeyOriginFor(request)) });
     } catch (error) {
       throw new CommerceError('rail_unavailable', (error as Error).message);
     }
+  };
+
+  /** Where a person's passkeys live, for the page that manages them: the site, when it was made, and whether it is this one. */
+  const passkeysView = async (userRefHash: string, request: IncomingMessage) => {
+    const here = passkeyHostFor(request);
+    const passkeys = await store.stockPasskeys(userRefHash).catch(() => []);
+    return passkeys
+      .filter((passkey) => passkey.rpId !== '')
+      .map((passkey) => ({
+        domain: passkey.rpId,
+        created_at: passkey.createdAt,
+        current: passkey.rpId === here,
+      }));
   };
 
   // The card's limit is a shape the vault page and the limits page read the same way.
@@ -1393,7 +1465,7 @@ export function createApiServer(options: ApiOptions) {
         // the one they saved here is the one to offer on the page.
         const location = await store.userLocation(link.userRefHash).catch(() => null);
         const saved = await store.crossmintCard(link.userRefHash).catch(() => null);
-        const passkey = await store.stockPasskey(link.userRefHash);
+        const passkey = await store.stockPasskey(link.userRefHash, passkeyHostFor(request));
         const country = saved?.countryCode ?? (location && /^[A-Za-z]{2}$/.test(location.country) ? location.country : null);
         send(response, 200, {
           client_key: vault.clientKey,
@@ -1406,6 +1478,7 @@ export function createApiServer(options: ApiOptions) {
           // passkey is what approves every charge, so no card is ready without one.
           enrolled: passkey !== null,
           enrolled_at: passkey?.createdAt ?? null,
+          passkeys: await passkeysView(link.userRefHash, request),
           ...(saved?.email ? { email: saved.email } : {}),
           ...(country ? { country_code: country.toUpperCase() } : {}),
           cards: await savedCardsFor(store, vault, link.userRefHash, saved?.paymentMethodId ?? null),
@@ -1420,7 +1493,7 @@ export function createApiServer(options: ApiOptions) {
         }
         const keys = passkeysFor(request);
         if (path === '/crossmint/passkey/options') {
-          if (await store.stockPasskey(link.userRefHash)) {
+          if (await store.stockPasskey(link.userRefHash, passkeyHostFor(request))) {
             send(response, 200, { kind: 'register', enrolled: true, already: true });
             return;
           }
@@ -1441,9 +1514,10 @@ export function createApiServer(options: ApiOptions) {
           send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
           return;
         }
-        // The card is not ready for payment until the person has a passkey: the
-        // passkey is what approves every charge, so the card page creates it first.
-        if ((await store.stockPasskey(link.userRefHash)) === null) {
+        // The card is not ready for payment until the person has a passkey on the
+        // site the card page is on: the passkey is what approves every charge, so
+        // the card page creates it first.
+        if ((await store.stockPasskey(link.userRefHash, passkeyHostFor(request))) === null) {
           throw new CommerceError('approval_required', 'create your passkey on the card page before saving a card; nothing was linked', {
             next_action: 'create_passkey',
           });
@@ -1588,12 +1662,13 @@ export function createApiServer(options: ApiOptions) {
       }
       const keys = passkeysFor(request);
       if (method === 'GET' && path === '/approve/grant/data') {
-        const passkey = await store.stockPasskey(link.userRefHash);
+        const passkey = await store.stockPasskey(link.userRefHash, passkeyHostFor(request));
         send(response, 200, {
           grant: grantView(grant, at),
           terms_hash: grant.termsHash,
           enrolled: passkey !== null,
           enrolled_at: passkey?.createdAt ?? null,
+          passkeys: await passkeysView(link.userRefHash, request),
         });
         return;
       }
@@ -1681,7 +1756,7 @@ export function createApiServer(options: ApiOptions) {
       }
       const keys = passkeysFor(request);
       if (method === 'GET' && path === '/approve/order/data') {
-        const passkey = await store.stockPasskey(order.userRefHash);
+        const passkey = await store.stockPasskey(order.userRefHash, passkeyHostFor(request));
         const terms = await store.quoteForOrder(order.developerId, order.quoteId).catch(() => null);
         send(response, 200, {
           order: {
@@ -1698,6 +1773,7 @@ export function createApiServer(options: ApiOptions) {
           terms_hash: order.termsHash,
           enrolled: passkey !== null,
           enrolled_at: passkey?.createdAt ?? null,
+          passkeys: await passkeysView(order.userRefHash, request),
         });
         return;
       }
@@ -1809,15 +1885,44 @@ export function createApiServer(options: ApiOptions) {
       }
       const keys = passkeysFor(request);
       if (method === 'GET' && path === '/approve/data') {
-        const passkey = await store.stockPasskey(link.userRefHash);
+        const passkey = await store.stockPasskey(link.userRefHash, passkeyHostFor(request));
         send(response, 200, {
           terms,
           terms_hash: termsHash(terms),
           enrolled: passkey !== null,
           enrolled_at: passkey?.createdAt ?? null,
+          passkeys: await passkeysView(link.userRefHash, request),
           window_minutes: Math.round(APPROVAL_WINDOW_MS / 60_000),
           gas: gasView(terms.chain),
         });
+        return;
+      }
+      // Managing the passkeys on this account from the signed link: a passkey
+      // made on another domain is listed, and removed only after the person
+      // proves themselves with a passkey on this domain (step-up).
+      if (method === 'POST' && (path === '/approve/passkey/remove/options' || path === '/approve/passkey/remove/verify')) {
+        const here = passkeyHostFor(request);
+        const domain = String(body.domain ?? here).trim().toLowerCase();
+        const mine = await store.stockPasskeys(link.userRefHash);
+        const target = mine.find((passkey) => (passkey.rpId === '' ? here : passkey.rpId) === domain);
+        if (!target) throw new CommerceError('not_found', 'no passkey is saved for that address');
+        if (path === '/approve/passkey/remove/options') {
+          const options = await keys.approvalOptionsFor(link.userRefHash, `remove:${domain}`);
+          send(response, 200, { domain, ...options });
+          return;
+        }
+        const challengeId = String(body.challenge_id ?? '');
+        const answer = body.response as Record<string, unknown> | undefined;
+        if (!challengeId || !answer) throw new CommerceError('invalid_input', 'a challenge and its answer are required');
+        await keys.verifyApprovalFor(
+          link.userRefHash,
+          challengeId,
+          answer as never,
+          `remove:${domain}`,
+          'the passkey to remove changed since the page was opened; nothing was removed',
+        );
+        const removed = await store.removeStockPasskey(link.userRefHash, target.rpId, target.credentialId);
+        send(response, 200, { removed, domain, passkeys: await passkeysView(link.userRefHash, request) });
         return;
       }
       if (method === 'POST' && path === '/approve/passkey/options') {
@@ -2365,6 +2470,13 @@ export function createApiServer(options: ApiOptions) {
       return;
     }
 
+    // A browser page that is not one of ours gets the app, which shows its own
+    // "Nothing here" page: an unknown address is not an API call missing its key.
+    if (method === 'GET' && !path.startsWith('/v1/') && !path.startsWith('/mcp') && !path.startsWith('/.well-known/') && path !== '/healthz' && !path.startsWith('/console') && !path.startsWith('/oauth/') && String(request.headers.accept ?? '').includes('text/html')) {
+      if (web !== null) return sendShell(response);
+      throw new CommerceError('not_found', 'no such page');
+    }
+
     const developer = await authenticate(request);
     const client = clientOf(request);
     const caps = options.caps(developer.id);
@@ -2679,7 +2791,7 @@ export function createApiServer(options: ApiOptions) {
       notify(stored);
       send(response, 201, {
         ...orderView(stored, await cardApprovalNeeded(stored)),
-        paying: paymentModeStatement(stored.merchant, terms.mode),
+        paying: paymentModeStatement(stored.merchant, terms.mode, { genesis: isGenesisTerms(terms) }),
         checkout_url: productUrl,
         next_step: 'No approval page is opened for this order: call POST /v1/orders/:id/place-transfer to drive the store, place the order and hand back the account and order number to pay from their own bank.',
       });
@@ -2936,6 +3048,7 @@ export function createApiServer(options: ApiOptions) {
         if (!person) throw new CommerceError('invalid_input', 'pass user_ref so the passkey belongs to someone');
         const userRefHash = store.userRefHash(person, options.userSalt);
         const passkey = await store.stockPasskey(userRefHash);
+        const passkeys = await store.stockPasskeys(userRefHash);
         const link = passkeyLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash });
         send(response, 200, {
           url: link.url,
@@ -2943,7 +3056,9 @@ export function createApiServer(options: ApiOptions) {
           expires_at: link.expires_at,
           enrolled: passkey !== null,
           enrolled_at: passkey?.createdAt ?? null,
-          note: 'Open this link to create the passkey. It is what approves every payment and is required before a card can be saved; the model never holds it.',
+          // A passkey is made for one site: these are the domains that already have one.
+          domains: passkeys.map((entry) => entry.rpId).filter((domain) => domain !== ''),
+          note: 'Open this link to create the passkey, or to see and remove the passkeys this person has. It is what approves every payment and is required before a card can be saved; the model never holds it.',
         });
         return;
       }
@@ -3584,7 +3699,7 @@ export function createApiServer(options: ApiOptions) {
       if (ref.length === 0) throw new CommerceError('invalid_input', "pass user_ref= to read a person's stored card");
       const userRefHash = store.userRefHash(ref, options.userSalt);
       const stored = await store.vaultUser(userRefHash);
-      const limits = vaultPageLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
+      const limits = limitsLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at });
       // A ready Crossmint vault is the one that holds the card: the person's own
       // signed Crossmint card page is where they add a card or pick one of the
       // cards they saved, so that is the page_url they get — even when Agentcard
@@ -4114,9 +4229,9 @@ export function createApiServer(options: ApiOptions) {
         total_is_final: terms.totalIsFinal,
         payment_method: terms.paymentMethod,
         mode: terms.mode,
-        payment_modes: paymentModeChoices(terms.merchant, modes),
-        say_this: paymentModesLine(terms.merchant, modes),
-        paying: paymentModeStatement(terms.merchant, terms.mode),
+        payment_modes: paymentModeChoices(terms.merchant, modes, { genesis: isGenesisTerms(terms) }),
+        say_this: paymentModesLine(terms.merchant, modes, { genesis: isGenesisTerms(terms) }),
+        paying: paymentModeStatement(terms.merchant, terms.mode, { genesis: isGenesisTerms(terms) }),
         expires_at: new Date(terms.expiresAt).toISOString(),
       });
       return;
@@ -4223,7 +4338,7 @@ export function createApiServer(options: ApiOptions) {
         try {
           await store.useRepeatGrant(grant.id, at);
         } catch (error) {
-          await store.recordEvent(developer.id, created.id, { type: 'failed', actor: 'system' }, { now: at }).catch(() => undefined);
+          await store.recordEvent(developer.id, created.id, { type: 'failed', actor: 'system' }, { now: at, reason: error instanceof Error ? error.message : 'the repeat grant could not be used' }).catch(() => undefined);
           throw error;
         }
         stored = await store.recordEvent(developer.id, created.id, { type: 'approval_verified', actor: 'human' }, {
@@ -4253,7 +4368,7 @@ export function createApiServer(options: ApiOptions) {
       send(response, 201, {
         ...orderView(stored, await cardApprovalNeeded(stored)),
         payment_method: terms.paymentMethod,
-        paying: paymentModeStatement(stored.merchant, mode),
+        paying: paymentModeStatement(stored.merchant, mode, { genesis: isGenesisTerms(terms) }),
         ...(usedGrant === null
           ? {}
           : { repeat_grant: grantView(usedGrant, at) }),
@@ -4506,12 +4621,15 @@ export function createApiServer(options: ApiOptions) {
         });
       }
       const vault = options.vault;
-      // The person's own passkey over this order comes before any card is charged:
-      // the vault's approval covers the card, never the order. A cinema bank
-      // transfer is not a card order: its own refusal below points at the transfer.
-      if (vault?.enabled === true && order.approval === null) {
-        const earlyTerms = await store.quoteForOrder(developer.id, order.quoteId).catch(() => null);
-        const accountOrder = adapterFor(order.merchant)?.selfPays === true && earlyTerms?.paymentMethod === 'account';
+      // The person's own passkey over this order comes before any card is charged
+      // or a cinema's own payment page is opened (Genesis is handoff-only, vault
+      // or not). A cinema bank transfer is not a card order: its own refusal below
+      // points at the transfer.
+      const earlyTerms = await store.quoteForOrder(developer.id, order.quoteId).catch(() => null);
+      const earlyAdapter = adapterFor(order.merchant);
+      const earlyHandoff = earlyAdapter?.selfPays === true && earlyTerms !== null && earlyAdapter.handsOff?.(earlyTerms) === true;
+      if ((vault?.enabled === true || earlyHandoff) && order.approval === null) {
+        const accountOrder = earlyAdapter?.selfPays === true && earlyTerms?.paymentMethod === 'account';
         if (!accountOrder) requireOrderApproval(order, originOf(request), 'pay-card');
       }
       // Asking again answers the run already in flight rather than paying twice.
@@ -4608,13 +4726,15 @@ export function createApiServer(options: ApiOptions) {
           crossmintResume = true;
         }
       }
-      if (running && (running.status === 'paid' || (typeof running.approval_url === 'string' && !crossmintResume))) {
+      if (running && (running.status === 'paid' || typeof running.payment_url === 'string' || (typeof running.approval_url === 'string' && !crossmintResume))) {
         send(response, 200, {
           order_id: id,
           ...running,
           ...(typeof running.approval_url === 'string'
             ? { next_step: typeof running.next_step === 'string' ? running.next_step : 'Send this payment page to the person as a message of its own. They finish the card payment there; nothing is paid until they do.' }
-            : {}),
+            : typeof running.payment_url === 'string'
+              ? { next_step: typeof running.next_step === 'string' ? running.next_step : 'Send payment_url to the person as a message of its own: they pay on Genesis’s own payment page by card. Nothing is paid until they do.' }
+              : {}),
         });
         return;
       }
@@ -4760,7 +4880,7 @@ export function createApiServer(options: ApiOptions) {
             }
           }
           if (result.kind === 'failed') {
-            const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
+            const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at, reason: 'the card payment did not go through; nothing was charged' });
             notify(next);
           }
           // A Crossmint order intent waiting for the person's passkey has no
@@ -4791,10 +4911,15 @@ export function createApiServer(options: ApiOptions) {
           if (crossmintVault !== null && result.kind === 'pending' && typeof crossmintApprovalUrl === 'string' && terms !== null) {
             await holdQuoteForLink(developer.id, order, terms, at);
           }
+          // A cinema that hands its own payment page over (Genesis) returns that
+          // page as payment_url: the person pays there, nothing is charged here.
+          const handoffPage = handsOff && result.kind === 'pending' && typeof result.approvalUrl === 'string' && result.approvalUrl !== ''
+            ? result.approvalUrl
+            : undefined;
           cardPayments.set(id, {
             status: result.kind,
             card_transaction: result.transactionId,
-            ...(result.kind === 'pending' && crossmintApprovalUrl ? { approval_url: crossmintApprovalUrl } : {}),
+            ...(handoffPage !== undefined ? { payment_url: handoffPage } : result.kind === 'pending' && crossmintApprovalUrl ? { approval_url: crossmintApprovalUrl } : {}),
             ...(result.kind !== 'failed' && 'injection' in result ? { filled: result.injection.filled } : {}),
             // A store that hands out a delivery PIN states it after payment; it
             // belongs to the person, so it travels with the answer.
@@ -4802,11 +4927,13 @@ export function createApiServer(options: ApiOptions) {
             ...(result.merchantOrderRef ? { merchant_order_ref: result.merchantOrderRef } : {}),
             ...(selfPays && result.kind === 'pending'
               ? {
-                  next_step: vaultApprovalLink
-                    ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call pay_card with this order id again to pay the cinema. Nothing is paid before that.'
-                    : handsOff || (typeof result.approvalUrl === 'string' && result.approvalUrl !== '')
-                      ? 'Send this payment page link to the person as a message of its own. They confirm and pay there by card or bank transfer; nothing is paid until they do. Do not say it is paid until the order says paid.'
-                      : 'The cinema payment page has not confirmed the card yet. Call observe_order with this order id to read the payment page; never send the payment page link to the person.',
+                  next_step: handoffPage !== undefined
+                    ? 'Send payment_url to the person as a message of its own: they pay on Genesis’s own payment page by card. Nothing is paid until they do; do not say it is paid until the order says paid.'
+                    : vaultApprovalLink
+                      ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call pay_card with this order id again to pay the cinema. Nothing is paid before that.'
+                      : typeof result.approvalUrl === 'string' && result.approvalUrl !== ''
+                        ? 'Send this payment page link to the person as a message of its own. They confirm and pay there by card; nothing is paid until they do. Do not say it is paid until the order says paid.'
+                        : 'The cinema payment page has not confirmed the card yet. Call observe_order with this order id to read the payment page; never send the payment page link to the person.',
                 }
               : {}),
             ...(!selfPays && result.kind === 'pending' && vaultApprovalLink
@@ -4962,7 +5089,7 @@ export function createApiServer(options: ApiOptions) {
         terms = await store.quoteForOrder(developer.id, order.quoteId);
         if (terms === null) {
           if (order.status === 'awaiting_user') {
-            const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'system' }, { now: at }).catch(() => null);
+            const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'system' }, { now: at, reason: 'the quote expired before the order was paid' }).catch(() => null);
             if (failed) notify(failed);
           }
           throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
@@ -4999,7 +5126,7 @@ export function createApiServer(options: ApiOptions) {
         // The quote ran out before anything was paid: this order can no longer be
         // paid, so what it held against the person's caps is released.
         if (order.status === 'awaiting_user') {
-          const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'system' }, { now: at }).catch(() => null);
+          const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'system' }, { now: at, reason: 'the quote expired before the order was paid' }).catch(() => null);
           if (failed) notify(failed);
         }
         throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
@@ -5210,7 +5337,7 @@ export function createApiServer(options: ApiOptions) {
           // more will be paid for it, so what it held against the person's caps is
           // released. Only an outcome the store is still deciding keeps its hold.
           if (order.status === 'awaiting_user' && !(error instanceof CommerceError && error.code === 'outcome_unknown')) {
-            const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at }).catch(() => null);
+            const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at, reason: error instanceof Error ? error.message : 'the store did not place the order' }).catch(() => null);
             if (failed) notify(failed);
           }
           throw error;
@@ -5268,7 +5395,7 @@ export function createApiServer(options: ApiOptions) {
               });
               notify(next);
             } else {
-              const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: now() });
+              const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: now(), reason: 'the vault did not approve the payment; nothing was charged' });
               notify(next);
             }
           } catch {
@@ -5380,7 +5507,7 @@ export function createApiServer(options: ApiOptions) {
         }
         if (outcome === 'failed') {
           await store.recordPayout(developer.id, id, { ...prior, status: 'failed', updatedAt: at }, at);
-          const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
+          const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at, reason: 'the payout rail refused the transfer; nothing was paid' });
           notify(next);
           send(response, 200, {
             order_id: id,
@@ -5437,7 +5564,7 @@ export function createApiServer(options: ApiOptions) {
           notify(next);
         }
         if (result.status === 'failed') {
-          const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at });
+          const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at, reason: 'the payout rail refused the transfer; nothing was paid' });
           notify(next);
         }
         send(response, 200, {
@@ -5600,7 +5727,9 @@ export function createApiServer(options: ApiOptions) {
             status_url: driven.placed.statusUrl,
             payment_url: driven.handoff.url,
             confirmed: driven.placed.confirmed,
-            next_step: 'Send this payment page link to the person as a message of its own. They confirm and pay there by card or bank transfer; nothing is paid until they do. Do not say it is paid until the order says paid.',
+            next_step: isGenesisTerms(terms)
+              ? 'Send payment_url to the person as a message of its own: they pay on Genesis’s own payment page by card. Nothing is paid until they do; do not say it is paid until the order says paid.'
+              : 'Send this payment page link to the person as a message of its own. They confirm and pay there by card or bank transfer; nothing is paid until they do. Do not say it is paid until the order says paid.',
           });
           return;
         }

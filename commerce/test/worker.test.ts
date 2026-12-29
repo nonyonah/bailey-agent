@@ -392,9 +392,66 @@ describe('the worker', async () => {
     const heldBefore = (await store.spend(developerId, 'NGN'))[0]?.units ?? 0;
     const report = await worker.tick();
     assert.ok(report.expired >= 1);
-    assert.equal((await store.order(developerId, created.id)).status, 'failed');
+    const expired = await store.order(developerId, created.id);
+    assert.equal(expired.status, 'failed');
+    assert.match(String(expired.failureReason), /waited too long for payment/, 'the closed order says why');
     const heldAfter = (await store.spend(developerId, 'NGN'))[0]?.units ?? 0;
     assert.equal(heldAfter, heldBefore - 500_000, 'the hold is released');
+  });
+
+  it('keeps a card order waiting on the person’s passkey approval for the day its link lives', async () => {
+    const rail = new StubRail();
+    let at = Date.now();
+    const worker = new Worker({ store, registry, userSalt, rail: () => rail, now: () => at });
+    const created3hAgo = at - 3 * 60 * 60_000;
+    const quoteId = `qte_${'e'.repeat(24)}`;
+    // The approval link holds the quote for a day: the order it belongs to lives as long.
+    await store.rememberQuote(developerId, quoteId, {
+      merchant: 'cinema',
+      itemId: 'cinema:viva:enugu',
+      title: 'Viva Enugu. The Angry Birds Movie 3.',
+      quantity: 1,
+      unitPrice: naira('5000.00'),
+      subtotal: naira('5000.00'),
+      fees: { delivery: { currency: 'NGN', units: 0 }, service: { currency: 'NGN', units: 0 }, other: [] },
+      total: naira('5000.00'),
+      totalIsFinal: false,
+      paymentMethod: 'card',
+      mode: 'handoff',
+      delivery: { summary: 'Ada Okonkwo', targetHash: 'h'.repeat(43) },
+      createdAt: created3hAgo,
+      expiresAt: at + 21 * 60 * 60_000,
+    }, created3hAgo);
+    const created = await store.createOrder(
+      {
+        developerId,
+        merchant: 'cinema',
+        quoteId,
+        termsHash: 'c'.repeat(43),
+        title: 'Viva Enugu. The Angry Birds Movie 3.',
+        quantity: 1,
+        total: naira('5000.00'),
+        maxSpend: naira('5000.00'),
+        userRefHash,
+        idempotencyKey: `approval-pending-${Math.random().toString(36).slice(2)}`,
+        city: 'Lagos',
+        device: 'desktop',
+      },
+      caps,
+      created3hAgo,
+    );
+    await store.recordEvent(developerId, created.id, { type: 'approval_opened', actor: 'system' }, { now: created3hAgo });
+    // Three hours on, past the two-hour unpaid TTL, the link is still good: the
+    // order is kept rather than failed under the person's approval page.
+    await worker.tick();
+    assert.equal((await store.order(developerId, created.id)).status, 'awaiting_user', 'an order waiting on approval is not expired at two hours');
+
+    // A day on, the link has run out and the order is closed with its reason.
+    at = created3hAgo + 25 * 60 * 60_000;
+    await worker.tick();
+    const closed = await store.order(developerId, created.id);
+    assert.equal(closed.status, 'failed');
+    assert.match(String(closed.failureReason), /waited too long for payment/);
   });
 });
 

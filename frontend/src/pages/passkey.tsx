@@ -1,22 +1,37 @@
-import { startRegistration } from "@simplewebauthn/browser";
+import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
 import { useCallback, useEffect, useState } from "react";
 import { FlowButton, FlowButtons, FlowCard, FlowDone, FlowProblem } from "@/flow/parts";
 import { FlowShell } from "@/flow/shell";
 
 /**
- * Passkey setup on its own: the one page a person can be sent before any transfer
- * exists, so they enrol once and every later approval is a tap.
+ * Passkey setup and management: the one page a person is sent to create their
+ * passkey, and to see and remove the passkeys they already have.
  *
- * It takes the same signed link an approval does, because the server signs who
- * the passkey belongs to and for how long the link is good.
+ * A passkey is made for one site (its domain): one made on one address works
+ * there and nowhere else. So this page creates a passkey for the address it is
+ * opened on, lists the passkeys saved on other addresses beside it, and removes
+ * one only after the person confirms with a passkey on this address.
  */
 type Stage = "loading" | "closed" | "ready" | "working" | "done" | "later";
 
+interface PasskeyEntry {
+  domain: string;
+  created_at: number;
+  current: boolean;
+}
+
+const day = (stamp: number) =>
+  new Date(stamp).toLocaleDateString("en-GB", { dateStyle: "medium" });
+
 export function PasskeyPage() {
-  const [stage, setStage] = useState<Stage>("ready");
+  const [stage, setStage] = useState<Stage>("loading");
   const [problem, setProblem] = useState<string | null>(null);
-  const [alreadyEnrolled, setAlreadyEnrolled] = useState<number | null>(null);
+  const [enrolledAt, setEnrolledAt] = useState<number | null>(null);
+  const [passkeys, setPasskeys] = useState<PasskeyEntry[]>([]);
+  const [removing, setRemoving] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState<string | null>(null);
   const query = window.location.search;
+  const here = window.location.hostname.toLowerCase();
 
   useEffect(() => {
     document.title = "Create your passkey";
@@ -27,41 +42,43 @@ export function PasskeyPage() {
     return () => robots.remove();
   }, []);
 
+  const load = useCallback(async (live: () => boolean) => {
+    try {
+      const response = await fetch(`/approve/data${query}`, { headers: { accept: "application/json" } });
+      const body = (await response.json()) as {
+        enrolled?: boolean;
+        enrolled_at?: number | null;
+        passkeys?: PasskeyEntry[];
+        message?: string;
+      };
+      if (!live()) return;
+      if (!response.ok) {
+        setProblem(body.message ?? "This link no longer opens.");
+        setStage("closed");
+        return;
+      }
+      setPasskeys(body.passkeys ?? []);
+      setEnrolledAt(body.enrolled_at ?? null);
+      setStage(body.enrolled ? "done" : "ready");
+    } catch {
+      if (live()) {
+        setProblem("Bailey could not be reached. Try again in a moment.");
+        setStage("closed");
+      }
+    }
+  }, [query]);
+
   useEffect(() => {
     let live = true;
-    void (async () => {
-      try {
-        const response = await fetch(`/approve/data${query}`, { headers: { accept: "application/json" } });
-        const body = (await response.json()) as { enrolled?: boolean; enrolled_at?: number | null; message?: string };
-        if (!live) return;
-        if (!response.ok) {
-          setProblem(body.message ?? "This link no longer opens.");
-          setStage("closed");
-          return;
-        }
-        if (body.enrolled) {
-          setAlreadyEnrolled(body.enrolled_at ?? null);
-          setStage("done");
-          return;
-        }
-        setStage("ready");
-      } catch {
-        if (live) {
-          setProblem("Bailey could not be reached. Try again in a moment.");
-          setStage("closed");
-        }
-      }
-    })();
+    void load(() => live);
     return () => {
       live = false;
     };
-  }, [query]);
+  }, [load]);
 
-  const enroll = useCallback(async () => {
-    setStage("working");
-    setProblem(null);
+  const link = useCallback(() => {
     const params = new URLSearchParams(query);
-    const link = {
+    return {
       u: params.get("u"),
       until: params.get("until"),
       sig: params.get("sig"),
@@ -70,11 +87,16 @@ export function PasskeyPage() {
       to: params.get("to"),
       amount: params.get("amount"),
     };
+  }, [query]);
+
+  const enroll = useCallback(async () => {
+    setStage("working");
+    setProblem(null);
     try {
       const asked = await fetch("/approve/passkey/options", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ kind: "register", ...link }),
+        body: JSON.stringify({ kind: "register", ...link() }),
       });
       const body = (await asked.json()) as { challengeId?: string; options?: never; message?: string };
       if (!asked.ok || !body.challengeId || !body.options) {
@@ -86,7 +108,7 @@ export function PasskeyPage() {
       const verified = await fetch("/approve/passkey/verify", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ kind: "register", challenge_id: body.challengeId, response, ...link }),
+        body: JSON.stringify({ kind: "register", challenge_id: body.challengeId, response, ...link() }),
       });
       const answer = (await verified.json()) as { enrolled?: boolean; message?: string };
       if (!verified.ok) {
@@ -95,17 +117,110 @@ export function PasskeyPage() {
         return;
       }
       setStage("done");
+      await load(() => true);
     } catch (error) {
       const dismissed = error instanceof Error && error.name === "NotAllowedError";
       setProblem(dismissed ? "The passkey prompt was dismissed." : "The passkey could not be set up.");
       setStage("ready");
     }
-  }, [query]);
+  }, [link, load]);
 
-  const closeable = stage === "ready" || stage === "working";
+  const remove = useCallback(async (domain: string) => {
+    setRemoving(domain);
+    setProblem(null);
+    try {
+      const asked = await fetch("/approve/passkey/remove/options", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ domain, ...link() }),
+      });
+      const body = (await asked.json()) as { challengeId?: string; options?: never; message?: string };
+      if (!asked.ok || !body.challengeId || !body.options) {
+        setProblem(body.message ?? "Removing that passkey could not start.");
+        setRemoving(null);
+        return;
+      }
+      const response = await startAuthentication({ optionsJSON: body.options });
+      const verified = await fetch("/approve/passkey/remove/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ domain, challenge_id: body.challengeId, response, ...link() }),
+      });
+      const answer = (await verified.json()) as { removed?: boolean; passkeys?: PasskeyEntry[]; message?: string };
+      if (!verified.ok) {
+        setProblem(answer.message ?? "That passkey could not be removed.");
+        setRemoving(null);
+        return;
+      }
+      setPasskeys(answer.passkeys ?? []);
+      setConfirming(null);
+      setRemoving(null);
+      if (domain === here) {
+        setEnrolledAt(null);
+        setStage("ready");
+      }
+    } catch (error) {
+      const dismissed = error instanceof Error && error.name === "NotAllowedError";
+      setProblem(dismissed ? "The passkey prompt was dismissed." : "That passkey could not be removed.");
+      setRemoving(null);
+    }
+  }, [here, link]);
+
+  const others = passkeys.filter((entry) => !entry.current);
+  const closeable = stage === "ready" || stage === "working" || stage === "done";
+
+  const list = (removable: boolean) =>
+    passkeys.length > 0 ? (
+      <div className="flow-section">
+        <span className="flow-label">Passkeys on this account</span>
+        <div className="flow-cards">
+          {passkeys.map((entry) => (
+            <div className="flow-card-item" key={entry.domain}>
+              <div className="flow-card-row">
+                <div className="flow-card-info">
+                  <span className="flow-card-name">
+                    {entry.domain}
+                    {entry.current ? <span className="flow-tag">This address</span> : null}
+                  </span>
+                  <span className="flow-card-meta">Added {day(entry.created_at)}</span>
+                </div>
+                {removable ? (
+                  confirming === entry.domain ? (
+                    <div className="flow-menu-actions">
+                      <FlowButton
+                        variant="danger"
+                        size="small"
+                        busy={removing === entry.domain}
+                        onClick={() => void remove(entry.domain)}
+                      >
+                        Remove
+                      </FlowButton>
+                      <FlowButton
+                        variant="quiet"
+                        size="small"
+                        disabled={removing !== null}
+                        onClick={() => setConfirming(null)}
+                      >
+                        Keep
+                      </FlowButton>
+                    </div>
+                  ) : (
+                    <FlowButton variant="quiet" size="small" disabled={removing !== null} onClick={() => setConfirming(entry.domain)}>
+                      Remove
+                    </FlowButton>
+                  )
+                ) : null}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    ) : null;
 
   return (
     <FlowShell dismissible={closeable} onDismiss={() => setStage("later")}>
+      {stage === "loading" ? <FlowCard title="Your passkey" lede="Checking this address…" /> : null}
+
       {stage === "closed" ? <FlowCard title="This link is closed" lede={problem ?? "Ask your assistant for a fresh one."} /> : null}
 
       {stage === "ready" ? (
@@ -114,12 +229,19 @@ export function PasskeyPage() {
           lede="Create a passkey with your fingerprint, Face ID or screen lock. It is what approves every payment — no password needed."
         >
           {problem ? <FlowProblem>{problem}</FlowProblem> : null}
+          {others.length > 0 ? (
+            <p className="flow-help">
+              You already have a passkey on {others.map((entry) => entry.domain).join(", ")}. A passkey only works on the address it
+              was made on, so create one for this address too.
+            </p>
+          ) : null}
           <FlowButtons>
             <FlowButton onClick={() => void enroll()}>Create your passkey</FlowButton>
             <FlowButton variant="quiet" onClick={() => setStage("later")}>
               Maybe later
             </FlowButton>
           </FlowButtons>
+          {list(false)}
           <p className="flow-foot">One time, on this device. It never leaves your device — only the fact that it exists.</p>
         </FlowCard>
       ) : null}
@@ -135,12 +257,18 @@ export function PasskeyPage() {
       ) : null}
 
       {stage === "done" ? (
-        <FlowCard title="Passkey is ready" lede="Your fingerprint, Face ID or screen lock now approves your payments.">
-          <FlowDone title={alreadyEnrolled ? "Passkey already set up" : "Passkey set up"}>
-            {alreadyEnrolled
-              ? `This device was set up on ${new Date(alreadyEnrolled).toLocaleDateString("en-GB", { dateStyle: "medium" })}. Nothing else to do.`
+        <FlowCard
+          title="Passkey is ready"
+          lede="Your fingerprint, Face ID or screen lock now approves your payments on this address."
+        >
+          {problem ? <FlowProblem>{problem}</FlowProblem> : null}
+          <FlowDone title={enrolledAt && enrolledAt < Date.now() - 60_000 ? "Passkey already set up" : "Passkey set up"}>
+            {enrolledAt && enrolledAt < Date.now() - 60_000
+              ? `This address was set up on ${day(enrolledAt)}. Nothing else to do.`
               : "Nothing else to do here. Your assistant can ask for an approval whenever it needs one."}
           </FlowDone>
+          {list(true)}
+          <p className="flow-help">Removing a passkey asks for a passkey on this address first. Keep at least one you can reach.</p>
           <FlowButtons>
             <FlowButton variant="quiet" onClick={() => window.close()}>
               Close this page

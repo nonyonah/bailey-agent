@@ -171,28 +171,46 @@ export class KongaWebApi {
         return [];
       }
       return (Array.isArray(listed) ? listed : []).flatMap((entry) => {
-        const product = asRecord(entry);
-        const sku = asNumber(product.sku);
-        const name = asString(product.name);
-        if (sku === null || name === '') return [];
-        const slug = asString(product.url_key);
-        const stock = asRecord(product.stock);
-        return [
-          {
-            sku,
-            name,
-            brand: asString(product.brand),
-            // What it sells at: the special price when the store states one.
-            price: naira(product.special_price) ?? naira(product.price),
-            url: slug === '' ? `${this.#web}/product/${sku}` : `${this.#web}/product/${slug}`,
-            image: asString(product.image_thumbnail),
-            inStock: stock.in_stock !== false,
-            seller: asString(asRecord(product.seller).name),
-          },
-        ];
+        const product = this.#listedProduct(asRecord(entry));
+        return product === null ? [] : [product];
       });
     }
     return [];
+  }
+
+  /** One product as the store's own search payload or product field states it. */
+  #listedProduct(product: Record<string, unknown>): KongaWebProduct | null {
+    const sku = asNumber(product.sku);
+    const name = asString(product.name);
+    if (sku === null || name === '') return null;
+    const slug = asString(product.url_key);
+    const stock = asRecord(product.stock);
+    return {
+      sku,
+      name,
+      brand: asString(product.brand),
+      // What it sells at: the special price when the store states one.
+      price: naira(product.special_price) ?? naira(product.price),
+      url: slug === '' ? `${this.#web}/product/${sku}` : `${this.#web}/product/${slug}`,
+      image: asString(product.image_thumbnail),
+      inStock: stock.in_stock !== false,
+      seller: asString(asRecord(product.seller).name),
+    };
+  }
+
+  /**
+   * One product by its Konga id, read from the same product field the product
+   * page asks for. Null when the store no longer lists it.
+   */
+  async product(productId: number): Promise<KongaWebProduct | null> {
+    const body = await this.#post(`{ product(product_id: ${productId}) { sku name brand price special_price url_key image_thumbnail stock { in_stock } seller { name } } }`);
+    const said = (body.errors ?? []).map((error) => asString(error.message)).filter((message) => message !== '');
+    if (said.length > 0) {
+      throw new CommerceError('store_unavailable', `Konga did not state that product: ${said[0]}`, { errors: said });
+    }
+    const product = body.data?.product;
+    if (product === null || typeof product !== 'object') return null;
+    return this.#listedProduct(asRecord(product));
   }
 
   /** Put a line in the store's cart, which it keeps for a guest as well as an account. */
@@ -226,7 +244,7 @@ export class KongaWebApi {
     );
   }
 
-  async #graphql(query: string, field: string): Promise<KongaWebCart> {
+  async #post(query: string): Promise<{ status: number; data?: Record<string, unknown>; errors?: Array<{ message?: string }> }> {
     const response = await this.#fetch(`${this.#api}/v1/graphql`, {
       method: 'POST',
       headers: {
@@ -244,12 +262,17 @@ export class KongaWebApi {
       data?: Record<string, unknown>;
       errors?: Array<{ message?: string }>;
     };
+    return { status: response.status, ...body };
+  }
+
+  async #graphql(query: string, field: string): Promise<KongaWebCart> {
+    const body = await this.#post(query);
     const said = (body.errors ?? []).map((error) => asString(error.message)).filter((message) => message !== '');
     const cart = asRecord(body.data?.[field]);
     const id = asNumber(cart.cart_id);
     if (id === null) {
-      throw new CommerceError('store_unavailable', `Konga refused the cart: ${said[0] ?? `it answered ${response.status}`}`, {
-        status: response.status,
+      throw new CommerceError('store_unavailable', `Konga refused the cart: ${said[0] ?? `it answered ${body.status}`}`, {
+        status: body.status,
         errors: said,
       });
     }

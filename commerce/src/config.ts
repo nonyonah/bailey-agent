@@ -430,13 +430,9 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   // Genesis's card payment runs through Crossmint when it is configured (its own
   // booking steps sit behind a bot wall); the adapter is registered below.
   let crossmintAdapter: CrossmintAdapter | null = null;
-  // Only a ready Crossmint vault pays a Genesis card order: with the server key
-  // alone (no vault keys) the browser review-basket handoff stays the card path.
-  const crossmintForCinema = () =>
-    crossmintAdapter !== null && crossmintAdapter.vault.enabled && crossmintAdapter.vault.id === 'crossmint'
-      ? crossmintAdapter
-      : null;
-  registry.register(new CinemaAdapter({ provider, crossmint: crossmintForCinema }));
+  // Genesis is handoff-only: its card is paid on Genesis's own payment page, never
+  // with the vault card, so the cinema adapter takes no Crossmint checkout.
+  registry.register(new CinemaAdapter({ provider }));
   // Hotels, flights and the rest of travel are opencommerce. Booking.com is not used.
   // Flights stay there until a Wakanow API key arrives.
   // The page adapter is not registered: its search never returned a fare, and a

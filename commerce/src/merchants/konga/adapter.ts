@@ -47,6 +47,7 @@ import {
   parseCart,
   parseProduct,
   type KongaCard,
+  type KongaProduct,
   type PageInspection,
   type RawCard,
   type RawCart,
@@ -318,6 +319,34 @@ export class KongaAdapter implements MerchantAdapter {
           observed_url: observed.url,
           challenge: observed.challenge,
         });
+      }
+      // The drawn page stated no product panel. Ask the store's own product
+      // field — the same one the page fetches for itself — before giving up: a
+      // listing whose page never draws can still be on the shelf.
+      const sku = kongaSkuOf(itemId);
+      if (sku !== null) {
+        const listed = await this.#api().product(sku).catch(() => undefined);
+        if (listed === null) {
+          throw new CommerceError('not_found', 'this Konga listing is no longer on the store', {
+            item: itemId,
+            say_this: 'This Konga listing is no longer on the store. Search Konga again for another listing; do not quote a price for it.',
+            ask: 'This Konga listing is no longer on the store. Search Konga again for another listing.',
+          });
+        }
+        if (listed !== undefined && listed.price !== null) {
+          const product: KongaProduct = {
+            id: itemId,
+            title: listed.name,
+            price: listed.price,
+            wasPrice: null,
+            image: listed.image,
+            url: listed.url,
+            available: listed.inStock,
+            delivery: null,
+          };
+          await run.audit('product_read_api', { item: itemId, price: product.price.units, available: product.available });
+          return product;
+        }
       }
       throw new CommerceError('store_unavailable', 'this Konga page did not state a price');
     }

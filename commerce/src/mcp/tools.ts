@@ -162,7 +162,7 @@ export const schemas = {
   },
   quote: {
     description:
-      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. A crossmint: item is any store’s page link — a product, a Booking.com or Expedia hotel page, a Wakanow or airline flight page, or any other store the person names: pass crossmint:<url> directly, with the delivery address (and the email and phone the person gave), and the quote answers with the store’s own checkout total and the questions the store still asks. When the store asks questions, ask the person for the answers and quote again with answers { \"field\": \"answer\" } — the same item, delivery and answers; never invent an answer. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. For a cinema, pass the branch they picked as item_id, plus showing (film, date, time, tickets, ticket type, snack) and guest (first name, last name, email, phone). Show that summary and wait for their yes, then ask how they want to pay: for Viva, card or bank transfer (pass payment_method card or account); for Genesis, card only — Genesis cannot be paid by bank transfer from here, so pass payment_method card. Never choose for them. For a hotel on opencommerce, pass the guest and any special request they gave. Every one of those was asked of the person. Never invent a name, email, phone, date, time, or price. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code). When the quote stops asking for one of them, ask the person for it and quote again with it in the address.',
+      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. A crossmint: item is any store’s page link — a product, a Booking.com or Expedia hotel page, a Wakanow or airline flight page, or any other store the person names: pass crossmint:<url> directly, with the delivery address (and the email and phone the person gave), and the quote answers with the store’s own checkout total and the questions the store still asks. When the store asks questions, ask the person for the answers and quote again with answers { \"field\": \"answer\" } — the same item, delivery and answers; never invent an answer. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. For a cinema, pass the branch they picked as item_id, plus showing (film, date, time, tickets, ticket type, snack) and guest (first name, last name, email, phone). Show that summary and wait for their yes, then ask how they want to pay: for Viva, card or bank transfer (pass payment_method card or account); for Genesis, card only: you pay on Genesis’s own payment page by card — Genesis takes no bank transfer here, so pass payment_method card. Never choose for them. For a hotel on opencommerce, pass the guest and any special request they gave. Every one of those was asked of the person. Never invent a name, email, phone, date, time, or price. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code). When the quote stops asking for one of them, ask the person for it and quote again with it in the address.',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to quote, unless items names a basket.'),
       items: z
@@ -236,7 +236,7 @@ export const schemas = {
   },
   buy: {
     description:
-      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat. A flight needs the same traveler the airline asks for on the quote; pass it here as well so the seat prices and books for that person. A cinema needs the same showing and guest the quote used, or the quote_id from quote so nothing is asked again: for Viva, card is approved with a passkey on the approval link first, then the vault card is filled into the cinema\'s own payment page, and account (bank transfer) opens no approval page and returns the bank account details that page states; for Genesis, card is paid with the card in the vault, and bank transfer is not available. A hotel needs the same guest and special request. When the store’s checkout asked questions, pass the same answers here (or the quote_id) so the checkout is answered before it is placed. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code).',
+      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat. A flight needs the same traveler the airline asks for on the quote; pass it here as well so the seat prices and books for that person. A cinema needs the same showing and guest the quote used, or the quote_id from quote so nothing is asked again: for Viva, card is approved with a passkey on the approval link first, then the vault card is filled into the cinema\'s own payment page, and account (bank transfer) opens no approval page and returns the bank account details that page states; for Genesis, card is paid on Genesis’s own payment page: after the person approves with their passkey, buy returns payment_url — send it to them and they pay there by card; Genesis takes no bank transfer and the vault card is never used. A hotel needs the same guest and special request. When the store’s checkout asked questions, pass the same answers here (or the quote_id) so the checkout is answered before it is placed. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code).',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to buy, unless items names a basket.'),
       quote_id: z
@@ -381,7 +381,7 @@ export const schemas = {
   },
   place_transfer: {
     description:
-      'After the person approved a store order: drive the store\'s own checkout, place the order and return the bank, account number, amount and order number. Placing pays nothing — the person sends the money from their own bank with that number. For a Viva cinema, it creates the booking and returns the bank account the cinema\'s own payment page states; send those details to the person and never the payment page link. Genesis cannot be paid by bank transfer from here: for Genesis use pay_card (paid with the card in the vault).',
+      'After the person approved a store order: drive the store\'s own checkout, place the order and return the bank, account number, amount and order number. Placing pays nothing — the person sends the money from their own bank with that number. For a Viva cinema, it creates the booking and returns the bank account the cinema\'s own payment page states; send those details to the person and never the payment page link. For Genesis it opens the review basket and returns it as payment_url: send it to the person, who pays on Genesis\'s own payment page by card. Genesis takes no bank transfer.',
     inputSchema: z.object({
       order_id: z.string().min(1).max(64),
       delivery: deliverySchema,
@@ -398,7 +398,7 @@ export const schemas = {
   },
   pay_card: {
     description:
-      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid. For a Viva cinema, it creates the booking and fills the vault card into the cinema\'s own payment page; the vault approval link, when one is returned, is the only link to send. For Genesis it pays with the card in the vault: the booking is made and paid by the card, and the order reads paid when it does.',
+      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid. For a Viva cinema, it creates the booking and fills the vault card into the cinema\'s own payment page; the vault approval link, when one is returned, is the only link to send. For Genesis it is handoff-only: after the person\'s passkey approval, pay_card opens the booking to Genesis\'s own payment page and returns it as payment_url for the person to pay there by card; the vault card is never filled into Genesis, and nothing is paid until the order says paid.',
     inputSchema: z.object({
       order_id: z.string().min(1).max(64),
       user_ref: z.string().min(1).max(256).optional().describe('The person the order belongs to, when this service serves more than one.'),
@@ -520,7 +520,7 @@ export const schemas = {
   },
   passkey_link: {
     description:
-      'Give the person a link where they create their passkey, or say they already have one. The passkey is what approves every card charge, transfer or stock buy, and a card cannot be saved without one; it lives on this service’s own domain, so it works whichever client the person is talking through. Send the link as a message of its own and let them complete it themselves: never enrol for them and never ask for a code.',
+      'Give the person a link where they create their passkey, or manage the ones they have. The passkey is what approves every card charge, transfer or stock buy, and a card cannot be saved without one. A passkey is made for one site (its domain): enrolled says whether this person has any passkey, domains lists the domains that already have one, and the page creates another on the domain it is opened on. The link also lists their passkeys and lets them remove one after confirming with a passkey (step-up). Send the link as a message of its own and let them complete it themselves: never enrol for them and never ask for a code.',
     inputSchema: z.object({
       user_ref: z.string().min(1).max(200).optional().describe('Who this is for. Omit when the client is already signed in as them.'),
     }),
@@ -832,7 +832,7 @@ export function createToolHandlers(options: {
                       ask: 'Which cinema, which film, which date and time, which ticket types and how many of each, and which snacks and how many of each? One of each is fine. None is an answer for snacks. Then ask first name, last name, email and phone. Do not fill any of those yourself.',
                       items: found.items.map((item) => ({ item_id: item.id, title: item.title })),
                       next_step:
-                        'If a line names a film and a time, state it. That is this week\'s schedule. Do not add a film or a time that is not listed. When they pick one, ask the ticket types and how many of each, and the snacks and how many of each. One of each is fine. None is an answer for snacks. Then ask first name, last name, email and phone. Show that summary and wait for their yes. Then ask how they want to pay: for Viva, card or the account on the Nomba page the cinema opened (card is filled by the vault, including the CVV; account is the details on that page, not one you invent); for Genesis, card only — Genesis cannot be paid by bank transfer from here, and card is paid with the card in the vault. Never ask for a card in chat. Watch until paid or unsuccessful and say which. The only link you send is approval_url when they pay by card.',
+                        'If a line names a film and a time, state it. That is this week\'s schedule. Do not add a film or a time that is not listed. When they pick one, ask the ticket types and how many of each, and the snacks and how many of each. One of each is fine. None is an answer for snacks. Then ask first name, last name, email and phone. Show that summary and wait for their yes. Then ask how they want to pay: for Viva, card or the account on the Nomba page the cinema opened (card is filled by the vault, including the CVV; account is the details on that page, not one you invent); for Genesis, card only: the person pays on Genesis\'s own payment page by card — Bailey sends that page after their passkey approval; Genesis takes no bank transfer and the vault card is not used. Never ask for a card in chat. Watch until paid or unsuccessful and say which. The only link you send is approval_url (or payment_url for Genesis) when they pay by card.',
                     }
                   : travel
                     ? {
@@ -1106,13 +1106,16 @@ export function createToolHandlers(options: {
         const paid = await settleCard(input.order_id, await options.client.payCard(input.order_id, ownerRef(input.user_ref)));
         const orderPin = paid.order_pin ?? undefined;
         const approvalUrl = paid.approval_url ?? undefined;
+        const paymentUrl = paid.payment_url ?? undefined;
         if (approvalUrl !== undefined) await options.deliverLink?.({ orderId: input.order_id, url: approvalUrl });
+        if (paymentUrl !== undefined) await options.deliverLink?.({ orderId: input.order_id, url: paymentUrl });
         const addCardUrl = paid.add_card_url ?? undefined;
         if (addCardUrl !== undefined) await options.deliverLink?.({ orderId: input.order_id, url: addCardUrl });
         return ok({
           ...paid,
           ...(orderPin === undefined ? {} : { order_pin: orderPin }),
           ...(approvalUrl === undefined ? {} : { approval_url: approvalUrl }),
+          ...(paymentUrl === undefined ? {} : { payment_url: paymentUrl }),
           ...(addCardUrl === undefined ? {} : { add_card_url: addCardUrl }),
           next_step: paid.status === 'paying'
             ? 'The card is paying the store. Call pay_card again with this order id in a few seconds; do not tell the person it is paid until it says paid.'
@@ -1121,9 +1124,11 @@ export function createToolHandlers(options: {
                 ? `The vault card paid the store and the order is placed. Give the person their order PIN, ${orderPin}, with the confirmation — the rider asks for it at the door.`
                 : 'The vault card paid the store. Read the order to see it placed, and do not say the money moved until the order says paid.'
               : paid.status === 'pending'
-                ? (paid.next_step ?? (addCardUrl !== undefined
-                    ? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_card with this order id again to pay the store.'
-                    : 'Send this payment page to the person as a message of its own. They finish the card payment there; nothing is paid until they do.'))
+                ? (paid.next_step ?? (paymentUrl !== undefined
+                    ? 'Send payment_url to the person as a message of its own: they pay on Genesis’s own payment page by card. Nothing is paid until they do; do not say it is paid until the order says paid.'
+                    : addCardUrl !== undefined
+                      ? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_card with this order id again to pay the store.'
+                      : 'Send this payment page to the person as a message of its own. They finish the card payment there; nothing is paid until they do.'))
                 : 'The card payment failed. Say so plainly, name the reason, and do not claim the order is placed.',
         });
       } catch (error) {
@@ -1503,19 +1508,24 @@ export function createToolHandlers(options: {
           }
           const byMerchant = await options.client.payCard(order.order_id, who(input.user_ref));
           const cardApproval = byMerchant.approval_url ?? undefined;
-          if (cardApproval !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: cardApproval });
+          const paymentUrl = byMerchant.payment_url ?? undefined;
+          const linkToSend = paymentUrl ?? cardApproval;
+          if (linkToSend !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: linkToSend });
           const orderPin = byMerchant.order_pin ?? undefined;
           return ok({
             ...order,
             ...byMerchant,
             ...(cardApproval === undefined ? {} : { approval_url: cardApproval }),
+            ...(paymentUrl === undefined ? {} : { payment_url: paymentUrl }),
             ...(orderPin === undefined ? {} : { order_pin: orderPin }),
             next_step: byMerchant.status === 'paying'
               ? 'The card is paying the cinema on its own payment page. Call pay_card with this order id in a few seconds to read the outcome; do not tell the person it is paid until it says paid.'
               : byMerchant.status === 'paid'
                 ? 'The vault card paid the cinema and the booking is placed. Give the person the booking number and say the cinema will send the tickets; do not promise a time the cinema did not give.'
                 : byMerchant.status === 'pending'
-                  ? (byMerchant.next_step ?? 'The cinema payment page has not confirmed the card yet. Call observe_order with this order id to read the payment page; never send the payment page link to the person.')
+                  ? (paymentUrl !== undefined
+                      ? (byMerchant.next_step ?? 'Send payment_url to the person as a message of its own: they pay on Genesis’s own payment page by card. Nothing is paid until they do; do not say it is paid until the order says paid.')
+                      : (byMerchant.next_step ?? 'The cinema payment page has not confirmed the card yet. Call observe_order with this order id to read the payment page; never send the payment page link to the person.'))
                   : 'The card payment failed. Say so plainly, name the reason, and do not claim the booking is placed.',
           });
         }

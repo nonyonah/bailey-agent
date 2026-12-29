@@ -87,6 +87,7 @@ export async function reconcileOrder(
     current = await options.store.recordEvent(developerId, orderId, { type: step.type, actor: step.actor }, {
       now: at,
       ...(step.type === 'merchant_confirmed' && observed.receipt ? { receipt: observed.receipt } : {}),
+      ...(step.type === 'failed' ? { reason: observed.detail ?? 'the merchant reported the order failed' } : {}),
     });
     if (step.usage) {
       await options.store.recordUsage(

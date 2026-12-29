@@ -37,6 +37,7 @@ interface PageData {
   terms_hash: string;
   enrolled: boolean;
   enrolled_at: number | null;
+  passkeys?: Array<{ domain: string; current: boolean }>;
   window_minutes: number;
   gas?: GasView;
 }
@@ -179,6 +180,12 @@ export function ApprovePage() {
             lede="Create a passkey with your fingerprint, Face ID or screen lock. It is what approves this transfer — no password needed."
           >
             {problem ? <FlowProblem>{problem}</FlowProblem> : null}
+            {(data?.passkeys ?? []).some((entry) => !entry.current) ? (
+              <p className="flow-help">
+                You have a passkey on {(data?.passkeys ?? []).filter((entry) => !entry.current).map((entry) => entry.domain).join(", ")}. A
+                passkey only works on the address it was made on, so create one here to approve this transfer.
+              </p>
+            ) : null}
             {terms && data ? <TermsPanel terms={terms} windowMinutes={data.window_minutes} gas={gas} /> : null}
             <FlowButtons>
               <FlowButton onClick={() => void passkey("register")}>Create your passkey</FlowButton>

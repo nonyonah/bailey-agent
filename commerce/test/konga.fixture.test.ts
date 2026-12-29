@@ -8,6 +8,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { chromium, type Browser } from 'playwright';
 import { KongaAdapter, kongaItemFromUrl } from '../src/merchants/konga/adapter.ts';
+import type { KongaWebApi } from '../src/merchants/konga/webapi.ts';
 import { kongaItemId, kongaProductPath, parseCard, parseCart, parseProduct } from '../src/merchants/konga/parse.ts';
 import { PlaywrightProvider, SessionStore } from '../src/browser/session.ts';
 import { AdapterRegistry, MemorySearchCache } from '../src/core/merchant.ts';
@@ -155,6 +156,11 @@ before(async () => {
     }
     if (url.pathname === '/account') return send(accountPage());
     if (url.pathname.startsWith('/product/')) {
+      // The shell Konga serves when its own product field has nothing for that id:
+      // the title and the footer, and no product panel at all.
+      if (url.pathname.includes('7061854')) {
+        return send('<!doctype html><html><head><title>Product Details | Konga</title></head><body><div>Product Details</div><div>Delivery &amp; Returns</div></body></html>');
+      }
       if (url.pathname.includes('out-of-stock')) {
         return send(
           productPage('Empty Shelf Kettle', '12,000', '15,000', '<button disabled>Add to Cart</button><button disabled>Buy Now</button>', '<div>Out of Stock</div>'),
@@ -379,6 +385,73 @@ describe('konga adapter over a local store', async () => {
         context,
       ),
       /cannot be bought on Konga right now/,
+    );
+  });
+
+  it('quotes a listing whose page drew no panel from the store’s own product field', async () => {
+    const konga = new KongaAdapter({
+      provider,
+      origin,
+      cache: new MemorySearchCache(),
+      cacheTtlSeconds: 900,
+      readTimeoutMs: 2_000,
+      productTimeoutMs: 2_000,
+      api: {
+        product: async (sku: number) => sku === 7061854
+          ? {
+              sku,
+              name: 'A1965 A2179 Laptop Replacement Battery For Macbook Air 13',
+              brand: 'Maxgear',
+              price: parseMoney('62000.00', 'NGN'),
+              url: `${origin}/product/a1965-laptop-replacement-battery-for-macbook-air-13-7061854`,
+              image: 'https://files.example/battery.png',
+              inStock: true,
+              seller: 'Keysource technology',
+            }
+          : null,
+      } as unknown as KongaWebApi,
+    });
+    const terms = await konga.quote(
+      {
+        itemId: 'konga:a1965-laptop-replacement-battery-for-macbook-air-13-7061854',
+        quantity: 1,
+        mode: 'handoff',
+        delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 7.5 } },
+      },
+      context,
+    );
+    assert.equal(terms.title, 'A1965 A2179 Laptop Replacement Battery For Macbook Air 13');
+    assert.deepEqual(terms.unitPrice, { currency: 'NGN', units: 6_200_000 });
+    assert.equal(terms.totalIsFinal, false);
+  });
+
+  it('says a listing is no longer on the store when neither its page nor its product field states it', async () => {
+    const konga = new KongaAdapter({
+      provider,
+      origin,
+      cache: new MemorySearchCache(),
+      cacheTtlSeconds: 900,
+      readTimeoutMs: 2_000,
+      productTimeoutMs: 2_000,
+      api: { product: async () => null } as unknown as KongaWebApi,
+    });
+    await assert.rejects(
+      konga.quote(
+        {
+          itemId: 'konga:a1965-laptop-replacement-battery-for-macbook-air-13-7061854',
+          quantity: 1,
+          mode: 'handoff',
+          delivery: { type: 'coordinates', coordinates: { latitude: 6.5, longitude: 7.5 } },
+        },
+        context,
+      ),
+      (error: unknown) => {
+        const said = error as { code?: string; message?: string; details?: { say_this?: string } };
+        assert.equal(said.code, 'not_found');
+        assert.match(said.message ?? '', /no longer on the store/);
+        assert.match(String(said.details?.say_this ?? ''), /no longer on the store/);
+        return true;
+      },
     );
   });
 

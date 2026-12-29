@@ -731,6 +731,8 @@ export class CommerceClient {
       readonly status: 'paying' | 'paid' | 'pending' | 'failed';
       readonly card_transaction?: string;
       readonly approval_url?: string;
+      /** A cinema's own payment page to hand the person (Genesis): they pay there by card. */
+      readonly payment_url?: string;
       /** When the vault has no card for the person yet: where they add one. */
       readonly add_card_url?: string;
       readonly filled?: readonly string[];
@@ -780,6 +782,8 @@ export class CommerceClient {
       status: 'paying' | 'paid' | 'pending' | 'failed';
       card_transaction?: string;
       approval_url?: string;
+      /** A cinema's own payment page to hand the person (Genesis): they pay there by card. */
+      payment_url?: string;
       /** When the vault has no card for the person yet: where they add one. */
       add_card_url?: string;
       filled?: readonly string[];
@@ -986,6 +990,8 @@ export class CommerceClient {
       expires_at: string;
       enrolled: boolean;
       enrolled_at: number | null;
+      /** The domains that already have a passkey for this person. */
+      domains: string[];
       note: string;
     }>(`/v1/passkeys/link?user_ref=${encodeURIComponent(userRef)}`);
   }

@@ -30,6 +30,15 @@ export function genesisCinemaId(branchId: string): string | null {
 export function formatGenesisDay(branchId: string, html: string, date: string): VivaShowing[] {
   if (!genesisCinemaId(branchId)) return [];
   const showings: VivaShowing[] = [];
+  // The page states each showtime twice: once in the visible list and once in
+  // the hidden category copy. Keep the first and skip its copy.
+  const seen = new Set<string>();
+  const push = (showing: VivaShowing): void => {
+    const key = showing.perfcode ? `p:${showing.perfcode}` : `t:${showing.film}|${showing.when}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    showings.push(showing);
+  };
   const blocks = html.split(/<h[1-6][^>]*>/i).slice(1);
   const titles = [...html.matchAll(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/gi)];
   blocks.forEach((block, index) => {
@@ -41,19 +50,19 @@ export function formatGenesisDay(branchId: string, html: string, date: string): 
         const time = clock(match[3] ?? '');
         const when = lagosLabel(date, time);
         if (time === '' || when === '') continue;
-        showings.push({ branchId, film, when, screen: '', tickets: [], perfcode: match[2], bookUrl: match[1] });
+        push({ branchId, film, when, screen: '', tickets: [], perfcode: match[2], bookUrl: match[1] });
       }
       return;
     }
     const times = [...block.matchAll(/>(\d{1,2}:\d{2})\s*</g)].map((match) => match[1]!).filter((time, at, all) => all.indexOf(time) === at);
     if (times.length === 0) {
-      if (/sold out/i.test(block)) showings.push({ branchId, film, when: `${date} sold out`, screen: '', tickets: [] });
+      if (/sold out/i.test(block)) push({ branchId, film, when: `${date} sold out`, screen: '', tickets: [] });
       return;
     }
     for (const time of times) {
       const when = lagosLabel(date, time);
       if (when === '') continue;
-      showings.push({ branchId, film, when, screen: '', tickets: [] });
+      push({ branchId, film, when, screen: '', tickets: [] });
     }
   });
   return showings;

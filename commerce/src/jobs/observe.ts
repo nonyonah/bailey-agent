@@ -43,7 +43,7 @@ export async function observeBrowserOrder(input: {
   let current = input.order;
   const advanced: string[] = [];
   if (observed.unsuccessful && current.status === 'awaiting_user') {
-    current = await input.store.recordEvent(input.developerId, current.id, { type: 'failed', actor: 'merchant' }, { now: at });
+    current = await input.store.recordEvent(input.developerId, current.id, { type: 'failed', actor: 'merchant' }, { now: at, reason: 'the store’s own page says the payment did not go through' });
     advanced.push('failed');
   }
   if ((observed.paid || observed.shipped || observed.delivered) && current.status === 'awaiting_user') {

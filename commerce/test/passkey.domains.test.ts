@@ -1,0 +1,400 @@
+/**
+ * Passkeys belong to a site: one made on the public domain works there and not
+ * on the platform host, and one made on the platform host works there and not
+ * on the public domain. A person can hold one on each, the pages count only the
+ * passkey made for the address they are opened on, and a passkey is removed
+ * only after confirming with a passkey on the address doing the removing.
+ */
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { request as httpRequest, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { createApiServer } from '../src/api/server.ts';
+import { AdapterRegistry, type MerchantAdapter, type QuoteTerms } from '../src/core/merchant.ts';
+import { Store } from '../src/core/store.ts';
+import { parseMoney } from '../src/core/money.ts';
+import type { CardVault } from '../src/payments/vault.ts';
+import { registerPasskey, signInWithPasskey, type TestPasskey } from './webauthn.ts';
+
+const PUBLIC_ORIGIN = 'https://bailey.riftlabs.xyz';
+const PUBLIC_HOST = 'bailey.riftlabs.xyz';
+const RAILWAY_ORIGIN = 'https://bailey-commerce-production.up.railway.app';
+const RAILWAY_HOST = 'bailey-commerce-production.up.railway.app';
+const userSalt = 'd'.repeat(32);
+const approvalSecret = 'a'.repeat(40);
+const USER_REF = 'photon:+2348000000010';
+const naira = (value: string) => parseMoney(value, 'NGN');
+
+const caps = {
+  perOrder: naira('50000.00'),
+  daily: naira('300000.00'),
+  weekly: naira('500000.00'),
+  monthly: naira('2000000.00'),
+};
+
+function termsFor(): QuoteTerms {
+  const now = Date.now();
+  return {
+    merchant: 'cinema',
+    itemId: 'cinema:viva:enugu',
+    title: 'Viva Enugu. The Angry Birds Movie 3. 2026-12-29 18:00. 2 Ticket',
+    quantity: 2,
+    unitPrice: naira('10000.00'),
+    subtotal: naira('20000.00'),
+    fees: { delivery: { currency: 'NGN', units: 0 }, service: { currency: 'NGN', units: 0 }, other: [] },
+    total: naira('20000.00'),
+    totalIsFinal: false,
+    paymentMethod: 'card',
+    mode: 'handoff',
+    delivery: { summary: 'Ada Okonkwo', targetHash: 'h'.repeat(43) },
+    createdAt: now,
+    expiresAt: now + 15 * 60 * 1000,
+  };
+}
+
+let db: Store;
+let directory: string;
+let developerId: string;
+let apiKey: string;
+let server: Server;
+let base: string;
+
+const vault: CardVault = {
+  id: 'agentcard',
+  enabled: true,
+  merchantCheck: async () => 'supported',
+  prepare: async () => ({ transactionId: 'card_1', nextAction: 'payment_ready' }),
+  placeholder: async () => ({ number: '4242424242424242', expMonth: '12', expYear: '2030', cvc: '123', injectionRef: 'card_1' }),
+  status: async () => 'paid',
+};
+
+const cinemaAdapter: MerchantAdapter = {
+  id: 'cinema',
+  modes: ['handoff'],
+  rails: ['card_vault', 'bank_transfer'],
+  allowlist: ['web.vivacinemas.com'],
+  selfPays: true,
+  search: async () => ({ items: [], cached: false }) as never,
+  item: async () => ({}) as never,
+  quote: async () => ({}) as never,
+  startOrder: async () => ({ merchantOrderId: 'bk_1' }),
+  getStatus: async () => null,
+  payByCard: async () => ({ kind: 'paid', transactionId: 'card_1', injection: { filled: [], expiryCombined: false } }),
+};
+
+/** A call carrying the Host of the page the browser would be on. */
+function call(host: string, route: string, body?: Record<string, unknown>): Promise<{ status: number; body: Record<string, any> }> {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? null : JSON.stringify(body);
+    const request = httpRequest(
+      `${base}${route}`,
+      {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: {
+          host,
+          'x-api-key': apiKey,
+          accept: 'application/json',
+          ...(payload === null ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) }),
+        },
+      },
+      (response) => {
+        let text = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk) => {
+          text += chunk;
+        });
+        response.on('end', () => {
+          try {
+            resolve({ status: response.statusCode ?? 0, body: JSON.parse(text) as Record<string, any> });
+          } catch {
+            reject(new Error(`unreadable answer (${response.statusCode}): ${text.slice(0, 200)}`));
+          }
+        });
+      },
+    );
+    request.on('error', reject);
+    if (payload !== null) request.write(payload);
+    request.end();
+  });
+}
+
+async function cinemaOrder(key: string): Promise<Record<string, any>> {
+  const quoteId = `qte_${key.replace(/[^a-z0-9]/gi, '').padEnd(24, '0').slice(0, 24)}`;
+  await db.rememberQuote(developerId, quoteId, termsFor());
+  const created = await call(PUBLIC_HOST, '/v1/orders', {
+    quote_id: quoteId,
+    idempotency_key: key,
+    max_spend: { amount: '25000.00', currency: 'NGN' },
+    user_ref: USER_REF,
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  return created.body;
+}
+
+function linkParams(url: string): Record<string, string> {
+  return Object.fromEntries(new URL(url).searchParams);
+}
+
+async function enroll(host: string, params: Record<string, string>, origin: string, rpID: string): Promise<TestPasskey> {
+  const asked = await call(host, '/approve/order/passkey/options', { kind: 'register', ...params });
+  assert.equal(asked.status, 200, JSON.stringify(asked.body));
+  const options = asked.body.options as { challenge: string; rp: { id: string } };
+  assert.equal(options.rp.id, rpID, 'the passkey is made for the address the page is on');
+  const made = registerPasskey({ challenge: options.challenge, origin, rpID });
+  const verified = await call(host, '/approve/order/passkey/verify', {
+    kind: 'register',
+    challenge_id: asked.body.challengeId,
+    response: made.response,
+    ...params,
+  });
+  assert.equal(verified.status, 201, JSON.stringify(verified.body));
+  return made.passkey;
+}
+
+async function approve(host: string, params: Record<string, string>, passkey: TestPasskey, origin: string, rpID: string): Promise<{ status: number; body: Record<string, any> }> {
+  const asked = await call(host, '/approve/order/passkey/options', { kind: 'approve', ...params });
+  if (asked.status !== 200) return asked;
+  const options = asked.body.options as { challenge: string; rpId: string };
+  const assertion = signInWithPasskey({ challenge: options.challenge, origin, rpID, passkey });
+  return call(host, '/approve/order/passkey/verify', {
+    kind: 'approve',
+    challenge_id: asked.body.challengeId,
+    response: assertion,
+    ...params,
+  });
+}
+
+describe('a passkey is made for one site and kept beside the other', () => {
+  before(async () => {
+    directory = await mkdtemp(path.join(tmpdir(), 'commerce-passkey-domains-'));
+    db = new Store(path.join(directory, 'domains.db'));
+    const developer = await db.registerDeveloper({ name: 'Passkey domains', testMode: true });
+    developerId = developer.id;
+    apiKey = developer.apiKey;
+    const registry = new AdapterRegistry();
+    registry.register(cinemaAdapter);
+    server = createApiServer({
+      store: db,
+      registry,
+      userSalt,
+      approvalSecret,
+      reviewBaseUrl: PUBLIC_ORIGIN,
+      publicUrl: PUBLIC_ORIGIN,
+      passkeyOrigins: [RAILWAY_ORIGIN],
+      caps: () => caps,
+      vault,
+      // The passkey link and the passkey page's own routes sit with the stocks
+      // routes; the tests only use their ceremonies.
+      stocks: {} as never,
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  it('counts a passkey only on the site it was made for, and lets the person create one on each', async () => {
+    const created = await cinemaOrder('domains-1');
+    assert.equal(new URL(String(created.approval_url)).host, PUBLIC_HOST, 'links still point at the public domain');
+    const params = linkParams(String(created.approval_url));
+
+    // Nothing enrolled yet on either site.
+    const before = await call(PUBLIC_HOST, `/approve/order/data?${new URLSearchParams(params).toString()}`);
+    assert.equal(before.status, 200, JSON.stringify(before.body));
+    assert.equal(before.body.enrolled, false);
+    assert.deepEqual(before.body.passkeys, []);
+
+    // The person makes their passkey on the public domain.
+    const publicPasskey = await enroll(PUBLIC_HOST, params, PUBLIC_ORIGIN, PUBLIC_HOST);
+    const afterPublic = await call(PUBLIC_HOST, `/approve/order/data?${new URLSearchParams(params).toString()}`);
+    assert.equal(afterPublic.body.enrolled, true, 'enrolled on the site the passkey was made on');
+    assert.deepEqual(afterPublic.body.passkeys.map((entry: { domain: string; current: boolean }) => [entry.domain, entry.current]), [[PUBLIC_HOST, true]]);
+
+    // The same person opening the page on the Railway host is not enrolled there:
+    // a passkey made for bailey.riftlabs.xyz cannot answer for that host.
+    const onRailway = await call(RAILWAY_HOST, `/approve/order/data?${new URLSearchParams(params).toString()}`);
+    assert.equal(onRailway.status, 200, JSON.stringify(onRailway.body));
+    assert.equal(onRailway.body.enrolled, false, 'a passkey made for another domain is not counted here');
+    assert.deepEqual(
+      onRailway.body.passkeys.map((entry: { domain: string; current: boolean }) => [entry.domain, entry.current]),
+      [[PUBLIC_HOST, false]],
+      'the other domain passkey is listed, marked as another address',
+    );
+
+    // Approving on the Railway host before making a passkey there is refused.
+    const refused = await call(RAILWAY_HOST, '/approve/order/passkey/options', { kind: 'approve', ...params });
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error, 'approval_required');
+    assert.match(String(refused.body.message), /no passkey yet/i);
+
+    // A second passkey is made on the Railway host and kept beside the first.
+    const railwayPasskey = await enroll(RAILWAY_HOST, params, RAILWAY_ORIGIN, RAILWAY_HOST);
+    const both = await call(RAILWAY_HOST, `/approve/order/data?${new URLSearchParams(params).toString()}`);
+    assert.equal(both.body.enrolled, true, 'now enrolled on the Railway host');
+    assert.deepEqual(
+      both.body.passkeys.map((entry: { domain: string; current: boolean }) => [entry.domain, entry.current]),
+      [[PUBLIC_HOST, false], [RAILWAY_HOST, true]],
+    );
+
+    // A third passkey on a site that already has one is refused; the other stays.
+    const again = await call(RAILWAY_HOST, '/approve/order/passkey/options', { kind: 'register', ...params });
+    assert.equal(again.status, 409, JSON.stringify(again.body));
+    assert.equal(again.body.error, 'conflict');
+
+    // The order is approved on the Railway host with the passkey made there.
+    const approved = await approve(RAILWAY_HOST, params, railwayPasskey, RAILWAY_ORIGIN, RAILWAY_HOST);
+    assert.equal(approved.status, 200, JSON.stringify(approved.body));
+    assert.equal(approved.body.approved, true);
+    assert.equal((await db.order(developerId, String(created.order_id))).approval !== null, true);
+
+    // The passkey on the public domain still approves another order there.
+    const second = await cinemaOrder('domains-2');
+    const secondParams = linkParams(String(second.approval_url));
+    const approvedPublic = await approve(PUBLIC_HOST, secondParams, publicPasskey, PUBLIC_ORIGIN, PUBLIC_HOST);
+    assert.equal(approvedPublic.status, 200, JSON.stringify(approvedPublic.body));
+    assert.equal(approvedPublic.body.approved, true);
+
+    // A passkey made for the public domain cannot approve on the Railway host,
+    // even when presented there.
+    const third = await cinemaOrder('domains-3');
+    const thirdParams = linkParams(String(third.approval_url));
+    const wrongSite = await approve(RAILWAY_HOST, thirdParams, publicPasskey, RAILWAY_ORIGIN, RAILWAY_HOST);
+    assert.notEqual(wrongSite.status, 200, 'a passkey from another domain cannot approve here');
+  });
+
+  it('lists the passkeys and removes one only after confirming with a passkey on this address', async () => {
+    // A fresh person with a passkey on each domain: the management routes are
+    // driven by the signed passkey link.
+    const otherRef = 'photon:+2348000000011';
+    const link = await call(PUBLIC_HOST, `/v1/passkeys/link?user_ref=${encodeURIComponent(otherRef)}`);
+    assert.equal(link.status, 200, JSON.stringify(link.body));
+    assert.equal(new URL(String(link.body.url)).host, PUBLIC_HOST, 'the passkey link uses the public domain');
+    assert.deepEqual(link.body.domains, []);
+    const passkeyParams = linkParams(String(link.body.url));
+
+    // Enrol on the public domain through the passkey link's page routes.
+    const asked = await call(PUBLIC_HOST, '/approve/passkey/options', { kind: 'register', ...passkeyParams });
+    assert.equal(asked.status, 200, JSON.stringify(asked.body));
+    const options = asked.body.options as { challenge: string; rp: { id: string } };
+    assert.equal(options.rp.id, PUBLIC_HOST);
+    const publicMade = registerPasskey({ challenge: options.challenge, origin: PUBLIC_ORIGIN, rpID: PUBLIC_HOST });
+    const verified = await call(PUBLIC_HOST, '/approve/passkey/verify', {
+      kind: 'register',
+      challenge_id: asked.body.challengeId,
+      response: publicMade.response,
+      ...passkeyParams,
+    });
+    assert.equal(verified.status, 201, JSON.stringify(verified.body));
+
+    // And on the Railway host.
+    const railAsked = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...passkeyParams });
+    assert.equal(railAsked.status, 200, JSON.stringify(railAsked.body));
+    const railOptions = railAsked.body.options as { challenge: string; rp: { id: string } };
+    assert.equal(railOptions.rp.id, RAILWAY_HOST);
+    const railMade = registerPasskey({ challenge: railOptions.challenge, origin: RAILWAY_ORIGIN, rpID: RAILWAY_HOST });
+    const railVerified = await call(RAILWAY_HOST, '/approve/passkey/verify', {
+      kind: 'register',
+      challenge_id: railAsked.body.challengeId,
+      response: railMade.response,
+      ...passkeyParams,
+    });
+    assert.equal(railVerified.status, 201, JSON.stringify(railVerified.body));
+
+    const listed = await call(RAILWAY_HOST, `/approve/data?${new URLSearchParams(passkeyParams).toString()}`);
+    assert.equal(listed.status, 200, JSON.stringify(listed.body));
+    assert.equal(listed.body.enrolled, true);
+    assert.deepEqual(
+      listed.body.passkeys.map((entry: { domain: string; current: boolean }) => [entry.domain, entry.current]),
+      [[PUBLIC_HOST, false], [RAILWAY_HOST, true]],
+    );
+    const linkAfter = await call(PUBLIC_HOST, `/v1/passkeys/link?user_ref=${encodeURIComponent(otherRef)}`);
+    assert.deepEqual(linkAfter.body.domains.sort(), [PUBLIC_HOST, RAILWAY_HOST].sort());
+
+    // Removing the public-domain passkey from the Railway host asks for the
+    // Railway passkey first; the public-domain credential does not satisfy it.
+    const optionsWrong = await call(RAILWAY_HOST, '/approve/passkey/remove/options', { domain: PUBLIC_HOST, ...passkeyParams });
+    assert.equal(optionsWrong.status, 200, JSON.stringify(optionsWrong.body));
+    const wrongAssertion = signInWithPasskey({
+      challenge: (optionsWrong.body.options as { challenge: string }).challenge,
+      origin: RAILWAY_ORIGIN,
+      rpID: RAILWAY_HOST,
+      passkey: publicMade.passkey,
+    });
+    const wrongVerify = await call(RAILWAY_HOST, '/approve/passkey/remove/verify', {
+      domain: PUBLIC_HOST,
+      challenge_id: optionsWrong.body.challengeId,
+      response: wrongAssertion,
+      ...passkeyParams,
+    });
+    assert.notEqual(wrongVerify.status, 200, 'the wrong passkey cannot remove one');
+    assert.equal((await db.stockPasskey(db.userRefHash(otherRef, userSalt), PUBLIC_HOST)) !== null, true);
+
+    // The Railway passkey confirms the removal.
+    const optionsRight = await call(RAILWAY_HOST, '/approve/passkey/remove/options', { domain: PUBLIC_HOST, ...passkeyParams });
+    assert.equal(optionsRight.status, 200, JSON.stringify(optionsRight.body));
+    const rightAssertion = signInWithPasskey({
+      challenge: (optionsRight.body.options as { challenge: string }).challenge,
+      origin: RAILWAY_ORIGIN,
+      rpID: RAILWAY_HOST,
+      passkey: railMade.passkey,
+    });
+    const removed = await call(RAILWAY_HOST, '/approve/passkey/remove/verify', {
+      domain: PUBLIC_HOST,
+      challenge_id: optionsRight.body.challengeId,
+      response: rightAssertion,
+      ...passkeyParams,
+    });
+    assert.equal(removed.status, 200, JSON.stringify(removed.body));
+    assert.equal(removed.body.removed, true);
+    assert.deepEqual(
+      removed.body.passkeys.map((entry: { domain: string; current: boolean }) => [entry.domain, entry.current]),
+      [[RAILWAY_HOST, true]],
+    );
+    assert.equal(await db.stockPasskey(db.userRefHash(otherRef, userSalt), PUBLIC_HOST), null);
+
+    // A domain with no passkey saved is not found.
+    const missing = await call(RAILWAY_HOST, '/approve/passkey/remove/options', { domain: 'nope.example.com', ...passkeyParams });
+    assert.equal(missing.status, 404, JSON.stringify(missing.body));
+  });
+
+  it('adopts a passkey saved before domains were recorded onto the host it was made on', async () => {
+    const legacyRef = 'photon:+2348000000012';
+    const userRefHash = db.userRefHash(legacyRef, userSalt);
+    const made = registerPasskey({ challenge: 'legacy', origin: RAILWAY_ORIGIN, rpID: RAILWAY_HOST });
+    await db.saveStockPasskey({
+      userRefHash,
+      credentialId: made.passkey.credentialId,
+      publicKey: Buffer.from([1, 2, 3]),
+      counter: 0,
+      transports: ['internal'],
+    });
+
+    // Until adopted, a passkey with no domain is counted on no site.
+    const link = await call(PUBLIC_HOST, `/v1/passkeys/link?user_ref=${encodeURIComponent(legacyRef)}`);
+    assert.equal(link.status, 200, JSON.stringify(link.body));
+    assert.deepEqual(link.body.domains, []);
+    const passkeyParams = linkParams(String(link.body.url));
+    const onPublic = await call(PUBLIC_HOST, `/approve/data?${new URLSearchParams(passkeyParams).toString()}`);
+    assert.equal(onPublic.body.enrolled, false, 'an unknown-domain passkey is not counted as set up');
+
+    // The deployment adopts it for the host it was reachable at then.
+    const adopted = await db.adoptLegacyPasskeys(RAILWAY_HOST);
+    assert.equal(adopted, 1);
+    const onRailway = await call(RAILWAY_HOST, `/approve/data?${new URLSearchParams(passkeyParams).toString()}`);
+    assert.equal(onRailway.body.enrolled, true, 'adopted onto the host it was made on');
+    assert.deepEqual(
+      onRailway.body.passkeys.map((entry: { domain: string; current: boolean }) => [entry.domain, entry.current]),
+      [[RAILWAY_HOST, true]],
+    );
+    // The public domain still asks for its own passkey.
+    const stillPublic = await call(PUBLIC_HOST, `/approve/data?${new URLSearchParams(passkeyParams).toString()}`);
+    assert.equal(stillPublic.body.enrolled, false);
+  });
+});

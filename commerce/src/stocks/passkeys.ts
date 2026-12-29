@@ -15,7 +15,7 @@ import {
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
 import { createHash, randomUUID } from 'node:crypto';
 import { CommerceError } from '../core/errors.ts';
-import type { Store } from '../core/store.ts';
+import type { Store, StoredPasskey } from '../core/store.ts';
 import { termsHash, type SendTerms } from './sendterms.ts';
 
 /** A challenge is good for ninety seconds; an approval, for the page's session. */
@@ -52,6 +52,7 @@ export class Passkeys {
     this.#now = options.now ?? Date.now;
   }
 
+  /** The site this ceremony belongs to: the domain the page is served from. */
   get #rpID(): string {
     return new URL(this.#origin.origin).hostname;
   }
@@ -68,10 +69,14 @@ export class Passkeys {
     return challenge;
   }
 
-  /** The options the page hands to `navigator.credentials.create`. */
+  /**
+   * The options the page hands to `navigator.credentials.create`. A passkey is
+   * made for one site, so a person can enrol one on each domain that serves
+   * their pages; only a passkey already made for this site is refused.
+   */
   async registrationOptions(userRefHash: string): Promise<{ challengeId: string; options: unknown }> {
-    if (await this.#store.stockPasskey(userRefHash)) {
-      throw new CommerceError('conflict', 'this person already has a passkey; an operator can replace it');
+    if (await this.#store.stockPasskey(userRefHash, this.#rpID)) {
+      throw new CommerceError('conflict', 'this person already has a passkey for this address; remove it first to create a new one');
     }
     const options = await generateRegistrationOptions({
       rpName: this.#rpName,
@@ -111,6 +116,7 @@ export class Passkeys {
     }
     await this.#store.saveStockPasskey({
       userRefHash,
+      rpId: this.#rpID,
       credentialId: verified.registrationInfo.credential.id,
       publicKey: verified.registrationInfo.credential.publicKey,
       counter: verified.registrationInfo.credential.counter,
@@ -119,15 +125,21 @@ export class Passkeys {
     });
   }
 
+  /** The passkeys that can answer a ceremony on this site: the ones made here. */
+  async #candidates(userRefHash: string): Promise<StoredPasskey[]> {
+    const all = await this.#store.stockPasskeys(userRefHash);
+    return all.filter((passkey) => passkey.rpId === this.#rpID);
+  }
+
   /** The options the page hands to `navigator.credentials.get`, bound to one subject. */
   async approvalOptionsFor(userRefHash: string, subject: string): Promise<{ challengeId: string; options: unknown }> {
-    const passkey = await this.#store.stockPasskey(userRefHash);
-    if (!passkey) {
-      throw new CommerceError('approval_required', 'this person has no passkey yet: create your passkey on this page first');
+    const candidates = await this.#candidates(userRefHash);
+    if (candidates.length === 0) {
+      throw new CommerceError('approval_required', 'this person has no passkey yet on this address: create your passkey on this page first');
     }
     const options = await generateAuthenticationOptions({
       rpID: this.#rpID,
-      allowCredentials: [{ id: passkey.credentialId, transports: passkey.transports as never }],
+      allowCredentials: candidates.map((passkey) => ({ id: passkey.credentialId, transports: passkey.transports as never })),
       userVerification: 'required',
     });
     const id = randomUUID();
@@ -166,8 +178,15 @@ export class Passkeys {
     if (stored.subject !== subject) {
       throw new CommerceError('approval_changed', changed);
     }
-    const passkey = await this.#store.stockPasskey(userRefHash);
-    if (!passkey) throw new CommerceError('approval_required', 'this person has no passkey');
+    // The assertion names the credential that signed it: that is the passkey to
+    // check, whichever domain it was made on.
+    const passkey = await this.#store.stockPasskeyByCredential(userRefHash, String(response.id ?? ''));
+    if (!passkey) throw new CommerceError('approval_required', 'this person has no passkey for that credential; nothing was approved');
+    if (passkey.rpId !== this.#rpID) {
+      throw new CommerceError('approval_required', `this passkey was made for ${passkey.rpId === '' ? 'another address' : passkey.rpId}; create a passkey on this address to approve here`, {
+        ...(passkey.rpId === '' ? {} : { passkey_domain: passkey.rpId }),
+      });
+    }
     const verified = await verifyAuthenticationResponse({
       response,
       expectedChallenge: stored.challenge,
@@ -184,7 +203,7 @@ export class Passkeys {
     if (!verified.verified) {
       throw new CommerceError('approval_required', 'the passkey did not verify; nothing was approved');
     }
-    await this.#store.bumpStockPasskey(userRefHash, verified.authenticationInfo.newCounter);
+    await this.#store.bumpStockPasskey(userRefHash, verified.authenticationInfo.newCounter, passkey.credentialId);
   }
 
   /** Verify one assertion and, only then, record the send approval it carries. */
@@ -199,8 +218,13 @@ export class Passkeys {
     await this.#store.saveSendApproval(userRefHash, subject, this.#now());
   }
 
-  /** Whether this person has enrolled a passkey. */
+  /** Whether this person has enrolled a passkey on any domain. */
   async enrolled(userRefHash: string): Promise<boolean> {
     return (await this.#store.stockPasskey(userRefHash)) !== null;
+  }
+
+  /** Whether this person has a passkey they can use on this site. */
+  async enrolledHere(userRefHash: string): Promise<boolean> {
+    return (await this.#store.stockPasskey(userRefHash, this.#rpID)) !== null;
   }
 }
