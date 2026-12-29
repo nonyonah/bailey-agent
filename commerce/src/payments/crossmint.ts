@@ -208,6 +208,66 @@ export class CrossmintOrderIntentsClient {
     return { ...answer, rails: Array.isArray(answer.rails) ? answer.rails : [] };
   }
 
+  /**
+   * Register a saved card for Order Intents with the buyer's email and country.
+   *
+   * The PUT runs as the card's owner: the user JWT is the only credential that
+   * names whose card this is, so Crossmint refuses a card that belongs to
+   * someone else rather than letting one person register another's.
+   */
+  async registerPaymentMethod(
+    jwt: string,
+    paymentMethodId: string,
+    input: { readonly email: string; readonly countryCode: string; readonly languageCode?: string },
+  ): Promise<void> {
+    const token = requireText(jwt, 'a user JWT');
+    const id = requireText(paymentMethodId, 'a saved card id');
+    const email = requireText(input.email, 'an email for the card');
+    const countryCode = requireText(input.countryCode, 'a country code for the card').toUpperCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new CommerceError('invalid_input', 'the email for the card is not an email address');
+    if (!/^[A-Z]{2}$/.test(countryCode)) throw new CommerceError('invalid_input', 'the country for the card must be a two-letter code');
+    const root = this.#clientKey.startsWith('ck_staging_') ? 'https://staging.crossmint.com' : 'https://www.crossmint.com';
+    const apiBase = this.#baseUrl === CROSSMINT_API_BASE ? `${root}/api/2026-09-16` : this.#baseUrl.replace(/\/api\/unstable\/?$/, '/api/2026-09-16');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
+    let response: Response;
+    try {
+      response = await this.#fetch(`${apiBase}/payment-methods/${encodeURIComponent(id)}/order-intent-registration`, {
+        method: 'PUT',
+        headers: {
+          'X-API-KEY': this.#clientKey,
+          ...(this.#origin !== '' ? { Origin: this.#origin } : {}),
+          authorization: `Bearer ${token}`,
+          accept: 'application/json',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ email, countryCode, languageCode: input.languageCode ?? 'en-US' }),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if ((error as Error)?.name === 'AbortError') throw new CommerceError('store_unavailable', 'Crossmint did not answer in time');
+      throw new CommerceError('store_unavailable', 'Crossmint could not be reached');
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!response.ok) {
+      const raw = await response.text().catch(() => '');
+      let detail: { message?: unknown; code?: unknown } | null = null;
+      try {
+        detail = raw.trim() === '' ? null : (JSON.parse(raw) as { message?: unknown; code?: unknown });
+      } catch {
+        detail = null;
+      }
+      const code = typeof detail?.code === 'string' ? detail.code : undefined;
+      const message = typeof detail?.message === 'string' && detail.message.trim() !== '' ? detail.message.trim() : `Crossmint answered ${response.status}`;
+      throw new CommerceError(crossmintErrorCode(response.status, code), message, {
+        vault: 'crossmint',
+        status: response.status,
+        ...(code ? { crossmintCode: code } : {}),
+      });
+    }
+  }
+
   async #call<T>(jwt: string, method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
     const token = requireText(jwt, 'a user JWT');
     const controller = new AbortController();
@@ -310,6 +370,33 @@ function usableCardRail(intent: CrossmintOrderIntent): { rail: CrossmintOrderInt
 /** True when the intent has a card rail that can charge without waiting on the person. */
 export function cardRailReady(intent: CrossmintOrderIntent): boolean {
   return usableCardRail(intent).rail !== null;
+}
+
+/**
+ * What an order intent says the card has spent and is holding, in the money's
+ * own units. Amounts are read defensively — a number, a decimal string, or an
+ * object carrying `value` — and an unreadable amount is `null`, never zero: a
+ * charge whose size cannot be read is not "nothing charged".
+ */
+export function intentCharge(intent: CrossmintOrderIntent | null): { spent: number; reserved: number } | null {
+  if (intent === null || intent === undefined) return null;
+  const amount = (intent.amount ?? null) as unknown;
+  if (amount === null || typeof amount !== 'object') return null;
+  const read = (value: unknown): number | null => {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string' && value.trim() !== '') {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+    if (value !== null && typeof value === 'object' && 'value' in (value as Record<string, unknown>)) {
+      return read((value as { value: unknown }).value);
+    }
+    return null;
+  };
+  const spent = read((amount as Record<string, unknown>).spent);
+  const reserved = read((amount as Record<string, unknown>).reserved);
+  if (spent === null || reserved === null) return null;
+  return { spent, reserved };
 }
 
 /** The public JWK Crossmint encrypts to, derived from the private key that decrypts. */
@@ -552,16 +639,25 @@ export class CrossmintVault implements CardVault {
     try {
       const jwt = await this.#jwtFor(userRefHash);
       const intent = await this.#client.getOrderIntent(jwt, orderIntentId);
-      const spent = Number(intent.amount?.spent ?? '0');
-      const reserved = Number(intent.amount?.reserved ?? '0');
-      if (Number.isFinite(spent) && spent > 0) return 'paid';
-      if (Number.isFinite(reserved) && reserved > 0) return 'pending';
+      const charge = intentCharge(intent);
+      if (charge !== null && charge.spent > 0) return 'paid';
+      if (charge !== null && charge.reserved > 0) return 'pending';
       if (intent.status === 'expired' || intent.status === 'cancelled') return 'failed';
       if (intent.status === 'active') return 'pending';
       return 'unknown';
     } catch {
       return 'unknown';
     }
+  }
+
+  /** Register a saved card for Order Intents as its owner. */
+  async registerPaymentMethod(
+    userRefHash: string,
+    paymentMethodId: string,
+    input: { readonly email: string; readonly countryCode: string; readonly languageCode?: string },
+  ): Promise<void> {
+    const jwt = await this.#jwtFor(userRefHash);
+    await this.#client.registerPaymentMethod(jwt, paymentMethodId, input);
   }
 
   #remember(orderIntentId: string, userRefHash: string): void {

@@ -64,11 +64,30 @@ function startServer(options: { adapter: MerchantAdapter; vault?: CardVault }) {
 }
 
 async function placedOrder(approved: boolean): Promise<string> {
+  const quoteId = 'qte_' + 'a'.repeat(24);
+  const at = Date.now();
+  const total = parseMoney('6700.00', 'NGN');
+  await db.rememberQuote(developerId, quoteId, {
+    merchant: 'chowdeck',
+    itemId: 'chowdeck:item-1',
+    title: 'Generic Notebook A5',
+    quantity: 1,
+    unitPrice: total,
+    subtotal: total,
+    fees: { delivery: { currency: 'NGN', units: 0 }, service: { currency: 'NGN', units: 0 }, other: [] },
+    total,
+    totalIsFinal: true,
+    paymentMethod: 'vaulted_card',
+    mode: 'handoff',
+    delivery: { summary: 'Lagos, Lagos', targetHash: 'h'.repeat(32) },
+    createdAt: at,
+    expiresAt: at + 15 * 60 * 1000,
+  }, at);
   const created = await db.createOrder(
     {
       developerId,
       merchant: 'chowdeck',
-      quoteId: 'qte_' + 'a'.repeat(24),
+      quoteId,
       termsHash: 't'.repeat(32),
       title: 'Generic Notebook A5',
       quantity: 1,
@@ -213,6 +232,113 @@ describe('paying an approved order with the card vault', async () => {
     const resumed = await payCard(orderId);
     assert.equal(resumed.status, 200);
     const paid = await settledCardPayment(orderId);
+    assert.equal(paid.body.status, 'paid');
+    assert.equal(runs, 2);
+  });
+
+  it('starts one card run when two pay-card calls arrive together', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let runs = 0;
+    const slowAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => {
+        runs += 1;
+        await gate;
+        return { kind: 'paid', transactionId: 'card_race', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } };
+      },
+    };
+    await startFresh({ adapter: slowAdapter, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    const [first, second] = await Promise.all([payCard(orderId), payCard(orderId)]);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.equal(runs, 1, 'the second call answered the run already starting instead of starting another');
+    release();
+    const paid = await settledCardPayment(orderId);
+    assert.equal(paid.body.status, 'paid');
+    assert.equal(runs, 1);
+  });
+
+  it('keeps a pending card payment pending while the intent is unreadable, reserving or spent, and pays once it clears', async () => {
+    let mode: 'read-error' | 'unreadable' | 'reserved' | 'spent' | 'zero' = 'read-error';
+    let runs = 0;
+    const crossmintAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => {
+        runs += 1;
+        if (runs > 1) return { kind: 'paid', transactionId: 'oi_1', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } };
+        return { kind: 'pending', transactionId: 'oi_1', approvalUrl: null };
+      },
+    };
+    const crossmintVault = {
+      id: 'crossmint' as const,
+      enabled: true,
+      merchantCheck: async () => 'supported',
+      prepare: async () => ({ transactionId: 'oi_1', nextAction: 'verification_required' }),
+      placeholder: async () => ({ number: '4242424242424242', expMonth: '12', expYear: '2028', cvc: '123', injectionRef: 'oi_1' }),
+      status: async () => 'pending',
+      readIntent: async () => {
+        if (mode === 'read-error') throw new Error('Crossmint could not be reached');
+        if (mode === 'unreadable') return { orderIntentId: 'oi_1', status: 'active', amount: {}, rails: [] };
+        if (mode === 'reserved') {
+          return { orderIntentId: 'oi_1', status: 'active', amount: { total: '10.00', spent: '0.00', reserved: '10.00', available: '0.00', currency: 'USD' }, rails: [] };
+        }
+        if (mode === 'spent') {
+          return { orderIntentId: 'oi_1', status: 'active', amount: { total: '10.00', spent: '10.00', reserved: '0.00', available: '0.00', currency: 'USD' }, rails: [] };
+        }
+        return { orderIntentId: 'oi_1', status: 'active', amount: { total: '10.00', spent: '0.00', reserved: '0.00', available: '10.00', currency: 'USD' }, rails: [] };
+      },
+    } as unknown as CardVault;
+    await startFresh({ adapter: crossmintAdapter, vault: crossmintVault });
+    const orderId = await placedOrder(true);
+    const started = await payCard(orderId);
+    assert.equal(started.status, 200);
+    const waiting = await settledCardPayment(orderId);
+    assert.equal(waiting.body.status, 'pending');
+    assert.equal(waiting.body.approval_url, undefined, 'the intent could not be read, so no link was minted');
+    assert.equal(runs, 1);
+
+    // The intent cannot be read: pending, not a second run.
+    const readError = await payCard(orderId);
+    assert.equal(readError.status, 200);
+    assert.equal(readError.body.status, 'pending');
+    assert.match(String(readError.body.next_step), /could not be read/);
+    assert.equal(runs, 1, 'a read error never starts a second run');
+
+    // A live intent whose amounts are unreadable may already be charging.
+    mode = 'unreadable';
+    const unreadable = await payCard(orderId);
+    assert.equal(unreadable.body.status, 'pending');
+    assert.equal(runs, 1);
+
+    // Money held by the intent is a charge in flight.
+    mode = 'reserved';
+    const reserved = await payCard(orderId);
+    assert.equal(reserved.body.status, 'pending');
+    assert.equal(runs, 1);
+
+    // Money spent by the intent is recorded on the order rather than parking it.
+    mode = 'spent';
+    const reconciled = await payCard(orderId);
+    assert.equal(reconciled.status, 200, JSON.stringify(reconciled.body));
+    assert.equal(reconciled.body.status, 'paid');
+    assert.equal((await db.order(developerId, orderId)).status, 'paid');
+    assert.equal(runs, 1, 'the charge the intent recorded was not charged a second time');
+
+    // Nothing charged and nothing held: the same order resumes with a fresh run.
+    const secondOrder = await placedOrder(true);
+    runs = 0;
+    mode = 'read-error';
+    await payCard(secondOrder);
+    await settledCardPayment(secondOrder);
+    assert.equal(runs, 1);
+    mode = 'zero';
+    const resumed = await payCard(secondOrder);
+    assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+    const paid = await settledCardPayment(secondOrder);
     assert.equal(paid.body.status, 'paid');
     assert.equal(runs, 2);
   });

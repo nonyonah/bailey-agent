@@ -34,7 +34,7 @@ import { CommerceError } from '../../core/errors.ts';
 import { addMoney } from '../../core/money.ts';
 import { hashTerms } from '../../core/ids.ts';
 import type { BrowserProvider, Run, RunContext } from '../../browser/session.ts';
-import { payByCard, type CardCheckoutResult } from '../../payments/cardcheckout.ts';
+import type { CardCheckoutResult } from '../../payments/cardcheckout.ts';
 import type { CardVault } from '../../payments/vault.ts';
 import type { StoredOrder } from '../../core/store.ts';
 import { KongaWebApi } from './webapi.ts';
@@ -618,41 +618,18 @@ export class KongaAdapter implements MerchantAdapter {
   }
 
   /**
-   * The card step. Konga takes cards through its own payment options — Paystack,
-   * Flutterwave or Konga Pay behind them — so the form is the processor's and the
-   * injection searches frames. Only Konga's own pay control is clicked.
+   * Konga is paid by the person on Konga's own page: the cart is filled in their
+   * signed-in session and they pay there. The card vault never types a card into
+   * Konga's checkout, so this path is refused rather than driven.
    */
   async payByCard(
-    order: StoredOrder,
-    context: MerchantContext,
-    vault: CardVault,
-    item?: { readonly id: string; readonly quantity: number },
+    _order: StoredOrder,
+    _context: MerchantContext,
+    _vault: CardVault,
+    _item?: { readonly id: string; readonly quantity: number },
   ): Promise<CardCheckoutResult> {
-    return this.#provider.run(this.#cardScope(context), async (run) => {
-      const url = order.checkoutUrl ?? (await this.#reachCheckout(run, item));
-      if (order.checkoutUrl) await run.open(url);
-      const domain = new URL(url).hostname;
-      // The card fields render only once the card option is chosen.
-      const cardOption = run.page
-        .getByRole('button', { name: /pay with card|card payment|debit.{0,3}credit card/i })
-        .first();
-      if ((await cardOption.count().catch(() => 0)) > 0) {
-        await cardOption.click({ timeout: 5_000 }).catch(() => undefined);
-        await run.page.waitForTimeout(1_500);
-      }
-      return payByCard({
-        run,
-        vault,
-        order,
-        domain,
-        submit: async () => {
-          const pay = run.page
-            .getByRole('button', { name: /pay now|place order|complete order|make payment|confirm order/i })
-            .first();
-          if ((await pay.count().catch(() => 0)) > 0) await pay.click({ timeout: 10_000 }).catch(() => undefined);
-          await run.page.waitForTimeout(4_000);
-        },
-      });
+    throw new CommerceError('merchant_unsupported', 'Konga is paid by the person on its own page: fill the cart and send them the cart link to log in and pay there', {
+      merchant: 'konga',
     });
   }
 

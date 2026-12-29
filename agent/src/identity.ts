@@ -17,8 +17,14 @@ export interface ClerkPeopleOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
+interface ClerkPhone {
+  readonly phoneNumber: string;
+  readonly verified: boolean;
+}
+
 interface ClerkUser {
   readonly id: string;
+  readonly phones: readonly ClerkPhone[];
 }
 
 function usersFrom(data: unknown): ClerkUser[] {
@@ -28,8 +34,16 @@ function usersFrom(data: unknown): ClerkUser[] {
       ? ((data as { data: unknown[] }).data)
       : [];
   return list.flatMap((entry) => {
-    const id = typeof (entry as { id?: unknown })?.id === 'string' ? ((entry as { id: string }).id) : '';
-    return id === '' ? [] : [{ id }];
+    const row = typeof entry === 'object' && entry !== null ? (entry as Record<string, unknown>) : {};
+    const id = typeof row.id === 'string' ? row.id : '';
+    const phones = Array.isArray(row.phone_numbers)
+      ? row.phone_numbers.flatMap((phone): ClerkPhone[] => {
+          const item = typeof phone === 'object' && phone !== null ? (phone as Record<string, unknown>) : {};
+          const phoneNumber = typeof item.phone_number === 'string' ? item.phone_number : '';
+          return phoneNumber === '' ? [] : [{ phoneNumber, verified: item.verified === true }];
+        })
+      : [];
+    return id === '' ? [] : [{ id, phones }];
   });
 }
 
@@ -78,6 +92,19 @@ export class ClerkPeople {
   }
 
   /**
+   * The Clerk user a phone number belongs to, only when Clerk says that number
+   * is verified there. An unverified number on another account is never proof
+   * that the person writing is that account's owner.
+   */
+  async #phoneOwner(phone: string): Promise<{ id: string; verified: boolean } | null> {
+    const found = await this.#call(`/users?phone_number=${encodeURIComponent(phone)}&limit=1`);
+    if (found.status >= 400) throw this.#error('could not look the person up', found);
+    const user = usersFrom(found.data)[0];
+    if (user === undefined) return null;
+    return { id: user.id, verified: user.phones.some((entry) => entry.phoneNumber === phone && entry.verified) };
+  }
+
+  /**
    * The Clerk user for this alias: the one already carrying it, or a new one
    * minted with it. A WhatsApp number is digits only and keeps its old shape
    * (`external_id = wa:<wa_id>`, phone `+<wa_id>`); any other channel's alias
@@ -92,13 +119,18 @@ export class ClerkPeople {
     const phone = digits ? `+${alias}` : /^\+\d{6,15}$/.test(handle) ? handle : null;
     const byExternal = await this.#find(`external_id=${encodeURIComponent(externalId)}`);
     if (byExternal !== null) return byExternal;
+    // Only a verified number on an existing account merges the person into it.
+    // An unverified one is left alone, and Clerk will not let a second user
+    // claim the same number, so the new account is minted without it.
+    let mintPhone: string | null = phone;
     if (phone !== null) {
-      const byPhone = await this.#find(`phone_number=${encodeURIComponent(phone)}`);
-      if (byPhone !== null) return byPhone;
+      const owner = await this.#phoneOwner(phone);
+      if (owner !== null && owner.verified) return owner.id;
+      if (owner !== null) mintPhone = null;
     }
     const created = await this.#call('/users', {
       method: 'POST',
-      body: JSON.stringify({ external_id: externalId, ...(phone === null ? {} : { phone_number: [phone] }) }),
+      body: JSON.stringify({ external_id: externalId, ...(mintPhone === null ? {} : { phone_number: [mintPhone] }) }),
     });
     if (created.status < 400) {
       const id = usersFrom([created.data])[0]?.id ?? null;
@@ -107,10 +139,12 @@ export class ClerkPeople {
     }
     // Two deliveries of the same first message can race here; the second one
     // finds what the first created instead of failing the person's question.
-    const again =
-      (await this.#find(`external_id=${encodeURIComponent(externalId)}`)) ??
-      (phone === null ? null : await this.#find(`phone_number=${encodeURIComponent(phone)}`));
+    const again = await this.#find(`external_id=${encodeURIComponent(externalId)}`);
     if (again !== null) return again;
+    if (phone !== null) {
+      const owner = await this.#phoneOwner(phone);
+      if (owner !== null && owner.verified) return owner.id;
+    }
     throw this.#error('could not create the person', created);
   }
 }

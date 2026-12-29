@@ -40,6 +40,7 @@ const photon =
           apiVersion: config.photon.apiVersion,
         }),
         webhookSecret: config.photon.webhookSecret,
+        ...(config.photon.senderId === undefined ? {} : { senderId: config.photon.senderId }),
       };
 const clerk = new ClerkPeople({ secretKey: config.clerk.secretKey, apiBase: config.clerk.apiBase });
 const people = new People({ store, clerk });

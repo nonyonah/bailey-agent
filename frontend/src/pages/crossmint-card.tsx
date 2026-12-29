@@ -117,38 +117,25 @@ export function CrossmintCardPage() {
       setProblem(null);
       try {
         // Crossmint only mints an order intent for a card registered for Order
-        // Intents. The PUT is idempotent, so picking an existing card registers
-        // it too, without re-typing the number.
-        const apiBase = session.clientKey.startsWith("ck_staging_") ? "https://staging.crossmint.com" : "https://www.crossmint.com";
-        const registration = await fetch(
-          `${apiBase}/api/2026-09-16/payment-methods/${encodeURIComponent(paymentMethod.paymentMethodId)}/order-intent-registration`,
-          {
-            method: "PUT",
-            headers: {
-              "Content-Type": "application/json",
-              "X-API-KEY": session.clientKey,
-              Authorization: `Bearer ${session.jwt}`,
-            },
-            body: JSON.stringify({
-              email: buyerEmail,
-              countryCode: country,
-              languageCode: navigator.language || "en-US",
-            }),
-          },
-        );
-        if (!registration.ok) {
-          const detail = (await registration.json().catch(() => ({}))) as { message?: string };
-          setProblem(detail.message ?? "Crossmint could not register this card for payments. Check the email and country, then try again.");
-          return;
-        }
+        // Intents. The server registers it as the card's owner with the person's
+        // own token — an id alone cannot attach somebody else's card — and files
+        // it against the person once Crossmint accepts it.
         const response = await fetch("/crossmint/cards", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ u: link.u, until: link.until, sig: link.sig, payment_method_id: paymentMethod.paymentMethodId }),
+          body: JSON.stringify({
+            u: link.u,
+            until: link.until,
+            sig: link.sig,
+            payment_method_id: paymentMethod.paymentMethodId,
+            email: buyerEmail,
+            country_code: country,
+            language_code: navigator.language || "en-US",
+          }),
         });
         const body = (await response.json().catch(() => ({}))) as { message?: string };
         if (!response.ok) {
-          setProblem(body.message ?? "Your card was saved, but Bailey could not keep it. Try again.");
+          setProblem(body.message ?? "Crossmint could not register this card for payments. Check the email and country, then try again.");
           return;
         }
         setStage("done");

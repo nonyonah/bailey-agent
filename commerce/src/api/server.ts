@@ -25,7 +25,7 @@ import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import { assertNoChatSecret } from '../core/chatsecret.ts';
 import { DisabledVault, type CardVault } from '../payments/vault.ts';
-import { cardRailReady, type CrossmintVault } from '../payments/crossmint.ts';
+import { cardRailReady, intentCharge, type CrossmintVault } from '../payments/crossmint.ts';
 import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { FixedRate, pinnedRate, type FxRate } from '../core/fx.ts';
@@ -353,6 +353,12 @@ export function createApiServer(options: ApiOptions) {
    * back until it settles.
    */
   const cardPayments = new Map<string, Record<string, unknown>>();
+  /**
+   * Orders whose card payment is being set up right now, from the moment the
+   * request claims it to the moment the run is registered. A second request
+   * for the same order answers the run instead of starting another.
+   */
+  const cardStarts = new Set<string>();
 
   const requireApproval = (request: IncomingMessage, body: Record<string, unknown>, userRefHash: string, action: string) => {
     const header = String(request.headers['x-approval-signature'] ?? '');
@@ -408,6 +414,15 @@ export function createApiServer(options: ApiOptions) {
       termsHash: order.termsHash,
       now: now(),
     });
+  };
+
+  /** An order of this developer, and of this person when the caller names one. */
+  const assertOrderOwner = (order: StoredOrder, userRef: unknown): void => {
+    const ref = typeof userRef === 'string' ? userRef.trim() : '';
+    if (ref === '') return;
+    if (store.userRefHash(ref, options.userSalt) !== order.userRefHash) {
+      throw new CommerceError('not_found', 'no such order');
+    }
   };
 
   /** Refuse to charge a card for an order the person has not approved with their passkey. */
@@ -1278,6 +1293,8 @@ export function createApiServer(options: ApiOptions) {
         // Crossmint registers a card for Order Intents with the buyer's country:
         // the one they saved here is the one to offer on the page.
         const location = await store.userLocation(link.userRefHash).catch(() => null);
+        const saved = await store.crossmintCard(link.userRefHash).catch(() => null);
+        const country = saved?.countryCode ?? (location && /^[A-Za-z]{2}$/.test(location.country) ? location.country : null);
         send(response, 200, {
           client_key: vault.clientKey,
           jwt: await vault.userToken(link.userRefHash),
@@ -1285,7 +1302,8 @@ export function createApiServer(options: ApiOptions) {
           // The URL the Crossmint console's custom JWT auth must point at, so a
           // page that cannot verify the token can name it instead of guessing.
           jwks_url: `${originOf(request)}/.well-known/jwks.json`,
-          ...(location && /^[A-Za-z]{2}$/.test(location.country) ? { country_code: location.country.toUpperCase() } : {}),
+          ...(saved?.email ? { email: saved.email } : {}),
+          ...(country ? { country_code: country.toUpperCase() } : {}),
         });
         return;
       }
@@ -1299,7 +1317,25 @@ export function createApiServer(options: ApiOptions) {
         if (!PAYMENT_METHOD_ID.test(paymentMethodId)) {
           throw new CommerceError('invalid_input', 'payment_method_id must be the payment method id the card save flow returned');
         }
-        await store.linkCrossmintCard({ userRefHash: link.userRefHash, paymentMethodId, at });
+        // The registration runs here as the card's owner, with the person's own
+        // user JWT: Crossmint refuses a card that belongs to somebody else, so a
+        // payment method id alone cannot attach another person's card.
+        const email = typeof body.email === 'string' ? body.email.trim() : '';
+        const countryCode = typeof body.country_code === 'string' ? body.country_code.trim().toUpperCase() : '';
+        const languageCode = typeof body.language_code === 'string' && body.language_code.trim() !== '' ? body.language_code.trim() : undefined;
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          throw new CommerceError('invalid_input', 'email is required to register the card for payments');
+        }
+        if (!/^[A-Z]{2}$/.test(countryCode)) {
+          throw new CommerceError('invalid_input', 'country_code must be the two-letter country for the card');
+        }
+        if (vault === null) throw new CommerceError('merchant_unsupported', 'the card vault is not configured on this deployment');
+        await vault.registerPaymentMethod(link.userRefHash, paymentMethodId, {
+          email,
+          countryCode,
+          ...(languageCode === undefined ? {} : { languageCode }),
+        });
+        await store.linkCrossmintCard({ userRefHash: link.userRefHash, paymentMethodId, email, countryCode, at });
         const cards = await store.crossmintCards(link.userRefHash);
         send(response, 200, {
           linked: true,
@@ -3258,7 +3294,18 @@ export function createApiServer(options: ApiOptions) {
       if (!PAYMENT_METHOD_ID.test(paymentMethodId)) {
         throw new CommerceError('invalid_input', 'payment_method_id must be the payment method id the card save flow returned');
       }
-      await store.linkCrossmintCard({ userRefHash, paymentMethodId, at });
+      // With an email and country the card is registered for Order Intents here,
+      // as its owner; without them the card is only filed, as before.
+      const email = typeof body.email === 'string' ? body.email.trim() : '';
+      const countryCode = typeof body.country_code === 'string' ? body.country_code.trim().toUpperCase() : '';
+      if (email !== '' || countryCode !== '') {
+        const vault = crossmintVaultOf();
+        if (vault === null) throw new CommerceError('merchant_unsupported', 'the card vault is not configured on this deployment');
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new CommerceError('invalid_input', 'email must be an email address');
+        if (!/^[A-Z]{2}$/.test(countryCode)) throw new CommerceError('invalid_input', 'country_code must be the two-letter country for the card');
+        await vault.registerPaymentMethod(userRefHash, paymentMethodId, { email, countryCode });
+      }
+      await store.linkCrossmintCard({ userRefHash, paymentMethodId, at, ...(email === '' ? {} : { email }), ...(countryCode === '' ? {} : { countryCode }) });
       const cards = await store.crossmintCards(userRefHash);
       send(response, 200, {
         linked: true,
@@ -4200,13 +4247,38 @@ export function createApiServer(options: ApiOptions) {
       // caller will wait: the run is started once and read here until it settles.
       const id = payCardMatch[1] as string;
       const running = cardPayments.get(id);
+      if (!running && cardStarts.has(id)) {
+        send(response, 200, {
+          order_id: id,
+          status: 'paying',
+          started_at: at,
+          next_step: 'The card payment is starting. Call pay_card with this order id again in a few seconds to read the outcome; nothing is paid twice.',
+        });
+        return;
+      }
       if (!running) throw new CommerceError('not_found', 'no card payment has been started for this order');
       send(response, 200, { order_id: id, ...running });
       return;
     }
     if (payCardMatch && method === 'POST') {
       const id = payCardMatch[1] as string;
+      const body = await readBody(request);
+      // One setup at a time per order: the claim is taken before the first await
+      // and held until the run is registered, so two concurrent calls never both
+      // reach the card step.
+      if (cardStarts.has(id)) {
+        const running = cardPayments.get(id);
+        send(response, 200, {
+          order_id: id,
+          ...(running ?? { status: 'paying', started_at: at }),
+          next_step: 'A card payment for this order is already starting. Call pay_card with this order id again in a few seconds to read the outcome; nothing is paid twice.',
+        });
+        return;
+      }
+      cardStarts.add(id);
+      try {
       const order = await store.order(developer.id, id);
+      assertOrderOwner(order, body.user_ref);
       assertOpen(order, 'be paid');
       if (order.merchant === 'konga' || order.merchant === 'jumia') {
         const label = order.merchant === 'konga' ? 'Konga' : 'Jumia';
@@ -4259,9 +4331,9 @@ export function createApiServer(options: ApiOptions) {
         } else {
           const intentId = typeof running.card_transaction === 'string' ? running.card_transaction : '';
           const intent = intentId === '' ? null : await crossmintVault.readIntent(order.userRefHash, intentId).catch(() => null);
-          const spent = Number(intent?.amount?.spent ?? '0');
-          const reserved = Number(intent?.amount?.reserved ?? '0');
-          const chargeInFlight = (Number.isFinite(spent) && spent > 0) || (Number.isFinite(reserved) && reserved > 0);
+          // The amounts are read defensively: a number, a decimal string or an
+          // object carrying `value`. An unreadable amount is not "nothing charged".
+          const charge = intentCharge(intent);
           if (typeof running.approval_url === 'string' && (intent === null || !cardRailReady(intent))) {
             send(response, 200, {
               order_id: id,
@@ -4272,7 +4344,31 @@ export function createApiServer(options: ApiOptions) {
             });
             return;
           }
-          if (chargeInFlight) {
+          // The card charged: record it on the order instead of reading the same
+          // spent amount as pending forever.
+          if (charge !== null && charge.spent > 0) {
+            if (order.status === 'awaiting_user') {
+              await recordVaultApproval(store, developer.id, order, intentId, at).catch(() => undefined);
+              const paid = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
+                now: at,
+                receipt: `card:${intentId}`,
+              }).catch(() => null);
+              if (paid) notify(paid);
+            }
+            const settled = { ...running, status: 'paid', settled_at: Date.now() };
+            cardPayments.set(id, settled);
+            send(response, 200, {
+              order_id: id,
+              ...settled,
+              next_step: 'The vault card paid the store. Read the order to see it placed, and do not tell the person the money moved until the order says paid.',
+            });
+            return;
+          }
+          const chargeInFlight = charge !== null && charge.reserved > 0;
+          // A live intent whose amounts could not be read may already be charging:
+          // answer pending rather than start a second run.
+          const unreadableLive = intent !== null && charge === null && intent.status === 'active';
+          if (chargeInFlight || unreadableLive) {
             send(response, 200, {
               order_id: id,
               ...running,
@@ -4280,7 +4376,18 @@ export function createApiServer(options: ApiOptions) {
             });
             return;
           }
-          crossmintResume = intent !== null;
+          if (intent === null) {
+            // The intent could not be read just now and there is no approval link
+            // to send: answer pending instead of starting a second run over a
+            // charge that may already be in flight.
+            send(response, 200, {
+              order_id: id,
+              ...running,
+              next_step: 'The card payment is still pending at the store and could not be read just now. Call pay_card with this order id again in a few seconds to read the outcome; do not say it is paid until it says paid.',
+            });
+            return;
+          }
+          crossmintResume = true;
         }
       }
       if (running && (running.status === 'paid' || (typeof running.approval_url === 'string' && !crossmintResume))) {
@@ -4303,7 +4410,7 @@ export function createApiServer(options: ApiOptions) {
       // A cinema takes the card on its own payment page. The vault's own passkey
       // approval is the consent when it has one; a cinema that hands its own
       // payment page to the person opens no approval page of ours.
-      const selfPays = adapter.selfPays === true;
+      const selfPays = adapter.selfPays === true || order.selfPays === true;
       if (selfPays && terms?.paymentMethod === 'account') {
         throw new CommerceError('merchant_unsupported', 'this cinema order is set to bank transfer: call place-transfer for the bank account details', {
           order_id: id,
@@ -4311,10 +4418,16 @@ export function createApiServer(options: ApiOptions) {
       }
       const vaultOwnApproval = vault?.enabled === true && vault.id === 'sapiom';
       const cardOrder = terms?.paymentMethod === 'vaulted_card' || (selfPays && vaultOwnApproval);
-      if (terms !== null && !cardOrder && !selfPays) {
-        throw new CommerceError('merchant_unsupported', 'this order is set to be paid on the store\'s own page, not with the vault card: call place to fill the cart and hand the link to the person', {
-          order_id: id,
-        });
+      if (!cardOrder && !selfPays) {
+        // A missing quote cannot vouch for the payment method: fail closed rather
+        // than charge a handoff order with the vault card.
+        throw new CommerceError(
+          'merchant_unsupported',
+          terms === null
+            ? 'this order has no card payment on record and its quote is gone: prepare a fresh quote'
+            : 'this order is set to be paid on the store\'s own page, not with the vault card: call place to fill the cart and hand the link to the person',
+          { order_id: id },
+        );
       }
       const handsOff = selfPays && terms !== null && adapter.handsOff?.(terms) === true;
       const item = terms === null ? undefined : { id: terms.itemId, quantity: order.quantity };
@@ -4377,6 +4490,17 @@ export function createApiServer(options: ApiOptions) {
       // costs us the item id, which the cart re-add uses, so the payment still runs.
       // The run is started and answered at once: a browser payment outlives any
       // caller's patience, and a caller that gave up must not be told it failed.
+      // The run snapshot may be stale after the awaits above: a run that paid in
+      // the meantime is answered as paid instead of started a second time.
+      const latest = cardPayments.get(id);
+      if (latest !== undefined && latest.status === 'paid') {
+        send(response, 200, {
+          order_id: id,
+          ...latest,
+          next_step: 'The vault card paid the store. Read the order to see it placed, and do not tell the person the money moved until the order says paid.',
+        });
+        return;
+      }
       const payByCard = adapter.payByCard.bind(adapter);
       const origin = originOf(request);
       const priorApprovalUrl = typeof running?.approval_url === 'string' ? running.approval_url : undefined;
@@ -4447,7 +4571,7 @@ export function createApiServer(options: ApiOptions) {
           // The person may take longer than the quote's ninety seconds to approve
           // the card allowance: keep the terms readable while the link is open.
           if (crossmintVault !== null && result.kind === 'pending' && typeof crossmintApprovalUrl === 'string' && terms !== null) {
-            await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + LINK_QUOTE_HOLD_MS) }, at).catch(() => undefined);
+            await holdQuoteForLink(developer.id, order, terms, at);
           }
           cardPayments.set(id, {
             status: result.kind,
@@ -4485,9 +4609,7 @@ export function createApiServer(options: ApiOptions) {
           if (crossmintVault !== null && error instanceof CommerceError && error.code === 'approval_required'
             && error.details.next_action === 'save_card') {
             const addCardUrl = priorAddCardUrl ?? crossmintCardLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, now: at }).url;
-            if (terms !== null) {
-              await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + LINK_QUOTE_HOLD_MS) }, at).catch(() => undefined);
-            }
+            if (terms !== null) await holdQuoteForLink(developer.id, order, terms, at);
             cardPayments.set(id, {
               status: 'pending',
               add_card_url: addCardUrl,
@@ -4509,6 +4631,9 @@ export function createApiServer(options: ApiOptions) {
         next_step: 'The card is paying the store. Read this again in a few seconds; nothing is paid until it says paid.',
       });
       return;
+      } finally {
+        cardStarts.delete(id);
+      }
     }
 
     // Paying a store checkout with the card its person stored in the vault. The
@@ -4587,7 +4712,10 @@ export function createApiServer(options: ApiOptions) {
       }
 
       const body = await readBody(request);
-      if (method === 'POST') assertOpen(order, 'be paid');
+      if (method === 'POST') {
+        assertOrderOwner(order, body.user_ref);
+        assertOpen(order, 'be paid');
+      }
       if (method === 'POST' && (order.merchant === 'konga' || order.merchant === 'jumia')) {
         const label = order.merchant === 'konga' ? 'Konga' : 'Jumia';
         throw new CommerceError('merchant_unsupported', `${label} is paid by the person on its own page: call POST /v1/orders/:id/place to fill the cart, then send them the cart link to log in and pay there.`, {
@@ -4767,7 +4895,7 @@ export function createApiServer(options: ApiOptions) {
             ? crossmintVerifyLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash: order.userRefHash, orderIntentId, now: at }).url
             : null);
           if (saveCard && orderIntentId === null && approvalUrl === null && addCardUrl === null && kycStatus === null) {
-            await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + LINK_QUOTE_HOLD_MS) }, at).catch(() => undefined);
+            await holdQuoteForLink(developer.id, order, terms, at);
             Object.assign(entry, {
               status: 'needs_card',
               add_card_url: null,
@@ -4786,7 +4914,7 @@ export function createApiServer(options: ApiOptions) {
             return;
           }
           if (orderIntentId !== null && approvalUrl === null && addCardUrl === null && kycStatus === null) {
-            await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + LINK_QUOTE_HOLD_MS) }, at).catch(() => undefined);
+            await holdQuoteForLink(developer.id, order, terms, at);
             Object.assign(entry, {
               status: 'awaiting_verification',
               order_intent_id: orderIntentId,
@@ -4812,7 +4940,7 @@ export function createApiServer(options: ApiOptions) {
             // confirm the same cart instead of expiring on them. Adding a card or
             // finishing identity verification takes as long as it takes, so the terms
             // stand for a day rather than the quote's own minutes.
-            await store.rememberQuote(developer.id, order.quoteId, { ...terms, expiresAt: Math.max(terms.expiresAt, at + LINK_QUOTE_HOLD_MS) }, at).catch(() => undefined);
+            await holdQuoteForLink(developer.id, order, terms, at);
             const storeReply = error instanceof CommerceError && typeof error.details.reply === 'string' ? error.details.reply : null;
             if (approvalUrl !== null) {
               Object.assign(entry, { status: 'awaiting_approval', approval_url: approvalUrl, add_card_url: null, verification_url: null, kyc_status: null, reason: null, reply: storeReply });
@@ -4970,6 +5098,7 @@ export function createApiServer(options: ApiOptions) {
       const id = payTransferMatch[1] as string;
       const body = await readBody(request);
       const order = await store.order(developer.id, id);
+      assertOrderOwner(order, body.user_ref);
       const payout = options.payout;
       if (!payout) throw new CommerceError('rail_unavailable', 'no payout rail is configured, so this order cannot be paid by transfer');
       if (order.approval === null) {
@@ -5031,8 +5160,9 @@ export function createApiServer(options: ApiOptions) {
     const placeOrderMatch = /^\/v1\/orders\/(ord_[0-9a-f]{24})\/place$/.exec(path);
     if (placeOrderMatch && method === 'POST') {
       const id = placeOrderMatch[1] as string;
-      await readBody(request);
+      const body = await readBody(request);
       const order = await store.order(developer.id, id);
+      assertOrderOwner(order, body.user_ref);
       assertOpen(order, 'be placed');
       const placeAdapter = options.registry.get(order.merchant);
       if (placeAdapter.selfPays === true) {
@@ -5114,6 +5244,7 @@ export function createApiServer(options: ApiOptions) {
       const id = placeTransferMatch[1] as string;
       const body = await readBody(request);
       const order = await store.order(developer.id, id);
+      assertOrderOwner(order, body.user_ref);
       assertOpen(order, 'be placed');
       // A browser store order has no adapter: its merchant is the store's own host.
       const adapter = options.registry.has(order.merchant) ? options.registry.get(order.merchant) : null;
@@ -5451,7 +5582,9 @@ export function createApiServer(options: ApiOptions) {
       }
 
       if (method === 'POST' && action === '/cancel') {
+        const body = await readBody(request);
         const order = await store.order(developer.id, id);
+        assertOrderOwner(order, body.user_ref);
         if (!['quoted', 'awaiting_user'].includes(order.status)) {
           throw new CommerceError('conflict', `a ${order.status} order cannot be cancelled`);
         }
@@ -5468,7 +5601,6 @@ export function createApiServer(options: ApiOptions) {
         if (order.merchantOrderRef) {
           throw new CommerceError('conflict', 'this order is already placed at the store; cancel it with the store, not here');
         }
-        await readBody(request);
         const cancelled = await store.recordEvent(developer.id, id, { type: 'cancelled', actor: 'human' }, { now: at });
         notify(cancelled);
         send(response, 200, orderView(cancelled));
