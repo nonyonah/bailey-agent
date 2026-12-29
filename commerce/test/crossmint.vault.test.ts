@@ -594,6 +594,57 @@ describe('CrossmintVault', () => {
     }
   });
 
+  it('lists the saved cards with what they call themselves, and deletes one as its owner', async () => {
+    const server = await fixture((call, response) => {
+      if (call.method === 'GET' && call.path === '/api/2026-09-16/payment-methods') {
+        json(response, 200, {
+          data: [
+            { paymentMethodId: 'pm_1', type: 'card', status: 'active', card: { brand: 'visa', last4: '4242', expiration: { month: '12', year: '2028' } } },
+            { paymentMethodId: 'pm_2', type: 'bank-account-us', status: 'active' },
+            { paymentMethodId: 'pm_3', type: 'card', status: 'deleted', card: { brand: 'visa', last4: '0000', expiration: { month: '01', year: '2030' } } },
+          ],
+        });
+        return;
+      }
+      if (call.method === 'DELETE' && call.path === '/api/2026-09-16/payment-methods/pm_1') {
+        json(response, 200, { ok: true });
+        return;
+      }
+      if (call.method === 'DELETE' && call.path === '/api/2026-09-16/payment-methods/pm_gone') {
+        json(response, 404, { code: 'not_found', message: 'No such payment method' });
+        return;
+      }
+      if (call.method === 'DELETE' && call.path === '/api/2026-09-16/payment-methods/pm_denied') {
+        json(response, 403, { code: 'forbidden', message: 'Missing payment-methods.delete scope' });
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const client = new CrossmintOrderIntentsClient({ clientKey: 'ck_1', origin: 'https://bailey.example', baseUrl: `${server.origin}/api/unstable` });
+      const cards = await client.listPaymentMethods('jwt_owner');
+      assert.deepEqual(cards, [{ paymentMethodId: 'pm_1', brand: 'visa', last4: '4242', expMonth: 12, expYear: 2028 }]);
+      const listed = server.calls[0]!;
+      assert.equal(listed.headers['x-api-key'], 'ck_1');
+      assert.equal(listed.headers.authorization, 'Bearer jwt_owner');
+      assert.equal(listed.headers.origin, 'https://bailey.example');
+
+      await client.deletePaymentMethod('jwt_owner', 'pm_1');
+      const removed = server.calls[1]!;
+      assert.equal(removed.method, 'DELETE');
+      assert.equal(removed.headers['x-api-key'], 'ck_1');
+      assert.equal(removed.headers.authorization, 'Bearer jwt_owner');
+      // A card already gone counts as deleted; any other refusal is an error.
+      await client.deletePaymentMethod('jwt_owner', 'pm_gone');
+      await assert.rejects(
+        () => client.deletePaymentMethod('jwt_owner', 'pm_denied'),
+        (error: unknown) => error instanceof CommerceError && error.code === 'forbidden',
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
   it('resumes the same order intent when the same purchase is prepared again', async () => {
     let railStatus = 'pending_verification';
     const server = await fixture((call, response) => {

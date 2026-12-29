@@ -67,11 +67,16 @@ describe('the Crossmint vault pages', () => {
   const seenIntents: Array<{ userRefHash: string; orderIntentId: string }> = [];
 
   const registered: Array<{ userRefHash: string; paymentMethodId: string; email: string; countryCode: string; languageCode?: string }> = [];
+  const deleted: Array<{ userRefHash: string; paymentMethodId: string }> = [];
   const vaultStub = {
     id: 'crossmint' as const,
     enabled: true,
     clientKey: 'ck_test_123',
     userToken: async (userRefHash: string) => `jwt_${userRefHash}`,
+    listPaymentMethods: async () => [],
+    deletePaymentMethod: async (userRefHash: string, paymentMethodId: string) => {
+      deleted.push({ userRefHash, paymentMethodId });
+    },
     registerPaymentMethod: async (userRefHash: string, paymentMethodId: string, input: { email: string; countryCode: string; languageCode?: string }) => {
       // Crossmint refuses a card that belongs to another person: the JWT names
       // whose card it is. This fixture stands in for that refusal.
@@ -422,6 +427,149 @@ describe('the Crossmint vault pages', () => {
     assert.equal(again.body.status, 'awaiting_verification');
     assert.equal(again.body.verification_url, verificationUrl);
     assert.match(String(again.body.next_step), /Send this link to the person/);
+  });
+
+  it('lists the cards a person saved, lets them pick which pays next, and removes one', async () => {
+    const person = 'photon:+2348000000777';
+    const status = await call(`/v1/vault/card?user_ref=${encodeURIComponent(person)}`);
+    assert.equal(status.status, 200, JSON.stringify(status.body));
+    const link = new URL(String(status.body.page_url));
+    const u = link.searchParams.get('u') ?? '';
+    const until = link.searchParams.get('until') ?? '';
+    const sig = link.searchParams.get('sig') ?? '';
+    const session = (await (await fetch(`${base}/crossmint/session?${link.searchParams.toString()}`)).json()) as Record<string, any>;
+    assert.equal(session.enrolled, false);
+    assert.deepEqual(session.cards, [], 'no cards saved yet');
+
+    // A card is not ready until the person has a passkey; create it first.
+    const asked = await fetch(`${base}/crossmint/passkey/options`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig }),
+    });
+    const askedBody = (await asked.json()) as Record<string, any>;
+    const options = askedBody.options as { challenge: string };
+    const made = registerPasskey({ challenge: options.challenge, origin: base, rpID: '127.0.0.1' });
+    await fetch(`${base}/crossmint/passkey/verify`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, challenge_id: askedBody.challengeId, response: made.response }),
+    });
+
+    const save = async (paymentMethodId: string, brand: string, last4: string, month: number, year: number) => {
+      const response = await fetch(`${base}/crossmint/cards`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          u,
+          until,
+          sig,
+          payment_method_id: paymentMethodId,
+          email: 'ada@example.com',
+          country_code: 'NG',
+          brand,
+          last4,
+          expiry_month: month,
+          expiry_year: year,
+        }),
+      });
+      assert.equal(response.status, 200, await response.clone().text());
+      return (await response.json()) as Record<string, any>;
+    };
+
+    const first = await save('pm_card_one', 'visa', '4242', 12, 2028);
+    assert.equal(first.cards[0].payment_method_id, 'pm_card_one');
+    assert.equal(first.cards[0].brand, 'visa');
+    assert.equal(first.cards[0].last4, '4242');
+    assert.equal(first.cards[0].expiry_month, 12);
+    assert.equal(first.cards[0].expiry_year, 2028);
+    assert.equal(first.cards[0].default, true);
+    await save('pm_card_two', 'mastercard', '4444', 6, 2029);
+
+    // The page reads the list from the session: newest first, the default marked.
+    const listed = (await (await fetch(`${base}/crossmint/session?${link.searchParams.toString()}`)).json()) as Record<string, any>;
+    assert.deepEqual(
+      listed.cards.map((card: Record<string, any>) => [card.payment_method_id, card.brand, card.last4, card.default]),
+      [
+        ['pm_card_two', 'mastercard', '4444', true],
+        ['pm_card_one', 'visa', '4242', false],
+      ],
+    );
+
+    // The 3-dot menu's "Use for next order" makes the older card the one Bailey pays with.
+    const picked = await fetch(`${base}/crossmint/cards/default`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_card_one' }),
+    });
+    assert.equal(picked.status, 200, await picked.clone().text());
+    const pickedBody = (await picked.json()) as Record<string, any>;
+    assert.equal(pickedBody.default_payment_method_id, 'pm_card_one');
+    assert.deepEqual(
+      pickedBody.cards.map((card: Record<string, any>) => [card.payment_method_id, card.default]),
+      [
+        ['pm_card_two', false],
+        ['pm_card_one', true],
+      ],
+    );
+    assert.equal((await db.crossmintCard(u))?.paymentMethodId, 'pm_card_one');
+    const notMine = await fetch(`${base}/crossmint/cards/default`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_not_mine' }),
+    });
+    assert.equal(notMine.status, 404);
+
+    // Removing the default card deletes it from the vault as its owner, and the
+    // newest card left takes its place.
+    const removed = await fetch(`${base}/crossmint/cards/remove`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_card_one' }),
+    });
+    assert.equal(removed.status, 200, await removed.clone().text());
+    const removedBody = (await removed.json()) as Record<string, any>;
+    assert.equal(removedBody.removed, 'pm_card_one');
+    assert.equal(removedBody.vault_removed, true);
+    assert.equal(removedBody.default_payment_method_id, 'pm_card_two');
+    assert.deepEqual(
+      removedBody.cards.map((card: Record<string, any>) => [card.payment_method_id, card.default]),
+      [['pm_card_two', true]],
+    );
+    assert.deepEqual(deleted.at(-1), { userRefHash: u, paymentMethodId: 'pm_card_one' });
+
+    // Another person's card, or a card already gone, is not removed: nothing
+    // changes and the vault is not asked.
+    const callsBefore = deleted.length;
+    const stranger = await fetch(`${base}/crossmint/cards/remove`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_card_one' }),
+    });
+    assert.equal(stranger.status, 404);
+    assert.equal(deleted.length, callsBefore);
+
+    // Removing the last card leaves no default, and the session says so.
+    const last = await fetch(`${base}/crossmint/cards/remove`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_card_two' }),
+    });
+    assert.equal(last.status, 200, await last.clone().text());
+    const lastBody = (await last.json()) as Record<string, any>;
+    assert.deepEqual(lastBody.cards, []);
+    assert.equal(lastBody.default_payment_method_id, null);
+    assert.equal(await db.crossmintCard(u), null);
+    const empty = (await (await fetch(`${base}/crossmint/session?${link.searchParams.toString()}`)).json()) as Record<string, any>;
+    assert.deepEqual(empty.cards, []);
+
+    // A tampered link cannot remove anything.
+    const tampered = await fetch(`${base}/crossmint/cards/remove`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig: `${sig.slice(0, -1)}${sig.endsWith('0') ? '1' : '0'}`, payment_method_id: 'pm_card_two' }),
+    });
+    assert.equal(tampered.status, 410);
   });
 });
 

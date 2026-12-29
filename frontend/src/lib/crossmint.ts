@@ -1,14 +1,14 @@
 /**
- * Crossmint's own words when the card form or the approval cannot run are a
- * wall of auth detail; say what the operator has to change.
+ * The vault's own words when the card form or the approval cannot run are a
+ * wall of auth detail; say what has to change, in words a page can show.
  */
-export const explainCrossmint = (message: string, jwksUrl?: string): string => {
+export const explainVault = (message: string, jwksUrl?: string): string => {
   if (/payment-methods\.create|required scopes/i.test(message)) {
-    return "Crossmint's client API key is missing the payment-methods scopes. In the Crossmint console, edit the client key to add payment-methods.create, payment-methods.read and payment-methods.update (and add this site's origin), then reload this page.";
+    return "Card saving is not set up on this deployment yet: the card vault's client key needs the payment-methods scopes and this site's origin. Reload once that is set.";
   }
   if (/Invalid JWT|server'-side API key|usage origin 'client'|requires a 'server'-side/i.test(message)) {
     const where = jwksUrl ?? "this deployment's /.well-known/jwks.json";
-    return `Crossmint could not verify Bailey's user token. In the Crossmint console, open API Keys → JWT authentication, choose Custom tokens and set the JWKS URL to ${where} (the deployment must also have CROSSMINT_JWT_PRIVATE_KEY set), then reload this page.`;
+    return `The card vault could not verify Bailey's token. Point the vault's custom JWT authentication at ${where}, then reload this page.`;
   }
-  return message;
+  return message.replace(/\bCrossmint\b/g, "The card vault");
 };

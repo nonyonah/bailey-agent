@@ -89,6 +89,15 @@ export interface CrossmintMintInput {
   readonly publicKey?: { readonly kty: string; readonly n: string; readonly e: string };
 }
 
+/** A card saved in the vault, as the payments API lists it. */
+export interface CrossmintSavedCard {
+  readonly paymentMethodId: string;
+  readonly brand: string | null;
+  readonly last4: string | null;
+  readonly expMonth: number | null;
+  readonly expYear: number | null;
+}
+
 export interface CrossmintOrderIntentsOptions {
   /** The client-side key the order-intents API asks for, with the origin it is allowed on. */
   readonly clientKey: string;
@@ -208,6 +217,53 @@ export class CrossmintOrderIntentsClient {
     return { ...answer, rails: Array.isArray(answer.rails) ? answer.rails : [] };
   }
 
+  /** The payments API base: the card save flow and the saved-card list live there. */
+  #paymentsBase(): string {
+    const root = this.#clientKey.startsWith('ck_staging_') ? 'https://staging.crossmint.com' : 'https://www.crossmint.com';
+    return this.#baseUrl === CROSSMINT_API_BASE ? `${root}/api/2026-09-16` : this.#baseUrl.replace(/\/api\/unstable\/?$/, '/api/2026-09-16');
+  }
+
+  async #paymentFetch(token: string, method: 'GET' | 'PUT' | 'DELETE', url: string, body?: unknown): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
+    try {
+      return await this.#fetch(url, {
+        method,
+        headers: {
+          'X-API-KEY': this.#clientKey,
+          ...(this.#origin !== '' ? { Origin: this.#origin } : {}),
+          authorization: `Bearer ${token}`,
+          accept: 'application/json',
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if ((error as Error)?.name === 'AbortError') throw new CommerceError('store_unavailable', 'Crossmint did not answer in time');
+      throw new CommerceError('store_unavailable', 'Crossmint could not be reached');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async #paymentFailure(response: Response): Promise<CommerceError> {
+    const raw = await response.text().catch(() => '');
+    let detail: { message?: unknown; code?: unknown } | null = null;
+    try {
+      detail = raw.trim() === '' ? null : (JSON.parse(raw) as { message?: unknown; code?: unknown });
+    } catch {
+      detail = null;
+    }
+    const code = typeof detail?.code === 'string' ? detail.code : undefined;
+    const message = typeof detail?.message === 'string' && detail.message.trim() !== '' ? detail.message.trim() : `Crossmint answered ${response.status}`;
+    return new CommerceError(crossmintErrorCode(response.status, code), message, {
+      vault: 'crossmint',
+      status: response.status,
+      ...(code ? { crossmintCode: code } : {}),
+    });
+  }
+
   /**
    * Register a saved card for Order Intents with the buyer's email and country.
    *
@@ -226,46 +282,51 @@ export class CrossmintOrderIntentsClient {
     const countryCode = requireText(input.countryCode, 'a country code for the card').toUpperCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new CommerceError('invalid_input', 'the email for the card is not an email address');
     if (!/^[A-Z]{2}$/.test(countryCode)) throw new CommerceError('invalid_input', 'the country for the card must be a two-letter code');
-    const root = this.#clientKey.startsWith('ck_staging_') ? 'https://staging.crossmint.com' : 'https://www.crossmint.com';
-    const apiBase = this.#baseUrl === CROSSMINT_API_BASE ? `${root}/api/2026-09-16` : this.#baseUrl.replace(/\/api\/unstable\/?$/, '/api/2026-09-16');
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
-    let response: Response;
-    try {
-      response = await this.#fetch(`${apiBase}/payment-methods/${encodeURIComponent(id)}/order-intent-registration`, {
-        method: 'PUT',
-        headers: {
-          'X-API-KEY': this.#clientKey,
-          ...(this.#origin !== '' ? { Origin: this.#origin } : {}),
-          authorization: `Bearer ${token}`,
-          accept: 'application/json',
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({ email, countryCode, languageCode: input.languageCode ?? 'en-US' }),
-        signal: controller.signal,
-      });
-    } catch (error) {
-      if ((error as Error)?.name === 'AbortError') throw new CommerceError('store_unavailable', 'Crossmint did not answer in time');
-      throw new CommerceError('store_unavailable', 'Crossmint could not be reached');
-    } finally {
-      clearTimeout(timer);
-    }
-    if (!response.ok) {
-      const raw = await response.text().catch(() => '');
-      let detail: { message?: unknown; code?: unknown } | null = null;
-      try {
-        detail = raw.trim() === '' ? null : (JSON.parse(raw) as { message?: unknown; code?: unknown });
-      } catch {
-        detail = null;
-      }
-      const code = typeof detail?.code === 'string' ? detail.code : undefined;
-      const message = typeof detail?.message === 'string' && detail.message.trim() !== '' ? detail.message.trim() : `Crossmint answered ${response.status}`;
-      throw new CommerceError(crossmintErrorCode(response.status, code), message, {
-        vault: 'crossmint',
-        status: response.status,
-        ...(code ? { crossmintCode: code } : {}),
-      });
-    }
+    const response = await this.#paymentFetch(token, 'PUT', `${this.#paymentsBase()}/payment-methods/${encodeURIComponent(id)}/order-intent-registration`, {
+      email,
+      countryCode,
+      languageCode: input.languageCode ?? 'en-US',
+    });
+    if (!response.ok) throw await this.#paymentFailure(response);
+  }
+
+  /** Every card saved in the vault for this person, newest first. */
+  async listPaymentMethods(jwt: string): Promise<CrossmintSavedCard[]> {
+    const token = requireText(jwt, 'a user JWT');
+    const response = await this.#paymentFetch(token, 'GET', `${this.#paymentsBase()}/payment-methods`);
+    if (!response.ok) throw await this.#paymentFailure(response);
+    const answer = (await response.json().catch(() => null)) as { data?: unknown } | null;
+    const rows = Array.isArray(answer?.data) ? answer.data : [];
+    return rows.flatMap((row): CrossmintSavedCard[] => {
+      if (!row || typeof row !== 'object') return [];
+      const item = row as {
+        paymentMethodId?: unknown;
+        type?: unknown;
+        status?: unknown;
+        card?: { brand?: unknown; last4?: unknown; expiration?: { month?: unknown; year?: unknown } };
+      };
+      if (typeof item.paymentMethodId !== 'string' || item.paymentMethodId === '') return [];
+      if (item.type !== undefined && item.type !== 'card') return [];
+      if (item.status !== undefined && item.status !== 'active') return [];
+      const month = Number(item.card?.expiration?.month);
+      const year = Number(item.card?.expiration?.year);
+      return [{
+        paymentMethodId: item.paymentMethodId,
+        brand: typeof item.card?.brand === 'string' ? item.card.brand : null,
+        last4: typeof item.card?.last4 === 'string' ? item.card.last4 : null,
+        expMonth: Number.isInteger(month) && month >= 1 && month <= 12 ? month : null,
+        expYear: Number.isInteger(year) && year >= 2000 && year <= 2100 ? year : null,
+      }];
+    });
+  }
+
+  /** Delete a saved card from the vault as its owner; one already gone counts as deleted. */
+  async deletePaymentMethod(jwt: string, paymentMethodId: string): Promise<void> {
+    const token = requireText(jwt, 'a user JWT');
+    const id = requireText(paymentMethodId, 'a saved card id');
+    const response = await this.#paymentFetch(token, 'DELETE', `${this.#paymentsBase()}/payment-methods/${encodeURIComponent(id)}`);
+    if (response.ok || response.status === 404) return;
+    throw await this.#paymentFailure(response);
   }
 
   async #call<T>(jwt: string, method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
@@ -673,6 +734,16 @@ export class CrossmintVault implements CardVault {
   ): Promise<void> {
     const jwt = await this.#jwtFor(userRefHash);
     await this.#client.registerPaymentMethod(jwt, paymentMethodId, input);
+  }
+
+  /** Every card saved in the vault for this person, newest first. */
+  async listPaymentMethods(userRefHash: string): Promise<CrossmintSavedCard[]> {
+    return this.#client.listPaymentMethods(await this.#jwtFor(userRefHash));
+  }
+
+  /** Delete one saved card from the vault as its owner. */
+  async deletePaymentMethod(userRefHash: string, paymentMethodId: string): Promise<void> {
+    await this.#client.deletePaymentMethod(await this.#jwtFor(userRefHash), paymentMethodId);
   }
 
   #remember(orderIntentId: string, userRefHash: string): void {

@@ -25,7 +25,7 @@ import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import { assertNoChatSecret } from '../core/chatsecret.ts';
 import { DisabledVault, type CardVault } from '../payments/vault.ts';
-import { cardRailReady, intentCharge, intentLive, type CrossmintVault } from '../payments/crossmint.ts';
+import { cardRailReady, intentCharge, intentLive, type CrossmintSavedCard, type CrossmintVault } from '../payments/crossmint.ts';
 import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { FixedRate, pinnedRate, type FxRate } from '../core/fx.ts';
@@ -232,6 +232,50 @@ async function recordVaultApproval(
   await store.recordEvent(developerId, order.id, { type: 'approval_verified', actor: 'human' }, {
     now: at,
     approval: { challengeId: `vault_${authorizationId}`, verifiedAt: at, termsHash: order.termsHash },
+  });
+}
+
+/** One saved card, as the pages and the developer API read it. */
+interface SavedCardView {
+  payment_method_id: string;
+  linked_at: string;
+  brand: string | null;
+  last4: string | null;
+  expiry_month: number | null;
+  expiry_year: number | null;
+  default: boolean;
+}
+
+/**
+ * The cards a person has saved, newest first, with the one Bailey pays with
+ * next marked. The vault's own list fills in a brand and last four for a card
+ * filed before those were stored; when the vault cannot list them, the cards
+ * filed here are still returned by id.
+ */
+async function savedCardsFor(
+  store: Store,
+  vault: CrossmintVault,
+  userRefHash: string,
+  defaultPaymentMethodId: string | null,
+): Promise<SavedCardView[]> {
+  const rows = await store.crossmintCards(userRefHash).catch(() => []);
+  const needsDetails = rows.some((row) => row.brand === null || row.last4 === null || row.expMonth === null || row.expYear === null);
+  let details: CrossmintSavedCard[] = [];
+  if (needsDetails && typeof vault.listPaymentMethods === 'function') {
+    details = await vault.listPaymentMethods(userRefHash).catch(() => []);
+  }
+  const byId = new Map(details.map((card) => [card.paymentMethodId, card]));
+  return rows.map((row) => {
+    const known = byId.get(row.paymentMethodId);
+    return {
+      payment_method_id: row.paymentMethodId,
+      linked_at: new Date(row.linkedAt).toISOString(),
+      brand: row.brand ?? known?.brand ?? null,
+      last4: row.last4 ?? known?.last4 ?? null,
+      expiry_month: row.expMonth ?? known?.expMonth ?? null,
+      expiry_year: row.expYear ?? known?.expYear ?? null,
+      default: row.paymentMethodId === defaultPaymentMethodId,
+    };
   });
 }
 
@@ -1324,7 +1368,7 @@ export function createApiServer(options: ApiOptions) {
     // The Crossmint vault pages: saving a card and approving one card allowance.
     // The signed link is the credential — no API key, and no Crossmint user token
     // is minted for anyone who cannot present a link made here for that person.
-    if (path === '/crossmint/session' || path === '/crossmint/cards' || path === '/crossmint/passkey/options' || path === '/crossmint/passkey/verify' || /^\/crossmint\/order-intents\/[A-Za-z0-9_-]{1,128}$/.test(path)) {
+    if (path === '/crossmint/session' || path === '/crossmint/cards' || path === '/crossmint/cards/remove' || path === '/crossmint/cards/default' || path === '/crossmint/passkey/options' || path === '/crossmint/passkey/verify' || /^\/crossmint\/order-intents\/[A-Za-z0-9_-]{1,128}$/.test(path)) {
       const body = method === 'POST' ? await readBody(request) : {};
       const pick = (name: 'u' | 'until' | 'sig'): string => {
         const fromQuery = url.searchParams.get(name);
@@ -1359,6 +1403,7 @@ export function createApiServer(options: ApiOptions) {
           enrolled_at: passkey?.createdAt ?? null,
           ...(saved?.email ? { email: saved.email } : {}),
           ...(country ? { country_code: country.toUpperCase() } : {}),
+          cards: await savedCardsFor(store, vault, link.userRefHash, saved?.paymentMethodId ?? null),
         });
         return;
       }
@@ -1420,12 +1465,63 @@ export function createApiServer(options: ApiOptions) {
           countryCode,
           ...(languageCode === undefined ? {} : { languageCode }),
         });
-        await store.linkCrossmintCard({ userRefHash: link.userRefHash, paymentMethodId, email, countryCode, at });
-        const cards = await store.crossmintCards(link.userRefHash);
+        // The page knows what the card calls itself; keep it so the person can
+        // tell two saved cards apart, and so removing one names the right card.
+        const brand = typeof body.brand === 'string' && body.brand.trim() !== '' ? body.brand.trim().toLowerCase().slice(0, 32) : undefined;
+        const last4 = typeof body.last4 === 'string' && /^\d{4}$/.test(body.last4.trim()) ? body.last4.trim() : undefined;
+        const expMonth = Number(body.expiry_month);
+        const expYear = Number(body.expiry_year);
+        await store.linkCrossmintCard({
+          userRefHash: link.userRefHash,
+          paymentMethodId,
+          email,
+          countryCode,
+          at,
+          ...(brand === undefined ? {} : { brand }),
+          ...(last4 === undefined ? {} : { last4 }),
+          ...(Number.isInteger(expMonth) && expMonth >= 1 && expMonth <= 12 ? { expMonth } : {}),
+          ...(Number.isInteger(expYear) && expYear >= 2000 && expYear <= 2100 ? { expYear } : {}),
+        });
         send(response, 200, {
           linked: true,
           payment_method_id: paymentMethodId,
-          cards: cards.map((card) => ({ payment_method_id: card.paymentMethodId, linked_at: new Date(card.linkedAt).toISOString() })),
+          cards: await savedCardsFor(store, vault, link.userRefHash, paymentMethodId),
+        });
+        return;
+      }
+      if (method === 'POST' && (path === '/crossmint/cards/remove' || path === '/crossmint/cards/default')) {
+        const link = readCrossmintCardLink({ secret: options.approvalSecret, userRefHash: pick('u'), until: pick('until'), sig: pick('sig'), now: at });
+        if (!link.ok) {
+          send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
+          return;
+        }
+        const paymentMethodId = typeof body.payment_method_id === 'string' ? body.payment_method_id.trim() : '';
+        if (!PAYMENT_METHOD_ID.test(paymentMethodId)) {
+          throw new CommerceError('invalid_input', 'payment_method_id must be one of the saved cards');
+        }
+        if (path === '/crossmint/cards/default') {
+          const picked = await store.setCrossmintCard(link.userRefHash, paymentMethodId, at);
+          if (!picked) throw new CommerceError('not_found', 'that card is not saved for this person');
+          send(response, 200, {
+            default_payment_method_id: paymentMethodId,
+            cards: await savedCardsFor(store, vault, link.userRefHash, paymentMethodId),
+          });
+          return;
+        }
+        // Only a card filed for this person can be removed: the link names the
+        // person, and the card id has to be one of theirs.
+        const removed = await store.unlinkCrossmintCard(link.userRefHash, paymentMethodId);
+        if (!removed) throw new CommerceError('not_found', 'that card is not saved for this person');
+        let vaultRemoved = false;
+        if (vault !== null && typeof vault.deletePaymentMethod === 'function') {
+          vaultRemoved = await vault.deletePaymentMethod(link.userRefHash, paymentMethodId).then(() => true, () => false);
+        }
+        const left = await store.crossmintCard(link.userRefHash).catch(() => null);
+        send(response, 200, {
+          removed: paymentMethodId,
+          vault_removed: vaultRemoved,
+          default_payment_method_id: left?.paymentMethodId ?? null,
+          cards: await savedCardsFor(store, vault, link.userRefHash, left?.paymentMethodId ?? null),
         });
         return;
       }
@@ -3383,12 +3479,34 @@ export function createApiServer(options: ApiOptions) {
         if (!/^[A-Z]{2}$/.test(countryCode)) throw new CommerceError('invalid_input', 'country_code must be the two-letter country for the card');
         await vault.registerPaymentMethod(userRefHash, paymentMethodId, { email, countryCode });
       }
-      await store.linkCrossmintCard({ userRefHash, paymentMethodId, at, ...(email === '' ? {} : { email }), ...(countryCode === '' ? {} : { countryCode }) });
+      const brand = typeof body.brand === 'string' && body.brand.trim() !== '' ? body.brand.trim().toLowerCase().slice(0, 32) : undefined;
+      const last4 = typeof body.last4 === 'string' && /^\d{4}$/.test(body.last4.trim()) ? body.last4.trim() : undefined;
+      const expMonth = Number(body.expiry_month);
+      const expYear = Number(body.expiry_year);
+      await store.linkCrossmintCard({
+        userRefHash,
+        paymentMethodId,
+        at,
+        ...(email === '' ? {} : { email }),
+        ...(countryCode === '' ? {} : { countryCode }),
+        ...(brand === undefined ? {} : { brand }),
+        ...(last4 === undefined ? {} : { last4 }),
+        ...(Number.isInteger(expMonth) && expMonth >= 1 && expMonth <= 12 ? { expMonth } : {}),
+        ...(Number.isInteger(expYear) && expYear >= 2000 && expYear <= 2100 ? { expYear } : {}),
+      });
       const cards = await store.crossmintCards(userRefHash);
       send(response, 200, {
         linked: true,
         payment_method_id: paymentMethodId,
-        cards: cards.map((card) => ({ payment_method_id: card.paymentMethodId, linked_at: new Date(card.linkedAt).toISOString() })),
+        cards: cards.map((card) => ({
+          payment_method_id: card.paymentMethodId,
+          linked_at: new Date(card.linkedAt).toISOString(),
+          brand: card.brand,
+          last4: card.last4,
+          expiry_month: card.expMonth,
+          expiry_year: card.expYear,
+          default: card.paymentMethodId === paymentMethodId,
+        })),
       });
       return;
     }
@@ -3401,7 +3519,15 @@ export function createApiServer(options: ApiOptions) {
       send(response, 200, {
         linked: card !== null,
         ...(card ? { payment_method_id: card.paymentMethodId } : {}),
-        cards: cards.map((row) => ({ payment_method_id: row.paymentMethodId, linked_at: new Date(row.linkedAt).toISOString() })),
+        cards: cards.map((row) => ({
+          payment_method_id: row.paymentMethodId,
+          linked_at: new Date(row.linkedAt).toISOString(),
+          brand: row.brand,
+          last4: row.last4,
+          expiry_month: row.expMonth,
+          expiry_year: row.expYear,
+          default: row.paymentMethodId === card?.paymentMethodId,
+        })),
       });
       return;
     }
@@ -3461,6 +3587,7 @@ export function createApiServer(options: ApiOptions) {
       // the fallback for a deployment whose vault is Agentcard.
       const crossmintVault = crossmintVaultOf();
       const crossmintCards = crossmintVault !== null ? await store.crossmintCards(userRefHash).catch(() => []) : [];
+      const crossmintDefault = crossmintVault !== null ? await store.crossmintCard(userRefHash).catch(() => null) : null;
       const crossmintCard = crossmintVault !== null
         ? crossmintCardLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash, now: at })
         : null;
@@ -3492,7 +3619,7 @@ export function createApiServer(options: ApiOptions) {
           ? {}
           : {
               vault: 'crossmint',
-              cards: crossmintCards.map((card) => ({ payment_method_id: card.paymentMethodId, linked_at: new Date(card.linkedAt).toISOString() })),
+              cards: await savedCardsFor(store, crossmintVault, userRefHash, crossmintDefault?.paymentMethodId ?? null),
             }),
         // The card's own page, or nothing at all. Bailey's limits page is not a
         // substitute: it moves the transfer and stock sliders, so handing it out for
