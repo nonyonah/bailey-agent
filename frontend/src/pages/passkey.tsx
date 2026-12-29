@@ -19,7 +19,7 @@ export function PasskeyPage() {
   const query = window.location.search;
 
   useEffect(() => {
-    document.title = "Setup a passkey";
+    document.title = "Create your passkey";
     const robots = document.createElement("meta");
     robots.name = "robots";
     robots.content = "noindex";
@@ -110,12 +110,12 @@ export function PasskeyPage() {
 
       {stage === "ready" ? (
         <FlowCard
-          title="Setup a passkey"
-          lede="Set up a passkey with your fingerprint, Face ID or screen lock. No password needed."
+          title="Create your passkey"
+          lede="Create a passkey with your fingerprint, Face ID or screen lock. It is what approves every payment — no password needed."
         >
           {problem ? <FlowProblem>{problem}</FlowProblem> : null}
           <FlowButtons>
-            <FlowButton onClick={() => void enroll()}>Continue</FlowButton>
+            <FlowButton onClick={() => void enroll()}>Create your passkey</FlowButton>
             <FlowButton variant="quiet" onClick={() => setStage("later")}>
               Maybe later
             </FlowButton>
@@ -135,7 +135,7 @@ export function PasskeyPage() {
       ) : null}
 
       {stage === "done" ? (
-        <FlowCard title="Passkey is ready" lede="Your fingerprint, Face ID or screen lock now approves transfers.">
+        <FlowCard title="Passkey is ready" lede="Your fingerprint, Face ID or screen lock now approves your payments.">
           <FlowDone title={alreadyEnrolled ? "Passkey already set up" : "Passkey set up"}>
             {alreadyEnrolled
               ? `This device was set up on ${new Date(alreadyEnrolled).toLocaleDateString("en-GB", { dateStyle: "medium" })}. Nothing else to do.`

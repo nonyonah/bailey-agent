@@ -260,6 +260,10 @@ npm run typecheck # tsc --noEmit
 export COMMERCE_DB=/absolute/path/commerce.db
 export COMMERCE_USER_SALT=$(openssl rand -base64 32)
 export COMMERCE_APPROVAL_SECRET=$(openssl rand -base64 48)
+# One public base URL for every link a person opens (order approvals, passkey
+# setup, the card page) and for the passkey's own rpID and expected origin.
+export PUBLIC_BASE_URL=https://bailey.riftlabs.xyz
+# Fallback when PUBLIC_BASE_URL is not set.
 export COMMERCE_REVIEW_BASE_URL=https://review.example.test/approve
 export COMMERCE_SESSION_KEY=$(openssl rand -base64 32)
 export COMMERCE_WEBHOOK_SECRET=$(openssl rand -base64 32)
@@ -342,9 +346,9 @@ are exercised for real. The smoke script is the only thing that touches Jumia.
   `JUMIA_AFFILIATE_TRACKER` with `JUMIA_AFFILIATE_CAMPAIGN`, then one generated
   link clicked through and confirmed in the JForce dashboard.
 - Runtime: `COMMERCE_DB`, `COMMERCE_USER_SALT`, `COMMERCE_APPROVAL_SECRET`,
-  `COMMERCE_REVIEW_BASE_URL`, `COMMERCE_SESSION_KEY` and `COMMERCE_WEBHOOK_SECRET`,
-  then `npm run serve` and `npm run worker` under a supervisor. Without a webhook
-  secret, deliveries stop rather than post unsigned.
+  `PUBLIC_BASE_URL` (or `COMMERCE_REVIEW_BASE_URL`), `COMMERCE_SESSION_KEY` and
+  `COMMERCE_WEBHOOK_SECRET`, then `npm run serve` and `npm run worker` under a
+  supervisor. Without a webhook secret, deliveries stop rather than post unsigned.
 - Legal and compliance: Nigerian counsel on the activity, PCI scope for the vault,
   and the data map for the salted hashes and audit logs.
 - Nothing here has moved real money. The Jumia quote, the transfer details and the

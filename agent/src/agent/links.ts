@@ -25,6 +25,7 @@ export const LINK_FIELDS: ReadonlySet<string> = new Set([
   'connect_url',
   'page_url',
   'limits_url',
+  'passkey_url',
 ]);
 
 export interface LinkedResult {
@@ -52,7 +53,13 @@ export function takeLinks(value: unknown): LinkedResult {
     if (node === null || typeof node !== 'object') return { value: node, lifted: false };
     let lifted = false;
     const out: Record<string, unknown> = {};
+    const passkeyUrl = typeof (node as Record<string, unknown>).passkey_url === 'string'
+      ? (node as Record<string, unknown>).passkey_url
+      : null;
     for (const [key, entry] of Object.entries(node as Record<string, unknown>)) {
+      // A passkey result names its link twice (`url` for older callers,
+      // `passkey_url` for the lift): send it once and never leave it in the result.
+      if (passkeyUrl !== null && key === 'url' && entry === passkeyUrl) continue;
       if (LINK_FIELDS.has(key) && typeof entry === 'string' && /^https?:\/\//i.test(entry)) {
         links.push({ field: key, url: entry });
         lifted = true;

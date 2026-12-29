@@ -123,7 +123,7 @@ export class Passkeys {
   async approvalOptionsFor(userRefHash: string, subject: string): Promise<{ challengeId: string; options: unknown }> {
     const passkey = await this.#store.stockPasskey(userRefHash);
     if (!passkey) {
-      throw new CommerceError('approval_required', 'this person has no passkey yet; open the page to enroll one');
+      throw new CommerceError('approval_required', 'this person has no passkey yet: create your passkey on this page first');
     }
     const options = await generateAuthenticationOptions({
       rpID: this.#rpID,

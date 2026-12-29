@@ -235,7 +235,7 @@ async function recordVaultApproval(
   });
 }
 
-function orderView(order: StoredOrder) {
+function orderView(order: StoredOrder, approvalRequired = order.status === 'awaiting_user' && order.approval === null && order.selfPays !== true) {
   return {
     order_id: order.id,
     status: order.status,
@@ -244,7 +244,7 @@ function orderView(order: StoredOrder) {
     quantity: order.quantity,
     total: asAmount(order.total),
     max_spend: asAmount(order.maxSpend),
-    approval_required: order.status === 'awaiting_user' && order.approval === null && order.selfPays !== true,
+    approval_required: approvalRequired,
     approved: order.approval !== null,
     receipt: order.receipt,
     created_at: new Date(order.createdAt).toISOString(),
@@ -389,6 +389,28 @@ export function createApiServer(options: ApiOptions) {
   };
 
   /**
+   * Whether this order is a card order — one a card is charged for, here or on
+   * the merchant's own page while the vault is on. A cinema card order counts
+   * like any other even though the cinema takes the card on its own page.
+   */
+  const cardOrderFor = (order: StoredOrder, terms: QuoteTerms | null): boolean => {
+    if (terms === null) return order.selfPays !== true;
+    const selfPays = order.selfPays === true || adapterFor(order.merchant)?.selfPays === true;
+    return terms.paymentMethod === 'vaulted_card' || (selfPays && terms.paymentMethod !== 'account' && options.vault?.enabled === true);
+  };
+
+  /**
+   * Whether an order still waits on the person's own passkey: a card order that
+   * is awaiting them and carries no approval yet, cinema orders included.
+   */
+  const cardApprovalNeeded = async (order: StoredOrder): Promise<boolean> => {
+    if (order.approval !== null || order.status !== 'awaiting_user') return false;
+    if (order.merchant === 'konga' || order.merchant === 'jumia') return false;
+    const terms = await store.quoteForOrder(order.developerId, order.quoteId).catch(() => null);
+    return cardOrderFor(order, terms);
+  };
+
+  /**
    * The approval link a card order waits on, when it waits on one: the person's
    * own passkey over this exact order and total, before any card is charged.
    * The link lives for a day, so the quote's terms are held for that day too:
@@ -399,12 +421,7 @@ export function createApiServer(options: ApiOptions) {
     if (order.merchant === 'konga' || order.merchant === 'jumia') return null;
     const terms = await store.quoteForOrder(order.developerId, order.quoteId).catch(() => null);
     if (terms === null) return null;
-    const selfPays = adapterFor(order.merchant)?.selfPays === true;
-    // A vault card order is charged by the vault wherever it lives; a cinema
-    // card order is only charged here while the vault is on, and otherwise the
-    // person pays on the cinema's own page.
-    const cardOrder = terms.paymentMethod === 'vaulted_card' || (selfPays && terms.paymentMethod !== 'account' && options.vault?.enabled === true);
-    if (!cardOrder) return null;
+    if (!cardOrderFor(order, terms)) return null;
     await holdQuoteForLink(order.developerId, order, terms, now());
     return orderApproveLink({
       secret: options.approvalSecret,
@@ -971,6 +988,20 @@ export function createApiServer(options: ApiOptions) {
     return `${proto}://${host}`;
   };
 
+  /**
+   * The passkey ceremonies for this request. The rpID and expected origin come
+   * from the public origin in config (PUBLIC_BASE_URL when set), never from the
+   * host an internal call arrived on: a passkey only works on the domain it was
+   * created on.
+   */
+  const passkeysFor = (request: IncomingMessage): Passkeys => {
+    try {
+      return new Passkeys({ store, origin: passkeyOrigin(originOf(request)) });
+    } catch (error) {
+      throw new CommerceError('rail_unavailable', (error as Error).message);
+    }
+  };
+
   // The card's limit is a shape the vault page and the limits page read the same way.
   const cardLimitField = () => ({
     key: 'card_per_day',
@@ -1096,13 +1127,15 @@ export function createApiServer(options: ApiOptions) {
         at: new Date(at).toISOString(),
         ...(options.signIn ? { sign_in: options.signIn } : {}),
         fx: fxStatus,
-        // Where an approval link points, so a placeholder left in the environment
-        // is visible from outside rather than only to a person mid-payment.
-        review_base: (() => {
+        // Where an approval link points and the passkey's rpID, so a placeholder
+        // left in the environment is visible from outside rather than only to a
+        // person mid-payment.
+        ...(() => {
           try {
-            return new URL(options.reviewBaseUrl).host;
+            const publicBase = new URL(options.publicUrl ?? options.reviewBaseUrl);
+            return { review_base: publicBase.host, passkey_rp_id: publicBase.hostname };
           } catch {
-            return 'unusable';
+            return { review_base: 'unusable', passkey_rp_id: 'unusable' };
           }
         })(),
         // Whether the Crossmint user JWTs can be verified: the public half of
@@ -1291,7 +1324,7 @@ export function createApiServer(options: ApiOptions) {
     // The Crossmint vault pages: saving a card and approving one card allowance.
     // The signed link is the credential — no API key, and no Crossmint user token
     // is minted for anyone who cannot present a link made here for that person.
-    if (path === '/crossmint/session' || path === '/crossmint/cards' || /^\/crossmint\/order-intents\/[A-Za-z0-9_-]{1,128}$/.test(path)) {
+    if (path === '/crossmint/session' || path === '/crossmint/cards' || path === '/crossmint/passkey/options' || path === '/crossmint/passkey/verify' || /^\/crossmint\/order-intents\/[A-Za-z0-9_-]{1,128}$/.test(path)) {
       const body = method === 'POST' ? await readBody(request) : {};
       const pick = (name: 'u' | 'until' | 'sig'): string => {
         const fromQuery = url.searchParams.get(name);
@@ -1311,6 +1344,7 @@ export function createApiServer(options: ApiOptions) {
         // the one they saved here is the one to offer on the page.
         const location = await store.userLocation(link.userRefHash).catch(() => null);
         const saved = await store.crossmintCard(link.userRefHash).catch(() => null);
+        const passkey = await store.stockPasskey(link.userRefHash);
         const country = saved?.countryCode ?? (location && /^[A-Za-z]{2}$/.test(location.country) ? location.country : null);
         send(response, 200, {
           client_key: vault.clientKey,
@@ -1319,9 +1353,36 @@ export function createApiServer(options: ApiOptions) {
           // The URL the Crossmint console's custom JWT auth must point at, so a
           // page that cannot verify the token can name it instead of guessing.
           jwks_url: `${originOf(request)}/.well-known/jwks.json`,
+          // The card page creates the passkey before it saves a card: the
+          // passkey is what approves every charge, so no card is ready without one.
+          enrolled: passkey !== null,
+          enrolled_at: passkey?.createdAt ?? null,
           ...(saved?.email ? { email: saved.email } : {}),
           ...(country ? { country_code: country.toUpperCase() } : {}),
         });
+        return;
+      }
+      if (method === 'POST' && (path === '/crossmint/passkey/options' || path === '/crossmint/passkey/verify')) {
+        const link = readCrossmintCardLink({ secret: options.approvalSecret, userRefHash: pick('u'), until: pick('until'), sig: pick('sig'), now: at });
+        if (!link.ok) {
+          send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
+          return;
+        }
+        const keys = passkeysFor(request);
+        if (path === '/crossmint/passkey/options') {
+          if (await store.stockPasskey(link.userRefHash)) {
+            send(response, 200, { kind: 'register', enrolled: true, already: true });
+            return;
+          }
+          const options = await keys.registrationOptions(link.userRefHash);
+          send(response, 200, { kind: 'register', ...options });
+          return;
+        }
+        const challengeId = String(body.challenge_id ?? '');
+        const answer = body.response as Record<string, unknown> | undefined;
+        if (!challengeId || !answer) throw new CommerceError('invalid_input', 'a challenge and its answer are required');
+        await keys.verifyRegistration(link.userRefHash, challengeId, answer as never);
+        send(response, 201, { enrolled: true });
         return;
       }
       if (path === '/crossmint/cards' && method === 'POST') {
@@ -1329,6 +1390,13 @@ export function createApiServer(options: ApiOptions) {
         if (!link.ok) {
           send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
           return;
+        }
+        // The card is not ready for payment until the person has a passkey: the
+        // passkey is what approves every charge, so the card page creates it first.
+        if ((await store.stockPasskey(link.userRefHash)) === null) {
+          throw new CommerceError('approval_required', 'create your passkey on the card page before saving a card; nothing was linked', {
+            next_action: 'create_passkey',
+          });
         }
         const paymentMethodId = typeof body.payment_method_id === 'string' ? body.payment_method_id.trim() : '';
         if (!PAYMENT_METHOD_ID.test(paymentMethodId)) {
@@ -1417,12 +1485,7 @@ export function createApiServer(options: ApiOptions) {
         send(response, 404, { error: 'not_found', message: 'no such repeat grant', status: 404 });
         return;
       }
-      let keys: Passkeys;
-      try {
-        keys = new Passkeys({ store, origin: passkeyOrigin(originOf(request)) });
-      } catch (error) {
-        throw new CommerceError('rail_unavailable', (error as Error).message);
-      }
+      const keys = passkeysFor(request);
       if (method === 'GET' && path === '/approve/grant/data') {
         const passkey = await store.stockPasskey(link.userRefHash);
         send(response, 200, {
@@ -1515,12 +1578,7 @@ export function createApiServer(options: ApiOptions) {
         send(response, 404, { error: 'not_found', message: 'no such order', status: 404 });
         return;
       }
-      let keys: Passkeys;
-      try {
-        keys = new Passkeys({ store, origin: passkeyOrigin(originOf(request)) });
-      } catch (error) {
-        throw new CommerceError('rail_unavailable', (error as Error).message);
-      }
+      const keys = passkeysFor(request);
       if (method === 'GET' && path === '/approve/order/data') {
         const passkey = await store.stockPasskey(order.userRefHash);
         const terms = await store.quoteForOrder(order.developerId, order.quoteId).catch(() => null);
@@ -1648,12 +1706,7 @@ export function createApiServer(options: ApiOptions) {
         send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
         return;
       }
-      let keys: Passkeys;
-      try {
-        keys = new Passkeys({ store, origin: passkeyOrigin(originOf(request)) });
-      } catch (error) {
-        throw new CommerceError('rail_unavailable', (error as Error).message);
-      }
+      const keys = passkeysFor(request);
       if (method === 'GET' && path === '/approve/data') {
         const passkey = await store.stockPasskey(link.userRefHash);
         send(response, 200, {
@@ -2524,7 +2577,7 @@ export function createApiServer(options: ApiOptions) {
       report(developer.id, client, ref, 'order_created', stored.merchant, stored.total, stored.id);
       notify(stored);
       send(response, 201, {
-        ...orderView(stored),
+        ...orderView(stored, await cardApprovalNeeded(stored)),
         paying: paymentModeStatement(stored.merchant, terms.mode),
         checkout_url: productUrl,
         next_step: 'No approval page is opened for this order: call POST /v1/orders/:id/place-transfer to drive the store, place the order and hand back the account and order number to pay from their own bank.',
@@ -2785,10 +2838,11 @@ export function createApiServer(options: ApiOptions) {
         const link = passkeyLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash });
         send(response, 200, {
           url: link.url,
+          passkey_url: link.url,
           expires_at: link.expires_at,
           enrolled: passkey !== null,
           enrolled_at: passkey?.createdAt ?? null,
-          note: 'Open this link to create the passkey. It is what approves transfers; the model never holds it.',
+          note: 'Open this link to create the passkey. It is what approves every payment and is required before a card can be saved; the model never holds it.',
         });
         return;
       }
@@ -3307,6 +3361,13 @@ export function createApiServer(options: ApiOptions) {
     if (crossmintCardMatch && method === 'POST') {
       const body = await readBody(request);
       const userRefHash = store.userRefHash(userRefOf(body, true) as string, options.userSalt);
+      // A card is not ready for payment until the person has a passkey: the
+      // passkey is what approves every charge, so the card page creates it first.
+      if ((await store.stockPasskey(userRefHash)) === null) {
+        throw new CommerceError('approval_required', 'the person has no passkey yet: send them the card page link so they create their passkey, then save the card', {
+          next_action: 'create_passkey',
+        });
+      }
       const paymentMethodId = typeof body.payment_method_id === 'string' ? body.payment_method_id.trim() : '';
       if (!PAYMENT_METHOD_ID.test(paymentMethodId)) {
         throw new CommerceError('invalid_input', 'payment_method_id must be the payment method id the card save flow returned');
@@ -3415,12 +3476,18 @@ export function createApiServer(options: ApiOptions) {
       }
       const pageUrl = crossmintCard?.url ?? session?.url ?? null;
       const pageExpiresAt = crossmintCard?.expires_at ?? session?.expires_at ?? null;
+      const passkey = await store.stockPasskey(userRefHash).catch(() => null);
+      const linked = crossmintVault !== null ? crossmintCards.length > 0 : stored !== null;
       send(response, 200, {
         ...(crossmintVault !== null
           ? { linked: crossmintCards.length > 0, user_id: null }
           : stored
             ? { linked: true, user_id: stored.userId, test_mode: stored.testMode, linked_at: new Date(stored.linkedAt).toISOString() }
             : { linked: false, user_id: null }),
+        // A card is only ready to pay once the person has the passkey that
+        // approves every charge: the card page creates it before saving a card.
+        passkey_enrolled: passkey !== null,
+        ready: linked && passkey !== null,
         ...(crossmintVault === null
           ? {}
           : {
@@ -4052,7 +4119,7 @@ export function createApiServer(options: ApiOptions) {
       report(developer.id, client, ref, 'approval_opened', stored.merchant, stored.total, stored.id);
       notify(stored);
       send(response, 201, {
-        ...orderView(stored),
+        ...orderView(stored, await cardApprovalNeeded(stored)),
         payment_method: terms.paymentMethod,
         paying: paymentModeStatement(stored.merchant, mode),
         ...(usedGrant === null
@@ -4845,7 +4912,7 @@ export function createApiServer(options: ApiOptions) {
           const placed = await viaQueue(order.merchant, () => adapter.startOrder(
             {
               terms,
-              approvalUrl: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${id}`,
+              approvalUrl: `${originOf(request)}/approve?order=${id}`,
               maxSpend: order.maxSpend,
               userRefHash: order.userRefHash,
               ...(vaultUser === null ? {} : { vaultUserId: vaultUser.userId }),
@@ -5215,7 +5282,7 @@ export function createApiServer(options: ApiOptions) {
       const placed = await viaQueue(order.merchant, () => adapter.startOrder(
         {
           terms,
-          approvalUrl: `${options.reviewBaseUrl.replace(/\/$/, '')}/approve?order=${id}`,
+          approvalUrl: `${originOf(request)}/approve?order=${id}`,
           maxSpend: order.maxSpend,
           userRefHash: order.userRefHash,
         },
@@ -5414,7 +5481,7 @@ export function createApiServer(options: ApiOptions) {
       const order = await store.order(developer.id, readOrderMatch[1] as string);
       const approval = await pendingOrderApproval(order, originOf(request));
       send(response, 200, {
-        ...orderView(order),
+        ...orderView(order, await cardApprovalNeeded(order)),
         ...(approval === null ? {} : { approval_url: approval.url, approval_expires_at: approval.expires_at }),
         merchant_order_ref: order.merchantOrderRef,
         status_url: order.statusUrl,
@@ -5479,7 +5546,7 @@ export function createApiServer(options: ApiOptions) {
         });
         if (found.advanced.length > 0) notify(found.order);
         send(response, 200, {
-          ...orderView(found.order),
+          ...orderView(found.order, await cardApprovalNeeded(found.order)),
           merchant_order_ref: found.order.merchantOrderRef,
           status_url: found.order.statusUrl,
           observed: {
@@ -5520,7 +5587,7 @@ export function createApiServer(options: ApiOptions) {
         });
       }
       send(response, 200, {
-        ...orderView(result.order),
+        ...orderView(result.order, await cardApprovalNeeded(result.order)),
         evidence: result.kind === 'advanced' ? result.evidence : null,
       });
       return;
@@ -5535,7 +5602,7 @@ export function createApiServer(options: ApiOptions) {
         const order = await store.order(developer.id, id);
         const approval = await pendingOrderApproval(order, originOf(request));
         send(response, 200, {
-          ...orderView(order),
+          ...orderView(order, await cardApprovalNeeded(order)),
           ...(approval === null ? {} : { approval_url: approval.url, approval_expires_at: approval.expires_at }),
         });
         return;
@@ -5556,7 +5623,7 @@ export function createApiServer(options: ApiOptions) {
               reference: order.payment.reference,
             });
           }
-          send(response, 200, { ...orderView(order), transfer: transferView(order.payment) });
+          send(response, 200, { ...orderView(order, await cardApprovalNeeded(order)), transfer: transferView(order.payment) });
           return;
         }
 
@@ -5596,7 +5663,7 @@ export function createApiServer(options: ApiOptions) {
           expiresAt: details.expiresAt,
           createdAt: at,
         });
-        send(response, 201, { ...orderView(stored), transfer: transferView(stored.payment as StoredPayment) });
+        send(response, 201, { ...orderView(stored, await cardApprovalNeeded(stored)), transfer: transferView(stored.payment as StoredPayment) });
         return;
       }
 
@@ -5622,7 +5689,7 @@ export function createApiServer(options: ApiOptions) {
         }
         const cancelled = await store.recordEvent(developer.id, id, { type: 'cancelled', actor: 'human' }, { now: at });
         notify(cancelled);
-        send(response, 200, orderView(cancelled));
+        send(response, 200, orderView(cancelled, await cardApprovalNeeded(cancelled)));
         return;
       }
 

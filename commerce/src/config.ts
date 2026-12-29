@@ -308,6 +308,11 @@ function isPlaceholderHost(value: string): boolean {
  * cannot work, so the host's own origin stands in for it when the host states one.
  */
 function reviewBase(env: NodeJS.ProcessEnv): string {
+  // One public base URL for every link a person opens and for the passkey's own
+  // domain (its rpID and expected origin). It wins over the host the deployment
+  // happens to be reachable at.
+  const publicBase = (env.PUBLIC_BASE_URL ?? '').trim();
+  if (publicBase !== '' && !isPlaceholderHost(publicBase)) return publicBase;
   const stated = (env.COMMERCE_REVIEW_BASE_URL ?? '').trim();
   const render = (env.RENDER_EXTERNAL_URL ?? '').trim();
   const railwayDomain = (env.RAILWAY_PUBLIC_DOMAIN ?? '').trim();
@@ -355,7 +360,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   const approvalSecret = required(env, 'COMMERCE_APPROVAL_SECRET', 40);
   // Every link appends its own path (`/approve`, `/swap`, `/signin/<token>`), so a
   // base that already names `/approve` would answer `/approve/approve`.
-  const reviewBaseUrl = httpsUrl(reviewBase(env), 'COMMERCE_REVIEW_BASE_URL').replace(/\/approve$/, '');
+  const reviewBaseUrl = httpsUrl(reviewBase(env), 'PUBLIC_BASE_URL or COMMERCE_REVIEW_BASE_URL').replace(/\/approve$/, '');
 
   // A person may raise their own per-order shopping cap to a million naira, so
   // the day's window has to hold one: the defaults leave room for it.

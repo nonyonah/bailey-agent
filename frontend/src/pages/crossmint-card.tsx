@@ -1,3 +1,4 @@
+import { startRegistration } from "@simplewebauthn/browser";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CrossmintPaymentMethodManagement,
@@ -13,12 +14,13 @@ import { explainCrossmint } from "@/lib/crossmint";
  * The page a person opens to save a card in Crossmint's vault.
  *
  * The card is typed into Crossmint's own form and never reaches our server:
- * what comes back is a payment method id, which we file against the person so
- * their orders can be paid with the card they saved. Before it is filed, the
- * card is registered for Order Intents with Crossmint from the browser — an
- * order intent cannot be minted for a card that was never registered.
+ * what comes back is a payment method id, which the server registers for Order
+ * Intents as the card's owner and files against the person so their orders can
+ * be paid with the card they saved. The passkey comes first: it is what approves
+ * every charge, so the page creates it before a card is saved and a card without
+ * one is never treated as ready to pay.
  */
-type Stage = "loading" | "closed" | "form" | "done";
+type Stage = "loading" | "closed" | "passkey" | "form" | "done";
 
 const linkFromQuery = () => {
   const params = new URLSearchParams(window.location.search);
@@ -48,6 +50,7 @@ export function CrossmintCardPage() {
   const [ready, setReady] = useState(false);
   const [complete, setComplete] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [enrolling, setEnrolling] = useState(false);
 
   useEffect(() => {
     document.title = "Save a card with Bailey";
@@ -76,6 +79,7 @@ export function CrossmintCardPage() {
           jwks_url?: string;
           email?: string;
           country_code?: string;
+          enrolled?: boolean;
           message?: string;
         };
         if (!live) return;
@@ -87,7 +91,7 @@ export function CrossmintCardPage() {
         setSession({ clientKey: body.client_key, jwt: body.jwt, ...(body.jwks_url ? { jwksUrl: body.jwks_url } : {}) });
         if (typeof body.email === "string" && body.email !== "") setEmail(body.email);
         setCountryCode(initialCountry(body.country_code));
-        setStage("form");
+        setStage(body.enrolled === false ? "passkey" : "form");
       } catch {
         if (live) {
           setProblem("Bailey could not be reached. Try again in a moment.");
@@ -99,6 +103,53 @@ export function CrossmintCardPage() {
       live = false;
     };
   }, [link.u, link.until, link.sig, query]);
+
+  const createPasskey = useCallback(async () => {
+    setEnrolling(true);
+    setProblem(null);
+    try {
+      const asked = await fetch("/crossmint/passkey/options", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ u: link.u, until: link.until, sig: link.sig }),
+      });
+      const body = (await asked.json().catch(() => ({}))) as {
+        challengeId?: string;
+        options?: never;
+        enrolled?: boolean;
+        message?: string;
+      };
+      if (!asked.ok) {
+        setProblem(body.message ?? "The passkey setup could not start.");
+        return;
+      }
+      if (body.enrolled === true) {
+        setStage("form");
+        return;
+      }
+      if (!body.challengeId || !body.options) {
+        setProblem(body.message ?? "The passkey setup could not start.");
+        return;
+      }
+      const response = await startRegistration({ optionsJSON: body.options });
+      const verified = await fetch("/crossmint/passkey/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ u: link.u, until: link.until, sig: link.sig, challenge_id: body.challengeId, response }),
+      });
+      const answer = (await verified.json().catch(() => ({}))) as { enrolled?: boolean; message?: string };
+      if (!verified.ok || answer.enrolled !== true) {
+        setProblem(answer.message ?? "The passkey could not be saved.");
+        return;
+      }
+      setStage("form");
+    } catch (error) {
+      const dismissed = error instanceof Error && error.name === "NotAllowedError";
+      setProblem(dismissed ? "The passkey prompt was dismissed." : "The passkey could not be created.");
+    } finally {
+      setEnrolling(false);
+    }
+  }, [link.u, link.until, link.sig]);
 
   const store = useCallback(
     async (paymentMethod: CrossmintPaymentMethod) => {
@@ -168,6 +219,19 @@ export function CrossmintCardPage() {
       {stage === "closed" ? (
         <FlowCard title="This link cannot be used" lede={problem ?? "Ask Bailey for a new link."} />
       ) : null}
+      {stage === "passkey" ? (
+        <FlowCard
+          title="Create your passkey"
+          lede="Create a passkey with your fingerprint, Face ID or screen lock. It is what approves every payment with your card — no password needed, and it stays on this device."
+        >
+          {problem ? <FlowProblem>{problem}</FlowProblem> : null}
+          <div className="flow-buttons">
+            <FlowButton onClick={() => void createPasskey()} busy={enrolling}>
+              Create your passkey
+            </FlowButton>
+          </div>
+        </FlowCard>
+      ) : null}
       {stage === "form" && session !== null ? (
         <FlowCard
           title="Your cards"
@@ -234,7 +298,7 @@ export function CrossmintCardPage() {
       {stage === "done" ? (
         <FlowCard title="Card saved">
           <FlowDone title="This card is ready">
-            Go back to Bailey and say done — your next order can be paid with this card.
+            Your passkey is set up and the card is saved. Go back to Bailey and say done — your next order can be paid with this card.
           </FlowDone>
         </FlowCard>
       ) : null}

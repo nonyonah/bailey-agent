@@ -982,6 +982,7 @@ export class CommerceClient {
   passkeyLink(userRef: string) {
     return this.#call<{
       url: string;
+      passkey_url: string;
       expires_at: string;
       enrolled: boolean;
       enrolled_at: number | null;
@@ -1026,6 +1027,10 @@ export class CommerceClient {
   vaultCard(userRef: string) {
     return this.#call<{
       linked: boolean;
+      /** Whether the person has the passkey that approves every charge. */
+      passkey_enrolled: boolean;
+      /** A card is ready to pay only when both a card and a passkey are in place. */
+      ready: boolean;
       user_id: string | null;
       test_mode?: boolean;
       linked_at?: string;

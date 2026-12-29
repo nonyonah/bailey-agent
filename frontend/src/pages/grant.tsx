@@ -163,11 +163,11 @@ export function GrantApprovePage() {
       {stage === "closed" ? <FlowCard title="This link is closed" lede={problem ?? "Open a fresh link from your assistant."} /> : null}
 
       {stage === "need-passkey" && grant ? (
-        <FlowCard title="Set up a passkey" lede="Set up a passkey with your fingerprint, Face ID or screen lock. No password needed.">
+        <FlowCard title="Create your passkey" lede="Create a passkey with your fingerprint, Face ID or screen lock. It is what approves this — no password needed.">
           {problem ? <FlowProblem>{problem}</FlowProblem> : null}
           <GrantPanel grant={grant} />
           <FlowButtons>
-            <FlowButton onClick={() => void passkey("register")}>Continue</FlowButton>
+            <FlowButton onClick={() => void passkey("register")}>Create your passkey</FlowButton>
             <FlowButton variant="quiet" onClick={() => setStage("ready")}>
               Maybe later
             </FlowButton>
@@ -186,7 +186,7 @@ export function GrantApprovePage() {
             {data?.enrolled ? (
               <FlowButton onClick={() => void passkey("approve")}>Allow repeat buys</FlowButton>
             ) : (
-              <FlowButton onClick={() => void passkey("register")}>Set up a passkey</FlowButton>
+              <FlowButton onClick={() => void passkey("register")}>Create your passkey</FlowButton>
             )}
             <FlowButton variant="danger" onClick={() => setStage("cancelled")}>
               Cancel

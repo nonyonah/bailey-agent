@@ -175,13 +175,13 @@ export function ApprovePage() {
           </FlowCard>
         ) : (
           <FlowCard
-            title="Setup a passkey"
-            lede="Set up a passkey with your fingerprint, Face ID or screen lock. No password needed."
+            title="Create your passkey"
+            lede="Create a passkey with your fingerprint, Face ID or screen lock. It is what approves this transfer — no password needed."
           >
             {problem ? <FlowProblem>{problem}</FlowProblem> : null}
             {terms && data ? <TermsPanel terms={terms} windowMinutes={data.window_minutes} gas={gas} /> : null}
             <FlowButtons>
-              <FlowButton onClick={() => void passkey("register")}>Continue</FlowButton>
+              <FlowButton onClick={() => void passkey("register")}>Create your passkey</FlowButton>
               <FlowButton variant="quiet" onClick={() => setStage("ready")}>
                 Maybe later
               </FlowButton>
@@ -202,7 +202,7 @@ export function ApprovePage() {
             {data.enrolled ? (
               <FlowButton onClick={() => void passkey("approve")}>Approve transaction</FlowButton>
             ) : (
-              <FlowButton onClick={() => void passkey("register")}>Set up a passkey</FlowButton>
+              <FlowButton onClick={() => void passkey("register")}>Create your passkey</FlowButton>
             )}
             <FlowButton variant="danger" onClick={() => setStage("cancelled")}>
               Cancel

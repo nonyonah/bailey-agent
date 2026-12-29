@@ -21,6 +21,7 @@ import { DisabledVault, type CardVault } from '../src/payments/vault.ts';
 import type { CrossmintVault } from '../src/payments/crossmint.ts';
 import { AgentcardVaultSessions } from '../src/payments/vaultsession.ts';
 import { readCrossmintCardLink, readCrossmintVerifyLink } from '../src/api/limitslink.ts';
+import { registerPasskey } from './webauthn.ts';
 
 const userSalt = 'c'.repeat(32);
 const approvalSecret = 'a'.repeat(40);
@@ -238,6 +239,37 @@ describe('the Crossmint vault pages', () => {
     assert.equal(sessionBody.jwks_url, `${base}/.well-known/jwks.json`);
     const health = (await (await fetch(`${base}/healthz`)).json()) as Record<string, unknown>;
     assert.equal(health.crossmint_jwks, false, 'no signing key is configured on this test deployment');
+    assert.equal(sessionBody.enrolled, false, 'no passkey exists yet');
+
+    // A card is not ready for payment until the person has a passkey: the card
+    // page creates it first, and filing without one is refused.
+    const noPasskey = await fetch(`${base}/crossmint/cards`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_abc123', email: 'ada@example.com', country_code: 'ng' }),
+    });
+    assert.equal(noPasskey.status, 409);
+    const noPasskeyBody = (await noPasskey.json()) as Record<string, any>;
+    assert.equal(noPasskeyBody.error, 'approval_required');
+    assert.equal(noPasskeyBody.next_action, 'create_passkey');
+    assert.deepEqual(registered, [], 'nothing was registered with Crossmint');
+    const asked = await fetch(`${base}/crossmint/passkey/options`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig }),
+    });
+    assert.equal(asked.status, 200, await asked.clone().text());
+    const askedBody = (await asked.json()) as Record<string, any>;
+    const options = askedBody.options as { challenge: string; rp: { id: string } };
+    assert.equal(options.rp.id, '127.0.0.1');
+    const made = registerPasskey({ challenge: options.challenge, origin: base, rpID: '127.0.0.1' });
+    const verified = await fetch(`${base}/crossmint/passkey/verify`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, challenge_id: askedBody.challengeId, response: made.response }),
+    });
+    assert.equal(verified.status, 201, await verified.clone().text());
+    assert.equal(((await verified.json()) as Record<string, any>).enrolled, true);
 
     // A card is registered for Order Intents as its owner and filed with the
     // email and country it was registered under.

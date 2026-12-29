@@ -167,13 +167,16 @@ export function ApproveOrderPage() {
       {stage === "closed" ? <FlowCard title="This link is closed" lede={problem ?? "Open a fresh link from your assistant."} /> : null}
 
       {stage === "need-passkey" && order ? (
-        <FlowCard title="Set up a passkey" lede="Set up a passkey with your fingerprint, Face ID or screen lock. No password needed.">
+        <FlowCard
+          title="Create your passkey"
+          lede="Create a passkey with your fingerprint, Face ID or screen lock. It is what approves this order — no password needed, and it stays on this device."
+        >
           {problem ? <FlowProblem>{problem}</FlowProblem> : null}
           <OrderPanel order={order} delivery={data?.delivery} />
           <FlowButtons>
-            <FlowButton onClick={() => void passkey("register")}>Continue</FlowButton>
+            <FlowButton onClick={() => void passkey("register")}>Create your passkey</FlowButton>
             <FlowButton variant="quiet" onClick={() => setStage("ready")}>
-              Maybe later
+              Not now
             </FlowButton>
           </FlowButtons>
         </FlowCard>
@@ -187,7 +190,7 @@ export function ApproveOrderPage() {
             {data?.enrolled ? (
               <FlowButton onClick={() => void passkey("approve")}>Approve {price(order.total)}</FlowButton>
             ) : (
-              <FlowButton onClick={() => void passkey("register")}>Set up a passkey</FlowButton>
+              <FlowButton onClick={() => void passkey("register")}>Create your passkey</FlowButton>
             )}
             <FlowButton variant="danger" onClick={() => setStage("cancelled")}>
               Cancel
