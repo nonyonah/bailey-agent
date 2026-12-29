@@ -1925,6 +1925,17 @@ export function createApiServer(options: ApiOptions) {
         send(response, 200, { removed, domain, passkeys: await passkeysView(link.userRefHash, request) });
         return;
       }
+      // A passkey the person can no longer use on this address (an old device, a
+      // host they no longer reach) would otherwise lock them out: it cannot be
+      // removed without itself, and a new one cannot be made while it exists.
+      // The signed link lets them replace the passkey on this address only;
+      // passkeys on other addresses are still removed with a passkey step-up.
+      if (method === 'POST' && path === '/approve/passkey/reset') {
+        const here = passkeyHostFor(request);
+        const removed = await store.removeStockPasskey(link.userRefHash, here);
+        send(response, 200, { reset: removed, domain: here, passkeys: await passkeysView(link.userRefHash, request) });
+        return;
+      }
       if (method === 'POST' && path === '/approve/passkey/options') {
         const kind = body.kind === 'register' ? 'register' : 'approve';
         const options = kind === 'register'

@@ -30,6 +30,8 @@ export function PasskeyPage() {
   const [passkeys, setPasskeys] = useState<PasskeyEntry[]>([]);
   const [removing, setRemoving] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
+  const [confirmReplace, setConfirmReplace] = useState(false);
+  const [replacing, setReplacing] = useState(false);
   const query = window.location.search;
   const here = window.location.hostname.toLowerCase();
 
@@ -166,6 +168,30 @@ export function PasskeyPage() {
     }
   }, [here, link]);
 
+  const replace = useCallback(async () => {
+    setReplacing(true);
+    setProblem(null);
+    try {
+      const asked = await fetch("/approve/passkey/reset", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(link()),
+      });
+      const body = (await asked.json()) as { reset?: boolean; message?: string };
+      if (!asked.ok) {
+        setProblem(body.message ?? "That passkey could not be replaced.");
+        setReplacing(false);
+        return;
+      }
+      setEnrolledAt(null);
+      setReplacing(false);
+      await enroll();
+    } catch {
+      setProblem("Bailey could not be reached. Try again in a moment.");
+      setReplacing(false);
+    }
+  }, [enroll, link]);
+
   const others = passkeys.filter((entry) => !entry.current);
   const closeable = stage === "ready" || stage === "working" || stage === "done";
 
@@ -269,6 +295,26 @@ export function PasskeyPage() {
           </FlowDone>
           {list(true)}
           <p className="flow-help">Removing a passkey asks for a passkey on this address first. Keep at least one you can reach.</p>
+          {confirmReplace ? (
+            <div className="flow-section">
+              <span className="flow-label">Replace the passkey on this address</span>
+              <p className="flow-help">
+                This removes the passkey saved for {here} and asks you to create a new one. Passkeys on other addresses are not touched.
+              </p>
+              <FlowButtons>
+                <FlowButton variant="danger" busy={replacing} onClick={() => void replace()}>
+                  Replace passkey
+                </FlowButton>
+                <FlowButton variant="quiet" disabled={replacing} onClick={() => setConfirmReplace(false)}>
+                  Keep it
+                </FlowButton>
+              </FlowButtons>
+            </div>
+          ) : (
+            <FlowButton variant="quiet" size="small" onClick={() => setConfirmReplace(true)}>
+              Can&apos;t use this passkey? Replace it on this address
+            </FlowButton>
+          )}
           <FlowButtons>
             <FlowButton variant="quiet" onClick={() => window.close()}>
               Close this page
