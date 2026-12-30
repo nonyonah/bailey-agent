@@ -312,19 +312,47 @@ describe('the cinema adapter pays on the cinema payment page', () => {
     assert.equal(booked, 0, 'the booking was reused');
     assert.equal(afterHandoff.kind, 'pending');
     assert.equal(afterHandoff.approvalUrl, 'https://checkout.nomba.com/pay/abc12345');
+    assert.equal(afterHandoff.handedOff, true, 'the answer is marked as a handoff, not a card fill');
     assert.deepEqual(opened, [], 'the handed-over page was not opened again');
     assert.deepEqual(filled, [], 'no card was filled into a page the person may have paid');
-    // A card already filled into the page (and possibly submitted) is not filled twice.
+    // A card already filled into the page (and possibly submitted) is not filled
+    // twice, whatever the stored URL says: the filled fields are the signal.
     const submitted = {
       ...baseOrder,
-      cardPayment: { status: 'pending', filled: 3, card_transaction: 'card_1' },
+      cardPayment: { status: 'pending', filled: ['number', 'expiry', 'cvc'], card_transaction: 'card_1' },
     } as unknown as Parameters<CinemaAdapter['payByCard']>[0];
     const again = await cinema.payByCard(submitted, { userId: 'u', city: 'Enugu', device: 'desktop' }, { ...vault, id: 'sapiom' }, undefined, termsFor('card'));
     assert.equal(again.kind, 'pending');
     assert.equal(again.approvalUrl, 'https://checkout.nomba.com/pay/abc12345');
+    assert.equal(again.handedOff, true);
     assert.equal(booked, 0);
     assert.deepEqual(opened, []);
     assert.deepEqual(filled, []);
+    // A state recorded as handed off is never filled again even when the stored
+    // URL differs from the page (a redirect or a rewritten query string).
+    const marked = {
+      ...baseOrder,
+      statusUrl: 'https://checkout.nomba.com/pay/abc12345',
+      cardPayment: { status: 'pending', handed_off: true, payment_url: 'https://checkout.nomba.com/pay/redirected' },
+    } as unknown as Parameters<CinemaAdapter['payByCard']>[0];
+    const markedAgain = await cinema.payByCard(marked, { userId: 'u', city: 'Enugu', device: 'desktop' }, { ...vault, id: 'sapiom' }, undefined, termsFor('card'));
+    assert.equal(markedAgain.kind, 'pending');
+    assert.equal(markedAgain.handedOff, true);
+    assert.deepEqual(opened, []);
+    assert.deepEqual(filled, []);
+    // A handoff already recorded with no booking reference on the order never
+    // books a second time: the order has to be read first.
+    const orphan = {
+      ...baseOrder,
+      merchantOrderRef: null,
+      statusUrl: null,
+      cardPayment: { status: 'pending', handed_off: true },
+    } as unknown as Parameters<CinemaAdapter['payByCard']>[0];
+    await assert.rejects(
+      () => cinema.payByCard(orphan, { userId: 'u', city: 'Enugu', device: 'desktop' }, { ...vault, id: 'sapiom' }, undefined, termsFor('card')),
+      (error: unknown) => error instanceof CommerceError && error.code === 'conflict',
+    );
+    assert.equal(booked, 0, 'no second booking was made');
   });
 
   it('hands a Viva card order to the Nomba page when the vault has no approval gate of its own', async () => {

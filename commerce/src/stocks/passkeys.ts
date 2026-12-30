@@ -30,6 +30,16 @@ export interface PasskeyOrigin {
   readonly origin: string;
 }
 
+/**
+ * The signed link a page was opened from, as the enrolment needs it: a stable
+ * binding for the exact link (its signature hash) and whether this link is the
+ * passkey management link — the only one allowed to replace an existing passkey.
+ */
+export interface RegistrationLink {
+  readonly binding: string;
+  readonly mayReplace: boolean;
+}
+
 export function passkeyOrigin(origin: string): PasskeyOrigin {
   const parsed = new URL(origin);
   if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') {
@@ -97,9 +107,15 @@ export class Passkeys {
    * their pages; only a passkey already made for this site is refused, unless
    * the signed link authorized replacing it.
    */
-  async registrationOptions(userRefHash: string): Promise<{ challengeId: string; options: unknown }> {
-    if ((await this.#store.stockPasskey(userRefHash, this.#rpID)) && !(await this.#store.passkeyResetPending(userRefHash, this.#rpID, this.#now()))) {
-      throw new CommerceError('conflict', 'this person already has a passkey for this address; replace it from the passkey link first');
+  async registrationOptions(userRefHash: string, link?: RegistrationLink): Promise<{ challengeId: string; options: unknown }> {
+    // Replacing a passkey is only offered from the passkey link itself, and
+    // only while the reset that same link armed is live: a payment or grant
+    // link opened during that window cannot start a replacement.
+    if (await this.#store.stockPasskey(userRefHash, this.#rpID)) {
+      const armedByThisLink = link?.mayReplace === true && (await this.#store.passkeyResetPending(userRefHash, this.#rpID, this.#now(), link.binding));
+      if (!armedByThisLink) {
+        throw new CommerceError('conflict', 'this person already has a passkey for this address; replace it from the passkey link first');
+      }
     }
     const options = await generateRegistrationOptions({
       rpName: this.#rpName,
@@ -116,16 +132,21 @@ export class Passkeys {
       userRefHash,
       kind: 'register',
       challenge: options.challenge,
-      subject: null,
+      // The challenge belongs to the link that asked for it: verifying it with
+      // another link's signature is refused below.
+      subject: link === undefined ? null : `link:${link.binding}`,
       expiresAt: this.#now() + CHALLENGE_MS,
     });
     return { challengeId: id, options };
   }
 
-  async verifyRegistration(userRefHash: string, challengeId: string, response: RegistrationResponseJSON): Promise<void> {
+  async verifyRegistration(userRefHash: string, challengeId: string, response: RegistrationResponseJSON, link?: RegistrationLink): Promise<void> {
     const stored = await this.#store.takeStockChallenge(challengeId, userRefHash, this.#now());
     if (!stored || stored.kind !== 'register') {
       throw new CommerceError('approval_required', 'that enrollment expired; open the page again');
+    }
+    if (stored.subject !== null && stored.subject !== undefined && stored.subject !== `link:${link?.binding ?? ''}`) {
+      throw new CommerceError('approval_required', 'this enrollment was started from a different link; open the page again');
     }
     const verified = await verifyRegistrationResponse({
       response,
@@ -148,21 +169,19 @@ export class Passkeys {
     };
     // A plain enrollment never replaces a passkey that is already there: a
     // second tab, or a replayed link, cannot overwrite the person's passkey.
-    if (await this.#store.saveStockPasskey(enrollment)) {
-      // A passkey saved before domains were recorded is retired now that this
-      // person has one for a real address; it never lives on beside it.
-      await this.#store.revokeLegacyStockPasskeys(userRefHash);
-      return;
+    // Saving it also retires any legacy row in the same write.
+    if (await this.#store.saveStockPasskey(enrollment)) return;
+    // Replacing one needs the passkey link itself and the live authorization
+    // that same link armed, spent here so it can replace once and not again.
+    if (link?.mayReplace !== true) {
+      throw new CommerceError('conflict', 'this person already has a passkey for this address; replace it from the passkey link first');
     }
-    // Replacing one needs the live authorization from the signed link, spent
-    // here so the link can replace it once and not again.
-    if (!(await this.#store.claimPasskeyReset(userRefHash, this.#rpID, this.#now()))) {
+    if (!(await this.#store.claimPasskeyReset(userRefHash, this.#rpID, this.#now(), link.binding))) {
       throw new CommerceError('conflict', 'this person already has a passkey for this address; nothing was replaced');
     }
     if (!(await this.#store.replaceStockPasskey(enrollment))) {
       throw new CommerceError('conflict', 'the passkey on this address changed while it was being replaced; nothing was replaced');
     }
-    await this.#store.revokeLegacyStockPasskeys(userRefHash);
   }
 
   /**

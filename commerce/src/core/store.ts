@@ -1832,22 +1832,30 @@ export class Store {
     transports: readonly string[];
     now?: number;
   }): Promise<boolean> {
-    const rows = await this.#all<{ credential_id: string }>(
-      `INSERT INTO stock_passkeys(user_ref_hash,rp_id,credential_id,public_key,counter,transports,created_at)
-       VALUES($1,$2,$3,$4,$5,$6,$7)
-       ON CONFLICT (user_ref_hash, rp_id) DO NOTHING
-       RETURNING credential_id`,
-      [
-        input.userRefHash,
-        input.rpId ?? '',
-        input.credentialId,
-        Buffer.from(input.publicKey),
-        input.counter,
-        input.transports.join(','),
-        input.now ?? Date.now(),
-      ],
-    );
-    return rows.length > 0;
+    // Saving the passkey and retiring any legacy row is one write: a process
+    // that dies between them would otherwise leave the old passkey working.
+    return this.#tx(async () => {
+      const rows = await this.#all<{ credential_id: string }>(
+        `INSERT INTO stock_passkeys(user_ref_hash,rp_id,credential_id,public_key,counter,transports,created_at)
+         VALUES($1,$2,$3,$4,$5,$6,$7)
+         ON CONFLICT (user_ref_hash, rp_id) DO NOTHING
+         RETURNING credential_id`,
+        [
+          input.userRefHash,
+          input.rpId ?? '',
+          input.credentialId,
+          Buffer.from(input.publicKey),
+          input.counter,
+          input.transports.join(','),
+          input.now ?? Date.now(),
+        ],
+      );
+      if (rows.length === 0) return false;
+      if ((input.rpId ?? '') !== '') {
+        await this.#all("DELETE FROM stock_passkeys WHERE user_ref_hash=$1 AND rp_id=''", [input.userRefHash]);
+      }
+      return true;
+    });
   }
 
   /**
@@ -1863,22 +1871,28 @@ export class Store {
     transports: readonly string[];
     now?: number;
   }): Promise<boolean> {
-    const rows = await this.#all<{ credential_id: string }>(
-      `UPDATE stock_passkeys
-          SET credential_id=$3, public_key=$4, counter=$5, transports=$6, created_at=$7
-        WHERE user_ref_hash=$1 AND rp_id=$2
-        RETURNING credential_id`,
-      [
-        input.userRefHash,
-        input.rpId,
-        input.credentialId,
-        Buffer.from(input.publicKey),
-        input.counter,
-        input.transports.join(','),
-        input.now ?? Date.now(),
-      ],
-    );
-    return rows.length > 0;
+    return this.#tx(async () => {
+      const rows = await this.#all<{ credential_id: string }>(
+        `UPDATE stock_passkeys
+            SET credential_id=$3, public_key=$4, counter=$5, transports=$6, created_at=$7
+          WHERE user_ref_hash=$1 AND rp_id=$2
+          RETURNING credential_id`,
+        [
+          input.userRefHash,
+          input.rpId,
+          input.credentialId,
+          Buffer.from(input.publicKey),
+          input.counter,
+          input.transports.join(','),
+          input.now ?? Date.now(),
+        ],
+      );
+      if (rows.length === 0) return false;
+      if (input.rpId !== '') {
+        await this.#all("DELETE FROM stock_passkeys WHERE user_ref_hash=$1 AND rp_id=''", [input.userRefHash]);
+      }
+      return true;
+    });
   }
 
   /**
@@ -1923,23 +1937,31 @@ export class Store {
     return 'pending';
   }
 
-  /** Whether a live reset authorization exists for this domain. */
-  async passkeyResetPending(userRefHash: string, rpId: string, now = Date.now()): Promise<boolean> {
-    const row = await this.#one<{ expires_at: string | number; used_at: string | number | null }>(
-      'SELECT expires_at,used_at FROM stock_passkey_resets WHERE user_ref_hash=$1 AND rp_id=$2',
+  /**
+   * Whether a live reset authorization exists for this domain, armed by this
+   * same signed link when a link hash is named: another link cannot spend it.
+   */
+  async passkeyResetPending(userRefHash: string, rpId: string, now = Date.now(), linkHash?: string): Promise<boolean> {
+    const row = await this.#one<{ expires_at: string | number; used_at: string | number | null; link_hash: string | null }>(
+      'SELECT expires_at,used_at,link_hash FROM stock_passkey_resets WHERE user_ref_hash=$1 AND rp_id=$2',
       [userRefHash, rpId],
     );
     if (row === undefined || (row.used_at !== null && row.used_at !== undefined)) return false;
+    if (linkHash !== undefined && row.link_hash !== linkHash) return false;
     return num(row.expires_at) > now;
   }
 
-  /** Spend the reset authorization once; false when none was live or another call spent it. */
-  async claimPasskeyReset(userRefHash: string, rpId: string, now = Date.now()): Promise<boolean> {
+  /**
+   * Spend the reset authorization once; false when none was live, another call
+   * spent it, or another signed link armed it.
+   */
+  async claimPasskeyReset(userRefHash: string, rpId: string, now = Date.now(), linkHash?: string): Promise<boolean> {
     const rows = await this.#all<{ rp_id: string }>(
       `UPDATE stock_passkey_resets SET used_at=$3
         WHERE user_ref_hash=$1 AND rp_id=$2 AND used_at IS NULL AND expires_at > $3
+          AND ($4::text IS NULL OR link_hash = $4)
         RETURNING rp_id`,
-      [userRefHash, rpId, now],
+      [userRefHash, rpId, now, linkHash ?? null],
     );
     return rows.length > 0;
   }

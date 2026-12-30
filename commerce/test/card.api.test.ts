@@ -885,6 +885,38 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(runs, 0, 'the interrupted run is reconciled, not re-run');
   });
 
+  it('surfaces a card run the order could not store, and never submits after it', async () => {
+    let submitted = false;
+    const hookAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async (_order, _context, _vault, _item, _terms, hooks) => {
+        await hooks?.onTransaction?.('card_persist');
+        submitted = true;
+        return { kind: 'paid', transactionId: 'card_persist', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } };
+      },
+    };
+    await startFresh({ adapter: hookAdapter, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    const original = db.setCardPayment.bind(db);
+    (db as unknown as { setCardPayment: unknown }).setCardPayment = async () => {
+      throw new Error('disk full');
+    };
+    try {
+      await payCard(orderId);
+      const settled = await settledCardPayment(orderId);
+      assert.equal(settled.body.status, 'failed');
+      assert.match(String(settled.body.reason), /could not be recorded/);
+      assert.equal(submitted, false, 'nothing was submitted after the run could not be stored');
+      assert.equal(settled.body.persisted, false);
+      assert.match(String(settled.body.persistence_warning), /could not be saved/);
+      const order = await db.order(developerId, orderId);
+      assert.equal(order.status, 'failed');
+      assert.equal(order.receipt, null);
+    } finally {
+      (db as unknown as { setCardPayment: unknown }).setCardPayment = original;
+    }
+  });
+
   it('keeps signed vault links off the stored order and mints them fresh on read', async () => {
     const crossmintAdapter: MerchantAdapter = {
       ...paidAdapter(),

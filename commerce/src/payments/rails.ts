@@ -534,6 +534,12 @@ export interface PayoutRail {
   pay(request: PayoutRequest): Promise<PayoutResult>;
   /** What became of a payout, asked by the id the processor gave it. */
   status(id: string): Promise<PayoutOutcome>;
+  /**
+   * What became of a payout, asked by the reference it was sent with: a claim
+   * whose pay call never returned a processor id is reconciled this way instead
+   * of being assumed unsent.
+   */
+  statusByReference?(reference: string): Promise<PayoutOutcome>;
 }
 
 function tenDigitsOrRefuse(accountNumber: string, processor: string): string {
@@ -624,6 +630,12 @@ export class PaystackPayout implements PayoutRail {
     if (response.status !== 200 || !response.body?.data) return 'unknown';
     return outcomeOf(String(response.body.data.status ?? ''));
   }
+
+  async statusByReference(reference: string): Promise<PayoutOutcome> {
+    const response = await this.#http()(`https://api.paystack.co/transfer/verify/${encodeURIComponent(reference)}`, { authorization: `Bearer ${this.#key()}` });
+    if (response.status !== 200 || response.body?.status !== true || !response.body?.data) return 'unknown';
+    return outcomeOf(String(response.body.data.status ?? ''));
+  }
 }
 
 export class FlutterwavePayout implements PayoutRail {
@@ -677,6 +689,15 @@ export class FlutterwavePayout implements PayoutRail {
     const response = await this.#http()(`https://api.flutterwave.com/v3/transfers/${encodeURIComponent(id)}`, { authorization: `Bearer ${this.#key()}` });
     if (response.status !== 200 || !response.body?.data) return 'unknown';
     return outcomeOf(String(response.body.data.status ?? ''));
+  }
+
+  async statusByReference(reference: string): Promise<PayoutOutcome> {
+    const response = await this.#http()(`https://api.flutterwave.com/v3/transfers?reference=${encodeURIComponent(reference)}`, { authorization: `Bearer ${this.#key()}` });
+    const rows = response.body?.data;
+    if (response.status !== 200 || !Array.isArray(rows)) return 'unknown';
+    const found = (rows as Array<Record<string, unknown>>).find((entry) => String(entry?.reference ?? '') === reference);
+    if (found === undefined) return 'unknown';
+    return outcomeOf(String(found.status ?? ''));
   }
 }
 

@@ -161,10 +161,17 @@ export class ClerkPeople {
  * canonical key is never taken from an unverified number on a Clerk account.
  */
 export function phoneIdentityKey(alias: string): string | null {
-  if (/^\d{6,15}$/.test(alias)) return `tel:+${alias}`;
+  const digitsOf = (value: string): string | null => {
+    const cleaned = value.replace(/[\s().-]/g, '');
+    const match = /^\+?(\d{6,15})$/.exec(cleaned);
+    return match === null ? null : match[1]!;
+  };
+  const direct = digitsOf(alias);
+  if (direct !== null) return `tel:+${direct}`;
   if (alias.startsWith('photon:')) {
     const handle = alias.split(':').slice(2).join(':');
-    return /^\+\d{6,15}$/.test(handle) ? `tel:${handle}` : null;
+    const digits = digitsOf(handle);
+    return digits === null ? null : `tel:+${digits}`;
   }
   return null;
 }
@@ -181,22 +188,27 @@ export class People {
 
   async ensure(alias: string, at: number): Promise<string> {
     const known = await this.#store.identity(alias);
-    if (known !== null) return known;
     // A number that already wrote on another channel is the same person: the
     // canonical phone key is filed when the first channel's alias is minted.
     const phoneKey = phoneIdentityKey(alias);
     if (phoneKey !== null) {
-      const samePhone = await this.#store.identity(phoneKey);
-      if (samePhone !== null) return this.#store.linkIdentity(alias, samePhone, at);
-      // Someone who wrote before the canonical key existed has only their old
-      // alias filed; find it by the number so a second channel joins them.
-      const digits = phoneKey.startsWith('tel:+') ? phoneKey.slice(5) : '';
-      const earlier = digits === '' ? null : await this.#store.identityByPhone(digits).catch(() => null);
-      if (earlier !== null) {
-        await this.#store.linkIdentity(phoneKey, earlier, at).catch(() => undefined);
-        return this.#store.linkIdentity(alias, earlier, at);
+      const digits = phoneKey.slice('tel:+'.length);
+      // Every alias already filed for this number, oldest first. The account
+      // the number belongs to is the one the canonical key names, else the one
+      // its oldest alias was filed under: a split that already happened joins
+      // that account instead of staying two people.
+      const filed = await this.#store.phoneAliases(digits).catch(() => []);
+      const canonical = (await this.#store.identity(phoneKey)) ?? filed[0]?.userRef ?? null;
+      if (canonical !== null) {
+        const split = filed.some((entry) => entry.userRef !== canonical) || (known !== null && known !== canonical);
+        if (split) await this.#store.mergePhoneAliases(digits, canonical).catch(() => undefined);
+        if (known === canonical) return known;
+        const linkedAlias = await this.#store.linkIdentity(alias, canonical, at);
+        await this.#store.linkIdentity(phoneKey, canonical, at).catch(() => undefined);
+        return linkedAlias;
       }
     }
+    if (known !== null) return known;
     const userRef = await this.#clerk.findOrCreate(alias);
     const linked = await this.#store.linkIdentity(alias, userRef, at);
     if (phoneKey !== null) await this.#store.linkIdentity(phoneKey, linked, at).catch(() => undefined);

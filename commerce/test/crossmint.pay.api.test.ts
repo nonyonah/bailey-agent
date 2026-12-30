@@ -285,6 +285,22 @@ describe('paying a Crossmint store order through pay-vault', () => {
     assert.equal(read.body.status, 'awaiting_input');
     assert.deepEqual(read.body.missing_fields, ['postal']);
 
+    // A vault run the order could not store says so instead of pretending the
+    // restart will find it.
+    const originalSetVaultPayment = db.setVaultPayment.bind(db);
+    (db as unknown as { setVaultPayment: unknown }).setVaultPayment = async () => {
+      throw new Error('disk full');
+    };
+    try {
+      const unsaved = await call(`/v1/orders/${orderId}/pay-vault`, { user_ref: USER_REF });
+      assert.equal(unsaved.status, 200, JSON.stringify(unsaved.body));
+      assert.equal(unsaved.body.status, 'awaiting_input');
+      assert.equal(unsaved.body.persisted, false);
+      assert.match(String(unsaved.body.persistence_warning), /could not be saved/);
+    } finally {
+      (db as unknown as { setVaultPayment: unknown }).setVaultPayment = originalSetVaultPayment;
+    }
+
     // A restarted process still knows the checkout ask and the details it wants:
     // the vault run state is kept on the order, not only in memory.
     const restarted = createApiServer({

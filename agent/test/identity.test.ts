@@ -192,6 +192,26 @@ describe('who a WhatsApp number is', () => {
     }
   });
 
+  it('heals a number that was already split across two accounts, and reads handles written without a plus', async () => {
+    const clerk = await fakeClerk();
+    try {
+      await store.linkIdentity('2348012345692', 'user_first', 500);
+      await store.linkIdentity('photon:whatsapp:+2348012345692', 'user_second', 600);
+      const people = new People({ store, clerk: new ClerkPeople({ secretKey: 'sk_test_abc', apiBase: clerk.apiBase }) });
+      // The second channel's alias already pointed at its own account: the split
+      // joins the account the number's oldest alias belongs to instead of staying.
+      assert.equal(await people.ensure('photon:whatsapp:+2348012345692', 1000), 'user_first');
+      assert.equal(await store.identity('photon:whatsapp:+2348012345692'), 'user_first');
+      assert.equal(await store.identity('2348012345692'), 'user_first');
+      // A handle written without the plus, with spaces, is the same number.
+      assert.equal(await people.ensure('photon:whatsapp:234 801 234 5692', 2000), 'user_first');
+      assert.equal(await store.identity('tel:+2348012345692'), 'user_first');
+      assert.equal(clerk.calls.length, 0, 'no second account minted for a known number');
+    } finally {
+      await clerk.close();
+    }
+  });
+
   it('files a Photon person under their channel alias, with the phone number when the handle is one', async () => {
     const clerk = await fakeClerk();
     try {

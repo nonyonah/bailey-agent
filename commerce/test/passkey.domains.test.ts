@@ -477,6 +477,82 @@ describe('a passkey is made for one site and kept beside the other', () => {
     assert.equal(stillPublic.body.enrolled, true);
   });
 
+  it('binds an enrollment to the link that started it, and never lets a payment link replace a passkey during an armed reset', async () => {
+    const boundRef = 'photon:+2348000000014';
+    const userRefHash = db.userRefHash(boundRef, userSalt);
+    const link = await call(PUBLIC_HOST, `/v1/passkeys/link?user_ref=${encodeURIComponent(boundRef)}`);
+    assert.equal(link.status, 200, JSON.stringify(link.body));
+    const passkeyParams = linkParams(String(link.body.url));
+
+    // The person enrols their passkey on the Railway host from the passkey link.
+    const asked = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...passkeyParams });
+    assert.equal(asked.status, 200, JSON.stringify(asked.body));
+    const made = registerPasskey({ challenge: (asked.body.options as { challenge: string }).challenge, origin: RAILWAY_ORIGIN, rpID: RAILWAY_HOST });
+    const verified = await call(RAILWAY_HOST, '/approve/passkey/verify', {
+      kind: 'register',
+      challenge_id: asked.body.challengeId,
+      response: made.response,
+      ...passkeyParams,
+    });
+    assert.equal(verified.status, 201, JSON.stringify(verified.body));
+    const original = (await db.stockPasskey(userRefHash, RAILWAY_HOST))?.credentialId;
+
+    // The passkey link arms one replacement on this address.
+    const reset = await call(RAILWAY_HOST, '/approve/passkey/reset', passkeyParams);
+    assert.equal(reset.status, 200, JSON.stringify(reset.body));
+
+    // A payment approval link for the same person cannot use the armed window:
+    // it is not the passkey link, so it may not start a replacement.
+    const paymentParams = linkParams(approveLink({
+      secret: approvalSecret,
+      origin: RAILWAY_ORIGIN,
+      userRefHash,
+      terms: { chain: 'base', asset: 'usdc', to: `0x${'2'.repeat(40)}`, amount: '2.00' },
+    }).url);
+    const byPayment = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...paymentParams });
+    assert.equal(byPayment.status, 409, JSON.stringify(byPayment.body));
+    assert.equal(byPayment.body.error, 'conflict');
+
+    // A different passkey link cannot spend the authorization this link armed.
+    const otherParams = linkParams(passkeyLink({
+      secret: approvalSecret,
+      origin: RAILWAY_ORIGIN,
+      userRefHash,
+      now: Date.now() + 60_000,
+    }).url);
+    const byOther = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...otherParams });
+    assert.equal(byOther.status, 409, JSON.stringify(byOther.body));
+    assert.equal(byOther.body.error, 'conflict');
+
+    // The challenge is bound to the link that asked for it: a challenge minted
+    // for the passkey link cannot be verified with another link's signature.
+    const sameLink = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...passkeyParams });
+    assert.equal(sameLink.status, 200, JSON.stringify(sameLink.body));
+    const replacement = registerPasskey({ challenge: (sameLink.body.options as { challenge: string }).challenge, origin: RAILWAY_ORIGIN, rpID: RAILWAY_HOST });
+    const crossed = await call(RAILWAY_HOST, '/approve/passkey/verify', {
+      kind: 'register',
+      challenge_id: sameLink.body.challengeId,
+      response: replacement.response,
+      ...paymentParams,
+    });
+    assert.equal(crossed.status, 409, JSON.stringify(crossed.body));
+    assert.equal(crossed.body.error, 'approval_required');
+    assert.equal((await db.stockPasskey(userRefHash, RAILWAY_HOST))?.credentialId, original, 'nothing was replaced by the crossed verify');
+
+    // The same link that armed and started it finishes the replacement once.
+    const second = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...passkeyParams });
+    assert.equal(second.status, 200, JSON.stringify(second.body));
+    const replacement2 = registerPasskey({ challenge: (second.body.options as { challenge: string }).challenge, origin: RAILWAY_ORIGIN, rpID: RAILWAY_HOST });
+    const done = await call(RAILWAY_HOST, '/approve/passkey/verify', {
+      kind: 'register',
+      challenge_id: second.body.challengeId,
+      response: replacement2.response,
+      ...passkeyParams,
+    });
+    assert.equal(done.status, 201, JSON.stringify(done.body));
+    assert.equal((await db.stockPasskey(userRefHash, RAILWAY_HOST))?.credentialId, replacement2.passkey.credentialId);
+  });
+
   it('leaves a passkey saved before domains were recorded off every domain, and lets the person enroll fresh there', async () => {
     const legacyRef = 'photon:+2348000000012';
     const userRefHash = db.userRefHash(legacyRef, userSalt);
