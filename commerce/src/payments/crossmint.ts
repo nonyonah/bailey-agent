@@ -617,8 +617,12 @@ export class CrossmintVault implements CardVault {
   readonly #owners = new Map<string, string>();
   /** The order intent one purchase already created, so a retry resumes it instead of minting a second allowance. */
   readonly #intents = new Map<string, string>();
-  /** Intents an order passkey approval let charge from the encrypted-card rail. */
-  readonly #approvedFallback = new Set<string>();
+  /** Intents an order passkey approval let charge from the encrypted-card rail, until that consent expires. */
+  readonly #approvedFallback = new Map<string, number>();
+  /** Consent nonces already spent on an allowance, until they expire. */
+  readonly #spentNonces = new Map<string, number>();
+  /** The order, terms and person each intent was prepared for, so a consent must match them. */
+  readonly #bindings = new Map<string, { readonly orderId: string; readonly termsHash: string; readonly userRefHash: string }>();
   /** The total each intent was minted for, so a charge is only "paid" when it covers it. */
   readonly #expected = new Map<string, Money>();
 
@@ -639,10 +643,57 @@ export class CrossmintVault implements CardVault {
     this.#consentSecret = options.consentSecret;
   }
 
-  /** Whether this token is a genuine consent for the exact total about to be charged. */
-  #consentCovers(consent: CardConsent | undefined, total: Money): boolean {
-    if (consent === undefined) return false;
-    return verifyCardConsent({ secret: this.#consentSecret, consent, expected: { total, now: this.#now() } }).ok;
+  /**
+   * Whether this token is a genuine, unspent consent for this exact order, its
+   * current terms, this person and this total.
+   */
+  #consentVerdict(
+    consent: CardConsent | undefined,
+    expected: { readonly total: Money; readonly orderId: string; readonly termsHash: string; readonly userRefHash: string },
+  ): { ok: boolean; expiresAt: number } {
+    if (consent === undefined) return { ok: false, expiresAt: 0 };
+    const spentUntil = this.#spentNonces.get(consent.nonce);
+    if (spentUntil !== undefined) {
+      if (spentUntil > this.#now()) return { ok: false, expiresAt: 0 };
+      this.#spentNonces.delete(consent.nonce);
+    }
+    const verdict = verifyCardConsent({
+      secret: this.#consentSecret,
+      consent,
+      expected: {
+        total: expected.total,
+        orderId: expected.orderId,
+        termsHash: expected.termsHash,
+        userRefHash: expected.userRefHash,
+        now: this.#now(),
+      },
+    });
+    if (!verdict.ok) return { ok: false, expiresAt: 0 };
+    return { ok: true, expiresAt: verdict.consent.expires_at };
+  }
+
+  /** What a purchase must name for a consent to be bound to it; null when it names nothing. */
+  #purchaseBinding(purchase: CardVaultPurchase, userRefHash: string): { orderId: string; termsHash: string; userRefHash: string } | null {
+    if (typeof purchase.orderId !== 'string' || purchase.orderId === '') return null;
+    if (typeof purchase.termsHash !== 'string' || purchase.termsHash === '') return null;
+    return { orderId: purchase.orderId, termsHash: purchase.termsHash, userRefHash };
+  }
+
+  /** Spend a consent once: the same token never skips verification for a second allowance. */
+  #spendConsent(consent: CardConsent): void {
+    this.#spentNonces.set(consent.nonce, consent.expires_at);
+    if (this.#spentNonces.size > 1000) {
+      const at = this.#now();
+      for (const [nonce, until] of this.#spentNonces) if (until <= at) this.#spentNonces.delete(nonce);
+    }
+  }
+
+  #rememberBinding(orderIntentId: string, binding: { orderId: string; termsHash: string; userRefHash: string }): void {
+    this.#bindings.set(orderIntentId, binding);
+    if (this.#bindings.size > 500) {
+      const oldest = this.#bindings.keys().next().value;
+      if (oldest !== undefined) this.#bindings.delete(oldest);
+    }
   }
 
   /** The client-side key the browser SDK needs; it is public by design. */
@@ -675,15 +726,25 @@ export class CrossmintVault implements CardVault {
       throw new CommerceError('invalid_input', 'the Crossmint vault needs the user the saved card belongs to');
     }
     const jwt = await this.#jwtFor(userRefHash);
-    // The person's consent is verified here, against the exact total about to be
-    // charged: a bare flag, another amount, or an expired token never lets the
-    // encrypted-card rail skip the card network's own approval.
-    const approved = this.#consentCovers(purchase.cardConsent, purchase.total);
+    const binding = this.#purchaseBinding(purchase, userRefHash);
     // A retry of the same purchase resumes the allowance it already created: the
     // person may have verified that one, and a second intent would ask again.
     const remembered = idempotencyKey ? this.#intents.get(idempotencyKey) : undefined;
     if (remembered) {
-      const existing = await this.#client.getOrderIntent(jwt, remembered).catch(() => null);
+      // A read that failed is not a dead allowance: nothing is minted over it. A
+      // 404 is the one answer that says the allowance does not exist at all.
+      let existing: CrossmintOrderIntent | null;
+      try {
+        existing = await this.#client.getOrderIntent(jwt, remembered);
+      } catch (error) {
+        if (error instanceof CommerceError && error.code === 'not_found') {
+          existing = null;
+        } else {
+          throw new CommerceError('store_unavailable', 'the card allowance for this order could not be read, so nothing new was minted; read the order and try again', {
+            order_intent_id: remembered,
+          });
+        }
+      }
       const wanted = decimalMoney(purchase.total);
       const charge = intentCharge(existing);
       // A charge on this allowance is never replaced by a second allowance: the
@@ -715,7 +776,8 @@ export class CrossmintVault implements CardVault {
         && Number(existing.amount.total) === Number(wanted.value)
       ) {
         this.#remember(existing.orderIntentId, userRefHash);
-        return this.#prepared(existing, approved, purchase.total);
+        if (binding !== null) this.#rememberBinding(existing.orderIntentId, binding);
+        return this.#prepared(existing, purchase.cardConsent, purchase.total);
       }
       // A live allowance at another total was never charged and never submitted
       // (a submitted payment is never prepared again): the store repriced, so a
@@ -742,6 +804,7 @@ export class CrossmintVault implements CardVault {
       expiresAt: new Date(this.#now() + this.#intentTtlMs).toISOString(),
     });
     this.#remember(intent.orderIntentId, userRefHash);
+    if (binding !== null) this.#rememberBinding(intent.orderIntentId, binding);
     if (idempotencyKey) {
       this.#intents.set(idempotencyKey, intent.orderIntentId);
       if (this.#intents.size > 500) {
@@ -749,7 +812,7 @@ export class CrossmintVault implements CardVault {
         if (oldest !== undefined) this.#intents.delete(oldest);
       }
     }
-    return this.#prepared(intent, approved, purchase.total);
+    return this.#prepared(intent, purchase.cardConsent, purchase.total);
   }
 
   /**
@@ -760,12 +823,20 @@ export class CrossmintVault implements CardVault {
     readonly userRefHash: string;
     readonly orderIntentId: string;
     readonly expected: Money;
+    readonly orderId?: string;
+    readonly termsHash?: string;
     readonly cardConsent?: CardConsent;
     readonly idempotencyKey?: string;
   }): void {
     this.#remember(input.orderIntentId, input.userRefHash);
     this.#rememberExpected(input.orderIntentId, input.expected);
-    if (this.#consentCovers(input.cardConsent, input.expected)) this.#rememberFallback(input.orderIntentId);
+    const binding = typeof input.orderId === 'string' && input.orderId !== '' && typeof input.termsHash === 'string' && input.termsHash !== ''
+      ? { orderId: input.orderId, termsHash: input.termsHash, userRefHash: input.userRefHash }
+      : null;
+    if (binding !== null) this.#rememberBinding(input.orderIntentId, binding);
+    else this.#bindings.delete(input.orderIntentId);
+    const verdict = binding === null ? { ok: false, expiresAt: 0 } : this.#consentVerdict(input.cardConsent, { total: input.expected, ...binding });
+    if (verdict.ok) this.#rememberFallback(input.orderIntentId, verdict.expiresAt);
     else this.#approvedFallback.delete(input.orderIntentId);
     if (input.idempotencyKey) {
       this.#intents.set(input.idempotencyKey, input.orderIntentId);
@@ -781,23 +852,44 @@ export class CrossmintVault implements CardVault {
    * order: the token must be genuine and cover this intent's own total, so a
    * repriced intent or an expired consent waits on the card network's approval.
    */
-  railReadyForApprovedOrder(intent: CrossmintOrderIntent, consent?: CardConsent): boolean {
+  railReadyForApprovedOrder(
+    intent: CrossmintOrderIntent,
+    consent?: CardConsent,
+    expected?: { readonly orderId?: string; readonly termsHash?: string; readonly userRefHash?: string },
+  ): boolean {
     const total = intentTotal(intent);
-    const approved = total !== null && this.#consentCovers(consent, total);
+    const recorded = this.#bindings.get(intent.orderIntentId);
+    const orderId = expected?.orderId ?? recorded?.orderId;
+    const termsHash = expected?.termsHash ?? recorded?.termsHash;
+    const userRefHash = expected?.userRefHash ?? recorded?.userRefHash;
+    const verdict = total !== null && orderId !== undefined && termsHash !== undefined && userRefHash !== undefined
+      ? this.#consentVerdict(consent, { total, orderId, termsHash, userRefHash })
+      : { ok: false, expiresAt: 0 };
+    const approved = verdict.ok || this.#fallbackLive(intent.orderIntentId);
     return cardRailReady(intent, { passkeyApproved: approved, encryptedCard: this.#privateKey !== null });
   }
 
-  #prepared(intent: CrossmintOrderIntent, passkeyApproved = false, expected?: Money): { transactionId: string; nextAction: string } {
-    if (expected !== undefined) this.#rememberExpected(intent.orderIntentId, expected);
+  #prepared(intent: CrossmintOrderIntent, consent?: CardConsent, total?: Money): { transactionId: string; nextAction: string } {
+    if (total !== undefined) this.#rememberExpected(intent.orderIntentId, total);
     if (intent.status !== 'active') {
       throw new CommerceError('merchant_unsupported', `the Crossmint order intent is ${intent.status}`, { vault: 'crossmint' });
     }
+    const expectedTotal = total ?? this.#expected.get(intent.orderIntentId);
+    const binding = this.#bindings.get(intent.orderIntentId);
+    const verdict = expectedTotal !== undefined && binding !== undefined
+      ? this.#consentVerdict(consent, { total: expectedTotal, ...binding })
+      : { ok: false, expiresAt: 0 };
     const { rail, pending } = usableCardRail(intent, {
-      passkeyApproved: passkeyApproved && this.#privateKey !== null,
+      passkeyApproved: verdict.ok && this.#privateKey !== null,
       encryptedCard: this.#privateKey !== null,
     });
     if (rail !== null) {
-      if (rail.rail === 'encrypted-card' && pending) this.#rememberFallback(intent.orderIntentId);
+      if (rail.rail === 'encrypted-card' && pending && verdict.ok && consent !== undefined) {
+        // The consent is spent on this one allowance and its fallback lapses
+        // when the token would: it never stands in for a later charge.
+        this.#spendConsent(consent);
+        this.#rememberFallback(intent.orderIntentId, verdict.expiresAt);
+      }
       return { transactionId: intent.orderIntentId, nextAction: 'payment_ready' };
     }
     if (pending) {
@@ -818,7 +910,7 @@ export class CrossmintVault implements CardVault {
     const jwt = await this.#jwtFor(userRefHash);
     const intent = await this.#client.getOrderIntent(jwt, orderIntentId);
     const { rail, pending } = usableCardRail(intent, {
-      passkeyApproved: this.#approvedFallback.has(orderIntentId),
+      passkeyApproved: this.#fallbackLive(orderIntentId),
       encryptedCard: this.#privateKey !== null,
     });
     if (!rail) {
@@ -908,12 +1000,23 @@ export class CrossmintVault implements CardVault {
     await this.#client.deletePaymentMethod(await this.#jwtFor(userRefHash), paymentMethodId);
   }
 
-  #rememberFallback(orderIntentId: string): void {
-    this.#approvedFallback.add(orderIntentId);
+  #rememberFallback(orderIntentId: string, expiresAt: number): void {
+    this.#approvedFallback.set(orderIntentId, expiresAt);
     if (this.#approvedFallback.size > 500) {
-      const oldest = this.#approvedFallback.values().next().value;
+      const oldest = this.#approvedFallback.keys().next().value;
       if (oldest !== undefined) this.#approvedFallback.delete(oldest);
     }
+  }
+
+  /** Whether an intent's passkey fallback is still within the consent that granted it. */
+  #fallbackLive(orderIntentId: string): boolean {
+    const until = this.#approvedFallback.get(orderIntentId);
+    if (until === undefined) return false;
+    if (until <= this.#now()) {
+      this.#approvedFallback.delete(orderIntentId);
+      return false;
+    }
+    return true;
   }
 
   #rememberExpected(orderIntentId: string, expected: Money): void {

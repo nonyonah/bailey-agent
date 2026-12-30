@@ -51,7 +51,7 @@ const vault = (enabled: boolean): CardVault => ({
 });
 
 function startServer(options: { adapter: MerchantAdapter; vault?: CardVault; cardRetryGraceMs?: number }) {
-  const registry = { get: () => options.adapter } as unknown as AdapterRegistry;
+  const registry = { get: () => options.adapter, has: () => true } as unknown as AdapterRegistry;
   const server = createApiServer({
     store: db,
     registry,
@@ -125,6 +125,15 @@ async function payCard(orderId: string, body: Record<string, unknown> = { user_r
     body: JSON.stringify(body),
   });
   return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+}
+
+async function payVault(orderId: string, body: Record<string, unknown> = { user_ref: 'photon:+2348000000000' }) {
+  const response = await fetch(`${base}/v1/orders/${orderId}/pay-vault`, {
+    method: 'POST',
+    headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return { status: response.status, body: (await response.json()) as Record<string, any> };
 }
 
 /** Where the run started by payCard stands, read the way a caller polls it. */
@@ -418,6 +427,155 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(await db.claimCardRun(developerId, orderId, 60_000, Date.now()), true);
     assert.equal(await db.claimCardRun(developerId, orderId, 60_000, Date.now()), false, 'a live lease belongs to one instance');
     assert.equal(await db.claimCardRun(developerId, orderId, 60_000, Date.now() + 61_000), true, 'an expired lease may be taken over');
+  });
+
+  it('extends a lease only for its owner and lets an expired one be taken over', async () => {
+    const orderId = await placedOrder(true);
+    const t = Date.now();
+    // Card runs: the owner keeps renewing while alive; anyone else is refused.
+    assert.equal(await db.claimCardRun(developerId, orderId, 60_000, t, 'owner_a'), true);
+    assert.equal(await db.renewCardRun(developerId, orderId, 60_000, t + 30_000, 'owner_b'), false, 'another instance cannot extend a lease it does not hold');
+    assert.equal(await db.renewCardRun(developerId, orderId, 60_000, t + 30_000, 'owner_a'), true);
+    assert.equal(await db.claimCardRun(developerId, orderId, 60_000, t + 80_000, 'owner_b'), false, 'the renewed lease is still live');
+    // Last renewal at t+30s holds it to t+90s; after that it may be taken.
+    assert.equal(await db.renewCardRun(developerId, orderId, 60_000, t + 91_000, 'owner_a'), false, 'an expired lease cannot be renewed');
+    assert.equal(await db.claimCardRun(developerId, orderId, 60_000, t + 91_000, 'owner_b'), true, 'an expired lease may be taken over');
+
+    // Vault runs: one lease per order and kind, released by its owner only.
+    assert.equal(await db.claimOrderLease(orderId, 'pay_vault', 120_000, t, 'v1'), true);
+    assert.equal(await db.claimOrderLease(orderId, 'pay_vault', 120_000, t + 1, 'v2'), false, 'a live vault lease belongs to one instance');
+    assert.equal(await db.renewOrderLease(orderId, 'pay_vault', 120_000, t + 60_000, 'v2'), false, 'another instance cannot renew it');
+    assert.equal(await db.renewOrderLease(orderId, 'pay_vault', 120_000, t + 60_000, 'v1'), true);
+    await db.releaseOrderLease(orderId, 'pay_vault', 'v2');
+    assert.equal(await db.claimOrderLease(orderId, 'pay_vault', 120_000, t + 70_000, 'v2'), false, 'a release by a non-owner frees nothing');
+    await db.releaseOrderLease(orderId, 'pay_vault', 'v1');
+    assert.equal(await db.claimOrderLease(orderId, 'pay_vault', 120_000, t + 70_000, 'v2'), true, 'the owner’s release frees the lease at once');
+  });
+
+  it('leases a vault checkout on the order so a second instance cannot pay it in parallel', async () => {
+    let starts = 0;
+    const countingAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      startOrder: async () => {
+        starts += 1;
+        return { merchantOrderId: 'vault_1', url: 'https://www.chowdeck.com/checkout/' };
+      },
+    };
+    await startFresh({ adapter: countingAdapter, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    assert.equal(await db.claimOrderLease(orderId, 'pay_vault', 120_000, Date.now(), 'other_instance'), true);
+    const busy = await payVault(orderId);
+    assert.equal(busy.status, 200, JSON.stringify(busy.body));
+    assert.equal(busy.body.status, 'pending');
+    assert.match(String(busy.body.next_step), /Another instance is paying this order/);
+    assert.equal(starts, 0, 'no second checkout was placed while another instance holds the lease');
+    // Once the other instance lets go, the same call pays the order and frees the lease.
+    await db.releaseOrderLease(orderId, 'pay_vault', 'other_instance');
+    const paid = await payVault(orderId);
+    assert.equal(paid.status, 200, JSON.stringify(paid.body));
+    assert.equal(paid.body.status, 'paid');
+    assert.equal(starts, 1);
+    const order = await db.order(developerId, orderId);
+    assert.equal(order.status, 'placed');
+    assert.equal(order.receipt, 'vault:vault_1');
+    assert.equal(await db.claimOrderLease(orderId, 'pay_vault', 120_000, Date.now(), 'second'), true, 'the lease is released when the call answers');
+  });
+
+  it('stops a card run that lost its lease before anything is submitted', async () => {
+    let submitted = false;
+    const hookAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async (_order, _context, _vault, _item, _terms, hooks) => {
+        await hooks?.onTransaction?.('card_lost_lease');
+        submitted = true;
+        return { kind: 'paid', transactionId: 'card_lost_lease', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } };
+      },
+    };
+    await startFresh({ adapter: hookAdapter, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    const original = db.renewCardRun.bind(db);
+    (db as unknown as { renewCardRun: unknown }).renewCardRun = async () => false;
+    try {
+      await payCard(orderId);
+      const settled = await settledCardPayment(orderId);
+      assert.equal(settled.body.status, 'failed');
+      assert.match(String(settled.body.reason), /another instance took over/);
+      assert.equal(submitted, false, 'nothing was submitted after the lease was lost');
+      const order = await db.order(developerId, orderId);
+      assert.equal(order.status, 'failed');
+      assert.equal(order.receipt, null);
+    } finally {
+      (db as unknown as { renewCardRun: unknown }).renewCardRun = original;
+    }
+  });
+
+  it('waits for the vault to confirm an approved repriced charge before recording the order paid', async () => {
+    let vaultStatus: 'paid' | 'pending' | 'failed' = 'pending';
+    const repricedVault: CardVault = { ...vault(true), status: async () => vaultStatus };
+    const repricedAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => ({
+        kind: 'paid',
+        transactionId: 'card_repriced_wait',
+        injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true },
+        amount: parseMoney('6800.00', 'NGN'),
+      }),
+    };
+    await startFresh({ adapter: repricedAdapter, vault: repricedVault });
+    const orderId = await placedOrder(true);
+    await payCard(orderId);
+    const held = await settledCardPayment(orderId);
+    assert.equal(held.body.approval_required, true, JSON.stringify(held.body));
+    const latest = await db.order(developerId, orderId);
+    await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+      approval: { challengeId: 'chl_wait', verifiedAt: Date.now(), termsHash: latest.termsHash },
+    });
+    // The person approved the new total, but the vault has not confirmed the
+    // charge: the order is not marked paid on the approval alone.
+    const unconfirmed = await payCard(orderId);
+    assert.equal(unconfirmed.status, 200, JSON.stringify(unconfirmed.body));
+    assert.equal(unconfirmed.body.status, 'pending');
+    assert.match(String(unconfirmed.body.next_step), /still being confirmed/);
+    const waiting = await db.order(developerId, orderId);
+    assert.equal(waiting.status, 'awaiting_user', 'an unconfirmed charge is not recorded paid');
+    assert.equal(waiting.receipt, null);
+    // The vault confirms the charge: now the same order is recorded paid.
+    vaultStatus = 'paid';
+    const confirmed = await payCard(orderId);
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+    assert.equal(confirmed.body.status, 'paid');
+    const paid = await db.order(developerId, orderId);
+    assert.equal(paid.status, 'paid');
+    assert.equal(paid.receipt, 'card:card_repriced_wait');
+  });
+
+  it('fails an approved repriced order when the vault says the charge failed', async () => {
+    const repricedVault: CardVault = { ...vault(true), status: async () => 'failed' };
+    const repricedAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => ({
+        kind: 'paid',
+        transactionId: 'card_repriced_failed',
+        injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true },
+        amount: parseMoney('6800.00', 'NGN'),
+      }),
+    };
+    await startFresh({ adapter: repricedAdapter, vault: repricedVault });
+    const orderId = await placedOrder(true);
+    await payCard(orderId);
+    const held = await settledCardPayment(orderId);
+    assert.equal(held.body.approval_required, true, JSON.stringify(held.body));
+    const latest = await db.order(developerId, orderId);
+    await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+      approval: { challengeId: 'chl_failed', verifiedAt: Date.now(), termsHash: latest.termsHash },
+    });
+    const failed = await payCard(orderId);
+    assert.equal(failed.status, 200, JSON.stringify(failed.body));
+    assert.equal(failed.body.status, 'failed');
+    assert.match(String(failed.body.reason), /did not go through/);
+    const order = await db.order(developerId, orderId);
+    assert.equal(order.status, 'failed');
+    assert.equal(order.receipt, null);
   });
 
   it('starts one card run when two pay-card calls arrive together', async () => {

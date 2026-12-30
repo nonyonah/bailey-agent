@@ -48,9 +48,13 @@ export interface CardVaultPurchase {
    * The person's signed consent to charge this exact total for this order. A
    * vault whose card rail would otherwise ask for a second approval of its own
    * may then charge with the card it already holds; a consent for another total,
-   * another order, or an expired one is not consent.
+   * another order, another person, or an expired one is not consent.
    */
   readonly cardConsent?: CardConsent;
+  /** The order the charge is for; a consent names it and is refused for another. */
+  readonly orderId?: string;
+  /** The order's current terms hash; a consent for earlier terms is refused. */
+  readonly termsHash?: string;
 }
 
 export interface CardVault {

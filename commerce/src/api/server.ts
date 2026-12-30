@@ -215,6 +215,8 @@ const PAYMENT_METHOD_ID = /^(?:pm_[A-Za-z0-9_-]{4,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9
  * terms are kept for a day so the order can still be confirmed when they come back.
  */
 const LINK_QUOTE_HOLD_MS = 24 * 60 * 60_000;
+/** How long the lease to run a vault checkout for one order lasts; renewed while the run is alive. */
+const VAULT_RUN_LEASE_MS = 120_000;
 /** How long a payout claim with no processor id is treated as fresh before the rail is asked by its reference. */
 const PAYOUT_CLAIM_TTL_MS = 2 * 60_000;
 /** How long one instance's claim to start a card run on an order lasts. */
@@ -1350,6 +1352,8 @@ export function createApiServer(options: ApiOptions) {
       userRefHash: order.userRefHash,
       orderIntentId: stored.intentId,
       expected: stored.total,
+      orderId: order.id,
+      termsHash: order.termsHash,
       ...(consent === undefined ? {} : { cardConsent: consent }),
       idempotencyKey: order.id,
     });
@@ -4926,7 +4930,11 @@ export function createApiServer(options: ApiOptions) {
       const consent = cardConsentFor(order, at);
       const railReady = (intent: CrossmintOrderIntent): boolean =>
         typeof crossmintVault?.railReadyForApprovedOrder === 'function'
-          ? crossmintVault.railReadyForApprovedOrder(intent, consent)
+          ? crossmintVault.railReadyForApprovedOrder(intent, consent, {
+              orderId: order.id,
+              termsHash: order.termsHash,
+              userRefHash: order.userRefHash,
+            })
           : cardRailReady(intent);
       // The run state is the live one when this process holds it, else what the
       // order recorded, so a restarted process still knows a run was in flight.
@@ -5206,6 +5214,42 @@ export function createApiServer(options: ApiOptions) {
       // charged, and without their approval it stays pending above.
       if (running?.status === 'pending' && running.approval_required === true && approvalCovers(order)) {
         const tx = typeof running.card_transaction === 'string' ? running.card_transaction : '';
+        // The person's approval of the new total is not proof the money moved:
+        // the charge itself is read back from the vault before the order is
+        // marked paid. Nothing is recorded paid on the stored state alone.
+        let charge: 'paid' | 'pending' | 'failed' | 'unknown' = 'unknown';
+        if (tx !== '') {
+          if (crossmintVault !== null) {
+            const intent = await crossmintVault.readIntent(order.userRefHash, tx).catch(() => null);
+            const held = intentCharge(intent);
+            if (intent !== null && held !== null && held.spent > 0 && intentPaidInFull(intent, order.total)) {
+              charge = 'paid';
+            } else if (intent !== null && (intent.status === 'expired' || intent.status === 'cancelled') && (held === null || held.spent <= 0)) {
+              charge = 'failed';
+            } else {
+              charge = 'pending';
+            }
+          } else {
+            charge = await vault?.status(tx).catch(() => 'unknown' as const) ?? 'unknown';
+          }
+        }
+        if (charge === 'failed') {
+          await answerCardFailed(
+            'the card payment did not go through; nothing was charged',
+            running,
+            'The card payment failed and nothing was charged. Say so plainly; a fresh order is needed to try again.',
+          );
+          return;
+        }
+        if (charge !== 'paid') {
+          send(response, 200, {
+            order_id: id,
+            ...running,
+            status: 'pending',
+            next_step: 'The person approved the new total; the card charge is still being confirmed with the vault. Call pay_card with this order id again in a few seconds to read the outcome; do not say it is paid until it says paid, and nothing more is charged.',
+          });
+          return;
+        }
         await recordVaultApproval(store, developer.id, order, tx, at);
         const paid = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
           now: at,
@@ -5376,6 +5420,8 @@ export function createApiServer(options: ApiOptions) {
               userRefHash: order.userRefHash,
               orderIntentId: intentId,
               expected: order.total,
+              orderId: order.id,
+              termsHash: order.termsHash,
               ...(consent === undefined ? {} : { cardConsent: consent }),
               idempotencyKey: order.id,
             });
@@ -5465,7 +5511,8 @@ export function createApiServer(options: ApiOptions) {
       // that can open its own card step still has a page to hand the person: that
       // page is the payment, and nothing is charged here.
       if ((!vault || !vault.enabled) && approvalCovers(order) && typeof handPayment === 'function') {
-        const leased = await store.claimCardRun(developer.id, id, CARD_RUN_LEASE_MS, at).catch(() => true);
+        const handOwner = randomUUID();
+        const leased = await store.claimCardRun(developer.id, id, CARD_RUN_LEASE_MS, at, handOwner).catch(() => true);
         if (!leased) {
           send(response, 200, {
             order_id: id,
@@ -5474,7 +5521,14 @@ export function createApiServer(options: ApiOptions) {
           });
           return;
         }
-        await rememberCardPayment(developer.id, id, { status: 'paying', started_at: at, lease_until: at + CARD_RUN_LEASE_MS });
+        const handPaying: Record<string, unknown> = { status: 'paying', started_at: at, lease_until: at + CARD_RUN_LEASE_MS, lease_owner: handOwner };
+        await rememberCardPayment(developer.id, id, handPaying);
+        const handRenew = setInterval(() => {
+          const until = now() + CARD_RUN_LEASE_MS;
+          handPaying.lease_until = until;
+          void store.renewCardRun(developer.id, id, CARD_RUN_LEASE_MS, now(), handOwner).catch(() => undefined);
+        }, CARD_RUN_LEASE_MS / 3);
+        handRenew.unref?.();
         void (async () => {
           try {
             const handed = await handPayment(
@@ -5489,6 +5543,8 @@ export function createApiServer(options: ApiOptions) {
               reason: error instanceof Error ? error.message : 'the checkout could not be opened',
               settled_at: Date.now(),
             });
+          } finally {
+            clearInterval(handRenew);
           }
         })();
         send(response, 200, {
@@ -5547,7 +5603,10 @@ export function createApiServer(options: ApiOptions) {
       const priorAddCardUrl = typeof running?.add_card_url === 'string' ? running.add_card_url : undefined;
       // One card run at a time across processes too: the order's own row is the
       // lease, so a second instance reads the run instead of charging in parallel.
-      const leased = await store.claimCardRun(developer.id, id, CARD_RUN_LEASE_MS, at).catch(() => true);
+      // The lease is renewed while this process is alive, so a long run never
+      // loses it, and a renewal that fails stops the run before it submits.
+      const runOwner = randomUUID();
+      const leased = await store.claimCardRun(developer.id, id, CARD_RUN_LEASE_MS, at, runOwner).catch(() => true);
       if (!leased) {
         send(response, 200, {
           order_id: id,
@@ -5556,7 +5615,14 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
-      await rememberCardPayment(developer.id, id, { status: 'paying', started_at: at, lease_until: at + CARD_RUN_LEASE_MS });
+      const paying: Record<string, unknown> = { status: 'paying', started_at: at, lease_until: at + CARD_RUN_LEASE_MS, lease_owner: runOwner };
+      await rememberCardPayment(developer.id, id, paying);
+      const renewTimer = setInterval(() => {
+        const until = now() + CARD_RUN_LEASE_MS;
+        paying.lease_until = until;
+        void store.renewCardRun(developer.id, id, CARD_RUN_LEASE_MS, now(), runOwner).catch(() => undefined);
+      }, CARD_RUN_LEASE_MS / 3);
+      renewTimer.unref?.();
       void (async () => {
         try {
           const result = await payByCard(
@@ -5568,11 +5634,18 @@ export function createApiServer(options: ApiOptions) {
             {
               ...(consent === undefined ? {} : { cardConsent: consent }),
               onTransaction: async (transactionId: string) => {
+                // The lease must still be this process's own before anything is
+                // submitted: a run that lost it to another instance stops here.
+                const held = await store.renewCardRun(developer.id, id, CARD_RUN_LEASE_MS, now(), runOwner).catch(() => false);
+                if (!held) throw new CommerceError('conflict', 'another instance took over this card run; nothing was submitted');
+                const until = now() + CARD_RUN_LEASE_MS;
+                paying.lease_until = until;
                 const saved = await rememberCardPayment(developer.id, id, {
                   status: 'paying',
                   card_transaction: transactionId,
                   started_at: at,
-                  lease_until: at + CARD_RUN_LEASE_MS,
+                  lease_until: until,
+                  lease_owner: runOwner,
                 });
                 if (crossmintVault !== null) {
                   await store.setCardIntent(developer.id, id, { intentId: transactionId, total: order.total, at }).catch(() => undefined);
@@ -5773,6 +5846,8 @@ export function createApiServer(options: ApiOptions) {
             next_step: 'The card payment failed. Say so plainly, name the reason, and do not claim the booking is placed; nothing was charged and a fresh order is needed to try again.',
             settled_at: Date.now(),
           });
+        } finally {
+          clearInterval(renewTimer);
         }
       })();
       send(response, 200, {
@@ -5970,6 +6045,24 @@ export function createApiServer(options: ApiOptions) {
               charged_kind: null,
               reason: null,
             };
+        // One vault checkout at a time across processes: a second instance reads
+        // the run instead of placing or charging the order in parallel. The lease
+        // is renewed while this process is alive and released when the call
+        // answers, so a retry after a crash waits out the lease at most.
+        const vaultOwner = randomUUID();
+        const vaultLeased = await store.claimOrderLease(id, 'pay_vault', VAULT_RUN_LEASE_MS, at, vaultOwner).catch(() => true);
+        if (!vaultLeased) {
+          send(response, 200, {
+            order_id: id,
+            ...(known ?? { status: 'pending' }),
+            next_step: 'Another instance is paying this order right now. Call pay-vault with this order id again in a few seconds; nothing is ordered or charged twice.',
+          });
+          return;
+        }
+        const vaultRenew = setInterval(() => {
+          void store.renewOrderLease(id, 'pay_vault', VAULT_RUN_LEASE_MS, now(), vaultOwner).catch(() => undefined);
+        }, VAULT_RUN_LEASE_MS / 3);
+        vaultRenew.unref?.();
         if (!retrying) await rememberVaultPayment(developer.id, id, entry);
         // The order's one card allowance is adopted before the store is asked to
         // place it: a retry or a restarted process resumes that allowance instead
@@ -5987,6 +6080,7 @@ export function createApiServer(options: ApiOptions) {
               maxSpend: order.maxSpend,
               userRefHash: order.userRefHash,
               orderId: order.id,
+              termsHash: order.termsHash,
               // The person's signed consent to this exact order's total: a store
               // whose card rail would otherwise ask for its own verification does
               // not ask the person again while the consent covers the total.
@@ -6212,6 +6306,9 @@ export function createApiServer(options: ApiOptions) {
             if (failed) notify(failed);
           }
           throw error;
+        } finally {
+          clearInterval(vaultRenew);
+          await store.releaseOrderLease(id, 'pay_vault', vaultOwner).catch(() => undefined);
         }
       }
       const checkouts = options.vaultCheckouts ?? null;

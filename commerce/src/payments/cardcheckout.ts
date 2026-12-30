@@ -99,6 +99,8 @@ export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutRes
       // with fees in it would be a number the merchant never stated.
       lineItems: [{ title: order.title, quantity: 1, unitAmount: formatMoney(order.total) }],
       userRefHash: order.userRefHash,
+      orderId: order.id,
+      termsHash: order.termsHash,
       // The person's passkey approval over this exact order is the consent the
       // card is charged under; a vault need not ask them a second time. It is a
       // signed token bound to this order's total, so a changed total or an old

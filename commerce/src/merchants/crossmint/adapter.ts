@@ -729,6 +729,10 @@ export class CrossmintAdapter implements MerchantAdapter {
             total,
             lineItems: [{ title: request.terms.title, quantity: request.terms.quantity, unitAmount: formatMoney(request.terms.unitPrice) }],
             userRefHash: request.userRefHash,
+            // The order and its terms the consent must match: a consent for
+            // another order, another person or earlier terms covers nothing here.
+            ...(request.orderId === undefined ? {} : { orderId: request.orderId }),
+            ...(request.termsHash === undefined ? {} : { termsHash: request.termsHash }),
             // The person's signed consent to this exact order's total: a store
             // whose card rail would otherwise ask for its own verification does
             // not ask again while that consent covers this total.
