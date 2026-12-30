@@ -312,6 +312,51 @@ describe('the worker', async () => {
     assert.equal(paid.payout?.status, 'paid');
   });
 
+  it('verifies a payout that has no processor id by the reference it was sent with', async () => {
+    const placed = await order();
+    const looked: string[] = [];
+    let outcome: PayoutOutcome = 'unknown';
+    const payouts: PayoutRail = {
+      id: 'flutterwave',
+      async pay(_request: PayoutRequest): Promise<PayoutResult> {
+        throw new Error('the worker verifies a payout, it never sends one');
+      },
+      async status(_id: string): Promise<PayoutOutcome> {
+        throw new Error('a claim with no id is looked up by its reference, never by id');
+      },
+      async statusByReference(reference: string): Promise<PayoutOutcome> {
+        looked.push(reference);
+        return outcome;
+      },
+    };
+    await store.recordPayout(developerId, placed.id, {
+      rail: 'flutterwave',
+      reference: `payout_${placed.id}`,
+      id: null,
+      bank: '090175',
+      accountNumber: '0690000032',
+      accountName: 'Supermart Ltd',
+      amount: placed.total,
+      status: 'pending',
+      needsOtp: false,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    const worker = new Worker({ store, registry, userSalt, rail: () => new StubRail(), payout: payouts });
+    const idle = await worker.tick();
+    assert.equal(idle.settled, 0);
+    assert.equal((await store.order(developerId, placed.id)).status, 'awaiting_user', 'unknown keeps the order open');
+    assert.deepEqual(looked, [`payout_${placed.id}`]);
+
+    outcome = 'paid';
+    const report = await worker.tick();
+    assert.ok(report.settled >= 1);
+    const paid = await store.order(developerId, placed.id);
+    assert.equal(paid.status, 'paid');
+    assert.equal(paid.receipt, `transfer:payout_${placed.id}`);
+    assert.equal(paid.payout?.status, 'paid');
+  });
+
   it('fails an order the rail refuses, and tells the developer', async () => {
     const rail = new StubRail();
     rail.outcome = 'failed';

@@ -137,14 +137,20 @@ export class Worker {
         // rail: only its own verdict marks the order paid or failed.
         if (order.status === 'awaiting_user' && order.payout && order.payout.status === 'pending') {
           const rail = this.#options.payout;
-          if (!rail || order.payout.id === null) continue;
-          const outcome = await rail.status(order.payout.id);
+          if (!rail) continue;
+          const payout = order.payout;
+          // A claim with no processor id is reconciled by the reference it was
+          // sent with, when the rail can look it up; only the rail's own verdict
+          // marks the order paid or failed, never a timeout.
+          const outcome = payout.id !== null
+            ? await rail.status(payout.id)
+            : (typeof rail.statusByReference === 'function' ? await rail.statusByReference(payout.reference) : 'unknown');
           if (outcome === 'paid') {
-            await this.#options.store.recordPayout(order.developerId, order.id, { ...order.payout, status: 'paid', updatedAt: this.#now() });
-            await this.#record(order, 'payment_confirmed', 'paid', `transfer:${order.payout.id}`);
+            await this.#options.store.recordPayout(order.developerId, order.id, { ...payout, status: 'paid', updatedAt: this.#now() });
+            await this.#record(order, 'payment_confirmed', 'paid', `transfer:${payout.id ?? payout.reference}`);
             settled += 1;
           } else if (outcome === 'failed') {
-            await this.#options.store.recordPayout(order.developerId, order.id, { ...order.payout, status: 'failed', updatedAt: this.#now() });
+            await this.#options.store.recordPayout(order.developerId, order.id, { ...payout, status: 'failed', updatedAt: this.#now() });
             await this.#record(order, 'failed', 'failed', undefined, 'the payout rail refused the transfer; nothing was paid');
             settled += 1;
           }

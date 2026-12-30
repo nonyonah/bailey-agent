@@ -65,6 +65,11 @@ export type CardCheckoutResult =
       readonly merchantOrderRef?: string | null;
       readonly statusUrl?: string | null;
       readonly amount?: Money;
+      /**
+       * True when the store's own payment page was handed to the person to pay
+       * on, rather than filled here: that page is never card-filled later.
+       */
+      readonly handedOff?: boolean;
     }
   | { readonly kind: 'failed'; readonly transactionId: string; readonly merchantOrderRef?: string | null; readonly statusUrl?: string | null; readonly amount?: Money };
 

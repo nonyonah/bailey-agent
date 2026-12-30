@@ -6,7 +6,7 @@
  * approval route, and it signs the exact order and terms it verified; chat text
  * can never approve a purchase.
  */
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { CommerceError, asCommerceError } from '../core/errors.ts';
 import { paymentModeChoices, paymentModeStatement, paymentModesLine } from '../core/paymentmodes.ts';
@@ -215,7 +215,7 @@ const PAYMENT_METHOD_ID = /^(?:pm_[A-Za-z0-9_-]{4,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9
  * terms are kept for a day so the order can still be confirmed when they come back.
  */
 const LINK_QUOTE_HOLD_MS = 24 * 60 * 60_000;
-/** How long a payout claim with no processor id may stay open before it is retired. */
+/** How long a payout claim with no processor id is treated as fresh before the rail is asked by its reference. */
 const PAYOUT_CLAIM_TTL_MS = 2 * 60_000;
 /** How long one instance's claim to start a card run on an order lasts. */
 const CARD_RUN_LEASE_MS = 60_000;
@@ -524,6 +524,9 @@ export function createApiServer(options: ApiOptions) {
     if (!saved) {
       state.persisted = false;
       state.persistence_warning = 'the card run state could not be saved on the order; a restart will not know this run — read the order and the vault before charging again';
+    } else {
+      delete state.persisted;
+      delete state.persistence_warning;
     }
     return saved;
   };
@@ -1142,10 +1145,13 @@ export function createApiServer(options: ApiOptions) {
   const rememberVaultPayment = async (developerId: string, orderId: string, state: VaultPaymentView): Promise<void> => {
     vaultPayments.set(orderId, state);
     const saved = await store.setVaultPayment(developerId, orderId, redactRunLinks(state as unknown as Record<string, unknown>)).then(() => true).catch(() => false);
+    const writable = state as unknown as Record<string, unknown>;
     if (!saved) {
-      const writable = state as unknown as Record<string, unknown>;
       writable.persisted = false;
       writable.persistence_warning = 'the vault run state could not be saved on the order; a restart will not know it — read the order and the vault before paying again';
+    } else {
+      delete writable.persisted;
+      delete writable.persistence_warning;
     }
   };
 
@@ -1258,6 +1264,15 @@ export function createApiServer(options: ApiOptions) {
       throw new CommerceError('rail_unavailable', (error as Error).message);
     }
   };
+
+  /**
+   * The signed link an enrolment is bound to, by the hash of its signature.
+   * Only the passkey management link may replace an existing passkey.
+   */
+  const registrationLinkFor = (sig: string, mayReplace = false): { binding: string; mayReplace: boolean } => ({
+    binding: createHash('sha256').update(sig).digest('hex'),
+    mayReplace,
+  });
 
   /** Where a person's passkeys live, for the page that manages them: the site, when it was made, and whether it is this one. */
   const passkeysView = async (userRefHash: string, request: IncomingMessage) => {
@@ -1697,19 +1712,20 @@ export function createApiServer(options: ApiOptions) {
           return;
         }
         const keys = passkeysFor(request);
+        const regLink = registrationLinkFor(pick('sig'));
         if (path === '/crossmint/passkey/options') {
           if (await store.stockPasskey(link.userRefHash, passkeyHostFor(request))) {
             send(response, 200, { kind: 'register', enrolled: true, already: true });
             return;
           }
-          const options = await keys.registrationOptions(link.userRefHash);
+          const options = await keys.registrationOptions(link.userRefHash, regLink);
           send(response, 200, { kind: 'register', ...options });
           return;
         }
         const challengeId = String(body.challenge_id ?? '');
         const answer = body.response as Record<string, unknown> | undefined;
         if (!challengeId || !answer) throw new CommerceError('invalid_input', 'a challenge and its answer are required');
-        await keys.verifyRegistration(link.userRefHash, challengeId, answer as never);
+        await keys.verifyRegistration(link.userRefHash, challengeId, answer as never, regLink);
         send(response, 201, { enrolled: true });
         return;
       }
@@ -1878,6 +1894,7 @@ export function createApiServer(options: ApiOptions) {
         return;
       }
       const keys = passkeysFor(request);
+      const regLink = registrationLinkFor(pick('sig'));
       if (method === 'GET' && path === '/approve/grant/data') {
         const passkey = await store.stockPasskey(link.userRefHash, passkeyHostFor(request));
         send(response, 200, {
@@ -1895,7 +1912,7 @@ export function createApiServer(options: ApiOptions) {
           throw new CommerceError('conflict', grant.status === 'active' ? 'this repeat grant was already approved' : 'this repeat grant was revoked');
         }
         const options = kind === 'register'
-          ? await keys.registrationOptions(link.userRefHash)
+          ? await keys.registrationOptions(link.userRefHash, regLink)
           : await keys.approvalOptionsFor(link.userRefHash, grantSubject(grant));
         send(response, 200, { kind, ...options });
         return;
@@ -1906,7 +1923,7 @@ export function createApiServer(options: ApiOptions) {
         if (!challengeId || !answer) throw new CommerceError('invalid_input', 'a challenge and its answer are required');
         const kind = body.kind === 'register' ? 'register' : 'approve';
         if (kind === 'register') {
-          await keys.verifyRegistration(link.userRefHash, challengeId, answer as never);
+          await keys.verifyRegistration(link.userRefHash, challengeId, answer as never, regLink);
           send(response, 201, { enrolled: true });
           return;
         }
@@ -1972,6 +1989,7 @@ export function createApiServer(options: ApiOptions) {
         return;
       }
       const keys = passkeysFor(request);
+      const regLink = registrationLinkFor(pick('sig'));
       if (method === 'GET' && path === '/approve/order/data') {
         const passkey = await store.stockPasskey(order.userRefHash, passkeyHostFor(request));
         const terms = await store.quoteForOrder(order.developerId, order.quoteId).catch(() => null);
@@ -2001,7 +2019,7 @@ export function createApiServer(options: ApiOptions) {
           if (order.status !== 'awaiting_user') throw new CommerceError('conflict', `this order is ${order.status} and can no longer be approved`);
         }
         const options = kind === 'register'
-          ? await keys.registrationOptions(order.userRefHash)
+          ? await keys.registrationOptions(order.userRefHash, regLink)
           : await keys.approvalOptionsFor(order.userRefHash, order.termsHash);
         send(response, 200, { kind, ...options });
         return;
@@ -2012,7 +2030,7 @@ export function createApiServer(options: ApiOptions) {
         if (!challengeId || !answer) throw new CommerceError('invalid_input', 'a challenge and its answer are required');
         const kind = body.kind === 'register' ? 'register' : 'approve';
         if (kind === 'register') {
-          await keys.verifyRegistration(order.userRefHash, challengeId, answer as never);
+          await keys.verifyRegistration(order.userRefHash, challengeId, answer as never, regLink);
           send(response, 201, { enrolled: true });
           return;
         }
@@ -2177,8 +2195,9 @@ export function createApiServer(options: ApiOptions) {
       }
       if (method === 'POST' && path === '/approve/passkey/options') {
         const kind = body.kind === 'register' ? 'register' : 'approve';
+        const regLink = registrationLinkFor(pick('sig'), isPasskeyLinkTerms(terms));
         const options = kind === 'register'
-          ? await keys.registrationOptions(link.userRefHash)
+          ? await keys.registrationOptions(link.userRefHash, regLink)
           : await keys.approvalOptions(link.userRefHash, terms);
         send(response, 200, { kind, ...options });
         return;
@@ -2189,7 +2208,8 @@ export function createApiServer(options: ApiOptions) {
         if (!challengeId || !answer) throw new CommerceError('invalid_input', 'a challenge and its answer are required');
         const kind = body.kind === 'register' ? 'register' : 'approve';
         if (kind === 'register') {
-          await keys.verifyRegistration(link.userRefHash, challengeId, answer as never);
+          const regLink = registrationLinkFor(pick('sig'), isPasskeyLinkTerms(terms));
+          await keys.verifyRegistration(link.userRefHash, challengeId, answer as never, regLink);
           send(response, 201, { enrolled: true });
           return;
         }
@@ -5671,6 +5691,7 @@ export function createApiServer(options: ApiOptions) {
           await rememberCardPayment(developer.id, id, {
             status: result.kind,
             card_transaction: result.transactionId,
+            ...(result.kind === 'pending' && result.handedOff === true ? { handed_off: true } : {}),
             ...(handoffPage !== undefined ? { payment_url: handoffPage } : result.kind === 'pending' && crossmintApprovalUrl ? { approval_url: crossmintApprovalUrl } : {}),
             ...(result.kind !== 'failed' && 'injection' in result ? { filled: result.injection.filled } : {}),
             // A store that hands out a delivery PIN states it after payment; it
@@ -6364,28 +6385,65 @@ export function createApiServer(options: ApiOptions) {
           throw new CommerceError('conflict', 'the payout for this order failed; it cannot be sent again');
         }
         if (prior.id === null) {
-          // A claim with no processor id cannot be verified with the rail. While
-          // it is fresh the rail may still be answering; after the claim window it
-          // is retired so the order never waits forever on a payout nobody can
-          // read again.
-          if (at - prior.createdAt < PAYOUT_CLAIM_TTL_MS) {
+          // A claim with no processor id cannot be read by id, so the rail is
+          // asked by the reference the payout was sent with before anything is
+          // decided: money may have moved even when the call that sent it never
+          // answered. Only the rail's own verdict pays or fails the order; an
+          // unverifiable claim is never failed on a guess.
+          const byReference = typeof payout.statusByReference === 'function'
+            ? await payout.statusByReference(prior.reference).catch(() => 'unknown' as const)
+            : 'unknown' as const;
+          if (byReference === 'paid') {
+            await store.recordPayout(developer.id, id, { ...prior, status: 'paid', updatedAt: at }, at);
+            const confirmed = await confirmPaid(prior);
+            if (!confirmed.ok) {
+              throw new CommerceError('conflict', `the rail reports the transfer as paid, but this order is ${confirmed.status} and was not marked paid; check it before saying anything was paid`, {
+                order_id: id,
+                order_status: confirmed.status,
+                transfer: transferView(prior),
+              });
+            }
+            send(response, 200, {
+              order_id: id,
+              status: 'paid',
+              transfer: transferView(prior),
+              next_step: 'The rail confirmed the transfer by the reference it was sent with; this order is paid. Nothing else to do.',
+            });
+            return;
+          }
+          if (byReference === 'failed') {
+            await store.recordPayout(developer.id, id, { ...prior, status: 'failed', updatedAt: at }, at);
+            const status = await recordFailed('the payout rail refused the transfer; nothing was paid');
+            send(response, 200, {
+              order_id: id,
+              status: status === 'failed' ? 'failed' : 'pending',
+              transfer: transferView(prior),
+              next_step: status === 'failed'
+                ? 'The rail refused the transfer; this order is failed. Nothing was paid.'
+                : `The rail refused the transfer, but this order is ${status}; read the order before saying anything was paid.`,
+            });
+            return;
+          }
+          if (byReference === 'pending' || at - prior.createdAt < PAYOUT_CLAIM_TTL_MS) {
             send(response, 200, {
               order_id: id,
               status: 'pending',
               transfer: transferView(prior),
-              next_step: 'A payout for this order was sent but the rail has not given an id to verify it. Call pay-transfer again in a few seconds to reconcile it; nothing is sent twice.',
+              next_step: byReference === 'pending'
+                ? 'The rail knows this payout and says it is still processing. Call pay-transfer again in a few seconds to read the outcome; nothing is sent twice.'
+                : 'A payout for this order was sent but the rail has not given an id to verify it. Call pay-transfer again in a few seconds to reconcile it; nothing is sent twice.',
             });
             return;
           }
-          await store.recordPayout(developer.id, id, { ...prior, status: 'failed', updatedAt: at }, at);
-          const status = await recordFailed('a payout for this order was sent without a processor id and could not be verified; check with the processor before paying the merchant another way');
+          // Past the claim window and the rail has no record of the reference
+          // yet: the money may still move, so the order is never failed on a
+          // guess. It stays open for the person to cancel or the processor to
+          // be checked, and the rail is asked again on the next call.
           send(response, 200, {
             order_id: id,
-            status: status === 'failed' ? 'failed' : 'pending',
+            status: 'pending',
             transfer: transferView(prior),
-            next_step: status === 'failed'
-              ? 'A payout for this order was sent but the rail never gave an id to verify it, so it cannot be checked here. This order is failed; check with the processor before paying the merchant another way, and nothing is sent twice.'
-              : `A payout for this order was sent but the rail never gave an id to verify it, and this order is ${status}; read the order before saying anything was paid.`,
+            next_step: 'A payout for this order was sent without a processor id and the rail has no record of its reference yet, so whether the money moved is unknown. Nothing was marked paid or failed: check with the processor before paying the merchant another way, or cancel the order. Nothing is sent twice.',
           });
           return;
         }

@@ -109,6 +109,31 @@ export class AgentStore {
     return rows[0]?.user_ref ?? null;
   }
 
+  /**
+   * Every alias already filed for one phone number, oldest first, whichever
+   * channel wrote it and however its handle was written.
+   */
+  async phoneAliases(digits: string): Promise<Array<{ waId: string; userRef: string; createdAt: number }>> {
+    const rows = await this.#db.query<{ wa_id: string; user_ref: string; created_at: unknown }>(
+      `SELECT wa_id, user_ref, created_at FROM wa_people
+        WHERE regexp_replace(wa_id, '[^0-9]', '', 'g') LIKE '%' || $1
+        ORDER BY created_at ASC`,
+      [digits],
+    );
+    return rows.map((row) => ({ waId: row.wa_id, userRef: row.user_ref, createdAt: Number(row.created_at) }));
+  }
+
+  /** Point every alias filed for one phone number at one account. */
+  async mergePhoneAliases(digits: string, userRef: string): Promise<number> {
+    const rows = await this.#db.query<{ wa_id: string }>(
+      `UPDATE wa_people SET user_ref = $2
+        WHERE regexp_replace(wa_id, '[^0-9]', '', 'g') LIKE '%' || $1 AND user_ref <> $2
+        RETURNING wa_id`,
+      [digits, userRef],
+    );
+    return rows.length;
+  }
+
   /** File a channel alias under an account. The first answer wins. */
   async linkIdentity(waId: string, userRef: string, at: number): Promise<string> {
     await this.#db.query(

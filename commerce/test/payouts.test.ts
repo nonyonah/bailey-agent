@@ -106,6 +106,15 @@ describe('paystack payouts', () => {
     const rail = new PaystackPayout({ env: TEST_ENV, http: stubHttp([{ status: 200, body: { status: true, data: { status: 'success' } } }]).http });
     assert.equal(await rail.status('778'), 'paid');
   });
+
+  it('verifies a transfer by the reference it was sent with, for a claim with no id', async () => {
+    const { http, calls } = stubHttp([{ status: 200, body: { status: true, data: { id: 860, status: 'success', reference: request.reference } } }]);
+    const rail = new PaystackPayout({ env: TEST_ENV, http });
+    assert.equal(await rail.statusByReference(request.reference), 'paid');
+    assert.equal(calls[0]?.url, `https://api.paystack.co/transfer/verify/${request.reference}`);
+    const missing = new PaystackPayout({ env: TEST_ENV, http: stubHttp([{ status: 404, body: { status: false, message: 'Transfer not found' } }]).http });
+    assert.equal(await missing.statusByReference(request.reference), 'unknown');
+  });
 });
 
 describe('flutterwave payouts', () => {
@@ -132,6 +141,15 @@ describe('flutterwave payouts', () => {
       () => new FlutterwavePayout({ env: TEST_ENV, http: stubHttp([blocked]).http }).pay(request),
       (error: unknown) => error instanceof CommerceError && error.code === 'rail_unavailable' && /IP Whitelisting/.test(error.message),
     );
+  });
+
+  it('finds a transfer by the reference it was sent with, for a claim with no id', async () => {
+    const list = { status: 200, body: { status: 'success', data: [{ id: 4244, status: 'SUCCESSFUL', reference: request.reference }] } };
+    const { http, calls } = stubHttp([list]);
+    assert.equal(await new FlutterwavePayout({ env: TEST_ENV, http }).statusByReference(request.reference), 'paid');
+    assert.equal(calls[0]?.url, `https://api.flutterwave.com/v3/transfers?reference=${request.reference}`);
+    const none = { status: 200, body: { status: 'success', data: [] } };
+    assert.equal(await new FlutterwavePayout({ env: TEST_ENV, http: stubHttp([none]).http }).statusByReference(request.reference), 'unknown');
   });
 
   it('reads a finished transfer as paid', async () => {
@@ -162,6 +180,9 @@ class FakePayout implements PayoutRail {
   during: (() => Promise<void> | void) | null = null;
   /** When set, pay() throws it instead of answering. */
   failWith: Error | null = null;
+  /** What the rail answers when asked about a payout by its reference. */
+  byReference: PayoutOutcome | null = null;
+  referenceCalls = 0;
   result: PayoutResult = { rail: 'flutterwave', reference: 'payout_ord', id: '4242', status: 'paid', needsOtp: false };
 
   async pay(request: PayoutRequest): Promise<PayoutResult> {
@@ -175,6 +196,11 @@ class FakePayout implements PayoutRail {
   async status(_id: string): Promise<PayoutOutcome> {
     this.statusCalls += 1;
     return this.result.status;
+  }
+
+  async statusByReference(_reference: string): Promise<PayoutOutcome> {
+    this.referenceCalls += 1;
+    return this.byReference ?? 'unknown';
   }
 }
 
@@ -430,23 +456,73 @@ describe('paying an approved order’s transfer instruction', () => {
       assert.equal(againBody.status, 'pending');
       assert.match(String(againBody.next_step), /reconcile/);
       assert.equal(payout.paid.length, sent + 1, 'the rail was asked once, not twice');
-      // An unverifiable claim that never resolves is retired after its window:
-      // the order fails with a clear next step instead of waiting forever.
+      // Past the claim window the rail is asked by the reference before anything
+      // is decided: when it has no record, the money may still move, so the order
+      // is never failed on a guess and stays open for the processor to be checked.
       const stale = await store.order(developer.id, id);
       const old = Date.now() - 5 * 60_000;
       await store.recordPayout(developer.id, id, { ...stale.payout!, createdAt: old, updatedAt: old }, old);
-      const retired = await send(details);
-      assert.equal(retired.status, 200, await retired.clone().text());
-      const retiredBody = (await retired.json()) as Record<string, any>;
-      assert.equal(retiredBody.status, 'failed');
-      assert.match(String(retiredBody.next_step), /check with the processor/i);
-      assert.equal(payout.paid.length, sent + 1, 'retiring a claim never sends it again');
+      const unansweredByReference = await send(details);
+      assert.equal(unansweredByReference.status, 200, await unansweredByReference.clone().text());
+      const staleBody = (await unansweredByReference.json()) as Record<string, any>;
+      assert.equal(staleBody.status, 'pending');
+      assert.match(String(staleBody.next_step), /check with the processor/i);
+      assert.match(String(staleBody.next_step), /cancel the order/i);
+      assert.equal(payout.paid.length, sent + 1, 'reconciling a claim never sends it again');
+      assert.ok(payout.referenceCalls >= 1, 'the rail was asked by the reference it was sent with');
+      const stillOpen = await store.order(developer.id, id);
+      assert.equal(stillOpen.status, 'awaiting_user', 'an unverifiable claim never fails an order whose money may have moved');
+      assert.equal(stillOpen.payout?.status, 'pending');
+      assert.equal(stillOpen.receipt, null);
+      // The rail then reports the transfer paid by its reference: the order is paid.
+      payout.byReference = 'paid';
+      const confirmed = await send(details);
+      assert.equal(confirmed.status, 200, await confirmed.clone().text());
+      const confirmedBody = (await confirmed.json()) as Record<string, any>;
+      assert.equal(confirmedBody.status, 'paid');
+      assert.equal(payout.paid.length, sent + 1, 'the transfer was found, not sent again');
+      const paidOrder = await store.order(developer.id, id);
+      assert.equal(paidOrder.status, 'paid');
+      assert.equal(paidOrder.payout?.status, 'paid');
+    } finally {
+      payout.byReference = null;
+      payout.during = null;
+      payout.failWith = null;
+    }
+  });
+
+  it('fails an id-less claim only when the rail itself says the transfer failed', async () => {
+    const id = await approvedOrder('claim3');
+    const developer = (await store.developerByKey(api.key))!;
+    const send = (body: unknown) =>
+      fetch(`${api.base}/v1/orders/${id}/pay-transfer`, {
+        method: 'POST',
+        headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
+        body: JSON.stringify({ user_ref: 'buyer-1', ...(body as Record<string, unknown>) }),
+      });
+    const details = { bank_code: '090175', account_number: '0690000032' };
+    const sent = payout.paid.length;
+    payout.failWith = new Error('the rail connection dropped');
+    try {
+      const unanswered = await send(details);
+      assert.equal(unanswered.status, 200, await unanswered.clone().text());
+      payout.failWith = null;
+      const stale = await store.order(developer.id, id);
+      const old = Date.now() - 5 * 60_000;
+      await store.recordPayout(developer.id, id, { ...stale.payout!, createdAt: old, updatedAt: old }, old);
+      payout.byReference = 'failed';
+      const refused = await send(details);
+      assert.equal(refused.status, 200, await refused.clone().text());
+      const body = (await refused.json()) as Record<string, any>;
+      assert.equal(body.status, 'failed');
+      assert.match(String(body.next_step), /Nothing was paid/);
+      assert.equal(payout.paid.length, sent + 1, 'a failed claim is never sent again');
       const ended = await store.order(developer.id, id);
       assert.equal(ended.status, 'failed');
       assert.equal(ended.payout?.status, 'failed');
       assert.equal(ended.receipt, null);
     } finally {
-      payout.during = null;
+      payout.byReference = null;
       payout.failWith = null;
     }
   });

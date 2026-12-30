@@ -237,6 +237,23 @@ export class CinemaAdapter implements MerchantAdapter {
     const existing = order.merchantOrderRef !== null && order.statusUrl !== null && nombaCheckoutId(order.statusUrl) !== null
       ? { bookingId: order.merchantOrderRef, paymentUrl: order.statusUrl }
       : null;
+    // A page already handed to the person — or one a card was already filled
+    // into — is never card-filled again on a retry: they may have paid it
+    // already. The state itself says so (a handed-off marker, a handoff_
+    // transaction, a filled card); the URL is only an extra signal, never the
+    // thing the guard depends on.
+    const prior = order.cardPayment ?? null;
+    const priorFilled = prior !== null && (Array.isArray(prior.filled) ? prior.filled.length > 0 : typeof prior.filled === 'number' && prior.filled > 0);
+    const priorHandedOff = prior !== null && (
+      prior.handed_off === true
+      || priorFilled
+      || (typeof prior.card_transaction === 'string' && prior.card_transaction.startsWith('handoff_'))
+    );
+    if (existing === null && priorHandedOff) {
+      throw new CommerceError('conflict', 'this order already handed a cinema payment page to the person; read the order instead of booking again', {
+        order_id: order.id,
+      });
+    }
     const created = existing ?? await this.#book(booking);
     const paymentUrl = created.paymentUrl;
     if (paymentUrl === null || nombaCheckoutId(paymentUrl) === null) {
@@ -246,22 +263,17 @@ export class CinemaAdapter implements MerchantAdapter {
       });
     }
     const ref = { merchantOrderRef: created.bookingId, statusUrl: paymentUrl };
-    // A page already handed to the person — or one a card was already filled
-    // into — is never card-filled again on a retry: they may have paid it
-    // already. The booking and its page stay as they are, and the page is
-    // answered again as a handoff.
-    const prior = order.cardPayment ?? null;
-    const handedOver = existing !== null && prior !== null && (
-      prior.approval_url === paymentUrl
+    const handedOver = prior !== null && (
+      priorHandedOff
+      || prior.approval_url === paymentUrl
       || prior.payment_url === paymentUrl
-      || (typeof prior.filled === 'number' && prior.filled > 0)
-      || (typeof prior.card_transaction === 'string' && prior.card_transaction.startsWith('handoff_'))
     );
     if (handedOver) {
       return {
         kind: 'pending',
         transactionId: `handoff_${created.bookingId}`,
         approvalUrl: paymentUrl,
+        handedOff: true,
         ...ref,
         amount: order.total,
       };
@@ -275,6 +287,7 @@ export class CinemaAdapter implements MerchantAdapter {
         kind: 'pending',
         transactionId: `handoff_${created.bookingId}`,
         approvalUrl: paymentUrl,
+        handedOff: true,
         ...ref,
         amount: order.total,
       };
@@ -331,6 +344,7 @@ export class CinemaAdapter implements MerchantAdapter {
         kind: 'pending',
         transactionId: `handoff_${created.bookingId}`,
         approvalUrl: paymentUrl,
+        handedOff: true,
         ...ref,
         amount: order.total,
       };
@@ -356,6 +370,7 @@ export class CinemaAdapter implements MerchantAdapter {
           kind: 'pending',
           transactionId: `handoff_${basket.session ?? 'genesis'}`,
           approvalUrl: basket.url,
+          handedOff: true,
           merchantOrderRef: basket.session,
           statusUrl: basket.url,
           amount: basket.total,
