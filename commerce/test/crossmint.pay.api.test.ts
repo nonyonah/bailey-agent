@@ -165,7 +165,7 @@ describe('paying a Crossmint store order through pay-vault', () => {
   let developerId: string;
   let fixture: { origin: string; calls: Recorded[]; close: () => Promise<void> };
   let server: ReturnType<typeof createApiServer>;
-  let vault: CardVault & CrossmintVault;
+  let vault: CardVault;
   let registry: AdapterRegistry;
   const prepared: Array<{ purchase: CardVaultPurchase; maxSpend: unknown; key: string }> = [];
 
@@ -180,7 +180,6 @@ describe('paying a Crossmint store order through pay-vault', () => {
     vault = {
       id: 'crossmint' as const,
       enabled: true,
-      clientKey: 'ck_test_123',
       merchantCheck: async () => 'supported',
       prepare: async (purchase: CardVaultPurchase, maxSpend: unknown, key: string) => {
         prepared.push({ purchase, maxSpend, key });
@@ -195,10 +194,10 @@ describe('paying a Crossmint store order through pay-vault', () => {
       readIntent: async (_userRefHash: string, orderIntentId: string) => ({
         orderIntentId,
         status: 'active',
-        amount: { total: '42.50', currency: 'USD' },
+        amount: { total: '42.50', spent: '0.00', reserved: '0.00', available: '42.50', currency: 'USD' },
         rails: [],
       }),
-    };
+    } as unknown as CardVault;
     registry = new AdapterRegistry();
     registry.register(new CrossmintAdapter({
       client: new CrossmintCheckoutsClient({ serverKey: 'sk_test', baseUrl: fixture.origin }),
@@ -277,7 +276,8 @@ describe('paying a Crossmint store order through pay-vault', () => {
     assert.match(String(asked.body.next_step), /quote the same link again/);
     assert.match(String(asked.body.next_step), /same order id/);
     assert.equal((await db.order(developerId, orderId)).status, 'awaiting_user', 'the order stays open, not failed');
-    assert.equal(prepared[0]?.purchase.passkeyApproved, true, 'the order passkey approval is the consent, so the card rail does not verify again');
+    assert.equal(prepared[0]?.purchase.cardConsent?.order_id, orderId, 'the order passkey approval is the signed consent, so the card rail does not verify again');
+    assert.deepEqual(prepared[0]?.purchase.cardConsent?.total, { currency: 'USD', units: 4250 });
 
     // Reading the payment again repeats the ask without failing the order.
     const read = await call(`/v1/orders/${orderId}/pay-vault`);
@@ -294,7 +294,7 @@ describe('paying a Crossmint store order through pay-vault', () => {
       approvalSecret,
       reviewBaseUrl: 'https://review.bailey.test/approve',
       caps: () => caps,
-      vault,
+      vault: vault as unknown as CardVault & CrossmintVault,
     });
     await new Promise<void>((resolve) => restarted.listen(0, '127.0.0.1', resolve));
     try {
@@ -328,7 +328,7 @@ describe('paying a Crossmint store order through pay-vault', () => {
     assert.equal(paid.body.status, 'paid', JSON.stringify(paid.body));
     assert.equal(paid.body.merchant_order_ref, 'EX-2001');
     assert.equal(prepared.length, 2);
-    assert.equal(prepared[1]?.purchase.passkeyApproved, true);
+    assert.equal(prepared[1]?.purchase.cardConsent?.order_id, orderId);
     assert.equal(fixture.calls.filter((entry) => entry.method === 'POST' && entry.path === '/').length, 1, 'the same checkout run was reused');
     const placed = await db.order(developerId, orderId);
     assert.equal(placed.status, 'placed');

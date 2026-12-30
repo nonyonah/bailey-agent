@@ -25,6 +25,7 @@ import type {
   StartOrderRequest,
 } from '../../core/merchant.ts';
 import { MemorySearchCache } from '../../core/merchant.ts';
+import type { CardConsent } from '../../core/consent.ts';
 import { CommerceError } from '../../core/errors.ts';
 import type { OrderStatus } from '../../core/order.ts';
 import { addMoney, parseMoney } from '../../core/money.ts';
@@ -458,7 +459,7 @@ export class JumiaAdapter implements MerchantAdapter {
    */
   async payByCard(order: StoredOrder, context: MerchantContext, vault: CardVault,
                   item?: { id: string; quantity: number }, _terms?: QuoteTerms,
-                  hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void }): Promise<CardCheckoutResult> {
+                  hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void; cardConsent?: CardConsent }): Promise<CardCheckoutResult> {
     return this.#provider.run(this.#scope(context, true), async (run) => {
       const url = order.checkoutUrl ?? (await this.#reachCheckout(run, item));
       if (order.checkoutUrl) await run.open(url);
@@ -478,6 +479,7 @@ export class JumiaAdapter implements MerchantAdapter {
         order,
         domain,
         ...(hooks?.onTransaction ? { onTransaction: hooks.onTransaction } : {}),
+        ...(hooks?.cardConsent === undefined ? {} : { cardConsent: hooks.cardConsent }),
         submit: async () => {
           const pay = run.page
             .getByRole('button', { name: /pay now|place order|complete order|make payment|confirm order/i })

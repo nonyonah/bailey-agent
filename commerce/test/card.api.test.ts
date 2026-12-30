@@ -50,7 +50,7 @@ const vault = (enabled: boolean): CardVault => ({
   status: async () => 'paid',
 });
 
-function startServer(options: { adapter: MerchantAdapter; vault?: CardVault }) {
+function startServer(options: { adapter: MerchantAdapter; vault?: CardVault; cardRetryGraceMs?: number }) {
   const registry = { get: () => options.adapter } as unknown as AdapterRegistry;
   const server = createApiServer({
     store: db,
@@ -60,6 +60,7 @@ function startServer(options: { adapter: MerchantAdapter; vault?: CardVault }) {
     reviewBaseUrl: 'https://review.bailey.test/approve',
     caps: () => caps,
     ...(options.vault ? { vault: options.vault } : {}),
+    ...(options.cardRetryGraceMs === undefined ? {} : { cardRetryGraceMs: options.cardRetryGraceMs }),
   });
   return server;
 }
@@ -110,7 +111,7 @@ async function placedOrder(approved: boolean): Promise<string> {
   return created.id;
 }
 
-async function startFresh(options: { adapter: MerchantAdapter; vault?: CardVault }) {
+async function startFresh(options: { adapter: MerchantAdapter; vault?: CardVault; cardRetryGraceMs?: number }) {
   if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
   server = startServer(options);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -244,6 +245,181 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(runs, 2);
   });
 
+  it('hands the card adapter a signed consent for the order’s exact total, not a bare flag', async () => {
+    let seen: unknown;
+    const capturing: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async (_order, _context, _vault, _item, _terms, hooks) => {
+        seen = hooks?.cardConsent;
+        return { kind: 'paid', transactionId: 'card_consent', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } };
+      },
+    };
+    await startFresh({ adapter: capturing, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    await payCard(orderId);
+    const paid = await settledCardPayment(orderId);
+    assert.equal(paid.body.status, 'paid');
+    const consent = seen as { order_id?: string; total?: { units: number; currency: string }; sig?: string; expires_at?: number };
+    assert.equal(consent.order_id, orderId);
+    assert.deepEqual(consent.total, { currency: 'NGN', units: 670000 });
+    assert.ok(typeof consent.sig === 'string' && consent.sig.length > 20, 'the consent is signed');
+    assert.ok(typeof consent.expires_at === 'number' && consent.expires_at > Date.now(), 'the consent expires on its own');
+  });
+
+  it('re-checks caps and waits for a fresh approval when the store charges a different total', async () => {
+    const repricedAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => ({
+        kind: 'paid',
+        transactionId: 'card_repriced',
+        injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true },
+        amount: parseMoney('6800.00', 'NGN'),
+      }),
+    };
+    await startFresh({ adapter: repricedAdapter, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    await payCard(orderId);
+    const held = await settledCardPayment(orderId);
+    assert.equal(held.status, 200, JSON.stringify(held.body));
+    assert.equal(held.body.status, 'pending');
+    assert.equal(held.body.approval_required, true);
+    assert.match(String(held.body.approval_url), /\/approve\?order=/);
+    assert.deepEqual(held.body.charged, { currency: 'NGN', units: 680000 });
+    const waiting = await readOrder(orderId);
+    assert.equal(waiting.body.status, 'awaiting_user', 'an unapproved total change is not recorded paid');
+    assert.equal(waiting.body.total.amount, '6800.00');
+    assert.equal(waiting.body.total.currency, 'NGN');
+    assert.equal(waiting.body.approved, false, 'the old approval does not cover the new total');
+    assert.equal(waiting.body.approval_required, true);
+    // The person approves the new total: the same charge is recorded, not charged again.
+    const latest = await db.order(developerId, orderId);
+    await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+      approval: { challengeId: 'chl_2', verifiedAt: Date.now(), termsHash: latest.termsHash },
+    });
+    const recorded = await payCard(orderId);
+    assert.equal(recorded.status, 200, JSON.stringify(recorded.body));
+    const paid = await settledCardPayment(orderId);
+    assert.equal(paid.body.status, 'paid');
+    const done = await db.order(developerId, orderId);
+    assert.equal(done.status, 'paid');
+    assert.equal(done.receipt, 'card:card_repriced');
+  });
+
+  it('fails a charge above the approved ceiling even when the store takes it', async () => {
+    const overAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => ({
+        kind: 'paid',
+        transactionId: 'card_over_ceiling',
+        injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true },
+        amount: parseMoney('8000.00', 'NGN'),
+      }),
+    };
+    await startFresh({ adapter: overAdapter, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    await payCard(orderId);
+    const failed = await settledCardPayment(orderId);
+    assert.equal(failed.body.status, 'failed');
+    assert.match(String(failed.body.reason), /above the/);
+    assert.deepEqual(failed.body.charged, { currency: 'NGN', units: 800000 });
+    const order = await db.order(developerId, orderId);
+    assert.equal(order.status, 'failed');
+    assert.equal(order.receipt, null);
+  });
+
+  it('never re-fills a card run whose card was already filled while the allowance shows no charge yet', async () => {
+    let runs = 0;
+    let spent = '0.00';
+    const filledAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => {
+        runs += 1;
+        return { kind: 'pending', transactionId: 'oi_1', approvalUrl: null, injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } };
+      },
+    };
+    const crossmintVault = {
+      id: 'crossmint' as const,
+      enabled: true,
+      merchantCheck: async () => 'supported',
+      prepare: async () => ({ transactionId: 'oi_1', nextAction: 'payment_ready' }),
+      placeholder: async () => ({ number: '4242424242424242', expMonth: '12', expYear: '2028', cvc: '123', injectionRef: 'oi_1' }),
+      status: async () => 'pending',
+      readIntent: async () => ({
+        orderIntentId: 'oi_1',
+        status: 'active',
+        amount: { total: '6700.00', spent, reserved: '0.00', available: '6700.00', currency: 'NGN' },
+        rails: [{ rail: 'agentic-token', status: 'active', credentialFormats: ['card'] }],
+      }),
+    } as unknown as CardVault;
+    await startFresh({ adapter: filledAdapter, vault: crossmintVault });
+    const orderId = await placedOrder(true);
+    await payCard(orderId);
+    const pending = await settledCardPayment(orderId);
+    assert.equal(pending.body.status, 'pending');
+    assert.deepEqual(pending.body.filled, ['number', 'expiry', 'cvc']);
+    assert.equal(runs, 1);
+    // Asking again while the allowance shows nothing does not fill the card a second time.
+    const again = await payCard(orderId);
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(again.body.status, 'pending');
+    assert.equal(runs, 1, 'the filled run was not filled again');
+    // The charge lands on the allowance: the same run is recorded paid.
+    spent = '6700.00';
+    const reconciled = await payCard(orderId);
+    assert.equal(reconciled.status, 200, JSON.stringify(reconciled.body));
+    assert.equal(reconciled.body.status, 'paid');
+    assert.equal(runs, 1);
+  });
+
+  it('waits out a short grace window before honouring a retry on an unused allowance', async () => {
+    let runs = 0;
+    const crossmintAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => {
+        runs += 1;
+        return { kind: 'paid', transactionId: 'oi_1', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } };
+      },
+    };
+    const crossmintVault = {
+      id: 'crossmint' as const,
+      enabled: true,
+      merchantCheck: async () => 'supported',
+      prepare: async () => ({ transactionId: 'oi_1', nextAction: 'payment_ready' }),
+      placeholder: async () => ({ number: '4242424242424242', expMonth: '12', expYear: '2028', cvc: '123', injectionRef: 'oi_1' }),
+      status: async () => 'pending',
+      readIntent: async () => ({
+        orderIntentId: 'oi_1',
+        status: 'active',
+        amount: { total: '6700.00', spent: '0.00', reserved: '0.00', available: '6700.00', currency: 'NGN' },
+        rails: [{ rail: 'agentic-token', status: 'active', credentialFormats: ['card'] }],
+      }),
+    } as unknown as CardVault;
+    await startFresh({ adapter: crossmintAdapter, vault: crossmintVault });
+    const orderId = await placedOrder(true);
+    // The order records a run that was interrupted after its allowance was minted.
+    await db.setCardPayment(developerId, orderId, { status: 'paying', card_transaction: 'oi_1', started_at: Date.now() });
+    await startFresh({ adapter: crossmintAdapter, vault: crossmintVault });
+    const tooSoon = await payCard(orderId, { user_ref: 'photon:+2348000000000', retry: true });
+    assert.equal(tooSoon.status, 200, JSON.stringify(tooSoon.body));
+    assert.equal(tooSoon.body.status, 'pending');
+    assert.match(String(tooSoon.body.next_step), /moments ago/);
+    assert.equal(runs, 0, 'no run started inside the grace window');
+    // After the grace window the explicit retry starts the run on the same allowance.
+    await startFresh({ adapter: crossmintAdapter, vault: crossmintVault, cardRetryGraceMs: 0 });
+    const retried = await payCard(orderId, { user_ref: 'photon:+2348000000000', retry: true });
+    assert.equal(retried.status, 200, JSON.stringify(retried.body));
+    const paid = await settledCardPayment(orderId);
+    assert.equal(paid.body.status, 'paid');
+    assert.equal(runs, 1);
+  });
+
+  it('leases a card run on the order so a second instance cannot start a parallel charge', async () => {
+    const orderId = await placedOrder(true);
+    assert.equal(await db.claimCardRun(developerId, orderId, 60_000, Date.now()), true);
+    assert.equal(await db.claimCardRun(developerId, orderId, 60_000, Date.now()), false, 'a live lease belongs to one instance');
+    assert.equal(await db.claimCardRun(developerId, orderId, 60_000, Date.now() + 61_000), true, 'an expired lease may be taken over');
+  });
+
   it('starts one card run when two pay-card calls arrive together', async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -317,7 +493,7 @@ describe('paying an approved order with the card vault', async () => {
     }
   });
 
-  it('keeps an unreadable intent pending until it expires or is cancelled, then starts a fresh run', async () => {
+  it('keeps an unreadable intent pending until it expires or is cancelled, then starts a fresh run on retry', async () => {
     let mode: 'read-error' | 'active' | 'pending-verification' | 'future-expiry' | 'cancelled' | 'expired-status' | 'past-expiry' = 'read-error';
     let runs = 0;
     const runsByOrder = new Map<string, number>();
@@ -366,8 +542,8 @@ describe('paying an approved order with the card vault', async () => {
       assert.equal(runs, 1, `${unreadable} never starts a second run`);
     }
 
-    // Cancelled, expired by status, or past its expiry: nothing can charge, so
-    // the same order resumes with a fresh run.
+    // Cancelled, expired by status, or past its expiry: nothing can charge, but
+    // a fresh run is started only on the explicit retry flag.
     for (const dead of ['cancelled', 'expired-status', 'past-expiry'] as const) {
       mode = 'read-error';
       const orderId = await placedOrder(true);
@@ -376,10 +552,15 @@ describe('paying an approved order with the card vault', async () => {
       await settledCardPayment(orderId);
       assert.equal(runs, prior + 1, 'the first run is pending');
       mode = dead;
-      const resumed = await payCard(orderId);
+      const gated = await payCard(orderId);
+      assert.equal(gated.status, 200, JSON.stringify(gated.body));
+      assert.equal(gated.body.status, 'pending', `${dead} waits for the explicit retry`);
+      assert.equal(gated.body.can_retry, true);
+      assert.equal(runs, prior + 1, `${dead} never starts a fresh run without the retry flag`);
+      const resumed = await payCard(orderId, { user_ref: 'photon:+2348000000000', retry: true });
       assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
       const paid = await settledCardPayment(orderId);
-      assert.equal(paid.body.status, 'paid', `${dead} frees the order for a fresh run`);
+      assert.equal(paid.body.status, 'paid', `${dead} frees the order for a fresh run on retry`);
       assert.equal(runs, prior + 2);
     }
   });
@@ -702,6 +883,46 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(paid.status, 'paid');
     assert.equal(paid.receipt, 'card:card_restart');
     assert.equal(runs, 0, 'the interrupted run is reconciled, not re-run');
+  });
+
+  it('keeps signed vault links off the stored order and mints them fresh on read', async () => {
+    const crossmintAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => ({ kind: 'pending', transactionId: 'oi_1', approvalUrl: null }),
+    };
+    const crossmintVault = {
+      id: 'crossmint' as const,
+      enabled: true,
+      merchantCheck: async () => 'supported',
+      prepare: async () => ({ transactionId: 'oi_1', nextAction: 'verification_required' }),
+      placeholder: async () => ({ number: '4242424242424242', expMonth: '12', expYear: '2028', cvc: '123', injectionRef: 'oi_1' }),
+      status: async () => 'pending',
+      readIntent: async () => ({
+        orderIntentId: 'oi_1',
+        status: 'active',
+        amount: { total: '6700.00', spent: '0.00', reserved: '0.00', available: '6700.00', currency: 'NGN' },
+        rails: [{ rail: 'agentic-token', status: 'pending_verification', credentialFormats: ['card'] }],
+      }),
+    } as unknown as CardVault;
+    await startFresh({ adapter: crossmintAdapter, vault: crossmintVault });
+    const orderId = await placedOrder(true);
+    await payCard(orderId);
+    const waiting = await settledCardPayment(orderId);
+    assert.equal(waiting.body.status, 'pending');
+    assert.match(String(waiting.body.approval_url), /\/crossmint\/verify\?/);
+    const stored = await db.order(developerId, orderId);
+    const storedCard = stored.cardPayment as Record<string, unknown>;
+    assert.equal(storedCard.approval_url, undefined, 'the signed link is not persisted');
+    assert.equal(storedCard.links_redacted, true);
+    assert.equal(storedCard.approval_link, 'crossmint_verify');
+    // A fresh process re-mints the link from the marker for its own origin.
+    await startFresh({ adapter: crossmintAdapter, vault: crossmintVault });
+    const read = await readCardPayment(orderId);
+    assert.equal(read.status, 200, JSON.stringify(read.body));
+    assert.equal(read.body.status, 'pending');
+    assert.match(String(read.body.approval_url), /\/crossmint\/verify\?.*intent=oi_1/);
+    assert.notEqual(read.body.approval_url, waiting.body.approval_url, 'the link is minted fresh, not replayed');
+    assert.equal(read.body.card_transaction, 'oi_1');
   });
 
   it('reads a pending run back from the order after a restart', async () => {

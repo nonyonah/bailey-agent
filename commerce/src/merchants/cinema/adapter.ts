@@ -30,6 +30,7 @@ import { payByCard as payCheckoutByCard } from '../../payments/cardcheckout.ts';
 import { nombaCheckoutId, readNombaTransfer, type NombaTransferDetails } from '../../payments/pagewatch.ts';
 import type { CardVault } from '../../payments/vault.ts';
 import { CommerceError } from '../../core/errors.ts';
+import type { CardConsent } from '../../core/consent.ts';
 import { hashTerms } from '../../core/ids.ts';
 import { formatMoney, parseMoney, type Money } from '../../core/money.ts';
 import { askFor, CINEMA_GUEST_FIELDS, CINEMA_PAY_FIELDS, GENESIS_PAY_FIELDS, SHOWING_FIELDS, type AskedField } from '../ask.ts';
@@ -217,7 +218,7 @@ export class CinemaAdapter implements MerchantAdapter {
     vault: CardVault,
     _item?: { id: string; quantity: number },
     terms?: QuoteTerms,
-    hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void },
+    hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void; cardConsent?: CardConsent },
   ): Promise<CardCheckoutResult> {
     const booking = terms?.cinema;
     if (!booking) throw new CommerceError('merchant_unsupported', 'the cinema quote is gone; quote the showing again');
@@ -301,6 +302,7 @@ export class CinemaAdapter implements MerchantAdapter {
             order,
             domain: new URL(paymentUrl).hostname,
             ...(hooks?.onTransaction ? { onTransaction: hooks.onTransaction } : {}),
+            ...(hooks?.cardConsent === undefined ? {} : { cardConsent: hooks.cardConsent }),
             submit: async () => {
               const pay = run.page.getByRole('button', { name: /^pay\b/i }).first();
               if ((await pay.count().catch(() => 0)) > 0) await pay.click({ timeout: 10_000 }).catch(() => undefined);

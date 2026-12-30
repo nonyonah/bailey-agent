@@ -3,6 +3,7 @@
  * learns a store's markup. Adapters are the only code that talks to a merchant.
  */
 import type { Money } from './money.ts';
+import type { CardConsent } from './consent.ts';
 import type { OrderStatus } from './order.ts';
 
 export type OrderMode = 'handoff' | 'browser';
@@ -297,16 +298,21 @@ export interface StartOrderRequest {
    */
   readonly vaultUserId?: string;
   /**
-   * True when the person approved this exact order with their passkey and that
-   * approval is fresh: a store whose card rail would otherwise ask for its own
-   * verification may charge with the card it already holds.
+   * The person's signed consent to charge this exact order's total: a store
+   * whose card rail would otherwise ask for its own verification may charge
+   * with the card it already holds. A consent for another total or order, or an
+   * expired one, is not consent.
    */
-  readonly passkeyApproved?: boolean;
+  readonly cardConsent?: CardConsent;
+  /** The order this placement is for, so a retry resumes the same allowance. */
+  readonly orderId?: string;
 }
 
 export interface MerchantOrderRef {
   readonly merchantOrderId: string;
   readonly url?: string;
+  /** The card allowance the order was paid with, when the merchant minted one. */
+  readonly orderIntentId?: string | null;
   /** What the store said when it placed the order, in its own words. */
   readonly reply?: string;
 }
@@ -367,7 +373,7 @@ export interface MerchantAdapter {
   payByCard?(order: import('./store.ts').StoredOrder, context: MerchantContext,
               vault: import('../payments/vault.ts').CardVault,
               item?: { id: string; quantity: number }, terms?: QuoteTerms,
-              hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void }):
+              hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void; cardConsent?: CardConsent }):
     Promise<import('../payments/cardcheckout.ts').CardCheckoutResult>;
   /**
    * Optional: true when the merchant's own payment page is handed to the person

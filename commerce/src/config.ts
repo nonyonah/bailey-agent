@@ -616,6 +616,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
             paymentMethodFor: async (userRefHash) => (await store.crossmintCard(userRefHash))?.paymentMethodId ?? null,
             ...(crossmintEncryptedKey ? { privateKey: crossmintEncryptedKey } : {}),
             ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
+            consentSecret: approvalSecret,
             fetchImpl: fetch,
           })
         : new DisabledVault(),

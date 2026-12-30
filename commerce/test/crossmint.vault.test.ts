@@ -27,6 +27,7 @@ import {
   pickCardRail,
   type CrossmintOrderIntent,
 } from '../src/payments/crossmint.ts';
+import { mintCardConsent } from '../src/core/consent.ts';
 import { crossmintJwks, signCrossmintJwt } from '../src/payments/crossmintjwt.ts';
 import { DisabledVault, vaultFromEnv } from '../src/payments/vault.ts';
 import { CommerceError } from '../src/core/errors.ts';
@@ -354,13 +355,30 @@ describe('Crossmint rail choice', () => {
 });
 
 describe('CrossmintVault', () => {
-  function vaultFor(origin: string, options: { paymentMethod?: string | null; privateKey?: string } = {}) {
+  const CONSENT_SECRET = 'v'.repeat(40);
+  /** A signed consent for one exact total, the way the API mints one for an approved order. */
+  function consentFor(total: ReturnType<typeof moneyFromUnits>, options: { secret?: string; now?: number; orderId?: string } = {}) {
+    const at = options.now ?? Date.now();
+    return mintCardConsent({
+      secret: options.secret ?? CONSENT_SECRET,
+      order: {
+        id: options.orderId ?? 'ord_1',
+        termsHash: 'h'.repeat(43),
+        total,
+        approval: { challengeId: 'passkey_1', verifiedAt: at, termsHash: 'h'.repeat(43) },
+      },
+      now: at,
+    })!;
+  }
+
+  function vaultFor(origin: string, options: { paymentMethod?: string | null; privateKey?: string; consentSecret?: string | null } = {}) {
     return new CrossmintVault({
       clientKey: 'ck_1',
       origin: 'https://bailey.example',
       baseUrl: origin,
       jwtFor: (userRefHash) => signCrossmintJwt({ projectId: 'proj_123', privateKey: SIGNING_PEM, userId: userRefHash }),
       paymentMethodFor: () => (options.paymentMethod === undefined ? 'pm_1' : options.paymentMethod),
+      ...(options.consentSecret === null ? {} : { consentSecret: options.consentSecret ?? CONSENT_SECRET }),
       ...(options.privateKey ? { privateKey: options.privateKey } : {}),
     });
   }
@@ -627,12 +645,17 @@ describe('CrossmintVault', () => {
         transactionId: 'oi_1',
         nextAction: 'verification_required',
       });
-      assert.equal(asking.railReadyForApprovedOrder(intent({ rails })), true);
+      assert.equal(asking.railReadyForApprovedOrder(intent({ rails }), consentFor(purchase.total)), true);
+      assert.equal(
+        asking.railReadyForApprovedOrder(intent({ rails }), consentFor(moneyFromUnits(4300, 'USD'))),
+        false,
+        'a consent for another total is not consent for this intent',
+      );
 
       // With the order already approved by passkey, the saved card's encrypted
       // rail charges it: one approval, not two.
       const vault = vaultFor(server.origin, { privateKey: ENCRYPTION_PEM });
-      const prepared = await vault.prepare({ ...purchase, passkeyApproved: true }, moneyFromUnits(5000, 'USD'), 'order_2');
+      const prepared = await vault.prepare({ ...purchase, cardConsent: consentFor(purchase.total) }, moneyFromUnits(5000, 'USD'), 'order_2');
       assert.deepEqual(prepared, { transactionId: 'oi_1', nextAction: 'payment_ready' });
       const card = await vault.placeholder('oi_1', moneyFromUnits(4250, 'USD'));
       assert.deepEqual(card, {
@@ -648,10 +671,108 @@ describe('CrossmintVault', () => {
       // A deployment with no decryption key keeps waiting on the network's own passkey.
       const noKey = vaultFor(server.origin);
       assert.equal(noKey.railReadyForApprovedOrder(intent({ rails })), false);
-      assert.deepEqual(await noKey.prepare({ ...purchase, passkeyApproved: true }, moneyFromUnits(5000, 'USD'), 'order_3'), {
+      assert.deepEqual(await noKey.prepare({ ...purchase, cardConsent: consentFor(purchase.total) }, moneyFromUnits(5000, 'USD'), 'order_3'), {
         transactionId: 'oi_1',
         nextAction: 'verification_required',
       });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('only skips the network’s own approval with a signed consent for the exact total', async () => {
+    const rails = [
+      { rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] },
+      { rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] },
+    ];
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent({ rails }));
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        json(response, 200, intent({ rails }));
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      // A bare flag on the purchase is not a consent: it cannot be verified.
+      const vault = vaultFor(server.origin, { privateKey: ENCRYPTION_PEM });
+      const forged = await vault.prepare({ ...purchase, passkeyApproved: true } as never, moneyFromUnits(5000, 'USD'), 'order_1');
+      assert.equal(forged.nextAction, 'verification_required', 'a bare boolean never skips verification');
+
+      // A consent signed with another secret, for another total, or expired is no consent.
+      const wrongSecret = await vault.prepare(
+        { ...purchase, cardConsent: consentFor(purchase.total, { secret: 'w'.repeat(40) }) },
+        moneyFromUnits(5000, 'USD'),
+        'order_2',
+      );
+      assert.equal(wrongSecret.nextAction, 'verification_required');
+      const otherTotal = await vault.prepare(
+        { ...purchase, cardConsent: consentFor(moneyFromUnits(4300, 'USD')) },
+        moneyFromUnits(5000, 'USD'),
+        'order_3',
+      );
+      assert.equal(otherTotal.nextAction, 'verification_required');
+      const expired = await vault.prepare(
+        { ...purchase, cardConsent: consentFor(purchase.total, { now: Date.now() - 10 * 60_000 }) },
+        moneyFromUnits(5000, 'USD'),
+        'order_4',
+      );
+      assert.equal(expired.nextAction, 'verification_required');
+      // A vault with no secret to verify with never trusts a token.
+      const noSecret = vaultFor(server.origin, { privateKey: ENCRYPTION_PEM, consentSecret: null });
+      const unverifiable = await noSecret.prepare(
+        { ...purchase, cardConsent: consentFor(purchase.total) },
+        moneyFromUnits(5000, 'USD'),
+        'order_5',
+      );
+      assert.equal(unverifiable.nextAction, 'verification_required');
+
+      // The genuine consent for this exact total lets the encrypted card charge.
+      const genuine = await vault.prepare(
+        { ...purchase, cardConsent: consentFor(purchase.total) },
+        moneyFromUnits(5000, 'USD'),
+        'order_6',
+      );
+      assert.equal(genuine.nextAction, 'payment_ready');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('never replaces a card allowance that already has a charge or a payment in flight', async () => {
+    let current = intent();
+    let created = 0;
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        created += 1;
+        json(response, 200, intent({ orderIntentId: `oi_${created}` }));
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        json(response, 200, current);
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const vault = vaultFor(server.origin);
+      assert.equal((await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1')).transactionId, 'oi_1');
+      // The allowance was charged: a second prepare must not mint another one.
+      current = intent({ amount: { total: '42.50', spent: '42.50', reserved: '0.00', available: '0.00', currency: 'USD' } });
+      await assert.rejects(
+        () => vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'),
+        (error: unknown) => error instanceof CommerceError && error.code === 'conflict' && error.details.order_intent_id === 'oi_1',
+      );
+      // Money held on it is a payment in flight: no second allowance either.
+      current = intent({ amount: { total: '42.50', spent: '0.00', reserved: '42.50', available: '0.00', currency: 'USD' } });
+      await assert.rejects(
+        () => vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'),
+        (error: unknown) => error instanceof CommerceError && error.code === 'conflict' && error.details.order_intent_id === 'oi_1',
+      );
+      assert.equal(created, 1, 'no second allowance was minted for the order');
     } finally {
       await server.close();
     }
@@ -796,7 +917,6 @@ describe('CrossmintVault', () => {
         userRefHash: 'user_hash_abc',
         orderIntentId: 'oi_1',
         expected: purchase.total,
-        passkeyApproved: false,
         idempotencyKey: 'order_1',
       });
       assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {

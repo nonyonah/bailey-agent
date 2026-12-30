@@ -14,8 +14,10 @@
  */
 import { compactDecrypt } from 'jose';
 import { createPrivateKey, createPublicKey } from 'node:crypto';
+import type { CardConsent } from '../core/consent.ts';
+import { verifyCardConsent } from '../core/consent.ts';
 import { CommerceError } from '../core/errors.ts';
-import { compareMoney, type Money } from '../core/money.ts';
+import { compareMoney, isCurrency, moneyFromUnits, type Money } from '../core/money.ts';
 import { normalizeKey } from './privysolana.ts';
 import type { CardVault, CardVaultPurchase, MerchantCheck, PlaceholderCard } from './vault.ts';
 
@@ -498,6 +500,18 @@ export function intentPaidInFull(intent: CrossmintOrderIntent | null, expected: 
  * its total. `null` when the charge is another currency, partial, or exact: an
  * overcharge is still this order paid, but the excess is the person's to know.
  */
+/** The total an intent was minted for, in the money's own units, when readable. */
+export function intentTotal(intent: CrossmintOrderIntent | null): Money | null {
+  if (intent === null || intent === undefined) return null;
+  const amount = intent.amount as unknown as Record<string, unknown> | undefined;
+  if (!amount || typeof amount.total !== 'string' && typeof amount.total !== 'number') return null;
+  const units = Math.round(Number(amount.total) * 100);
+  if (!Number.isFinite(units) || units <= 0) return null;
+  const currency = typeof amount.currency === 'string' ? amount.currency.toUpperCase() : '';
+  if (!isCurrency(currency)) return null;
+  return moneyFromUnits(units, currency);
+}
+
 export function intentChargeExcess(intent: CrossmintOrderIntent | null, expected: Money): number | null {
   const charge = intentCharge(intent);
   if (intent === null || charge === null || charge.spent <= 0) return null;
@@ -583,6 +597,8 @@ export interface CrossmintVaultOptions {
   readonly now?: () => number;
   readonly intentTtlMs?: number;
   readonly client?: CrossmintOrderIntentsClient;
+  /** The secret that signs a card consent: a consent this vault cannot verify is no consent. */
+  readonly consentSecret?: string;
 }
 
 export class CrossmintVault implements CardVault {
@@ -596,6 +612,7 @@ export class CrossmintVault implements CardVault {
   readonly #publicKey: { readonly kty: string; readonly n: string; readonly e: string } | null;
   readonly #now: () => number;
   readonly #intentTtlMs: number;
+  readonly #consentSecret: string | undefined;
   /** Which user an order intent belongs to, so minting and status can sign as them. */
   readonly #owners = new Map<string, string>();
   /** The order intent one purchase already created, so a retry resumes it instead of minting a second allowance. */
@@ -619,6 +636,13 @@ export class CrossmintVault implements CardVault {
     this.#publicKey = options.publicKey ?? (this.#privateKey ? crossmintEncryptionPublicKey(this.#privateKey) : null);
     this.#now = options.now ?? Date.now;
     this.#intentTtlMs = options.intentTtlMs ?? 15 * 60 * 1000;
+    this.#consentSecret = options.consentSecret;
+  }
+
+  /** Whether this token is a genuine consent for the exact total about to be charged. */
+  #consentCovers(consent: CardConsent | undefined, total: Money): boolean {
+    if (consent === undefined) return false;
+    return verifyCardConsent({ secret: this.#consentSecret, consent, expected: { total, now: this.#now() } }).ok;
   }
 
   /** The client-side key the browser SDK needs; it is public by design. */
@@ -651,14 +675,38 @@ export class CrossmintVault implements CardVault {
       throw new CommerceError('invalid_input', 'the Crossmint vault needs the user the saved card belongs to');
     }
     const jwt = await this.#jwtFor(userRefHash);
+    // The person's consent is verified here, against the exact total about to be
+    // charged: a bare flag, another amount, or an expired token never lets the
+    // encrypted-card rail skip the card network's own approval.
+    const approved = this.#consentCovers(purchase.cardConsent, purchase.total);
     // A retry of the same purchase resumes the allowance it already created: the
     // person may have verified that one, and a second intent would ask again.
     const remembered = idempotencyKey ? this.#intents.get(idempotencyKey) : undefined;
     if (remembered) {
       const existing = await this.#client.getOrderIntent(jwt, remembered).catch(() => null);
       const wanted = decimalMoney(purchase.total);
-      // The remembered intent stands only for the exact amount it was minted for:
-      // a store that repriced asks for a new allowance at the new total.
+      const charge = intentCharge(existing);
+      // A charge on this allowance is never replaced by a second allowance: the
+      // person may already have been charged, and a fresh intent would be a
+      // second charge on the same order.
+      if (existing && charge !== null && charge.spent > 0) {
+        throw new CommerceError(
+          'conflict',
+          'this order already has a charge on its card allowance; read the order before charging again',
+          { order_intent_id: existing.orderIntentId, spent: charge.spent, currency: existing.amount?.currency ?? null },
+        );
+      }
+      // Money held on the allowance is a charge in flight: a repriced checkout
+      // must not mint a second allowance beside it, and the same total is not
+      // reused over a payment that may already be landing.
+      if (existing && charge !== null && charge.reserved > 0) {
+        throw new CommerceError(
+          'conflict',
+          'this order has a card payment in flight on its allowance; read the order before charging again',
+          { order_intent_id: existing.orderIntentId, reserved: charge.reserved, currency: existing.amount?.currency ?? null },
+        );
+      }
+      // The remembered intent stands only for the exact amount it was minted for.
       if (
         existing
         && existing.status === 'active'
@@ -667,8 +715,12 @@ export class CrossmintVault implements CardVault {
         && Number(existing.amount.total) === Number(wanted.value)
       ) {
         this.#remember(existing.orderIntentId, userRefHash);
-        return this.#prepared(existing, purchase.passkeyApproved === true, purchase.total);
+        return this.#prepared(existing, approved, purchase.total);
       }
+      // A live allowance at another total was never charged and never submitted
+      // (a submitted payment is never prepared again): the store repriced, so a
+      // fresh allowance is minted for the new total and waits on the person's own
+      // approval there. The old allowance is not carried under the old consent.
       this.#intents.delete(idempotencyKey);
     }
     const paymentMethodId = await this.#paymentMethodFor(userRefHash);
@@ -697,7 +749,7 @@ export class CrossmintVault implements CardVault {
         if (oldest !== undefined) this.#intents.delete(oldest);
       }
     }
-    return this.#prepared(intent, purchase.passkeyApproved === true, purchase.total);
+    return this.#prepared(intent, approved, purchase.total);
   }
 
   /**
@@ -708,12 +760,12 @@ export class CrossmintVault implements CardVault {
     readonly userRefHash: string;
     readonly orderIntentId: string;
     readonly expected: Money;
-    readonly passkeyApproved: boolean;
+    readonly cardConsent?: CardConsent;
     readonly idempotencyKey?: string;
   }): void {
     this.#remember(input.orderIntentId, input.userRefHash);
     this.#rememberExpected(input.orderIntentId, input.expected);
-    if (input.passkeyApproved) this.#rememberFallback(input.orderIntentId);
+    if (this.#consentCovers(input.cardConsent, input.expected)) this.#rememberFallback(input.orderIntentId);
     else this.#approvedFallback.delete(input.orderIntentId);
     if (input.idempotencyKey) {
       this.#intents.set(input.idempotencyKey, input.orderIntentId);
@@ -724,9 +776,15 @@ export class CrossmintVault implements CardVault {
     }
   }
 
-  /** Whether this intent can charge an order the person already approved with their passkey. */
-  railReadyForApprovedOrder(intent: CrossmintOrderIntent): boolean {
-    return cardRailReady(intent, { passkeyApproved: true, encryptedCard: this.#privateKey !== null });
+  /**
+   * Whether this intent can charge under the person's signed consent for this
+   * order: the token must be genuine and cover this intent's own total, so a
+   * repriced intent or an expired consent waits on the card network's approval.
+   */
+  railReadyForApprovedOrder(intent: CrossmintOrderIntent, consent?: CardConsent): boolean {
+    const total = intentTotal(intent);
+    const approved = total !== null && this.#consentCovers(consent, total);
+    return cardRailReady(intent, { passkeyApproved: approved, encryptedCard: this.#privateKey !== null });
   }
 
   #prepared(intent: CrossmintOrderIntent, passkeyApproved = false, expected?: Money): { transactionId: string; nextAction: string } {

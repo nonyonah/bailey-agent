@@ -685,6 +685,7 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
       jwtFor: () => 'jwt_1',
       paymentMethodFor: async () => 'pm_1',
       baseUrl: origin,
+      consentSecret: approvalSecret,
       ...(privateKey === undefined ? {} : { privateKey }),
     });
   }
@@ -987,6 +988,7 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
       jwtFor: () => 'jwt_1',
       paymentMethodFor: async () => null,
       baseUrl: fixture.origin,
+      consentSecret: approvalSecret,
     });
     const server = createApiServer({
       store: db,
@@ -1503,7 +1505,7 @@ describe('the cinema API pays on the cinema page with consent', () => {
     }
   });
 
-  it('keeps the stored total at the basket total the cinema page stated when the card pays', async () => {
+  it('keeps the stored total at the basket total the cinema page stated, and waits for a fresh approval before it is paid', async () => {
     const { orderId } = await orderFor('card', 'cinema-card-total-1', '25000.00');
     cardAmount = naira('20200.00');
     const started = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
@@ -1513,9 +1515,31 @@ describe('the cinema API pays on the cinema page with consent', () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
       read = await call(`/v1/orders/${orderId}/pay-card`);
     }
-    assert.equal(read.body.status, 'paid');
     cardAmount = undefined;
-    const order = await db.order(developerId, orderId);
+    // The page charged 20200, not the 20000 the person approved: the total is
+    // recorded and its terms bound, and the order waits for a fresh approval.
+    assert.equal(read.body.status, 'pending', JSON.stringify(read.body));
+    assert.equal(read.body.approval_required, true);
+    assert.match(String(read.body.approval_url), /\/approve\?order=/);
+    assert.deepEqual(read.body.charged, { currency: 'NGN', units: 2_020_000 });
+    let order = await db.order(developerId, orderId);
+    assert.equal(order.total.units, 2_020_000);
+    assert.equal(order.status, 'awaiting_user');
+    assert.equal(order.receipt, null);
+    // The person approves the new total: the same charge is recorded paid, once.
+    await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+      approval: { challengeId: 'test_approval_2', verifiedAt: Date.now(), termsHash: order.termsHash },
+    });
+    const recorded = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
+    assert.equal(recorded.status, 200, JSON.stringify(recorded.body));
+    let paid = recorded;
+    for (let attempt = 0; attempt < 50 && paid.body.status === 'paying'; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      paid = await call(`/v1/orders/${orderId}/pay-card`);
+    }
+    assert.equal(paid.body.status, 'paid', JSON.stringify(paid.body));
+    order = await db.order(developerId, orderId);
+    assert.equal(order.status, 'paid');
     assert.equal(order.total.units, 2_020_000);
   });
 

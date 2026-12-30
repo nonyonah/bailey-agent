@@ -100,11 +100,11 @@ CREATE TABLE IF NOT EXISTS orders (
   id TEXT PRIMARY KEY, developer_id TEXT NOT NULL REFERENCES developers(id), merchant TEXT NOT NULL,
   quote_id TEXT NOT NULL, terms_hash TEXT NOT NULL, title TEXT NOT NULL, quantity INTEGER NOT NULL,
   total_units BIGINT NOT NULL, currency TEXT NOT NULL, max_spend_units BIGINT NOT NULL,
-  status TEXT NOT NULL, approval_challenge TEXT, approval_verified_at BIGINT, receipt TEXT,
+  status TEXT NOT NULL, approval_challenge TEXT, approval_verified_at BIGINT, approval_terms_hash TEXT, receipt TEXT,
   user_ref_hash TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
   payment TEXT, payout TEXT, failure_reason TEXT, city TEXT NOT NULL DEFAULT 'Lagos', device TEXT NOT NULL DEFAULT 'desktop',
   checkout_url TEXT, merchant_order_ref TEXT, status_url TEXT, observed_at BIGINT,
-  self_pays BOOLEAN NOT NULL DEFAULT FALSE, card_payment TEXT, vault_payment TEXT,
+  self_pays BOOLEAN NOT NULL DEFAULT FALSE, card_payment TEXT, vault_payment TEXT, card_intent TEXT,
   UNIQUE(developer_id, idempotency_key));
 CREATE TABLE IF NOT EXISTS reservations (
   order_id TEXT PRIMARY KEY REFERENCES orders(id), developer_id TEXT NOT NULL, currency TEXT NOT NULL,
@@ -207,8 +207,8 @@ CREATE TABLE IF NOT EXISTS user_locations (
 
 const ROW_ORDER =
   'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,' +
-  'approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at,payment,city,device,checkout_url,' +
-  'merchant_order_ref,status_url,observed_at,self_pays,payout,failure_reason,card_payment,vault_payment';
+  'approval_challenge,approval_verified_at,approval_terms_hash,receipt,user_ref_hash,created_at,updated_at,payment,city,device,checkout_url,' +
+  'merchant_order_ref,status_url,observed_at,self_pays,payout,failure_reason,card_payment,vault_payment,card_intent';
 
 interface OrderRow {
   checkout_url: string | null;
@@ -217,6 +217,7 @@ interface OrderRow {
   self_pays: boolean | number;
   card_payment: string | null;
   vault_payment: string | null;
+  card_intent: string | null;
   id: string;
   developer_id: string;
   merchant: string;
@@ -230,6 +231,7 @@ interface OrderRow {
   status: OrderStatus;
   approval_challenge: string | null;
   approval_verified_at: string | number | null;
+  approval_terms_hash: string | null;
   receipt: string | null;
   user_ref_hash: string;
   created_at: string | number;
@@ -268,6 +270,15 @@ export interface StoredOrder extends Order {
   readonly cardPayment?: Record<string, unknown> | null;
   /** Where the vault card payment run for this order stands, kept across a restart. */
   readonly vaultPayment?: Record<string, unknown> | null;
+  /** The one card allowance minted for this order, kept so a retry resumes it. */
+  readonly cardIntent?: CardIntent | null;
+}
+
+/** The card allowance an order was prepared with: one per order, never replaced by a second. */
+export interface CardIntent {
+  readonly intentId: string;
+  readonly total: Money;
+  readonly at: number;
 }
 
 /** The two chains a stock buy can settle on. */
@@ -570,7 +581,7 @@ function toOrder(row: OrderRow): StoredOrder {
   const verifiedAt = maybeNum(row.approval_verified_at);
   const approval: Approval | null =
     row.approval_challenge && verifiedAt
-      ? { challengeId: row.approval_challenge, verifiedAt, termsHash: row.terms_hash }
+      ? { challengeId: row.approval_challenge, verifiedAt, termsHash: row.approval_terms_hash ?? row.terms_hash }
       : null;
   return {
     id: row.id,
@@ -600,6 +611,7 @@ function toOrder(row: OrderRow): StoredOrder {
     selfPays: Boolean(row.self_pays),
     cardPayment: row.card_payment ? (JSON.parse(row.card_payment) as Record<string, unknown>) : null,
     vaultPayment: row.vault_payment ? (JSON.parse(row.vault_payment) as Record<string, unknown>) : null,
+    cardIntent: row.card_intent ? (JSON.parse(row.card_intent) as CardIntent) : null,
   };
 }
 
@@ -635,6 +647,8 @@ export class Store {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS self_pays BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS card_payment TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS vault_payment TEXT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS card_intent TEXT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS approval_terms_hash TEXT;
       ALTER TABLE crossmint_cards ADD COLUMN IF NOT EXISTS email TEXT;
       ALTER TABLE crossmint_cards ADD COLUMN IF NOT EXISTS country_code TEXT;
       ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS brand TEXT;
@@ -1102,11 +1116,12 @@ export class Store {
         : current.failureReason;
 
       await this.#all(
-        'UPDATE orders SET status=$1, approval_challenge=$2, approval_verified_at=$3, receipt=$4, updated_at=$5, failure_reason=$6 WHERE id=$7 AND developer_id=$8',
+        'UPDATE orders SET status=$1, approval_challenge=$2, approval_verified_at=$3, approval_terms_hash=$4, receipt=$5, updated_at=$6, failure_reason=$7 WHERE id=$8 AND developer_id=$9',
         [
           next.status,
           next.approval?.challengeId ?? null,
           next.approval?.verifiedAt ?? null,
+          next.approval?.termsHash ?? null,
           options.receipt ?? current.receipt,
           now,
           failureReason,
@@ -1378,6 +1393,31 @@ export class Store {
     await this.#all('UPDATE orders SET vault_payment=$3 WHERE id=$1 AND developer_id=$2', [orderId, developerId, JSON.stringify(state)]);
   }
 
+  /** Remember the one card allowance minted for this order, so a retry resumes it. */
+  async setCardIntent(developerId: string, orderId: string, intent: CardIntent): Promise<void> {
+    await this.#all('UPDATE orders SET card_intent=$3 WHERE id=$1 AND developer_id=$2', [orderId, developerId, JSON.stringify(intent)]);
+  }
+
+  /**
+   * Take the lease to start a card run for this order. One instance at a time:
+   * a `paying` run whose lease is still live belongs to another process and is
+   * read, not started again; an expired lease (a dead process) may be taken.
+   */
+  async claimCardRun(developerId: string, orderId: string, leaseMs: number, now = Date.now()): Promise<boolean> {
+    const claimed = await this.#all<{ id: string }>(
+      `UPDATE orders SET card_payment=$3
+        WHERE id=$1 AND developer_id=$2
+          AND (
+            card_payment IS NULL
+            OR card_payment::jsonb->>'status' IS DISTINCT FROM 'paying'
+            OR COALESCE((card_payment::jsonb->>'lease_until')::bigint, 0) <= $4
+          )
+        RETURNING id`,
+      [orderId, developerId, JSON.stringify({ status: 'paying', started_at: now, lease_until: now + leaseMs }), now],
+    );
+    return claimed.length > 0;
+  }
+
   /** The store's own number for the order its checkout created, and where to watch it. */
   async setMerchantPlaced(orderId: string, placed: { ref: string | null; statusUrl: string | null }, now = Date.now()): Promise<void> {
     await this.#all('UPDATE orders SET merchant_order_ref=COALESCE($2, merchant_order_ref), status_url=COALESCE($3, status_url), updated_at=$4 WHERE id=$1', [
@@ -1390,8 +1430,11 @@ export class Store {
    * (a cinema's booking fee, for one). The order and its hold follow it, so what
    * is settled is what the person was asked to pay.
    */
-  async updateOrderTotal(developerId: string, orderId: string, total: Money, now = Date.now()): Promise<void> {
-    await this.#all('UPDATE orders SET total_units=$3, updated_at=$4 WHERE id=$1 AND developer_id=$2', [orderId, developerId, total.units, now]);
+  async updateOrderTotal(developerId: string, orderId: string, total: Money, now = Date.now(), termsHash?: string): Promise<void> {
+    await this.#all(
+      'UPDATE orders SET total_units=$3, updated_at=$4, terms_hash=COALESCE($5, terms_hash) WHERE id=$1 AND developer_id=$2',
+      [orderId, developerId, total.units, now, termsHash ?? null],
+    );
     await this.#all("UPDATE reservations SET units=$2 WHERE order_id=$1 AND status='held'", [orderId, total.units]);
   }
 

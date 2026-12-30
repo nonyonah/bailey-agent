@@ -23,6 +23,7 @@ import {
 } from '../src/merchants/crossmint/adapter.ts';
 import type { CrossmintCheckoutRun } from '../src/merchants/crossmint/client.ts';
 import { CrossmintCheckoutsClient } from '../src/merchants/crossmint/client.ts';
+import { mintCardConsent } from '../src/core/consent.ts';
 import { CommerceError } from '../src/core/errors.ts';
 import { moneyFromUnits } from '../src/core/money.ts';
 import type { MerchantContext, QuoteRequest, StartOrderRequest } from '../src/core/merchant.ts';
@@ -171,6 +172,20 @@ function paymentRun(overrides: Partial<CrossmintCheckoutRun> = {}): CrossmintChe
   };
 }
 
+function repricedPaymentRun(requestId: string, value: string): CrossmintCheckoutRun {
+  const base = paymentRun();
+  const action = base.requiredAction as { requestId: string; request: { interaction: Record<string, unknown> } };
+  return {
+    ...base,
+    requiredAction: {
+      requestId,
+      request: {
+        interaction: { ...action.request.interaction, amount: { kind: 'exact', value, currency: 'USD', breakdown: [] } },
+      },
+    },
+  } as unknown as CrossmintCheckoutRun;
+}
+
 function succeededRun(overrides: Partial<CrossmintCheckoutRun> = {}): CrossmintCheckoutRun {
   return {
     runId: 'run_1',
@@ -204,6 +219,13 @@ const readyVault = (calls: Array<{ purchase: unknown; maxSpend: unknown; key: st
     return { transactionId: 'oi_1', nextAction: 'payment_ready' };
   },
 });
+
+/** A signed consent for one exact order total, the way the API mints one. */
+const consentFor = (orderId: string, total: ReturnType<typeof moneyFromUnits>) =>
+  mintCardConsent({
+    secret: 'c'.repeat(40),
+    order: { id: orderId, termsHash: 'h'.repeat(43), total, approval: { challengeId: 'passkey_1', verifiedAt: Date.now(), termsHash: 'h'.repeat(43) } },
+  })!;
 
 describe('Crossmint item ids and task', () => {
   it('carries the product link as the item id', () => {
@@ -409,6 +431,55 @@ describe('Crossmint form planning', () => {
       'billing.postal_code': '10001',
       zip: '10001',
     });
+  });
+
+  it('treats a secret-named field as protected even when the store did not flag it', () => {
+    const plan = planForm(
+      {
+        kind: 'form',
+        fields: [
+          { key: 'card_number', label: 'Card number', required: true, input: { kind: 'text' } },
+          { key: 'cvv', label: 'CVV', required: true, input: { kind: 'text' } },
+          { key: 'password', label: 'Account password', required: true, input: { kind: 'text' } },
+          { key: 'otp', label: 'One-time code', required: true, input: { kind: 'text' } },
+          { key: 'gift_note', label: 'Gift note', required: true, input: { kind: 'text' } },
+        ],
+      },
+      { ...details, answers: { cvv: '123', password: 'hunter2', gift_note: 'Happy birthday' } },
+    );
+    assert.deepEqual(plan.protectedFields.map((field) => field.key), ['card_number', 'cvv', 'password', 'otp']);
+    assert.deepEqual(plan.missing, [], 'no secret is ever asked for in chat');
+    assert.deepEqual(plan.answers, { gift_note: 'Happy birthday' }, 'a secret answer is never typed into the form');
+  });
+
+  it('never answers a billing field from a shipping answer or the other way round', () => {
+    const plan = planForm(
+      {
+        kind: 'form',
+        fields: [
+          { key: 'billing.postal_code', label: 'Billing postal code', required: true, input: { kind: 'text' } },
+          { key: 'shipping.postal_code', label: 'Shipping postal code', required: true, input: { kind: 'text' } },
+          { key: 'billing.city', label: 'Billing city', required: true, input: { kind: 'text' } },
+        ],
+      },
+      { ...details, city: undefined, postalCode: undefined, answers: { 'shipping.zip': '10001', 'billing.postal': '94107', city: 'Enugu' } },
+    );
+    assert.deepEqual(plan.missing, [], 'each address uses its own answer');
+    assert.deepEqual(plan.answers, {
+      'billing.postal_code': '94107',
+      'shipping.postal_code': '10001',
+      'billing.city': 'Enugu',
+    });
+    // With only the shipping answer filed, the billing field is not filled from it.
+    const missing = planForm(
+      {
+        kind: 'form',
+        fields: [{ key: 'billing.postal_code', label: 'Billing postal code', required: true, input: { kind: 'text' } }],
+      },
+      { ...details, postalCode: undefined, answers: { 'shipping.zip': '10001' } },
+    );
+    assert.deepEqual(missing.missing.map((field) => field.key), ['billing.postal_code']);
+    assert.deepEqual(missing.answers, {});
   });
 
   it('names the fields it cannot answer and flags protected ones', () => {
@@ -963,6 +1034,34 @@ describe('CrossmintAdapter startOrder', () => {
     }
   });
 
+  it('refuses a second payment request after a payment was submitted instead of minting a second allowance', async () => {
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) => (body.parts[0]?.response?.kind === 'payment' ? repricedPaymentRun('req_pay2', '50.00') : null),
+    });
+    try {
+      const vaultCalls: Array<{ purchase: unknown; maxSpend: unknown; key: string }> = [];
+      const adapter = adapterFor(server.origin, readyVault(vaultCalls));
+      const terms = await adapter.quote(quoteRequest(), context);
+      await assert.rejects(
+        () => adapter.startOrder({
+          terms,
+          approvalUrl: 'https://bailey.example/approve?order=ord_1',
+          maxSpend: moneyFromUnits(5000, 'USD'),
+          userRefHash: 'user_hash_abc',
+          orderId: 'ord_1',
+          cardConsent: consentFor('ord_1', moneyFromUnits(4250, 'USD')),
+        }, context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'outcome_unknown',
+      );
+      assert.equal(vaultCalls.length, 1, 'no second allowance was prepared for the submitted payment');
+      const answers = server.calls.filter((call) => call.method === 'POST' && call.path.endsWith('/messages'));
+      assert.equal(answers.length, 1, 'the second payment request was never answered');
+    } finally {
+      await server.close();
+    }
+  });
+
   it('passes the order’s fresh passkey approval to the vault so the card rail does not verify again', async () => {
     const server = await fixture({
       run: paymentRun(),
@@ -977,10 +1076,14 @@ describe('CrossmintAdapter startOrder', () => {
         approvalUrl: 'https://bailey.example/approve?order=ord_1',
         maxSpend: moneyFromUnits(5000, 'USD'),
         userRefHash: 'user_hash_abc',
-        passkeyApproved: true,
+        orderId: 'ord_1',
+        cardConsent: consentFor('ord_1', moneyFromUnits(4250, 'USD')),
       };
       await adapter.startOrder(request, context);
-      assert.equal((vaultCalls[0]!.purchase as { passkeyApproved?: boolean }).passkeyApproved, true);
+      const handed = (vaultCalls[0]!.purchase as { cardConsent?: { order_id: string; total: { units: number } } }).cardConsent;
+      assert.equal(handed?.order_id, 'ord_1');
+      assert.equal(handed?.total.units, 4250);
+      assert.equal(vaultCalls[0]!.key, 'ord_1', 'the order id is the allowance key, so a retry resumes the same allowance');
 
       // Without a fresh approval the vault's own verification is what pays.
       const second = await fixture({
@@ -991,8 +1094,8 @@ describe('CrossmintAdapter startOrder', () => {
         const unapproved: Array<{ purchase: unknown; maxSpend: unknown; key: string }> = [];
         const plain = adapterFor(second.origin, readyVault(unapproved));
         const plainTerms = await plain.quote(quoteRequest(), context);
-        await plain.startOrder({ ...request, terms: plainTerms, passkeyApproved: false }, context);
-        assert.equal((unapproved[0]!.purchase as { passkeyApproved?: boolean }).passkeyApproved, false);
+        await plain.startOrder({ ...request, terms: plainTerms, cardConsent: undefined }, context);
+        assert.equal((unapproved[0]!.purchase as { cardConsent?: unknown }).cardConsent, undefined, 'no consent is forwarded without a fresh approval');
       } finally {
         await second.close();
       }
@@ -1286,7 +1389,8 @@ describe('CrossmintAdapter startOrder', () => {
         approvalUrl: 'https://bailey.example/approve?order=ord_1',
         maxSpend: moneyFromUnits(5000, 'USD'),
         userRefHash: 'user_hash_abc',
-        passkeyApproved: true,
+        orderId: 'ord_1',
+        cardConsent: consentFor('ord_1', moneyFromUnits(4250, 'USD')),
       };
       await assert.rejects(
         () => adapter.startOrder(request, context),

@@ -124,6 +124,35 @@ function normalizeKey(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '');
 }
 
+/**
+ * The address section a key belongs to: `billing.postal_code` is the billing
+ * address, `shipping.zip` the shipping one. An answer for one address never
+ * answers a field of the other.
+ */
+type AddressSection = 'billing' | 'shipping';
+
+function sectionOf(key: string): AddressSection | null {
+  const normal = normalizeKey(key);
+  if (normal.startsWith('billing') && normal.length > 'billing'.length) return 'billing';
+  if (normal.startsWith('shipping') && normal.length > 'shipping'.length) return 'shipping';
+  return null;
+}
+
+/**
+ * Field names that mean a secret the person types on the store's own page
+ * (card data, password, PIN, one-time code), never into chat or a tool call.
+ */
+const PROTECTED_FIELD = /^(password|passwd|passcode|pin|pincode|otp|code|onetimecode|verificationcode|authcode|smscode|bvn|cvc|cvv|securitycode|cardnumber|cardnumberconfirm|pan|expiry|expirydate|expiration|expirationdate|expmonth|expyear|cvv2|cvc2)$/i;
+const PROTECTED_LABEL = /\b(cvv|cvc|password|passcode|pin|otp|one[- ]time code|verification code|security code|card number|card expiry|expiry date|expiration date|bvn)\b/i;
+
+/** Whether this form field asks for a secret the person must never be asked for in chat. */
+function isProtectedField(field: CrossmintFormField): boolean {
+  if (field.handling === 'protected') return true;
+  if (keyCandidates(field.key).some((candidate) => PROTECTED_FIELD.test(candidate))) return true;
+  const label = `${field.label ?? ''}`.toLowerCase();
+  return label !== '' && PROTECTED_LABEL.test(label);
+}
+
 /** The spellings a key stands for: `billing.postal_code` → billingpostalcode, postalcode. */
 function keyCandidates(key: string): readonly string[] {
   const out: string[] = [];
@@ -160,11 +189,19 @@ function fieldSemantic(field: CrossmintFormField): ContactField | null {
   return null;
 }
 
-/** The person's answer for a detail, whichever name they gave it under. */
-function answerBySemantic(semantic: ContactField, details: CheckoutDetails): string | undefined {
+/**
+ * The person's answer for a detail, whichever name they gave it under. An
+ * answer keyed to one address section (`billing.*` / `shipping.*`) only answers
+ * a field of that same section: the two addresses are different details.
+ */
+function answerBySemantic(semantic: ContactField, details: CheckoutDetails, section: AddressSection | null = null): string | undefined {
   const aliases = FIELD_ALIASES[semantic];
-  for (const [key, value] of Object.entries(details.answers)) {
-    if (value.trim() === '') continue;
+  const entries = Object.entries(details.answers).filter(([, value]) => value.trim() !== '');
+  // An answer filed under the same section wins; an answer filed under the
+  // other address section is never used; an unsectioned answer is the fallback.
+  const sameSection = entries.filter(([key]) => section !== null && sectionOf(key) === section);
+  const unsectioned = entries.filter(([key]) => sectionOf(key) === null);
+  for (const [key, value] of [...sameSection, ...unsectioned]) {
     if (keyCandidates(key).some((candidate) => aliases.includes(candidate))) return value.trim();
   }
   switch (semantic) {
@@ -347,9 +384,10 @@ function answerFor(field: CrossmintFormField, details: CheckoutDetails): unknown
   }
   if (raw === undefined) {
     // The person may have answered this same detail under another name in the
-    // quote (`zip` for `postal`, `postal_code` for `postal`, `billing.postal`).
+    // quote (`zip` for `postal`, `postal_code` for `postal`, `billing.postal`),
+    // but never across the billing and shipping addresses.
     const semantic = fieldSemantic(field);
-    if (semantic !== null) raw = answerBySemantic(semantic, details);
+    if (semantic !== null) raw = answerBySemantic(semantic, details, sectionOf(field.key));
   }
   if (raw === undefined) return undefined;
   const coerced = coerceAnswer(field, raw);
@@ -369,7 +407,10 @@ export function planForm(interaction: CrossmintFormInteraction, details: Checkou
   const missing: CrossmintFormField[] = [];
   const protectedFields: CrossmintFormField[] = [];
   for (const field of interaction.fields ?? []) {
-    if (field.handling === 'protected') {
+    // A field that names a secret is protected whether or not the store flagged
+    // it: the agent must never be told to ask the person for a card number, CVV,
+    // password, PIN or one-time code in chat.
+    if (isProtectedField(field)) {
       protectedFields.push(field);
       continue;
     }
@@ -404,8 +445,8 @@ interface RunEntry {
   readonly quantity: number;
   /** True once the payment request has been answered: a timeout now may still have charged. */
   paymentSubmitted?: boolean;
-  /** The order intent minted for one payment request, reused only for that request. */
-  orderIntent?: { readonly requestId: string; readonly id: string };
+  /** The order intent minted for this run's payment, with the total it covers. */
+  orderIntent?: { readonly requestId: string; readonly id: string; readonly total: Money };
 }
 
 export interface CrossmintAdapterOptions {
@@ -633,7 +674,7 @@ export class CrossmintAdapter implements MerchantAdapter {
     const userId = context.userId;
     const deadline = Date.now() + this.#waitMs;
     let run = await this.#advance(userId, entry, deadline);
-    if (run.status === 'succeeded') return this.#placed(run, url, entry.runId);
+    if (run.status === 'succeeded') return this.#placed(run, url, entry.runId, entry.orderIntent?.id);
     if (isFinalCheckout(run.status)) throw this.#finalError(run, entry.runId, entry.paymentSubmitted === true);
 
     // The checkout is at the payment step. Each payment request is answered with
@@ -660,7 +701,23 @@ export class CrossmintAdapter implements MerchantAdapter {
       if (this.#vault.id !== 'crossmint') {
         throw new CommerceError('rail_unavailable', 'the card vault is not the one this store pays with; this store can only be paid with the card in the vault');
       }
-      let orderIntentId = entry.orderIntent?.requestId === requestId ? entry.orderIntent.id : undefined;
+      // A payment already submitted is never answered with a second allowance:
+      // the same total on the same allowance may be answered again (a store
+      // re-asks for payment after its billing form), a different total needs
+      // the order read before anything else.
+      const knownIntent = entry.orderIntent;
+      const sameTotal = knownIntent !== undefined && knownIntent.total.currency === total.currency && knownIntent.total.units === total.units;
+      if (entry.paymentSubmitted === true && knownIntent !== undefined && !sameTotal) {
+        throw new CommerceError(
+          'outcome_unknown',
+          'the store asked for payment again at a different total after a payment was already submitted; read the order before trying anything else',
+          { run_id: entry.runId, request_id: requestId },
+        );
+      }
+      // A new payment request goes through the vault again with the order's own
+      // key, so the same allowance is reused (or refused if it may be charging)
+      // instead of a second one being minted beside it.
+      let orderIntentId = knownIntent !== undefined && knownIntent.requestId === requestId ? knownIntent.id : undefined;
       if (!orderIntentId) {
         const merchantUrl = payment.merchant?.url ?? url;
         const prepared = await this.#vault.prepare(
@@ -672,28 +729,32 @@ export class CrossmintAdapter implements MerchantAdapter {
             total,
             lineItems: [{ title: request.terms.title, quantity: request.terms.quantity, unitAmount: formatMoney(request.terms.unitPrice) }],
             userRefHash: request.userRefHash,
-            // The person's own passkey over this order is the consent: a store
+            // The person's signed consent to this exact order's total: a store
             // whose card rail would otherwise ask for its own verification does
-            // not ask again while that approval is fresh.
-            passkeyApproved: request.passkeyApproved === true,
+            // not ask again while that consent covers this total.
+            ...(request.cardConsent === undefined ? {} : { cardConsent: request.cardConsent }),
           },
           request.maxSpend,
-          `crossmint_${entry.runId}`,
+          // One allowance per order: a retry, a new checkout run or a restart
+          // resumes the order's allowance instead of minting a second one.
+          request.orderId ?? `crossmint_${entry.runId}`,
         );
+        orderIntentId = prepared.transactionId;
+        entry.orderIntent = { requestId, id: orderIntentId, total };
         if (prepared.nextAction === 'verification_required') {
           throw new CommerceError('approval_required', 'the person must approve this card allowance with their passkey before the checkout can be paid', {
             order_intent_id: prepared.transactionId,
             next_action: 'verification_required',
+            total,
           });
         }
         if (prepared.nextAction !== 'payment_ready') {
           throw new CommerceError('approval_required', 'the card vault has not released the payment yet', {
             order_intent_id: prepared.transactionId,
             next_action: prepared.nextAction,
+            total,
           });
         }
-        orderIntentId = prepared.transactionId;
-        entry.orderIntent = { requestId, id: orderIntentId };
       }
       // Mark the run before the answer leaves: a timeout may still have been accepted,
       // and a run that may have charged must never be replaced by a second checkout.
@@ -714,11 +775,11 @@ export class CrossmintAdapter implements MerchantAdapter {
         const id = current.requiredAction?.requestId;
         return id !== undefined && id !== requestId && !entry.answered.has(id);
       }, true);
-      if (run.status === 'succeeded') return this.#placed(run, url, entry.runId);
+      if (run.status === 'succeeded') return this.#placed(run, url, entry.runId, entry.orderIntent?.id);
       if (isFinalCheckout(run.status)) throw this.#finalError(run, entry.runId);
       if (run.status === 'awaiting_input' && isFormInteraction(run.requiredAction?.request?.interaction)) {
         run = await this.#advance(userId, entry, deadline);
-        if (run.status === 'succeeded') return this.#placed(run, url, entry.runId);
+        if (run.status === 'succeeded') return this.#placed(run, url, entry.runId, entry.orderIntent?.id);
         if (isFinalCheckout(run.status)) throw this.#finalError(run, entry.runId);
       }
     }
@@ -948,13 +1009,14 @@ export class CrossmintAdapter implements MerchantAdapter {
     };
   }
 
-  #placed(run: CrossmintCheckoutRun, url: string, runId: string): MerchantOrderRef {
+  #placed(run: CrossmintCheckoutRun, url: string, runId: string, orderIntentId?: string): MerchantOrderRef {
     const receipt = run.result?.purchase?.receipt;
     const merchantOrderId = receipt?.merchantOrderId?.trim() || runId;
     const summary = run.result?.summary?.trim();
     return {
       merchantOrderId,
       url,
+      ...(orderIntentId ? { orderIntentId } : {}),
       ...(summary ? { reply: summary } : {}),
     };
   }
