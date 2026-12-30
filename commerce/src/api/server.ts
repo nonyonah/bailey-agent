@@ -81,7 +81,7 @@ import { normaliseTerms, termsHash, type SendTerms } from '../stocks/sendterms.t
 import { webAppAt, type WebApp } from './web.ts';
 import { buildSolTransfer } from '../swaps/transfer.ts';
 import { SOLANA_USDC, associatedTokenAddress } from '../swaps/spl.ts';
-import { approvalCovers, TERMINAL_STATUSES, type OrderStatus } from '../core/order.ts';
+import { approvalCovers, approvalFresh, TERMINAL_STATUSES, type OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
 import type { RepeatGrant, Store, StoredOrder, StoredPayment, StoredPayout } from '../core/store.ts';
 import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
@@ -443,6 +443,14 @@ export function createApiServer(options: ApiOptions) {
    * back until it settles.
    */
   const cardPayments = new Map<string, Record<string, unknown>>();
+  /** The card run state for an order: the live run, else what the order recorded. */
+  const cardStateFor = (order: Pick<StoredOrder, 'id' | 'cardPayment'>): Record<string, unknown> | undefined =>
+    cardPayments.get(order.id) ?? order.cardPayment ?? undefined;
+  /** Keep the card run state in memory and on the order, so a restart still knows it. */
+  const rememberCardPayment = async (developerId: string, orderId: string, state: Record<string, unknown>): Promise<void> => {
+    cardPayments.set(orderId, state);
+    await store.setCardPayment(developerId, orderId, state).catch(() => undefined);
+  };
   /**
    * Orders whose card payment is being set up right now, from the moment the
    * request claims it to the moment the run is registered. A second request
@@ -4651,7 +4659,9 @@ export function createApiServer(options: ApiOptions) {
       // A card payment drives a store's own checkout, which takes longer than a
       // caller will wait: the run is started once and read here until it settles.
       const id = payCardMatch[1] as string;
-      const running = cardPayments.get(id);
+      const order = await store.order(developer.id, id);
+      const live = cardPayments.get(id);
+      const running = live ?? order.cardPayment ?? undefined;
       if (!running && cardStarts.has(id)) {
         send(response, 200, {
           order_id: id,
@@ -4662,6 +4672,18 @@ export function createApiServer(options: ApiOptions) {
         return;
       }
       if (!running) throw new CommerceError('not_found', 'no card payment has been started for this order');
+      // A run recorded as paying by a process that is gone was interrupted after
+      // the card may have been submitted: its outcome is unknown until reconciled.
+      if (!live && running.status === 'paying') {
+        send(response, 200, {
+          order_id: id,
+          ...running,
+          status: 'pending',
+          outcome_unknown: true,
+          next_step: 'The card payment was interrupted before its outcome was recorded. Call pay_card with this order id to reconcile it from the vault; do not start a fresh order or charge the card again until it says paid or failed.',
+        });
+        return;
+      }
       send(response, 200, { order_id: id, ...running });
       return;
     }
@@ -4675,7 +4697,7 @@ export function createApiServer(options: ApiOptions) {
       if (cardStarts.has(id)) {
         const starting = await store.order(developer.id, id);
         assertOrderOwner(starting, body.user_ref, true);
-        const running = cardPayments.get(id);
+        const running = cardStateFor(starting);
         send(response, 200, {
           order_id: id,
           ...(running ?? { status: 'paying', started_at: at }),
@@ -4687,9 +4709,36 @@ export function createApiServer(options: ApiOptions) {
       try {
       const order = await store.order(developer.id, id);
       assertOrderOwner(order, body.user_ref, true);
+      const vault = options.vault;
+      // A Crossmint card allowance is approved on the vault's own page, and the
+      // card still has to be minted and filled into the checkout afterwards: a
+      // pending run is answered with its link while the person has not approved,
+      // and resumed once they have. A charge already in flight is never filled
+      // twice.
+      const crossmintVault = vault?.id === 'crossmint' ? (vault as CrossmintVault) : null;
+      // A vault that can carry an order passkey approval with its encrypted card
+      // says so; one without that rail still waits on the network's own passkey.
+      // The encrypted-card fallback is only ready while the person's approval of
+      // this exact order is fresh; an old approval, or one for other terms, waits
+      // on the vault's own verification like a plain card order does.
+      const orderApproved = approvalFresh(order);
+      const railReady = (intent: CrossmintOrderIntent): boolean =>
+        orderApproved && typeof crossmintVault?.railReadyForApprovedOrder === 'function'
+          ? crossmintVault.railReadyForApprovedOrder(intent)
+          : cardRailReady(intent);
+      // The run state is the live one when this process holds it, else what the
+      // order recorded, so a restarted process still knows a run was in flight.
+      const liveRun = cardPayments.get(id);
+      const storedRun = order.cardPayment ?? null;
+      let running: Record<string, unknown> | undefined = liveRun;
+      if (liveRun === undefined && storedRun !== null) {
+        running = storedRun.status === 'paying'
+          ? { ...storedRun, status: 'pending', outcome_unknown: true }
+          : storedRun;
+      }
       // A failed card run is terminal: asking again answers the same failure
       // instead of starting another charge on an order that already failed.
-      const settled = cardPayments.get(id);
+      const settled = running;
       if (settled?.status === 'failed') {
         send(response, 200, {
           order_id: id,
@@ -4711,6 +4760,167 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
+      /** Record a full charge the vault confirms on the order and answer it paid. */
+      const answerCardPaid = async (transactionId: string, state: Record<string, unknown>): Promise<void> => {
+        const current = await store.order(developer.id, id).catch(() => null) ?? order;
+        if (current.status === 'awaiting_user') {
+          await recordVaultApproval(store, developer.id, current, transactionId, at).catch(() => undefined);
+          const paid = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
+            now: at,
+            receipt: `card:${transactionId}`,
+          }).catch(() => null);
+          if (paid === null) {
+            // The charge is real but the order did not record it: never cache
+            // or report it paid from the card run alone.
+            send(response, 200, {
+              order_id: id,
+              ...state,
+              next_step: 'The card shows the full amount charged, but the order could not record the payment. Read the order with GET /v1/orders/:id before saying anything was paid.',
+            });
+            return;
+          }
+          notify(paid);
+          const done: Record<string, unknown> = { ...state, status: 'paid', outcome_unknown: false, card_transaction: transactionId, settled_at: Date.now() };
+          delete done.can_retry;
+          await rememberCardPayment(developer.id, id, done);
+          send(response, 200, {
+            order_id: id,
+            ...done,
+            next_step: 'The vault card paid the store. Read the order to see it placed, and do not tell the person the money moved until the order says paid.',
+          });
+          return;
+        }
+        if (orderPaidOnRecord(current)) {
+          const done: Record<string, unknown> = { ...state, status: 'paid', outcome_unknown: false, card_transaction: transactionId, settled_at: Date.now() };
+          delete done.can_retry;
+          await rememberCardPayment(developer.id, id, done);
+          send(response, 200, {
+            order_id: id,
+            ...done,
+            next_step: 'The vault card paid the store. Read the order to see it placed, and do not tell the person the money moved until the order says paid.',
+          });
+          return;
+        }
+        // The order is failed or cancelled and cannot take the payment: say what
+        // the order is instead of reporting it paid from the card run's cache.
+        send(response, 200, {
+          order_id: id,
+          ...state,
+          status: 'failed',
+          reason: `the order is ${current.status} and cannot take this payment`,
+          next_step: `The card shows the full amount spent, but this order is ${current.status} and was not marked paid. Do not tell the person it is paid; read the order before anything else.`,
+        });
+      };
+      /** Record a card run that definitely did not charge, and answer it failed. */
+      const answerCardFailed = async (reason: string, state: Record<string, unknown>, nextStep: string): Promise<void> => {
+        const current = await store.order(developer.id, id).catch(() => null);
+        if (current !== null && current.status === 'awaiting_user') {
+          const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at, reason }).catch(() => null);
+          if (failed) notify(failed);
+        }
+        const done: Record<string, unknown> = {
+          ...(typeof state.card_transaction === 'string' ? { card_transaction: state.card_transaction } : {}),
+          status: 'failed',
+          reason,
+          next_step: nextStep,
+          settled_at: Date.now(),
+        };
+        await rememberCardPayment(developer.id, id, done);
+        send(response, 200, { order_id: id, ...done });
+      };
+      // A card run whose outcome was never read — the process died after the
+      // store's pay button, or the vault could not be read after it was submitted
+      // — is reconciled from the vault before anything else: a full charge is
+      // recorded as paid, an in-flight charge is never doubled, and only an
+      // allowance proven unused may be tried again.
+      if (running !== undefined && running.outcome_unknown === true) {
+        const cardTx = typeof running.card_transaction === 'string' ? running.card_transaction : '';
+        let verdict:
+          | { kind: 'paid'; transactionId: string }
+          | { kind: 'failed'; reason: string; nextStep: string }
+          | { kind: 'in_flight' | 'not_charged' | 'unknown'; nextStep: string };
+        if (cardTx === '') {
+          verdict = {
+            kind: 'unknown',
+            nextStep: 'The card payment was interrupted before its transaction was recorded, so whether it charged is unknown. Read the order with GET /v1/orders/:id; if it is still awaiting_user, do not pay this order again — quote again for a fresh order.',
+          };
+        } else if (crossmintVault !== null) {
+          const intent = await crossmintVault.readIntent(order.userRefHash, cardTx).catch(() => null);
+          const charge = intentCharge(intent);
+          if (intent === null) {
+            verdict = {
+              kind: 'unknown',
+              nextStep: 'The card was submitted but its outcome could not be read just now. Call pay_card with this order id again to reconcile it; do not start a fresh order or charge the card again until it says paid or failed.',
+            };
+          } else if (charge !== null && charge.spent > 0) {
+            verdict = intentPaidInFull(intent, order.total)
+              ? { kind: 'paid', transactionId: cardTx }
+              : {
+                  kind: 'in_flight',
+                  nextStep: 'The card allowance shows a charge that is not this order’s full total in its currency, so the order is not marked paid. Read the order before saying anything was paid; do not start a second charge.',
+                };
+          } else if (intent.status === 'expired' || intent.status === 'cancelled') {
+            verdict = {
+              kind: 'failed',
+              reason: 'the card allowance expired before it was charged; nothing was charged',
+              nextStep: 'The card was not charged: the allowance expired. Say so plainly; a fresh order is needed to try again.',
+            };
+          } else if ((charge !== null && charge.reserved > 0) || (charge === null && intentLive(intent, at))) {
+            verdict = {
+              kind: 'in_flight',
+              nextStep: 'The card payment is still pending at the store. Call pay_card with this order id again in a few seconds to read the outcome; do not say it is paid until it says paid, and do not start a second charge.',
+            };
+          } else if (intent.status === 'active') {
+            verdict = {
+              kind: 'not_charged',
+              nextStep: 'The card was not charged: the allowance is still unused. Call pay_card with this order id and {"retry": true} to try the payment again on the same approved allowance; nothing is charged twice.',
+            };
+          } else {
+            verdict = {
+              kind: 'unknown',
+              nextStep: 'The card allowance is in an unexpected state. Read the order with GET /v1/orders/:id before doing anything else; do not start a second charge.',
+            };
+          }
+        } else {
+          const outcome = await vault?.status(cardTx).catch(() => 'unknown' as const) ?? 'unknown';
+          if (outcome === 'paid') verdict = { kind: 'paid', transactionId: cardTx };
+          else if (outcome === 'failed') {
+            verdict = {
+              kind: 'failed',
+              reason: 'the card payment did not go through; nothing was charged',
+              nextStep: 'The card payment failed and nothing was charged. Say so plainly; a fresh order is needed to try again.',
+            };
+          } else {
+            verdict = {
+              kind: 'unknown',
+              nextStep: 'The card was submitted but its outcome could not be confirmed. Call pay_card with this order id again to reconcile it; do not start a fresh order or charge the card again until it says paid or failed.',
+            };
+          }
+        }
+        if (verdict.kind === 'paid') {
+          await answerCardPaid(verdict.transactionId, running);
+          return;
+        }
+        if (verdict.kind === 'failed') {
+          await answerCardFailed(verdict.reason, running, verdict.nextStep);
+          return;
+        }
+        if (verdict.kind === 'not_charged' && body.retry === true) {
+          // Proven unused: the caller may start the run again on the same allowance.
+          running = undefined;
+        } else {
+          const state: Record<string, unknown> = {
+            ...running,
+            status: 'pending',
+            outcome_unknown: verdict.kind !== 'not_charged',
+            ...(verdict.kind === 'not_charged' ? { can_retry: true } : {}),
+            next_step: verdict.nextStep,
+          };
+          await rememberCardPayment(developer.id, id, state);
+          send(response, 200, { order_id: id, ...state });
+          return;
+        }
+      }
       assertOpen(order, 'be paid');
       if (order.merchant === 'konga' || order.merchant === 'jumia') {
         const label = order.merchant === 'konga' ? 'Konga' : 'Jumia';
@@ -4718,7 +4928,6 @@ export function createApiServer(options: ApiOptions) {
           order_id: id,
         });
       }
-      const vault = options.vault;
       // The person's own passkey over this order comes before any card is charged
       // or a cinema's own payment page is opened (Genesis is handoff-only, vault
       // or not). A cinema bank transfer is not a card order: its own refusal below
@@ -4731,7 +4940,6 @@ export function createApiServer(options: ApiOptions) {
         if (!accountOrder) requireOrderApproval(order, originOf(request), 'pay-card');
       }
       // Asking again answers the run already in flight rather than paying twice.
-      const running = cardPayments.get(id);
       if (running && running.status === 'paying') {
         send(response, 200, {
           order_id: id,
@@ -4740,22 +4948,6 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
-      // A Crossmint card allowance is approved on the vault's own page, and the
-      // card still has to be minted and filled into the checkout afterwards: a
-      // pending run is answered with its link while the person has not approved,
-      // and resumed once they have. A charge already in flight is never filled
-      // twice.
-      const crossmintVault = vault?.id === 'crossmint' ? (vault as CrossmintVault) : null;
-      // A vault that can carry an order passkey approval with its encrypted card
-      // says so; one without that rail still waits on the network's own passkey.
-      // The encrypted-card fallback is only ready for an order the person
-      // actually approved for its exact terms; any other order waits on the
-      // vault's own verification like a plain card order does.
-      const orderApproved = approvalCovers(order);
-      const railReady = (intent: CrossmintOrderIntent): boolean =>
-        orderApproved && typeof crossmintVault?.railReadyForApprovedOrder === 'function'
-          ? crossmintVault.railReadyForApprovedOrder(intent)
-          : cardRailReady(intent);
       let crossmintResume = false;
       if (crossmintVault !== null && running?.status === 'pending') {
         if (typeof running.add_card_url === 'string') {
@@ -4792,52 +4984,7 @@ export function createApiServer(options: ApiOptions) {
           // forever. A positive spent amount in another currency, or less than
           // the total, is not this order paid and stays pending.
           if (charge !== null && charge.spent > 0 && intentPaidInFull(intent, order.total)) {
-            const orderPaid = orderPaidOnRecord(order);
-            if (order.status === 'awaiting_user') {
-              await recordVaultApproval(store, developer.id, order, intentId, at).catch(() => undefined);
-              const paid = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
-                now: at,
-                receipt: `card:${intentId}`,
-              }).catch(() => null);
-              if (paid === null) {
-                // The charge is real but the order did not record it: never cache
-                // or report it paid from the card run alone.
-                send(response, 200, {
-                  order_id: id,
-                  ...running,
-                  next_step: 'The card intent shows the full amount charged, but the order could not record the payment. Read the order with GET /v1/orders/:id before saying anything was paid.',
-                });
-                return;
-              }
-              notify(paid);
-              const settled = { ...running, status: 'paid', settled_at: Date.now() };
-              cardPayments.set(id, settled);
-              send(response, 200, {
-                order_id: id,
-                ...settled,
-                next_step: 'The vault card paid the store. Read the order to see it placed, and do not tell the person the money moved until the order says paid.',
-              });
-              return;
-            }
-            if (orderPaid) {
-              const settled = { ...running, status: 'paid', settled_at: Date.now() };
-              cardPayments.set(id, settled);
-              send(response, 200, {
-                order_id: id,
-                ...settled,
-                next_step: 'The vault card paid the store. Read the order to see it placed, and do not tell the person the money moved until the order says paid.',
-              });
-              return;
-            }
-            // The order is failed or cancelled and cannot take the payment: say what
-            // the order is instead of reporting it paid from the card run's cache.
-            send(response, 200, {
-              order_id: id,
-              ...running,
-              status: 'failed',
-              reason: `the order is ${order.status} and cannot take this payment`,
-              next_step: `The card intent shows the full amount spent, but this order is ${order.status} and was not marked paid. Do not tell the person it is paid; read the order before anything else.`,
-            });
+            await answerCardPaid(intentId, running);
             return;
           }
           if (charge !== null && charge.spent > 0) {
@@ -4873,6 +5020,17 @@ export function createApiServer(options: ApiOptions) {
               next_step: 'The card payment is still pending at the store and could not be read just now. Call pay_card with this order id again in a few seconds to read the outcome; do not say it is paid until it says paid.',
             });
             return;
+          }
+          // The process may have restarted since this allowance was minted: adopt
+          // it so the resumed run reuses the same intent instead of a second one.
+          if (typeof crossmintVault.adoptIntent === 'function') {
+            crossmintVault.adoptIntent({
+              userRefHash: order.userRefHash,
+              orderIntentId: intentId,
+              expected: order.total,
+              passkeyApproved: orderApproved,
+              idempotencyKey: order.id,
+            });
           }
           crossmintResume = true;
         }
@@ -4931,7 +5089,7 @@ export function createApiServer(options: ApiOptions) {
       // that can open its own card step still has a page to hand the person: that
       // page is the payment, and nothing is charged here.
       if ((!vault || !vault.enabled) && approvalCovers(order) && typeof handPayment === 'function') {
-        cardPayments.set(id, { status: 'paying', started_at: at });
+        await rememberCardPayment(developer.id, id, { status: 'paying', started_at: at });
         void (async () => {
           try {
             const handed = await handPayment(
@@ -4939,9 +5097,9 @@ export function createApiServer(options: ApiOptions) {
               { userId: order.userRefHash, city: order.city, device: order.device },
               item,
             );
-            cardPayments.set(id, { status: 'pending', approval_url: handed.url, settled_at: Date.now() });
+            await rememberCardPayment(developer.id, id, { status: 'pending', approval_url: handed.url, settled_at: Date.now() });
           } catch (error) {
-            cardPayments.set(id, {
+            await rememberCardPayment(developer.id, id, {
               status: 'failed',
               reason: error instanceof Error ? error.message : 'the checkout could not be opened',
               settled_at: Date.now(),
@@ -4982,7 +5140,7 @@ export function createApiServer(options: ApiOptions) {
       // caller's patience, and a caller that gave up must not be told it failed.
       // The run snapshot may be stale after the awaits above: a run that paid in
       // the meantime is answered as paid instead of started a second time.
-      const latest = cardPayments.get(id);
+      const latest = cardStateFor(order);
       if (latest !== undefined && latest.status === 'paid') {
         send(response, 200, {
           order_id: id,
@@ -4995,7 +5153,7 @@ export function createApiServer(options: ApiOptions) {
       const origin = originOf(request);
       const priorApprovalUrl = typeof running?.approval_url === 'string' ? running.approval_url : undefined;
       const priorAddCardUrl = typeof running?.add_card_url === 'string' ? running.add_card_url : undefined;
-      cardPayments.set(id, { status: 'paying', started_at: at });
+      await rememberCardPayment(developer.id, id, { status: 'paying', started_at: at });
       void (async () => {
         try {
           const result = await payByCard(
@@ -5004,6 +5162,11 @@ export function createApiServer(options: ApiOptions) {
             vault ?? new DisabledVault(),
             item,
             terms ?? undefined,
+            {
+              onTransaction: async (transactionId: string) => {
+                await rememberCardPayment(developer.id, id, { status: 'paying', card_transaction: transactionId, started_at: at });
+              },
+            },
           );
           // A cinema booking is created before its payment page is paid: the
           // booking number and the page to watch are kept on the order even when
@@ -5068,7 +5231,7 @@ export function createApiServer(options: ApiOptions) {
           const handoffPage = handsOff && result.kind === 'pending' && typeof result.approvalUrl === 'string' && result.approvalUrl !== ''
             ? result.approvalUrl
             : undefined;
-          cardPayments.set(id, {
+          await rememberCardPayment(developer.id, id, {
             status: result.kind,
             card_transaction: result.transactionId,
             ...(handoffPage !== undefined ? { payment_url: handoffPage } : result.kind === 'pending' && crossmintApprovalUrl ? { approval_url: crossmintApprovalUrl } : {}),
@@ -5112,7 +5275,7 @@ export function createApiServer(options: ApiOptions) {
             if (heldRef !== null || heldUrl !== null) await store.setMerchantPlaced(id, { ref: heldRef, statusUrl: heldUrl }, at).catch(() => undefined);
             const addCardUrl = priorAddCardUrl ?? crossmintCardLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, now: at }).url;
             if (terms !== null) await holdQuoteForLink(developer.id, order, terms, at);
-            cardPayments.set(id, {
+            await rememberCardPayment(developer.id, id, {
               status: 'pending',
               add_card_url: addCardUrl,
               next_step: 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_card with this order id again to pay the store.',
@@ -5121,14 +5284,32 @@ export function createApiServer(options: ApiOptions) {
             return;
           }
           const reason = error instanceof Error ? error.message : 'the card payment could not be driven';
-          // A card run that threw is a failed payment, not an order still waiting:
-          // record it so the order status says failed and no retry charges twice.
+          // A card that was already submitted and whose outcome could not be read
+          // is never "nothing was charged": the order stays open and the run is
+          // recorded so the next pay_card reconciles it from the vault instead of
+          // charging again or telling the person nothing happened.
+          if (error instanceof CommerceError && error.code === 'outcome_unknown') {
+            const transactionId = typeof error.details.transaction_id === 'string' ? error.details.transaction_id : undefined;
+            await rememberCardPayment(developer.id, id, {
+              status: 'pending',
+              outcome_unknown: true,
+              ...(transactionId !== undefined ? { card_transaction: transactionId } : {}),
+              reason,
+              next_step: 'The card was submitted to the store but its outcome could not be read, so it may have been charged. Call pay_card with this order id again to reconcile it from the vault; do not start a fresh order or charge the card again until it says paid or failed.',
+              settled_at: Date.now(),
+            });
+            return;
+          }
+          // A card run that threw before the store's pay button is a failed payment:
+          // nothing was charged. Record it so the order status says failed and no
+          // retry charges twice. An order that already moved past awaiting_user is
+          // not touched.
           const latestOrder = await store.order(developer.id, id).catch(() => null);
           if (latestOrder !== null && latestOrder.status === 'awaiting_user') {
             const failed = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at, reason }).catch(() => null);
             if (failed) notify(failed);
           }
-          cardPayments.set(id, {
+          await rememberCardPayment(developer.id, id, {
             status: 'failed',
             reason,
             next_step: 'The card payment failed. Say so plainly, name the reason, and do not claim the booking is placed; nothing was charged and a fresh order is needed to try again.',
@@ -6078,7 +6259,7 @@ export function createApiServer(options: ApiOptions) {
       const order = await store.order(developer.id, readOrderMatch[1] as string);
       const approval = await pendingOrderApproval(order, originOf(request));
       send(response, 200, {
-        ...orderView(order, await cardApprovalNeeded(order), cardPayments.get(order.id)),
+        ...orderView(order, await cardApprovalNeeded(order), cardStateFor(order)),
         ...(approval === null ? {} : { approval_url: approval.url, approval_expires_at: approval.expires_at }),
         merchant_order_ref: order.merchantOrderRef,
         status_url: order.statusUrl,
@@ -6184,7 +6365,7 @@ export function createApiServer(options: ApiOptions) {
         });
       }
       send(response, 200, {
-        ...orderView(result.order, await cardApprovalNeeded(result.order), cardPayments.get(id)),
+        ...orderView(result.order, await cardApprovalNeeded(result.order), cardStateFor(result.order)),
         evidence: result.kind === 'advanced' ? result.evidence : null,
       });
       return;
@@ -6199,7 +6380,7 @@ export function createApiServer(options: ApiOptions) {
         const order = await store.order(developer.id, id);
         const approval = await pendingOrderApproval(order, originOf(request));
         send(response, 200, {
-          ...orderView(order, await cardApprovalNeeded(order), cardPayments.get(id)),
+          ...orderView(order, await cardApprovalNeeded(order), cardStateFor(order)),
           ...(approval === null ? {} : { approval_url: approval.url, approval_expires_at: approval.expires_at }),
         });
         return;

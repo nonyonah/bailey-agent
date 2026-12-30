@@ -457,7 +457,8 @@ export class JumiaAdapter implements MerchantAdapter {
    * injection searches frames, and only the merchant's own pay control is clicked.
    */
   async payByCard(order: StoredOrder, context: MerchantContext, vault: CardVault,
-                  item?: { id: string; quantity: number }): Promise<CardCheckoutResult> {
+                  item?: { id: string; quantity: number }, _terms?: QuoteTerms,
+                  hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void }): Promise<CardCheckoutResult> {
     return this.#provider.run(this.#scope(context, true), async (run) => {
       const url = order.checkoutUrl ?? (await this.#reachCheckout(run, item));
       if (order.checkoutUrl) await run.open(url);
@@ -476,6 +477,7 @@ export class JumiaAdapter implements MerchantAdapter {
         vault,
         order,
         domain,
+        ...(hooks?.onTransaction ? { onTransaction: hooks.onTransaction } : {}),
         submit: async () => {
           const pay = run.page
             .getByRole('button', { name: /pay now|place order|complete order|make payment|confirm order/i })

@@ -94,6 +94,8 @@ export class CinemaAdapter implements MerchantAdapter {
   readonly #booking: (input: { showtime: VivaShowtime; picks: readonly { name: string; quantity: number }[]; guest: CinemaBooking['guest'] }) => Promise<VivaBooking>;
   readonly #transfer: (paymentUrl: string) => Promise<NombaTransferDetails | null>;
   readonly #now: () => number;
+  /** The flat booking fee Genesis adds at its review basket, as a naira amount. */
+  readonly #genesisBookingFee: string;
 
   constructor(options: {
     week?: (branchId: string) => Promise<VivaShowing[]>;
@@ -106,6 +108,7 @@ export class CinemaAdapter implements MerchantAdapter {
     showtime?: (showtimeId: string) => Promise<VivaShowtime | null>;
     booking?: (input: { showtime: VivaShowtime; picks: readonly { name: string; quantity: number }[]; guest: CinemaBooking['guest'] }) => Promise<VivaBooking>;
     transfer?: (paymentUrl: string) => Promise<NombaTransferDetails | null>;
+    genesisBookingFee?: string;
     now?: () => number;
   } = {}) {
     this.#week = options.week ?? readVivaWeek;
@@ -119,6 +122,7 @@ export class CinemaAdapter implements MerchantAdapter {
     this.#booking = options.booking ?? createVivaBooking;
     this.#transfer = options.transfer ?? readNombaTransfer;
     this.#now = options.now ?? Date.now;
+    this.#genesisBookingFee = options.genesisBookingFee ?? GENESIS_BOOKING_FEE;
   }
 
   async search(input: SearchInput, context: MerchantContext): Promise<SearchResult> {
@@ -213,6 +217,7 @@ export class CinemaAdapter implements MerchantAdapter {
     vault: CardVault,
     _item?: { id: string; quantity: number },
     terms?: QuoteTerms,
+    hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void },
   ): Promise<CardCheckoutResult> {
     const booking = terms?.cinema;
     if (!booking) throw new CommerceError('merchant_unsupported', 'the cinema quote is gone; quote the showing again');
@@ -275,6 +280,7 @@ export class CinemaAdapter implements MerchantAdapter {
             vault,
             order,
             domain: new URL(paymentUrl).hostname,
+            ...(hooks?.onTransaction ? { onTransaction: hooks.onTransaction } : {}),
             submit: async () => {
               const pay = run.page.getByRole('button', { name: /^pay\b/i }).first();
               if ((await pay.count().catch(() => 0)) > 0) await pay.click({ timeout: 10_000 }).catch(() => undefined);
@@ -453,10 +459,14 @@ export class CinemaAdapter implements MerchantAdapter {
       const next = afterTickets.frame.locator('#sell-concessions-next-button');
       await next.waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined);
       if ((await next.count().catch(() => 0)) > 0) {
-        await next.click({ timeout: 10_000 }).catch(() => undefined);
+        await next.click({ timeout: 10_000 });
       } else {
         const skip = afterTickets.frame.getByText(/skip this step/i).first();
-        if ((await skip.count().catch(() => 0)) > 0) await skip.click({ timeout: 10_000 }).catch(() => undefined);
+        if ((await skip.count().catch(() => 0)) > 0) {
+          await skip.click({ timeout: 10_000 });
+        } else {
+          throw new CommerceError('merchant_unsupported', 'Genesis asked to choose concessions and stated no way to skip that step; the booking was not completed and nothing was paid');
+        }
       }
     }
     const details = await this.#genesisFrame(run, 'enter_details');
@@ -625,8 +635,9 @@ export class CinemaAdapter implements MerchantAdapter {
     const tickets = this.#ticketPicks(request, branch, showing, catalog, 'Continue as guest. Do not send a cinema link.');
     // Genesis's review basket adds a flat booking fee the ticket step does not
     // state: the quote carries it so the total the person approves is the total
-    // the basket asks them to pay, and the approved ceiling covers it.
-    const bookingFee = parseMoney(GENESIS_BOOKING_FEE, 'NGN');
+    // the basket asks them to pay, and the approved ceiling covers it. The fee is
+    // configurable because Genesis sets it, not us.
+    const bookingFee = parseMoney(this.#genesisBookingFee, 'NGN');
     return this.#priced(
       request,
       branch,

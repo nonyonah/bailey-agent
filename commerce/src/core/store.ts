@@ -104,7 +104,7 @@ CREATE TABLE IF NOT EXISTS orders (
   user_ref_hash TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
   payment TEXT, payout TEXT, failure_reason TEXT, city TEXT NOT NULL DEFAULT 'Lagos', device TEXT NOT NULL DEFAULT 'desktop',
   checkout_url TEXT, merchant_order_ref TEXT, status_url TEXT, observed_at BIGINT,
-  self_pays BOOLEAN NOT NULL DEFAULT FALSE,
+  self_pays BOOLEAN NOT NULL DEFAULT FALSE, card_payment TEXT,
   UNIQUE(developer_id, idempotency_key));
 CREATE TABLE IF NOT EXISTS reservations (
   order_id TEXT PRIMARY KEY REFERENCES orders(id), developer_id TEXT NOT NULL, currency TEXT NOT NULL,
@@ -208,13 +208,14 @@ CREATE TABLE IF NOT EXISTS user_locations (
 const ROW_ORDER =
   'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,' +
   'approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at,payment,city,device,checkout_url,' +
-  'merchant_order_ref,status_url,observed_at,self_pays,payout,failure_reason';
+  'merchant_order_ref,status_url,observed_at,self_pays,payout,failure_reason,card_payment';
 
 interface OrderRow {
   checkout_url: string | null;
   merchant_order_ref: string | null;
   status_url: string | null;
   self_pays: boolean | number;
+  card_payment: string | null;
   id: string;
   developer_id: string;
   merchant: string;
@@ -262,6 +263,8 @@ export interface StoredOrder extends Order {
   readonly statusUrl: string | null;
   /** When the store's page was last read for this order. */
   readonly observedAt: number | null;
+  /** Where the card payment run for this order stands, kept across a restart. */
+  readonly cardPayment?: Record<string, unknown> | null;
 }
 
 /** The two chains a stock buy can settle on. */
@@ -592,6 +595,7 @@ function toOrder(row: OrderRow): StoredOrder {
     statusUrl: row.status_url ?? null,
     observedAt: row.observed_at === null ? null : num(row.observed_at),
     selfPays: Boolean(row.self_pays),
+    cardPayment: row.card_payment ? (JSON.parse(row.card_payment) as Record<string, unknown>) : null,
   };
 }
 
@@ -625,6 +629,7 @@ export class Store {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS status_url TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS observed_at BIGINT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS self_pays BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS card_payment TEXT;
       ALTER TABLE crossmint_cards ADD COLUMN IF NOT EXISTS email TEXT;
       ALTER TABLE crossmint_cards ADD COLUMN IF NOT EXISTS country_code TEXT;
       ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS brand TEXT;
@@ -1349,6 +1354,14 @@ export class Store {
         return last === 0 || now - last >= interval;
       })
       .map((row) => ({ developerId: row.developer_id, orderId: row.id }));
+  }
+
+  /**
+   * Where the card payment run for this order stands. Kept on the order so a
+   * restarted process still knows a run was in flight and can reconcile it.
+   */
+  async setCardPayment(developerId: string, orderId: string, state: Record<string, unknown>): Promise<void> {
+    await this.#all('UPDATE orders SET card_payment=$3 WHERE id=$1 AND developer_id=$2', [orderId, developerId, JSON.stringify(state)]);
   }
 
   /** The store's own number for the order its checkout created, and where to watch it. */

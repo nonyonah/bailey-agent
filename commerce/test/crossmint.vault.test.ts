@@ -764,6 +764,41 @@ describe('CrossmintVault', () => {
     }
   });
 
+  it('re-adopts an intent an earlier process minted instead of minting a second one', async () => {
+    let created = 0;
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        created += 1;
+        json(response, 200, intent({ orderIntentId: 'oi_new' }));
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        json(response, 200, intent({ rails: [{ rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] }] }));
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const vault = vaultFor(server.origin);
+      vault.adoptIntent({
+        userRefHash: 'user_hash_abc',
+        orderIntentId: 'oi_1',
+        expected: purchase.total,
+        passkeyApproved: false,
+        idempotencyKey: 'order_1',
+      });
+      assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
+        transactionId: 'oi_1',
+        nextAction: 'verification_required',
+      });
+      assert.equal(created, 0, 'the adopted intent was reused, not minted again');
+      // The adopted intent still knows its owner and total for a status read.
+      assert.equal(await vault.status('oi_1'), 'pending');
+    } finally {
+      await server.close();
+    }
+  });
+
   it('mints a fresh intent when the remembered one was for a different amount', async () => {
     let created = 0;
     const server = await fixture((call, response) => {
