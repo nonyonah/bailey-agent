@@ -41,6 +41,8 @@ class FakeVault implements CardVault {
   nextAction = 'payment_ready';
   approvalUrl: string | undefined = 'https://vault.test/approve/1';
   outcome: 'paid' | 'pending' | 'failed' | 'unknown' = 'paid';
+  statusThrows = false;
+  placeholderThrows = false;
   prepared = 0;
   placeholders = 0;
 
@@ -59,10 +61,12 @@ class FakeVault implements CardVault {
 
   async placeholder(): Promise<PlaceholderCard> {
     this.placeholders += 1;
+    if (this.placeholderThrows) throw new Error('card mint failed');
     return CARD;
   }
 
   async status(): Promise<'paid' | 'pending' | 'failed' | 'unknown'> {
+    if (this.statusThrows) throw new Error('vault unreachable');
     return this.outcome;
   }
 }
@@ -289,6 +293,82 @@ describe('paying by card through the vault', async () => {
       vault.outcome = 'failed';
       const again = await payByCard({ run, vault, order: order(), domain: 'shop.example', submit: async () => undefined });
       assert.equal(again.kind, 'failed');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('records the transaction before the store pay button is clicked', async () => {
+    const { run, context } = await pageWith(CARD_FORM);
+    const vault = new FakeVault();
+    const events: string[] = [];
+    try {
+      const result = await payByCard({
+        run,
+        vault,
+        order: order(),
+        domain: 'shop.example',
+        onTransaction: (id) => {
+          events.push(`tx:${id}`);
+        },
+        submit: async () => {
+          events.push('submit');
+        },
+      });
+      assert.equal(result.kind, 'paid');
+      assert.deepEqual(events, ['tx:vtx_1', 'submit']);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('reports a throw after the pay button as an unknown outcome, never nothing charged', async () => {
+    const { run, context } = await pageWith(CARD_FORM);
+    const vault = new FakeVault();
+    vault.statusThrows = true;
+    let submitted = 0;
+    try {
+      await assert.rejects(
+        () => payByCard({
+          run,
+          vault,
+          order: order(),
+          domain: 'shop.example',
+          submit: async () => {
+            submitted += 1;
+          },
+        }),
+        (error: Error & { code?: string; details?: Record<string, unknown> }) =>
+          error.code === 'outcome_unknown'
+          && error.details?.transaction_id === 'vtx_1'
+          && error.details?.may_have_charged === true,
+      );
+      assert.equal(submitted, 1);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('keeps a throw before the pay button as the error it was', async () => {
+    const { run, context } = await pageWith(CARD_FORM);
+    const vault = new FakeVault();
+    vault.placeholderThrows = true;
+    let submitted = 0;
+    try {
+      // No card ever reached the store, so a failed mint is not an unknown charge.
+      await assert.rejects(
+        () => payByCard({
+          run,
+          vault,
+          order: order(),
+          domain: 'shop.example',
+          submit: async () => {
+            submitted += 1;
+          },
+        }),
+        (error: Error & { code?: string }) => error.message === 'card mint failed' && error.code !== 'outcome_unknown',
+      );
+      assert.equal(submitted, 0);
     } finally {
       await context.close();
     }

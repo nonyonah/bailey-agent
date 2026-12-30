@@ -439,7 +439,15 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
   let crossmintAdapter: CrossmintAdapter | null = null;
   // Genesis is handoff-only: its card is paid on Genesis's own payment page, never
   // with the vault card, so the cinema adapter takes no Crossmint checkout.
-  registry.register(new CinemaAdapter({ provider }));
+  // Genesis adds a flat booking fee at its review basket: the adapter carries it
+  // in the quote so the approved total is what the basket asks for. The default
+  // is what the branches stated when it was measured; an operator overrides it
+  // with COMMERCE_GENESIS_BOOKING_FEE when Genesis changes it.
+  const genesisBookingFee = String(env.COMMERCE_GENESIS_BOOKING_FEE ?? '').trim();
+  if (genesisBookingFee !== '' && !/^\d+(\.\d{1,2})?$/.test(genesisBookingFee)) {
+    throw new Error('COMMERCE_GENESIS_BOOKING_FEE must be a naira amount like 200.00');
+  }
+  registry.register(new CinemaAdapter({ provider, ...(genesisBookingFee === '' ? {} : { genesisBookingFee }) }));
   // Hotels, flights and the rest of travel are opencommerce. Booking.com is not used.
   // Flights stay there until a Wakanow API key arrives.
   // The page adapter is not registered: its search never returned a fare, and a

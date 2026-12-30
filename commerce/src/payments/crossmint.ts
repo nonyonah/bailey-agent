@@ -685,6 +685,30 @@ export class CrossmintVault implements CardVault {
     return this.#prepared(intent, purchase.passkeyApproved === true, purchase.total);
   }
 
+  /**
+   * Re-adopt an order intent an earlier process created for this order, so a
+   * restart resumes the same allowance instead of minting a second one.
+   */
+  adoptIntent(input: {
+    readonly userRefHash: string;
+    readonly orderIntentId: string;
+    readonly expected: Money;
+    readonly passkeyApproved: boolean;
+    readonly idempotencyKey?: string;
+  }): void {
+    this.#remember(input.orderIntentId, input.userRefHash);
+    this.#rememberExpected(input.orderIntentId, input.expected);
+    if (input.passkeyApproved) this.#rememberFallback(input.orderIntentId);
+    else this.#approvedFallback.delete(input.orderIntentId);
+    if (input.idempotencyKey) {
+      this.#intents.set(input.idempotencyKey, input.orderIntentId);
+      if (this.#intents.size > 500) {
+        const oldest = this.#intents.keys().next().value;
+        if (oldest !== undefined) this.#intents.delete(oldest);
+      }
+    }
+  }
+
   /** Whether this intent can charge an order the person already approved with their passkey. */
   railReadyForApprovedOrder(intent: CrossmintOrderIntent): boolean {
     return cardRailReady(intent, { passkeyApproved: true, encryptedCard: this.#privateKey !== null });
@@ -772,10 +796,18 @@ export class CrossmintVault implements CardVault {
         // reporting a partial or foreign charge as this order paid.
         const expected = this.#expected.get(orderIntentId);
         if (expected === undefined) return 'unknown';
-        return intentPaidInFull(intent, expected) ? 'paid' : 'pending';
+        if (intentPaidInFull(intent, expected)) {
+          // The allowance is spent: it can no longer charge anything else.
+          this.#approvedFallback.delete(orderIntentId);
+          return 'paid';
+        }
+        return 'pending';
       }
       if (charge !== null && charge.reserved > 0) return 'pending';
-      if (intent.status === 'expired' || intent.status === 'cancelled') return 'failed';
+      if (intent.status === 'expired' || intent.status === 'cancelled') {
+        this.#approvedFallback.delete(orderIntentId);
+        return 'failed';
+      }
       if (intent.status === 'active') return 'pending';
       return 'unknown';
     } catch {

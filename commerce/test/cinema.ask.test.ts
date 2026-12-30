@@ -459,6 +459,35 @@ describe('cinema quote', () => {
     assert.equal(JSON.stringify(publicTerms).includes('http'), false);
   });
 
+  it('carries a changed Genesis booking fee through the quote total', async () => {
+    const cinema = new CinemaAdapter({
+      now: () => 1_700_000_000_000,
+      genesisBookingFee: '350.00',
+      genesisQuote: async () => ({
+        perfcode: '16406',
+        bookUrl: 'https://genesiscinemas.com/lekki-purple/booknow/16406/',
+        tickets: [{ name: 'GC DELUXE', naira: '12000.00', code: '7YJ' }],
+      }),
+    });
+    const terms = await cinema.quote(
+      {
+        itemId: 'cinema:genesis:lekki-purple',
+        quantity: 1,
+        mode: 'handoff',
+        delivery,
+        paymentMethod: 'card',
+        showing: { film: 'HEXED', date: '2026-12-25', time: '09:30', tickets: 2, ticketType: 'GC DELUXE', snack: 'none' },
+        guest: { name: 'Ada Okonkwo', firstName: 'Ada', lastName: 'Okonkwo', email: 'ada@example.com', phone: '+2348012345678' },
+      },
+      context,
+    );
+    // The fee Genesis charges is its own; the quote carries the configured one so
+    // the approved total is what the basket asks for.
+    assert.equal(terms.subtotal.units, 2_400_000);
+    assert.deepEqual(terms.fees.other, [{ currency: 'NGN', units: 35_000 }]);
+    assert.equal(terms.total.units, 2_435_000);
+  });
+
   it('offers Genesis card only: a bank transfer asks for card instead', async () => {
     const cinema = new CinemaAdapter({
       now: () => 1_700_000_000_000,

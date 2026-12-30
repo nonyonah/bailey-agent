@@ -1061,6 +1061,99 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
       await fixture.close();
     }
   });
+
+  it('asks the network to verify when the order passkey approval is old, never charging on the encrypted-card fallback', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const jwk = crossmintEncryptionPublicKey(pem);
+    const key = await crypto.subtle.importKey(
+      'jwk',
+      { kty: jwk.kty, n: jwk.n, e: jwk.e, alg: 'RSA-OAEP-256', ext: true },
+      { name: 'RSA-OAEP', hash: 'SHA-256' },
+      false,
+      ['encrypt'],
+    );
+    const jwe = await new CompactEncrypt(new TextEncoder().encode(JSON.stringify(CROSSMINT_CARD)))
+      .setProtectedHeader({ alg: 'RSA-OAEP-256', enc: 'A256GCM', typ: 'JWE' })
+      .encrypt(key);
+    const fixture = await crossmintFixture({ pendingNetwork: true, encryptedJwe: jwe });
+    const directory = await mkdtemp(path.join(tmpdir(), 'commerce-cinema-crossmint-'));
+    const db = new Store(path.join(directory, 'cinema.db'));
+    const developer = await db.registerDeveloper({ name: 'Cinema', testMode: true });
+    const developerId = developer.id;
+    const apiKey = developer.apiKey;
+    const filled: Array<[string, string]> = [];
+    const opened: string[] = [];
+    const audits: string[] = [];
+    const run = fakeNombaRun(filled, opened, audits);
+    const provider: BrowserProvider = { run: async (_context, work) => work(run) };
+    const registry = new AdapterRegistry();
+    registry.register(new CinemaAdapter({
+      provider,
+      showtime: async () => SHOWTIME,
+      booking: async () => ({ bookingId: 'bk_1', paymentUrl: 'https://checkout.nomba.com/pay/abc12345' }),
+    }));
+    const server = createApiServer({
+      store: db,
+      registry,
+      userSalt,
+      approvalSecret,
+      reviewBaseUrl: 'https://review.bailey.test/approve',
+      caps: () => caps,
+      vault: crossmintVault(fixture.origin, pem),
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const call = async (route: string, body?: Record<string, unknown>) => {
+      const response = await fetch(`${base}${route}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      return { status: response.status, body: (await response.json()) as Record<string, any> };
+    };
+    try {
+      const quoteId = `qte_${'d'.repeat(24)}`;
+      await db.rememberQuote(developerId, quoteId, termsFor('card'));
+      const created = await call('/v1/orders', {
+        quote_id: quoteId,
+        idempotency_key: 'crossmint-cinema-stale-1',
+        max_spend: { amount: '20000.00', currency: 'NGN' },
+        user_ref: USER_REF,
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      const orderId = String(created.body.order_id);
+      const stored = await db.order(developerId, orderId);
+      // The passkey approval is real but older than the window it may stand in
+      // for the card network's own verification.
+      await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+        approval: { challengeId: 'test_approval', verifiedAt: Date.now() - 35 * 60_000, termsHash: stored.termsHash },
+      });
+      const started = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
+      assert.equal(started.status, 200, JSON.stringify(started.body));
+      let read = started;
+      for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        read = await call(`/v1/orders/${orderId}/pay-card`);
+      }
+      assert.equal(read.body.status, 'pending', JSON.stringify(read.body));
+      assert.match(String(read.body.approval_url), /\/crossmint\/verify\?/);
+      assert.match(String(read.body.approval_url), /intent=oi_1/);
+      assert.equal(
+        fixture.calls.some((call_) => call_.path === '/order-intents/oi_1/credentials'),
+        false,
+        'no encrypted card is minted on an old approval',
+      );
+      assert.deepEqual(filled, []);
+      const placed = await db.order(developerId, orderId);
+      assert.equal(placed.status, 'awaiting_user');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await db.close();
+      await rm(directory, { recursive: true, force: true });
+      await fixture.close();
+    }
+  });
 });
 
 describe('the cinema API pays on the cinema page with consent', () => {

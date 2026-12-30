@@ -14,7 +14,7 @@ import type { Run } from '../browser/session.ts';
 import { injectCard, type InjectionReport } from '../browser/card.ts';
 import { CommerceError } from '../core/errors.ts';
 import { formatMoney, type Money } from '../core/money.ts';
-import { approvalCovers } from '../core/order.ts';
+import { approvalCovers, approvalFresh } from '../core/order.ts';
 import type { StoredOrder } from '../core/store.ts';
 import type { CardVault } from './vault.ts';
 
@@ -30,6 +30,12 @@ export interface CardCheckoutDeps {
   readonly maxSpend?: Money;
   /** Sleep between status reads; tests pass a no-op so no real time passes. */
   readonly wait?: (ms: number) => Promise<void>;
+  /**
+   * Called once the vault has minted the transaction and before the store's own
+   * pay button is clicked, so the caller can record which transaction may be
+   * charged even if this process dies mid-run.
+   */
+  readonly onTransaction?: (transactionId: string) => Promise<void> | void;
 }
 
 export type CardCheckoutResult =
@@ -87,12 +93,19 @@ export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutRes
       userRefHash: order.userRefHash,
       // The person's passkey approval over this exact order is the consent the
       // card is charged under; a vault need not ask them a second time. An
-      // approval for other terms is not consent for these.
-      passkeyApproved: approvalCovers(order),
+      // approval for other terms is not consent for these, and an old approval
+      // no longer stands in for the card network's own verification.
+      passkeyApproved: approvalFresh(order),
     },
     deps.maxSpend ?? order.maxSpend,
     order.id,
   );
+  try {
+    await deps.onTransaction?.(prepared.transactionId);
+  } catch {
+    // The caller still holds the transaction in memory; failing to record it
+    // must not stop a payment the person already approved.
+  }
 
   if (prepared.nextAction !== 'payment_ready') {
     await run.audit('card_handoff', { transaction: prepared.transactionId, next_action: prepared.nextAction });
@@ -101,18 +114,40 @@ export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutRes
 
   const card = await vault.placeholder(prepared.transactionId, order.total);
   const injection = await injectCard(run, card);
-  if (deps.submit) await deps.submit();
-
-  // A charge lands at the network a moment after submit: read, then re-read for a
-  // few seconds rather than calling a successful payment "pending" on the first look.
-  const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  let outcome = await vault.status(prepared.transactionId);
-  for (let attempt = 0; attempt < 5 && outcome === 'pending'; attempt += 1) {
-    await wait(2_000);
-    outcome = await vault.status(prepared.transactionId);
+  // From the moment the store's own pay button is clicked the card may be
+  // charged: a throw after that is an unknown outcome, never "nothing was
+  // charged". Only the caller can reconcile it by reading the transaction.
+  let submitted = false;
+  try {
+    if (deps.submit) {
+      submitted = true;
+      await deps.submit();
+    }
+    // A charge lands at the network a moment after submit: read, then re-read for a
+    // few seconds rather than calling a successful payment "pending" on the first look.
+    const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    let outcome = await vault.status(prepared.transactionId);
+    for (let attempt = 0; attempt < 5 && outcome === 'pending'; attempt += 1) {
+      await wait(2_000);
+      outcome = await vault.status(prepared.transactionId);
+    }
+    await run.audit('card_checkout', { transaction: prepared.transactionId, outcome });
+    if (outcome === 'paid') return { kind: 'paid', transactionId: prepared.transactionId, injection };
+    if (outcome === 'failed') return { kind: 'failed', transactionId: prepared.transactionId };
+    return { kind: 'pending', transactionId: prepared.transactionId, approvalUrl: null };
+  } catch (error) {
+    if (!submitted) throw error;
+    if (error instanceof CommerceError && error.code === 'outcome_unknown') throw error;
+    const reason = error instanceof Error ? error.message : 'the payment could not be read after it was submitted';
+    throw new CommerceError(
+      'outcome_unknown',
+      `the card was submitted to the store but the payment's outcome could not be read (${reason}); it may have been charged`,
+      {
+        transaction_id: prepared.transactionId,
+        may_have_charged: true,
+        reason,
+        ...(error instanceof CommerceError ? { cause_code: error.code, ...error.details } : {}),
+      },
+    );
   }
-  await run.audit('card_checkout', { transaction: prepared.transactionId, outcome });
-  if (outcome === 'paid') return { kind: 'paid', transactionId: prepared.transactionId, injection };
-  if (outcome === 'failed') return { kind: 'failed', transactionId: prepared.transactionId };
-  return { kind: 'pending', transactionId: prepared.transactionId, approvalUrl: null };
 }

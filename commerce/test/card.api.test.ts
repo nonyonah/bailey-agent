@@ -9,6 +9,7 @@ import { parseMoney } from '../src/core/money.ts';
 import type { AdapterRegistry } from '../src/core/merchant.ts';
 import type { MerchantAdapter } from '../src/core/merchant.ts';
 import type { CardVault } from '../src/payments/vault.ts';
+import { CommerceError } from '../src/core/errors.ts';
 
 const userSalt = 's'.repeat(32);
 const approvalSecret = 'a'.repeat(40);
@@ -575,5 +576,140 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(again.status, 200, JSON.stringify(again.body));
     assert.equal(again.body.status, 'paid');
     assert.equal(runs, 1, 'a paid order is never charged a second time');
+  });
+
+  it('keeps a submitted run whose outcome was unreadable open, and reconciles it instead of claiming nothing was charged', async () => {
+    let runs = 0;
+    const unknownAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => {
+        runs += 1;
+        throw new CommerceError('outcome_unknown', 'the card was submitted to the store but its outcome could not be read', {
+          transaction_id: 'card_unknown_1',
+          may_have_charged: true,
+        });
+      },
+    };
+    await startFresh({ adapter: unknownAdapter, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    const started = await payCard(orderId);
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    const pending = await settledCardPayment(orderId);
+    assert.equal(pending.body.status, 'pending');
+    assert.equal(pending.body.outcome_unknown, true);
+    assert.equal(pending.body.card_transaction, 'card_unknown_1');
+    assert.match(String(pending.body.next_step), /reconcile/i);
+    assert.equal((await db.order(developerId, orderId)).status, 'awaiting_user', 'an unknown outcome never fails the order');
+    // The next call reconciles from the vault: the stub reports the transaction paid.
+    const reconciled = await payCard(orderId);
+    assert.equal(reconciled.status, 200, JSON.stringify(reconciled.body));
+    assert.equal(reconciled.body.status, 'paid');
+    const paid = await db.order(developerId, orderId);
+    assert.equal(paid.status, 'paid');
+    assert.equal(paid.receipt, 'card:card_unknown_1');
+    assert.equal(runs, 1, 'reconciling reads the vault instead of charging again');
+  });
+
+  it('keeps an unconfirmed run pending, and fails it only when the vault says it failed', async () => {
+    let runs = 0;
+    let statusCalls = 0;
+    let outcome: 'pending' | 'failed' = 'pending';
+    const stuckVault: CardVault = {
+      ...vault(true),
+      status: async () => {
+        statusCalls += 1;
+        return outcome;
+      },
+    };
+    const unknownAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => {
+        runs += 1;
+        throw new CommerceError('outcome_unknown', 'the card was submitted but its outcome could not be read', {
+          transaction_id: 'card_unknown_2',
+          may_have_charged: true,
+        });
+      },
+    };
+    await startFresh({ adapter: unknownAdapter, vault: stuckVault });
+    const orderId = await placedOrder(true);
+    await payCard(orderId);
+    const pending = await settledCardPayment(orderId);
+    assert.equal(pending.body.status, 'pending');
+    assert.equal(pending.body.outcome_unknown, true);
+    // Asking again with retry reconciles first: a charge still in flight is never doubled.
+    const again = await payCard(orderId, { user_ref: 'photon:+2348000000000', retry: true });
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(again.body.status, 'pending');
+    assert.equal(again.body.outcome_unknown, true);
+    assert.equal(runs, 1, 'a charge still in flight is never doubled');
+    assert.ok(statusCalls >= 1, 'the ask read the vault again');
+    // The vault finally reports the transaction failed: nothing was charged.
+    outcome = 'failed';
+    const failed = await payCard(orderId, { user_ref: 'photon:+2348000000000', retry: true });
+    assert.equal(failed.status, 200, JSON.stringify(failed.body));
+    assert.equal(failed.body.status, 'failed');
+    assert.match(String(failed.body.next_step), /fresh order/i);
+    const order = await db.order(developerId, orderId);
+    assert.equal(order.status, 'failed');
+    assert.equal(order.receipt, null);
+    assert.equal(runs, 1, 'the failed reconcile never starts another run');
+  });
+
+  it('reconciles a run a restarted process left as paying, and reads the run back from the order', async () => {
+    let runs = 0;
+    const counting: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => {
+        runs += 1;
+        return { kind: 'paid', transactionId: 'card_restart', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } };
+      },
+    };
+    await startFresh({ adapter: counting, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    // The order records a run that was mid-payment when its process died.
+    await db.setCardPayment(developerId, orderId, { status: 'paying', card_transaction: 'card_restart', started_at: Date.now() });
+    // A fresh server process holds no run in memory: GET reads the order's record.
+    await startFresh({ adapter: counting, vault: vault(true) });
+    const read = await readCardPayment(orderId);
+    assert.equal(read.status, 200, JSON.stringify(read.body));
+    assert.equal(read.body.status, 'pending');
+    assert.equal(read.body.outcome_unknown, true);
+    // The next pay_card reconciles it from the vault and records the charge.
+    const reconciled = await payCard(orderId);
+    assert.equal(reconciled.status, 200, JSON.stringify(reconciled.body));
+    assert.equal(reconciled.body.status, 'paid');
+    const paid = await db.order(developerId, orderId);
+    assert.equal(paid.status, 'paid');
+    assert.equal(paid.receipt, 'card:card_restart');
+    assert.equal(runs, 0, 'the interrupted run is reconciled, not re-run');
+  });
+
+  it('reads a pending run back from the order after a restart', async () => {
+    let runs = 0;
+    const pendingAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      payByCard: async () => {
+        runs += 1;
+        return { kind: 'pending', transactionId: 'card_pending_1', approvalUrl: 'https://vault.test/approve/card_pending_1' };
+      },
+    };
+    await startFresh({ adapter: pendingAdapter, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    await payCard(orderId);
+    const pending = await settledCardPayment(orderId);
+    assert.equal(pending.body.status, 'pending');
+    assert.equal(pending.body.card_transaction, 'card_pending_1');
+    // A fresh process answers the run the order recorded rather than starting another.
+    await startFresh({ adapter: pendingAdapter, vault: vault(true) });
+    const read = await readCardPayment(orderId);
+    assert.equal(read.status, 200, JSON.stringify(read.body));
+    assert.equal(read.body.status, 'pending');
+    assert.equal(read.body.card_transaction, 'card_pending_1');
+    const again = await payCard(orderId);
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(again.body.status, 'pending');
+    assert.equal(again.body.approval_url, 'https://vault.test/approve/card_pending_1');
+    assert.equal(runs, 1, 'the recorded pending run is answered, not started again');
   });
 });

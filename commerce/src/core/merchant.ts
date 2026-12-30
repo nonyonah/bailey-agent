@@ -360,7 +360,8 @@ export interface MerchantAdapter {
    */
   payByCard?(order: import('./store.ts').StoredOrder, context: MerchantContext,
               vault: import('../payments/vault.ts').CardVault,
-              item?: { id: string; quantity: number }, terms?: QuoteTerms):
+              item?: { id: string; quantity: number }, terms?: QuoteTerms,
+              hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void }):
     Promise<import('../payments/cardcheckout.ts').CardCheckoutResult>;
   /**
    * Optional: true when the merchant's own payment page is handed to the person

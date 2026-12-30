@@ -160,3 +160,21 @@ export const CUSTOMER_VISIBLE_STATUSES: readonly OrderStatus[] = ORDER_STATUSES;
 export function approvalCovers(order: { readonly approval: Approval | null; readonly termsHash: string }): boolean {
   return order.approval !== null && order.approval.termsHash === order.termsHash;
 }
+
+/** How long a passkey approval may stand in for a card network's own consent. */
+export const CARD_CONSENT_MS = 30 * 60_000;
+
+/**
+ * Whether an order carries an approval for its exact terms that is still fresh.
+ * A passkey approval lets the encrypted-card rail skip the card network's own
+ * verification step, so it only stands for a limited time after it was given;
+ * an approval for other terms is never consent, however recent.
+ */
+export function approvalFresh(
+  order: { readonly approval: Approval | null; readonly termsHash: string },
+  now = Date.now(),
+): boolean {
+  if (!approvalCovers(order)) return false;
+  const verifiedAt = order.approval?.verifiedAt ?? 0;
+  return now - verifiedAt <= CARD_CONSENT_MS;
+}
