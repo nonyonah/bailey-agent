@@ -5774,7 +5774,7 @@ export function createApiServer(options: ApiOptions) {
             ...(selfPays && result.kind === 'pending'
               ? {
                   next_step: handoffPage !== undefined
-                    ? 'Send payment_url to the person as a message of its own: they pay on Genesis’s own payment page by card. Nothing is paid until they do; do not say it is paid until the order says paid.'
+                    ? 'Send payment_url to the person as a message of its own: they pay on Genesis’s own payment page by card. Nothing is paid until they do; do not say it is paid until the order says paid. Watch it with observe_order (POST /v1/orders/:id/observe): it reads the same page and moves the order to paid or failed when the store says so.'
                     : vaultApprovalLink
                       ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call pay_card with this order id again to pay the cinema. Nothing is paid before that.'
                       : typeof result.approvalUrl === 'string' && result.approvalUrl !== ''
@@ -6081,6 +6081,7 @@ export function createApiServer(options: ApiOptions) {
               userRefHash: order.userRefHash,
               orderId: order.id,
               termsHash: order.termsHash,
+              approvedTotal: order.total,
               // The person's signed consent to this exact order's total: a store
               // whose card rail would otherwise ask for its own verification does
               // not ask the person again while the consent covers the total.
@@ -6162,6 +6163,43 @@ export function createApiServer(options: ApiOptions) {
           const verificationUrl = detailVerificationUrl ?? (orderIntentId !== null && crossmintVault !== null
             ? crossmintVerifyLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash: order.userRefHash, orderIntentId, now: at }).url
             : null);
+          // The store's checkout states a different total than the person approved:
+          // the caps are re-checked and the new total is recorded (so the old
+          // approval no longer covers the order), and nothing is charged until the
+          // person approves the new total themselves.
+          if (error instanceof CommerceError && error.code === 'approval_changed' && typeof error.details.total === 'object' && error.details.total !== null) {
+            const observed = error.details.total as Money;
+            if (observed.currency !== order.total.currency) throw error;
+            const priced = await repriceOrder(await capsFor(order.userRefHash), developer.id, order, observed, terms, at);
+            if (!priced.ok) {
+              await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at, reason: priced.message }).catch(() => null);
+              Object.assign(entry, {
+                status: 'failed',
+                reason: priced.message,
+                next_step: `${priced.message[0]?.toUpperCase() ?? ''}${priced.message.slice(1)}. Nothing was charged.`,
+              });
+              await rememberVaultPayment(developer.id, id, entry);
+              send(response, 200, { order_id: id, ...entry });
+              return;
+            }
+            const fresh = await store.order(developer.id, id).catch(() => order);
+            const approval = await pendingOrderApproval(fresh, originOf(request));
+            const shown = `${formatMoney(observed)} ${observed.currency}`;
+            const approvedShown = `${formatMoney(order.total)} ${order.total.currency}`;
+            Object.assign(entry, {
+              status: 'awaiting_approval',
+              approval_url: approval?.url ?? null,
+              approval_expires_at: approval?.expires_at ?? null,
+              ...(approval === null ? {} : { approval_required: true }),
+              reason: error.message,
+              next_step: approval === null
+                ? `The store’s checkout states ${shown}, not the ${approvedShown} the person approved. Nothing has been charged; ask the person to approve the new total before paying again.`
+                : `The store’s checkout states ${shown}, not the ${approvedShown} the person approved. Send them the order’s approval link as a message of its own so they approve the new total, then call pay_with_vault with this order id again; nothing has been charged.`,
+            });
+            await rememberVaultPayment(developer.id, id, entry);
+            send(response, 200, { order_id: id, ...entry });
+            return;
+          }
           // The store's checkout asked for details it does not have yet (a billing
           // form that appears after the payment request): a wait on the person, not
           // a failure. The order stays open and the same checkout run keeps the

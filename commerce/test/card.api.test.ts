@@ -481,6 +481,45 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(await db.claimOrderLease(orderId, 'pay_vault', 120_000, Date.now(), 'second'), true, 'the lease is released when the call answers');
   });
 
+  it('asks for the person’s approval again when the store’s checkout states a new total, never charging the old approval', async () => {
+    const current = parseMoney('6800.00', 'NGN');
+    let starts = 0;
+    const repricingAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      startOrder: async (request) => {
+        starts += 1;
+        if (request.approvedTotal !== undefined && request.approvedTotal.units !== current.units) {
+          throw new CommerceError('approval_changed', 'the store’s checkout states a new total', { total: current, approved: request.approvedTotal });
+        }
+        return { merchantOrderId: 'vault_repriced', url: 'https://www.chowdeck.com/checkout/' };
+      },
+    };
+    await startFresh({ adapter: repricingAdapter, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    const asked = await payVault(orderId);
+    assert.equal(asked.status, 200, JSON.stringify(asked.body));
+    assert.equal(asked.body.status, 'awaiting_approval');
+    assert.equal(asked.body.approval_required, true);
+    assert.match(String(asked.body.approval_url), /\/approve\?order=/);
+    const repriced = await db.order(developerId, orderId);
+    assert.equal(repriced.total.units, 680000, 'the order follows the store’s new total');
+    assert.equal(repriced.status, 'awaiting_user');
+    assert.notEqual(repriced.approval?.termsHash, repriced.termsHash, 'the old approval no longer covers the new total');
+    assert.equal(repriced.receipt, null);
+    assert.equal(starts, 1, 'nothing was placed on the old approval');
+    // The person approves the new total: the same call pays the order.
+    await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+      approval: { challengeId: 'chl_repriced', verifiedAt: Date.now(), termsHash: repriced.termsHash },
+    });
+    const paid = await payVault(orderId);
+    assert.equal(paid.status, 200, JSON.stringify(paid.body));
+    assert.equal(paid.body.status, 'paid');
+    assert.equal(starts, 2);
+    const done = await db.order(developerId, orderId);
+    assert.equal(done.status, 'placed');
+    assert.equal(done.receipt, 'vault:vault_repriced');
+  });
+
   it('stops a card run that lost its lease before anything is submitted', async () => {
     let submitted = false;
     const hookAdapter: MerchantAdapter = {

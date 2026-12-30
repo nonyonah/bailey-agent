@@ -917,6 +917,41 @@ describe('CrossmintVault', () => {
     }
   });
 
+  it('treats a hosted checkout’s order intent as payable through the encrypted-card rail without a key', async () => {
+    const rails = [
+      { rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] },
+      { rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] },
+    ];
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent({ rails }));
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        json(response, 200, intent({ rails }));
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      // Agent Checkouts pays with the order intent itself and uses the
+      // encrypted-card rail inside Crossmint's vault: no key of ours, no second
+      // card-network approval.
+      const checkout = await vaultFor(server.origin).prepare(
+        { ...purchase, checkout: true },
+        moneyFromUnits(5000, 'USD'),
+        'order_1',
+      );
+      assert.deepEqual(checkout, { transactionId: 'oi_1', nextAction: 'payment_ready' });
+      // Filling the card into a store's own page still needs the key (or the
+      // network's own verification).
+      const fill = await vaultFor(server.origin).prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_2');
+      assert.equal(fill.nextAction, 'verification_required');
+    } finally {
+      await server.close();
+    }
+  });
+
   it('never replaces a card allowance that already has a charge or a payment in flight', async () => {
     let current = intent();
     let created = 0;

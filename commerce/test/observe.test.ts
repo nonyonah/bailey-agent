@@ -15,6 +15,7 @@ import { AdapterRegistry } from '../src/core/merchant.ts';
 import { parseMoney } from '../src/core/money.ts';
 import { Worker } from '../src/jobs/worker.ts';
 import { observeBrowserOrder, observationIntervalMs } from '../src/jobs/observe.ts';
+import { readStatusText } from '../src/merchants/browser/order-status.ts';
 import type { BrowserProvider, RunContext } from '../src/browser/session.ts';
 
 const userSalt = 'o'.repeat(32);
@@ -33,14 +34,19 @@ const caps = {
  */
 class PageProvider implements BrowserProvider {
   text = 'Thank you for your order';
+  /** What the page's iframes say, one entry per frame (a store's checkout lives in one). */
+  frames: string[] = [];
   url = 'https://shop.example/orders/1008';
   opens: string[] = [];
   audits: unknown[] = [];
+  allowlists: Array<readonly string[]> = [];
 
-  async run<T>(_context: RunContext, work: (run: any) => Promise<T>): Promise<T> {
+  async run<T>(context: RunContext, work: (run: any) => Promise<T>): Promise<T> {
     const self = this;
+    self.allowlists.push(context.allowlist);
     const page = {
       locator: () => ({ innerText: async () => self.text }),
+      frames: () => self.frames.map((text) => ({ locator: () => ({ innerText: async () => text }) })),
       url: () => self.url,
     };
     const run = {
@@ -106,6 +112,8 @@ describe('how often a page is worth reading', () => {
   it('looks sooner while the person may still be paying', () => {
     assert.equal(observationIntervalMs('awaiting_user'), 30 * minute);
     assert.equal(observationIntervalMs('awaiting_user', 'https://checkout.nomba.com/checkout/abc'), 15_000);
+    assert.equal(observationIntervalMs('awaiting_user', 'https://genesiscinemas.com/internet-ticketing/book', true), 15_000, 'a page handed to the person is read every 15 seconds');
+    assert.equal(observationIntervalMs('awaiting_user', null, true), 15_000);
     assert.equal(observationIntervalMs('paid'), 60 * minute);
     assert.equal(observationIntervalMs('placed'), 60 * minute);
   });
@@ -131,6 +139,15 @@ describe('which orders are due a look', () => {
 
     const later = await store.ordersToObserve({ now: at + 31 * minute });
     assert.ok(later.some((entry) => entry.orderId === fresh.id), 'past the half hour, look again');
+  });
+
+  it('looks every fifteen seconds at an order handed a page to pay on', async () => {
+    const handed = await browserOrder();
+    await store.setCardPayment(developerId, handed.id, { status: 'pending', handed_off: true, payment_url: 'https://genesiscinemas.com/internet-ticketing/pay' });
+    const at = Date.now();
+    await store.markOrderObserved(handed.id, at);
+    const soon = await store.ordersToObserve({ now: at + 16_000 });
+    assert.ok(soon.some((entry) => entry.orderId === handed.id), 'a handed-off order is read again within seconds, not half an hour');
   });
 
   it('passes over an order with no page to read', async () => {
@@ -168,10 +185,35 @@ describe('reading the store page for an order', () => {
       now: Date.now(),
     });
 
-    assert.deepEqual(result.advanced, ['paid']);
-    assert.equal(result.order.status, 'paid');
+    // The store's own number was already on the order: a page that says paid
+    // places it in the same look.
+    assert.deepEqual(result.advanced, ['paid', 'placed']);
+    assert.equal(result.order.status, 'placed');
     assert.equal(provider.opens[0], order.statusUrl);
     assert.equal((await store.order(developerId, order.id)).observedAt !== null, true, 'the look is stamped');
+  });
+
+  it('recognizes the ways a store says the payment went through or failed', () => {
+    assert.equal(readStatusText('Payment Successful').paid, true);
+    assert.equal(readStatusText('Transaction successful').paid, true);
+    assert.equal(readStatusText('Your booking is confirmed').placed, true);
+    const declined = readStatusText('Your card was declined. Payment was not successful.');
+    assert.equal(declined.unsuccessful, true);
+    assert.equal(declined.paid, false);
+  });
+
+  it('reads the store’s checkout inside its frame and settles a handed-off booking', async () => {
+    const provider = new PageProvider();
+    provider.text = 'Genesis Cinemas — Booking';
+    provider.frames = ['Payment Successful. Your booking is confirmed. Reference GEN123456'];
+    const order = await browserOrder({ statusUrl: 'https://genesiscinemas.com/internet-ticketing/book' });
+    const result = await observeBrowserOrder({ store, provider, developerId, order, now: Date.now() });
+    assert.deepEqual(result.advanced, ['paid', 'placed']);
+    assert.equal(result.order.status, 'placed');
+    assert.equal(result.observed.unsuccessful, false);
+    const allowed = provider.allowlists[0] ?? [];
+    assert.ok(allowed.includes('genesiscinemas.com'), 'the store’s own site is allowed');
+    assert.ok(allowed.includes('internet-ticketing.com'), 'the booking engine the page embeds is allowed');
   });
 
   it('moves two steps in one look when the page says paid and accepted', async () => {
@@ -226,8 +268,8 @@ describe('reading the store page for an order', () => {
       now: Date.now(),
       readPayment: async () => ({ verdict: 'paid', evidence: 'Nomba said PAYMENT SUCCESSFUL.' }),
     });
-    assert.deepEqual(result.advanced, ['paid']);
-    assert.equal(result.order.status, 'paid');
+    assert.deepEqual(result.advanced, ['paid', 'placed']);
+    assert.equal(result.order.status, 'placed');
     assert.equal(result.observed.unsuccessful, false);
   });
 
@@ -280,7 +322,7 @@ describe('the worker reading pages on its own', () => {
     const report = await worker.tick();
 
     assert.ok(report.observed >= 1);
-    assert.equal((await store.order(developerId, order.id)).status, 'paid');
+    assert.equal((await store.order(developerId, order.id)).status, 'placed');
     const queued = await store.pendingDeliveries(Date.now() + 1, 50);
     assert.ok(queued.some((delivery) => delivery.payload.includes(order.id)), 'the developer hears about it');
   });

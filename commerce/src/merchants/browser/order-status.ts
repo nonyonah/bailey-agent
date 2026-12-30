@@ -29,11 +29,11 @@ export interface ObservedOrder {
   readonly evidence: string;
 }
 
-const PAID = /\bpaid\b|payment (?:received|confirmed|complete)|fully paid/i;
-const PLACED = /\border (?:received|confirmed|confirmed|placed|accepted)\b|thank you for your order|we(?:'ve| have) received your order/i;
+const PAID = /\bpaid\b|\bpayment (?:was |is )?(?:received|confirmed|complete|completed|successful|successfully|succeeded|success|approved)\b|\btransaction (?:was |is )?(?:successful|successfully|complete|completed|approved)\b|\bfully paid\b|\bpaid in full\b|\bamount paid\b|\bsuccessfully paid\b|\bpaid successfully\b/i;
+const PLACED = /\border (?:was |is |has been )?(?:received|confirmed|placed|accepted|complete|completed)\b|\bthank you for your order\b|\bwe(?:'ve| have) received your order\b|\bbooking (?:was |is |has been )?(?:confirmed|complete|completed|successful)\b|\breservation (?:was |is |has been )?confirmed\b|\border confirmation\b/i;
 const SHIPPED = /\bshipped\b|\bfulfilled\b|\bdispatched\b|out for delivery|in transit|on the way/i;
 const DELIVERED = /\bdelivered\b/i;
-const FAILED = /\b(payment failed|failed payment|transaction failed|payment unsuccessful|unsuccessful|payment declined|payment cancelled|payment canceled)\b/i;
+const FAILED = /\bpayment (?:failed|declined|unsuccessful|not successful|cancelled|canceled|rejected|error)\b|\btransaction (?:failed|declined|unsuccessful|cancelled|canceled|rejected|error)\b|\bfailed payment\b|\b(?:payment|transaction|card|charge) (?:was |has been )?declined\b|\binsufficient funds?\b|\b(?:payment|transaction) (?:could not|was not|wasn't) (?:be )?(?:completed|processed|successful)\b|\bunsuccessful\b/i;
 
 /** A waybill, in the shapes Nigerian couriers print them. */
 const TRACKING = [
@@ -58,9 +58,30 @@ export function readStatusText(text: string): ObservedOrder {
   };
 }
 
+/** The site a host belongs to, so another subdomain of the same store is the same site. */
+function siteOf(host: string): string {
+  const labels = host.toLowerCase().split('.').filter((label) => label !== '');
+  if (labels.length <= 2) return host.toLowerCase();
+  const secondLevel = labels[labels.length - 2] ?? '';
+  const third = labels[labels.length - 3] ?? '';
+  if (['co', 'com', 'org', 'net', 'gov', 'ac'].includes(secondLevel) && third !== '' && labels.length >= 3) {
+    return labels.slice(-3).join('.');
+  }
+  return labels.slice(-2).join('.');
+}
+
 /**
- * Open the store's order page and read it. The run is scoped to that one host and
- * carries no session of ours: the link is its own credential.
+ * Checkout and booking engines a store's own page embeds, allowed alongside the
+ * page's own site so the embedded step can render and be read.
+ */
+const PAGE_EMBEDS: Readonly<Record<string, readonly string[]>> = {
+  'genesiscinemas.com': ['internet-ticketing.com', 'taposapp.com'],
+};
+
+/**
+ * Open the store's order page and read it. The run is scoped to that store's own
+ * site (and the checkout engine its page embeds) and carries no session of ours:
+ * the link is its own credential.
  */
 export async function observeOrderPage(input: {
   provider: BrowserProvider;
@@ -75,11 +96,22 @@ export async function observeOrderPage(input: {
   } catch {
     throw new CommerceError('invalid_input', 'an order status link must be a URL');
   }
+  const site = siteOf(host);
+  const allowlist = [...new Set([host, site, ...(PAGE_EMBEDS[site] ?? [])])];
   return input.provider.run(
-    { userId: input.userId, city: input.city, device: input.device, allowlist: [host] },
+    { userId: input.userId, city: input.city, device: input.device, allowlist },
     async (run) => {
       await run.open(input.url);
-      const text = await run.page.locator('body').innerText().catch(() => '');
+      // A store's checkout (Genesis's booking flow, for one) lives in an iframe:
+      // the page's own body says little, and the frame says whether it was paid.
+      const body = await run.page.locator('body').innerText().catch(() => '');
+      const frames = typeof run.page.frames === 'function' ? run.page.frames() : [];
+      const frameTexts: string[] = [];
+      for (const frame of frames) {
+        const text = await frame.locator('body').innerText().catch(() => '');
+        if (text.trim() !== '') frameTexts.push(text);
+      }
+      const text = [body, ...frameTexts].join(' ');
       const observed = readStatusText(text);
       await run.audit('order_observed', {
         url: input.url,

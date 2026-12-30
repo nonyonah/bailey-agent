@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CrossmintProvider,
   OrderIntentVerification,
   type OrderIntentVerificationProps,
 } from "@crossmint/client-sdk-react-ui";
-import { FlowCard, FlowDone, FlowProblem } from "@/flow/parts";
+import { FlowButton, FlowButtons, FlowCard, FlowDone, FlowProblem } from "@/flow/parts";
 import { FlowShell } from "@/flow/shell";
 import { explainVault } from "@/lib/crossmint";
 
@@ -15,10 +15,28 @@ import { explainVault } from "@/lib/crossmint";
  * or the bank's own step — over the exact amount and merchant Bailey asked for.
  * Nothing is charged on this page: approving the allowance lets the order be
  * paid, and the person tells Bailey when it is done.
+ *
+ * The card network can take a few seconds to mark its rail active after its own
+ * step finishes, so the page reads the allowance back and only says approved
+ * once the rail really is active. An error after the step finished may still
+ * mean the approval landed: the allowance is read again before it is reported.
  */
-type Stage = "loading" | "closed" | "verify" | "done";
+type Stage = "loading" | "closed" | "verify" | "confirming" | "unconfirmed" | "done";
 
 type OrderIntent = OrderIntentVerificationProps["orderIntent"];
+type Rail = { rail?: string; status?: string };
+
+const railsOf = (intent: OrderIntent | null | undefined): Rail[] => {
+  const rails = (intent as { rails?: unknown } | null | undefined)?.rails;
+  return Array.isArray(rails) ? (rails as Rail[]) : [];
+};
+
+/** Whether the card network's own rail has become active. */
+const networkApproved = (intent: OrderIntent | null | undefined): boolean =>
+  railsOf(intent).some((rail) => rail.rail === "agentic-token" && rail.status === "active");
+
+const CONFIRM_ATTEMPTS = 20;
+const CONFIRM_DELAY_MS = 1_500;
 
 export function CrossmintVerifyPage() {
   const params = new URLSearchParams(window.location.search);
@@ -30,14 +48,49 @@ export function CrossmintVerifyPage() {
   const [stage, setStage] = useState<Stage>("loading");
   const [problem, setProblem] = useState<string | null>(null);
   const [session, setSession] = useState<{ clientKey: string; jwt: string; orderIntent: OrderIntent; jwksUrl?: string } | null>(null);
+  const alive = useRef(true);
+
+  const readIntent = useCallback(async (): Promise<OrderIntent | null> => {
+    try {
+      const response = await fetch(
+        `/crossmint/order-intents/${encodeURIComponent(intentId)}?${query}`,
+        { headers: { accept: "application/json" } },
+      );
+      const body = (await response.json().catch(() => ({}))) as { order_intent?: OrderIntent };
+      return response.ok && body.order_intent ? body.order_intent : null;
+    } catch {
+      return null;
+    }
+  }, [intentId, query]);
+
+  /** Wait for the card network's own record to show its rail active. */
+  const confirm = useCallback(async () => {
+    setStage("confirming");
+    for (let attempt = 0; attempt < CONFIRM_ATTEMPTS; attempt += 1) {
+      const intent = await readIntent();
+      if (!alive.current) return;
+      if (networkApproved(intent)) {
+        setProblem(null);
+        setStage("done");
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, CONFIRM_DELAY_MS));
+      if (!alive.current) return;
+    }
+    setStage("unconfirmed");
+  }, [readIntent]);
 
   useEffect(() => {
+    alive.current = true;
     document.title = "Approve a card payment with Bailey";
     const robots = document.createElement("meta");
     robots.name = "robots";
     robots.content = "noindex";
     document.head.append(robots);
-    return () => robots.remove();
+    return () => {
+      alive.current = false;
+      robots.remove();
+    };
   }, []);
 
   useEffect(() => {
@@ -64,6 +117,12 @@ export function CrossmintVerifyPage() {
         if (!response.ok || !body.order_intent || !body.client_key || !body.jwt) {
           setProblem(body.message ?? "This payment approval is not available right now.");
           setStage("closed");
+          return;
+        }
+        // The allowance may already be approved (the person came back to the
+        // same link): the rail is the authority, not the first answer.
+        if (networkApproved(body.order_intent)) {
+          setStage("done");
           return;
         }
         setSession({ clientKey: body.client_key, jwt: body.jwt, orderIntent: body.order_intent, ...(body.jwks_url ? { jwksUrl: body.jwks_url } : {}) });
@@ -98,15 +157,41 @@ export function CrossmintVerifyPage() {
               orderIntent={session.orderIntent}
               displayName="Bailey"
               onVerificationComplete={() => {
-                setProblem(null);
-                setStage("done");
+                void confirm();
               }}
               onVerificationError={(error) => {
-                setProblem(explainVault(error instanceof Error ? error.message : "The approval did not go through. Try again.", session.jwksUrl));
+                void (async () => {
+                  // The card network's step can finish and still report an
+                  // error here: read the allowance before saying it failed.
+                  const intent = await readIntent();
+                  if (!alive.current) return;
+                  if (networkApproved(intent)) {
+                    setProblem(null);
+                    setStage("done");
+                    return;
+                  }
+                  setProblem(explainVault(error instanceof Error ? error.message : "The approval did not go through. Try again.", session.jwksUrl));
+                })();
               }}
             />
           </CrossmintProvider>
           {problem !== null ? <FlowProblem>{problem}</FlowProblem> : null}
+        </FlowCard>
+      ) : null}
+      {stage === "confirming" ? (
+        <FlowCard
+          title="Confirming with your card network"
+          lede="One moment — checking that the allowance is active before anything is paid."
+        />
+      ) : null}
+      {stage === "unconfirmed" ? (
+        <FlowCard
+          title="Not confirmed yet"
+          lede="Your card network has not marked the allowance active yet. Wait a few seconds and check again; if it still is not approved, go back to Bailey and say so — nothing has been charged."
+        >
+          <FlowButtons>
+            <FlowButton onClick={() => void confirm()}>Check again</FlowButton>
+          </FlowButtons>
         </FlowCard>
       ) : null}
       {stage === "done" ? (
