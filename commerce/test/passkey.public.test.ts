@@ -197,7 +197,7 @@ describe('one public base URL for approval links, passkey domain and card page',
 
     // The card cannot be charged before the approval, and the refusal carries the
     // same public link rather than one on the internal host.
-    const refused = await call(`/v1/orders/${created.order_id}/pay-card`, {});
+    const refused = await call(`/v1/orders/${created.order_id}/pay-card`, { user_ref: USER_REF });
     assert.equal(refused.status, 409, JSON.stringify(refused.body));
     assert.equal(refused.body.error, 'approval_required');
     assert.equal(new URL(String(refused.body.approval_url)).host, PUBLIC_HOST);
@@ -277,7 +277,7 @@ describe('one public base URL for approval links, passkey domain and card page',
     assert.equal(after.body.approval_url, undefined);
 
     // With the approval recorded, the card pays the cinema order.
-    const started = await call(`/v1/orders/${orderId}/pay-card`, {});
+    const started = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: ORDER_REF });
     assert.equal(started.status, 200, JSON.stringify(started.body));
     let read = started;
     for (let attempt = 0; attempt < 60 && read.body.status === 'paying'; attempt += 1) {

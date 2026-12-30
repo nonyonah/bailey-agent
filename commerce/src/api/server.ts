@@ -26,7 +26,7 @@ import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import { assertNoChatSecret } from '../core/chatsecret.ts';
 import { DisabledVault, type CardVault } from '../payments/vault.ts';
-import { cardRailReady, intentCharge, intentLive, type CrossmintOrderIntent, type CrossmintSavedCard, type CrossmintVault } from '../payments/crossmint.ts';
+import { cardRailReady, intentCharge, intentLive, intentPaidInFull, type CrossmintOrderIntent, type CrossmintSavedCard, type CrossmintVault } from '../payments/crossmint.ts';
 import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { FixedRate, pinnedRate, type FxRate } from '../core/fx.ts';
@@ -76,14 +76,14 @@ import { readDeliveryAddress } from '../core/address.ts';
 import type { UcpPurchases } from '../payments/sapiom.ts';
 import { randomUUID } from 'node:crypto';
 import type { BrowserProvider } from '../browser/session.ts';
-import { APPROVAL_WINDOW_MS, Passkeys, passkeyOrigin } from '../stocks/passkeys.ts';
+import { APPROVAL_WINDOW_MS, PASSKEY_RESET_WINDOW_MS, Passkeys, passkeyOrigin } from '../stocks/passkeys.ts';
 import { normaliseTerms, termsHash, type SendTerms } from '../stocks/sendterms.ts';
 import { webAppAt, type WebApp } from './web.ts';
 import { buildSolTransfer } from '../swaps/transfer.ts';
 import { SOLANA_USDC, associatedTokenAddress } from '../swaps/spl.ts';
-import { TERMINAL_STATUSES, type OrderStatus } from '../core/order.ts';
+import { approvalCovers, TERMINAL_STATUSES, type OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
-import type { RepeatGrant, Store, StoredOrder, StoredPayment } from '../core/store.ts';
+import type { RepeatGrant, Store, StoredOrder, StoredPayment, StoredPayout } from '../core/store.ts';
 import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
 import { StoreSigninRelay, SigninRelay, signinPage, type StoreSigninMerchant } from './signin.ts';
 import { swapPage } from './swap-page.ts';
@@ -287,7 +287,31 @@ async function savedCardsFor(
   });
 }
 
-function orderView(order: StoredOrder, approvalRequired = order.status === 'awaiting_user' && order.approval === null && order.selfPays !== true, cardPayment?: Record<string, unknown>) {
+/**
+ * An order whose payment is on record: paid, or placed/shipped with the receipt
+ * that proves the payment landed. A status alone is never the evidence.
+ */
+function orderPaidOnRecord(order: StoredOrder): boolean {
+  if (order.status === 'paid') return true;
+  return (order.status === 'placed' || order.status === 'shipped') && order.receipt !== null;
+}
+
+/**
+ * A saved card is only filed for the person whose vault holds it: the vault's
+ * own list is the ownership record. A vault that cannot list its cards is
+ * skipped, and the register call itself runs as the card's owner.
+ */
+async function assertVaultOwnsCard(vault: CrossmintVault, userRefHash: string, paymentMethodId: string): Promise<void> {
+  const list = (vault as { listPaymentMethods?: (userRefHash: string) => Promise<CrossmintSavedCard[]> }).listPaymentMethods;
+  if (typeof list !== 'function') return;
+  const cards = await list.call(vault, userRefHash).catch(() => null);
+  if (cards === null) return;
+  if (!cards.some((card) => card.paymentMethodId === paymentMethodId)) {
+    throw new CommerceError('not_found', 'that card is not saved in this person’s vault; nothing was linked');
+  }
+}
+
+function orderView(order: StoredOrder, approvalRequired = order.status === 'awaiting_user' && !approvalCovers(order) && order.selfPays !== true, cardPayment?: Record<string, unknown>) {
   const cardStatus = typeof cardPayment?.status === 'string' ? cardPayment.status : undefined;
   return {
     order_id: order.id,
@@ -310,7 +334,7 @@ function orderView(order: StoredOrder, approvalRequired = order.status === 'awai
     total: asAmount(order.total),
     max_spend: asAmount(order.maxSpend),
     approval_required: approvalRequired,
-    approved: order.approval !== null,
+    approved: approvalCovers(order),
     receipt: order.receipt,
     ...(order.failureReason === null ? {} : { failure_reason: order.failureReason }),
     created_at: new Date(order.createdAt).toISOString(),
@@ -475,7 +499,7 @@ export function createApiServer(options: ApiOptions) {
    * is awaiting them and carries no approval yet, cinema orders included.
    */
   const cardApprovalNeeded = async (order: StoredOrder): Promise<boolean> => {
-    if (order.approval !== null || order.status !== 'awaiting_user') return false;
+    if (approvalCovers(order) || order.status !== 'awaiting_user') return false;
     if (order.merchant === 'konga' || order.merchant === 'jumia') return false;
     const terms = await store.quoteForOrder(order.developerId, order.quoteId).catch(() => null);
     return cardOrderFor(order, terms);
@@ -488,7 +512,7 @@ export function createApiServer(options: ApiOptions) {
    * the quote's own ninety seconds run out long before the person approves.
    */
   const pendingOrderApproval = async (order: StoredOrder, origin: string): Promise<{ url: string; expires_at: string } | null> => {
-    if (order.approval !== null || order.status !== 'awaiting_user') return null;
+    if (approvalCovers(order) || order.status !== 'awaiting_user') return null;
     if (order.merchant === 'konga' || order.merchant === 'jumia') return null;
     const terms = await store.quoteForOrder(order.developerId, order.quoteId).catch(() => null);
     if (terms === null) return null;
@@ -536,7 +560,7 @@ export function createApiServer(options: ApiOptions) {
 
   /** Refuse to charge a card for an order the person has not approved with their passkey. */
   const requireOrderApproval = (order: StoredOrder, origin: string, tool: string): void => {
-    if (order.approval !== null) return;
+    if (approvalCovers(order)) return;
     const link = orderApproveLink({
       secret: options.approvalSecret,
       origin,
@@ -1554,6 +1578,7 @@ export function createApiServer(options: ApiOptions) {
           throw new CommerceError('invalid_input', 'country_code must be the two-letter country for the card');
         }
         if (vault === null) throw new CommerceError('merchant_unsupported', 'the card vault is not configured on this deployment');
+        await assertVaultOwnsCard(vault, link.userRefHash, paymentMethodId);
         await vault.registerPaymentMethod(link.userRefHash, paymentMethodId, {
           email,
           countryCode,
@@ -1603,13 +1628,24 @@ export function createApiServer(options: ApiOptions) {
           return;
         }
         // Only a card filed for this person can be removed: the link names the
-        // person, and the card id has to be one of theirs.
-        const removed = await store.unlinkCrossmintCard(link.userRefHash, paymentMethodId);
-        if (!removed) throw new CommerceError('not_found', 'that card is not saved for this person');
+        // person, and the card id has to be one of theirs. The card is checked
+        // before the vault is asked, so a stranger's card id never reaches it.
+        const mine = await store.crossmintCards(link.userRefHash);
+        if (!mine.some((card) => card.paymentMethodId === paymentMethodId)) {
+          throw new CommerceError('not_found', 'that card is not saved for this person');
+        }
+        // Delete it from the vault first: if the vault refuses, nothing is
+        // unlinked here and the page still shows the card it holds. Unlinking
+        // first would leave a card in the vault that the page no longer lists.
         let vaultRemoved = false;
         if (vault !== null && typeof vault.deletePaymentMethod === 'function') {
-          vaultRemoved = await vault.deletePaymentMethod(link.userRefHash, paymentMethodId).then(() => true, () => false);
+          await vault.deletePaymentMethod(link.userRefHash, paymentMethodId).catch((error: unknown) => {
+            throw new CommerceError('rail_unavailable', error instanceof Error && error.message !== '' ? error.message : 'the card could not be removed from the vault; nothing was changed');
+          });
+          vaultRemoved = true;
         }
+        const removed = await store.unlinkCrossmintCard(link.userRefHash, paymentMethodId);
+        if (!removed) throw new CommerceError('not_found', 'that card is not saved for this person');
         const left = await store.crossmintCard(link.userRefHash).catch(() => null);
         send(response, 200, {
           removed: paymentMethodId,
@@ -1782,7 +1818,7 @@ export function createApiServer(options: ApiOptions) {
             total: asAmount(order.total),
             max_spend: asAmount(order.maxSpend),
             status: order.status,
-            approved: order.approval !== null,
+            approved: approvalCovers(order),
           },
           ...(terms === null ? {} : { delivery: terms.delivery.summary }),
           terms_hash: order.termsHash,
@@ -1947,8 +1983,18 @@ export function createApiServer(options: ApiOptions) {
       // passkeys on other addresses are still removed with a passkey step-up.
       if (method === 'POST' && path === '/approve/passkey/reset') {
         const here = passkeyHostFor(request);
-        const removed = await store.removeStockPasskey(link.userRefHash, here);
-        send(response, 200, { reset: removed, domain: here, passkeys: await passkeysView(link.userRefHash, request) });
+        const had = (await store.stockPasskey(link.userRefHash, here)) !== null;
+        // The link authorizes one replacement on this address; it never deletes
+        // the passkey the person still holds. A new passkey has to verify first,
+        // so dismissing the prompt leaves the old one working.
+        if (had) await keys.authorizeReset(link.userRefHash);
+        send(response, 200, {
+          reset: had,
+          replace_pending: had,
+          domain: here,
+          expires_in_seconds: Math.round(PASSKEY_RESET_WINDOW_MS / 1000),
+          passkeys: await passkeysView(link.userRefHash, request),
+        });
         return;
       }
       if (method === 'POST' && path === '/approve/passkey/options') {
@@ -3615,11 +3661,13 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('invalid_input', 'payment_method_id must be the payment method id the card save flow returned');
       }
       // With an email and country the card is registered for Order Intents here,
-      // as its owner; without them the card is only filed, as before.
+      // as its owner; without them the card is only filed, as before. Either way
+      // the card has to be one this person's vault actually holds.
+      const vault = crossmintVaultOf();
+      if (vault !== null) await assertVaultOwnsCard(vault, userRefHash, paymentMethodId);
       const email = typeof body.email === 'string' ? body.email.trim() : '';
       const countryCode = typeof body.country_code === 'string' ? body.country_code.trim().toUpperCase() : '';
       if (email !== '' || countryCode !== '') {
-        const vault = crossmintVaultOf();
         if (vault === null) throw new CommerceError('merchant_unsupported', 'the card vault is not configured on this deployment');
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new CommerceError('invalid_input', 'email must be an email address');
         if (!/^[A-Z]{2}$/.test(countryCode)) throw new CommerceError('invalid_input', 'country_code must be the two-letter country for the card');
@@ -4626,7 +4674,7 @@ export function createApiServer(options: ApiOptions) {
       // proves the order is its own before it may read that run's state.
       if (cardStarts.has(id)) {
         const starting = await store.order(developer.id, id);
-        assertOrderOwner(starting, body.user_ref);
+        assertOrderOwner(starting, body.user_ref, true);
         const running = cardPayments.get(id);
         send(response, 200, {
           order_id: id,
@@ -4638,7 +4686,7 @@ export function createApiServer(options: ApiOptions) {
       cardStarts.add(id);
       try {
       const order = await store.order(developer.id, id);
-      assertOrderOwner(order, body.user_ref);
+      assertOrderOwner(order, body.user_ref, true);
       // A failed card run is terminal: asking again answers the same failure
       // instead of starting another charge on an order that already failed.
       const settled = cardPayments.get(id);
@@ -4678,7 +4726,7 @@ export function createApiServer(options: ApiOptions) {
       const earlyTerms = await store.quoteForOrder(developer.id, order.quoteId).catch(() => null);
       const earlyAdapter = adapterFor(order.merchant);
       const earlyHandoff = earlyAdapter?.selfPays === true && earlyTerms !== null && earlyAdapter.handsOff?.(earlyTerms) === true;
-      if ((vault?.enabled === true || earlyHandoff) && order.approval === null) {
+      if ((vault?.enabled === true || earlyHandoff) && !approvalCovers(order)) {
         const accountOrder = earlyAdapter?.selfPays === true && earlyTerms?.paymentMethod === 'account';
         if (!accountOrder) requireOrderApproval(order, originOf(request), 'pay-card');
       }
@@ -4700,8 +4748,12 @@ export function createApiServer(options: ApiOptions) {
       const crossmintVault = vault?.id === 'crossmint' ? (vault as CrossmintVault) : null;
       // A vault that can carry an order passkey approval with its encrypted card
       // says so; one without that rail still waits on the network's own passkey.
+      // The encrypted-card fallback is only ready for an order the person
+      // actually approved for its exact terms; any other order waits on the
+      // vault's own verification like a plain card order does.
+      const orderApproved = approvalCovers(order);
       const railReady = (intent: CrossmintOrderIntent): boolean =>
-        typeof crossmintVault?.railReadyForApprovedOrder === 'function'
+        orderApproved && typeof crossmintVault?.railReadyForApprovedOrder === 'function'
           ? crossmintVault.railReadyForApprovedOrder(intent)
           : cardRailReady(intent);
       let crossmintResume = false;
@@ -4735,23 +4787,66 @@ export function createApiServer(options: ApiOptions) {
             });
             return;
           }
-          // The card charged: record it on the order instead of reading the same
-          // spent amount as pending forever.
-          if (charge !== null && charge.spent > 0) {
+          // The card charged this order's full total in its own currency: record it
+          // on the order instead of reading the same spent amount as pending
+          // forever. A positive spent amount in another currency, or less than
+          // the total, is not this order paid and stays pending.
+          if (charge !== null && charge.spent > 0 && intentPaidInFull(intent, order.total)) {
+            const orderPaid = orderPaidOnRecord(order);
             if (order.status === 'awaiting_user') {
               await recordVaultApproval(store, developer.id, order, intentId, at).catch(() => undefined);
               const paid = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
                 now: at,
                 receipt: `card:${intentId}`,
               }).catch(() => null);
-              if (paid) notify(paid);
+              if (paid === null) {
+                // The charge is real but the order did not record it: never cache
+                // or report it paid from the card run alone.
+                send(response, 200, {
+                  order_id: id,
+                  ...running,
+                  next_step: 'The card intent shows the full amount charged, but the order could not record the payment. Read the order with GET /v1/orders/:id before saying anything was paid.',
+                });
+                return;
+              }
+              notify(paid);
+              const settled = { ...running, status: 'paid', settled_at: Date.now() };
+              cardPayments.set(id, settled);
+              send(response, 200, {
+                order_id: id,
+                ...settled,
+                next_step: 'The vault card paid the store. Read the order to see it placed, and do not tell the person the money moved until the order says paid.',
+              });
+              return;
             }
-            const settled = { ...running, status: 'paid', settled_at: Date.now() };
-            cardPayments.set(id, settled);
+            if (orderPaid) {
+              const settled = { ...running, status: 'paid', settled_at: Date.now() };
+              cardPayments.set(id, settled);
+              send(response, 200, {
+                order_id: id,
+                ...settled,
+                next_step: 'The vault card paid the store. Read the order to see it placed, and do not tell the person the money moved until the order says paid.',
+              });
+              return;
+            }
+            // The order is failed or cancelled and cannot take the payment: say what
+            // the order is instead of reporting it paid from the card run's cache.
             send(response, 200, {
               order_id: id,
-              ...settled,
-              next_step: 'The vault card paid the store. Read the order to see it placed, and do not tell the person the money moved until the order says paid.',
+              ...running,
+              status: 'failed',
+              reason: `the order is ${order.status} and cannot take this payment`,
+              next_step: `The card intent shows the full amount spent, but this order is ${order.status} and was not marked paid. Do not tell the person it is paid; read the order before anything else.`,
+            });
+            return;
+          }
+          if (charge !== null && charge.spent > 0) {
+            // Spent, but not this order's full total in its currency: not paid, and
+            // not a reason to start a second charge over it either.
+            send(response, 200, {
+              order_id: id,
+              ...running,
+              next_step: 'The card intent shows a charge that is not this order’s full total in its currency, so the order is not marked paid. Read the order before saying anything was paid; do not start a second charge.',
             });
             return;
           }
@@ -4835,7 +4930,7 @@ export function createApiServer(options: ApiOptions) {
       // The issued-card vault pays the processor's fields. When it is off, a store
       // that can open its own card step still has a page to hand the person: that
       // page is the payment, and nothing is charged here.
-      if ((!vault || !vault.enabled) && order.approval !== null && typeof handPayment === 'function') {
+      if ((!vault || !vault.enabled) && approvalCovers(order) && typeof handPayment === 'function') {
         cardPayments.set(id, { status: 'paying', started_at: at });
         void (async () => {
           try {
@@ -4870,7 +4965,8 @@ export function createApiServer(options: ApiOptions) {
       // A card charge never runs on an approval the server made up: a vault charge
       // carries the passkey approval the person gave on the order's own page, and
       // a vault that is off only hands the person the merchant's payment page.
-      const approved = order.approval;
+      // Only an approval for this order's exact terms is consent to charge it.
+      const approved = approvalCovers(order) ? order.approval : null;
       if (approved === null && vault?.enabled === true) requireOrderApproval(order, originOf(request), 'pay-card');
       if (!adapter.payByCard) {
         throw new CommerceError('merchant_unsupported', `${order.merchant} cannot be paid by card`);
@@ -5009,6 +5105,11 @@ export function createApiServer(options: ApiOptions) {
           // person, not a failed payment: no card saved yet.
           if (crossmintVault !== null && error instanceof CommerceError && error.code === 'approval_required'
             && error.details.next_action === 'save_card') {
+            // A cinema booking made before the card step is kept on the order, so
+            // the retry after the card is saved resumes that booking.
+            const heldRef = typeof error.details.merchant_order_ref === 'string' ? error.details.merchant_order_ref : null;
+            const heldUrl = typeof error.details.status_url === 'string' ? error.details.status_url : null;
+            if (heldRef !== null || heldUrl !== null) await store.setMerchantPlaced(id, { ref: heldRef, statusUrl: heldUrl }, at).catch(() => undefined);
             const addCardUrl = priorAddCardUrl ?? crossmintCardLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, now: at }).url;
             if (terms !== null) await holdQuoteForLink(developer.id, order, terms, at);
             cardPayments.set(id, {
@@ -5123,7 +5224,7 @@ export function createApiServer(options: ApiOptions) {
 
       const body = await readBody(request);
       if (method === 'POST') {
-        assertOrderOwner(order, body.user_ref);
+        assertOrderOwner(order, body.user_ref, true);
         assertOpen(order, 'be paid');
       }
       if (method === 'POST' && (order.merchant === 'konga' || order.merchant === 'jumia')) {
@@ -5508,10 +5609,10 @@ export function createApiServer(options: ApiOptions) {
       const id = payTransferMatch[1] as string;
       const body = await readBody(request);
       const order = await store.order(developer.id, id);
-      assertOrderOwner(order, body.user_ref);
+      assertOrderOwner(order, body.user_ref, true);
       const payout = options.payout;
       if (!payout) throw new CommerceError('rail_unavailable', 'no payout rail is configured, so this order cannot be paid by transfer');
-      if (order.approval === null) {
+      if (!approvalCovers(order)) {
         throw new CommerceError('approval_required', 'the person has not approved this order yet');
       }
       if (order.total.currency !== 'NGN') {
@@ -5525,23 +5626,47 @@ export function createApiServer(options: ApiOptions) {
       if (!/^\d{10}$/.test(account_number)) {
         throw new CommerceError('invalid_input', 'pass account_number: the ten digits the checkout stated');
       }
-      // Checked after the instruction is well-formed: a malformed account is the
-      // caller's mistake whatever the order says.
-      if (order.status === 'paid') {
-        throw new CommerceError('conflict', 'this order is already paid; a payout would be a second one');
-      }
-      if (order.status === 'failed' || order.status === 'cancelled') {
-        throw new CommerceError('conflict', `this order is ${order.status}; nothing can be paid on it`);
-      }
       const account_name = typeof body.account_name === 'string' && body.account_name.trim() !== '' ? body.account_name.trim() : undefined;
       const heldNextStep = (needsOtp: boolean) =>
         needsOtp
           ? 'The rail is holding the transfer for a one-time code: the person completes it with their bank or the processor, then call pay-transfer again to verify; nothing is marked paid until the rail says paid.'
           : 'The rail has not confirmed the transfer yet; call pay-transfer again to check its status. Nothing is marked paid until the rail says paid.';
+      const transferView = (prior: StoredPayout) => ({
+        rail: prior.rail,
+        reference: prior.reference,
+        transfer_id: prior.id,
+        needs_otp: prior.needsOtp,
+      });
+      // A rail saying "paid" is never enough on its own: the order has to record
+      // the payment for the answer to say paid. An order that is already paid
+      // (or placed) counts; a failed or cancelled one is reported as it is.
+      const confirmPaid = async (prior: StoredPayout): Promise<{ ok: boolean; status: string }> => {
+        const latest = await store.order(developer.id, id);
+        if (orderPaidOnRecord(latest)) return { ok: true, status: latest.status };
+        if (latest.status !== 'awaiting_user') return { ok: false, status: latest.status };
+        const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
+          now: at,
+          receipt: `transfer:${prior.id ?? prior.reference}`,
+        }).catch(() => null);
+        if (next === null) {
+          const fresh = await store.order(developer.id, id).catch(() => latest);
+          return { ok: orderPaidOnRecord(fresh), status: fresh.status };
+        }
+        notify(next);
+        return { ok: true, status: next.status };
+      };
+      // A terminal order stays terminal: a failed payout on an order that already
+      // ended is not recorded again and never leaves it waiting on the person.
+      const recordFailed = async (reason: string): Promise<string> => {
+        const latest = await store.order(developer.id, id);
+        if (latest.status !== 'awaiting_user') return latest.status;
+        const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at, reason }).catch(() => null);
+        if (next !== null) notify(next);
+        return next?.status ?? latest.status;
+      };
       // A payout already sent for this order is never sent again: the rail is
       // asked what became of it, and a different account is refused outright.
-      if (order.payout) {
-        const prior = order.payout;
+      const answerExisting = async (prior: StoredPayout): Promise<void> => {
         if (prior.bank !== bank_code || prior.accountNumber !== account_number) {
           throw new CommerceError('conflict', 'this order already has a payout to another account; nothing was sent');
         }
@@ -5554,95 +5679,155 @@ export function createApiServer(options: ApiOptions) {
         if (prior.id === null) {
           throw new CommerceError('conflict', 'a payout for this order was sent without an id to verify it; nothing was sent twice');
         }
+        // A processor id only means something to the rail that issued it: a
+        // deployment that pays through another rail cannot verify it, and asks
+        // nothing of the wrong processor.
+        if (prior.rail !== payout.id) {
+          throw new CommerceError('conflict', `the payout for this order was sent on ${prior.rail}, and this deployment pays through ${payout.id}; it cannot be verified here`, {
+            payout_rail: prior.rail,
+            transfer_id: prior.id,
+          });
+        }
         const outcome = await payout.status(prior.id);
         if (outcome === 'paid') {
           await store.recordPayout(developer.id, id, { ...prior, status: 'paid', updatedAt: at }, at);
-          const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
-            now: at,
-            receipt: `transfer:${prior.id}`,
-          });
-          notify(next);
+          const confirmed = await confirmPaid(prior);
+          if (!confirmed.ok) {
+            throw new CommerceError('conflict', `the rail reports the transfer as paid, but this order is ${confirmed.status} and was not marked paid; check it before saying anything was paid`, {
+              order_id: id,
+              order_status: confirmed.status,
+              transfer: transferView(prior),
+            });
+          }
           send(response, 200, {
             order_id: id,
             status: 'paid',
-            transfer: { rail: prior.rail, reference: prior.reference, transfer_id: prior.id, needs_otp: prior.needsOtp },
+            transfer: transferView(prior),
             next_step: 'The rail confirmed the transfer; this order is paid. Nothing else to do.',
           });
           return;
         }
         if (outcome === 'failed') {
           await store.recordPayout(developer.id, id, { ...prior, status: 'failed', updatedAt: at }, at);
-          const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at, reason: 'the payout rail refused the transfer; nothing was paid' });
-          notify(next);
+          const status = await recordFailed('the payout rail refused the transfer; nothing was paid');
           send(response, 200, {
             order_id: id,
-            status: 'failed',
-            transfer: { rail: prior.rail, reference: prior.reference, transfer_id: prior.id, needs_otp: prior.needsOtp },
-            next_step: 'The rail refused the transfer; this order is failed. Nothing was paid.',
+            status: status === 'failed' ? 'failed' : 'pending',
+            transfer: transferView(prior),
+            next_step: status === 'failed'
+              ? 'The rail refused the transfer; this order is failed. Nothing was paid.'
+              : `The rail refused the transfer, but this order is ${status}; read the order before saying anything was paid.`,
           });
           return;
         }
         send(response, 200, {
           order_id: id,
           status: 'pending',
-          transfer: { rail: prior.rail, reference: prior.reference, transfer_id: prior.id, needs_otp: prior.needsOtp },
+          transfer: transferView(prior),
           next_step: heldNextStep(prior.needsOtp),
         });
+      };
+      // A payout already sent is checked with the rail whatever the order says:
+      // an order that ended while its transfer settled still has money moving,
+      // and the rail's answer is recorded rather than parked.
+      if (order.payout) {
+        await answerExisting(order.payout);
         return;
+      }
+      // Checked after the instruction is well-formed: a malformed account is the
+      // caller's mistake whatever the order says.
+      if (order.status === 'paid') {
+        throw new CommerceError('conflict', 'this order is already paid; a payout would be a second one');
       }
       if (order.status !== 'awaiting_user') {
         throw new CommerceError('conflict', `this order is ${order.status}; nothing can be paid on it`);
       }
-      // One payout at a time per order: the claim is taken before the rail is
-      // called, so a second request in the same moment cannot send another.
+      // One payout at a time per order: the in-process claim refuses a second
+      // request in the same moment, and the durable claim below refuses a second
+      // instance or a retry after a crash.
       if (payTransferStarts.has(id)) {
         throw new CommerceError('conflict', 'a payout for this order is already in flight; nothing was sent twice');
       }
       payTransferStarts.add(id);
       try {
+        const reference = `payout_${id}`;
+        const claim: StoredPayout = {
+          rail: payout.id,
+          reference,
+          id: null,
+          bank: bank_code,
+          accountNumber: account_number,
+          accountName: account_name ?? null,
+          amount: order.total,
+          status: 'pending',
+          needsOtp: false,
+          createdAt: at,
+          updatedAt: at,
+        };
+        // Written before the rail is called: a crash between the rail call and
+        // the record leaves a claim with no processor id, which is never sent
+        // again rather than assumed unsent.
+        if (!(await store.claimPayout(developer.id, id, claim, at))) {
+          const fresh = await store.order(developer.id, id);
+          if (fresh.payout) {
+            await answerExisting(fresh.payout);
+            return;
+          }
+          throw new CommerceError('conflict', `this order is ${fresh.status}; nothing can be paid on it`);
+        }
         const result = await payout.pay({
           bank: bank_code,
           accountNumber: account_number,
           ...(account_name ? { accountName: account_name } : {}),
           amount: order.total,
-          reference: `payout_${id}`,
+          reference,
           reason: `${order.merchant} ${order.title}`.slice(0, 100),
         });
-        await store.recordPayout(developer.id, id, {
-          rail: result.rail,
-          reference: result.reference,
+        const recorded: StoredPayout = {
+          ...claim,
           id: result.id,
-          bank: bank_code,
-          accountNumber: account_number,
-          accountName: account_name ?? null,
-          amount: order.total,
           status: result.status === 'paid' ? 'paid' : result.status === 'failed' ? 'failed' : 'pending',
           needsOtp: result.needsOtp,
-          createdAt: at,
           updatedAt: at,
-        }, at);
+        };
+        await store.recordPayout(developer.id, id, recorded, at);
         if (result.status === 'paid') {
-          const next = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
-            now: at,
-            receipt: `transfer:${result.id ?? result.reference}`,
+          const confirmed = await confirmPaid(recorded);
+          if (!confirmed.ok) {
+            throw new CommerceError('conflict', `the rail reports the transfer as paid, but this order is ${confirmed.status} and was not marked paid; check it before saying anything was paid`, {
+              order_id: id,
+              order_status: confirmed.status,
+              transfer: transferView(recorded),
+            });
+          }
+          send(response, 200, {
+            order_id: id,
+            status: 'paid',
+            transfer: transferView(recorded),
+            next_step: 'The rail confirmed the transfer; this order is paid. Nothing else to do.',
           });
-          notify(next);
+          return;
         }
         if (result.status === 'failed') {
-          const next = await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at, reason: 'the payout rail refused the transfer; nothing was paid' });
-          notify(next);
+          const status = await recordFailed('the payout rail refused the transfer; nothing was paid');
+          send(response, 200, {
+            order_id: id,
+            status: status === 'failed' ? 'failed' : 'pending',
+            transfer: { ...transferView(recorded), ...(result.message ? { message: result.message } : {}) },
+            next_step: status === 'failed'
+              ? 'The rail refused the transfer; this order is failed. Nothing was paid.'
+              : `The rail refused the transfer, but this order is ${status}; read the order before saying anything was paid.`,
+          });
+          return;
         }
         send(response, 200, {
           order_id: id,
           status: result.status,
           transfer: {
-            rail: result.rail,
-            reference: result.reference,
-            transfer_id: result.id,
-            needs_otp: result.needsOtp,
+            ...transferView(recorded),
             ...(result.message ? { message: result.message } : {}),
           },
-          ...(result.status === 'pending' ? { next_step: heldNextStep(result.needsOtp) } : {}),
+          next_step: heldNextStep(result.needsOtp),
         });
       } finally {
         payTransferStarts.delete(id);
@@ -5658,7 +5843,7 @@ export function createApiServer(options: ApiOptions) {
       const id = placeOrderMatch[1] as string;
       const body = await readBody(request);
       const order = await store.order(developer.id, id);
-      assertOrderOwner(order, body.user_ref);
+      assertOrderOwner(order, body.user_ref, true);
       assertOpen(order, 'be placed');
       const placeAdapter = options.registry.get(order.merchant);
       if (placeAdapter.selfPays === true) {

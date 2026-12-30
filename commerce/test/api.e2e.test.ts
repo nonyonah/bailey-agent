@@ -222,7 +222,7 @@ describe('the quickstart, end to end', async () => {
       maxSpend: { amount: '7000.00', currency: 'NGN' },
       userRef: 'buyer-observe',
     });
-    const placed = await client.placeOrder(order.order_id);
+    const placed = await client.placeOrder(order.order_id, 'buyer-observe');
     assert.equal(placed.status, 'awaiting_payment');
     assert.match(String(placed.cart_url), /\/cart\/$/);
 
@@ -270,7 +270,7 @@ describe('the quickstart, end to end', async () => {
       maxSpend: { amount: '7000.00', currency: 'NGN' },
       userRef: 'buyer-mismatch',
     });
-    await client.placeOrder(order.order_id);
+    await client.placeOrder(order.order_id, 'buyer-mismatch');
     store.placeOrder({ title: 'Generic Notebook A5', total: '7,200.00', status: 'Processing', reference: 'JM-9002' });
     const at = Date.now();
     const response = await fetch(`${baseUrl}/v1/orders/${order.order_id}/observe`, {

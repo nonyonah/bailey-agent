@@ -201,11 +201,11 @@ const createOrder = (userRef: string) =>
     }),
   });
 
-const payVault = (base: string, id: string, body: Record<string, unknown> = { address: ADDRESS }) =>
+const payVault = (base: string, id: string, userRef: string, body: Record<string, unknown> = { address: ADDRESS }) =>
   fetch(`${base}/v1/orders/${id}/pay-vault`, {
     method: 'POST',
     headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ user_ref: userRef, ...body }),
   });
 
 const readVault = (id: string) =>
@@ -238,7 +238,7 @@ describe('paying a store order with the vault card', () => {
   it('refuses before the person approved the order', async () => {
     const answered = await createOrder('buyer-unapproved');
     const body = (await answered.json()) as Record<string, any>;
-    const refused = await payVault(api.base, String(body.order_id));
+    const refused = await payVault(api.base, String(body.order_id), 'buyer-unapproved');
     assert.equal(refused.status, 409);
     assert.equal(((await refused.json()) as Record<string, any>).error, 'approval_required');
     assert.equal(calls.length, 0);
@@ -246,7 +246,7 @@ describe('paying a store order with the vault card', () => {
 
   it('asks for a stored card rather than starting a browser without one', async () => {
     const id = await approvedOrder('buyer-nocard');
-    const refused = await payVault(api.base, id);
+    const refused = await payVault(api.base, id, 'buyer-nocard');
     const body = (await refused.json()) as Record<string, any>;
     assert.equal(refused.status, 409, JSON.stringify(body));
     assert.equal(body.error, 'approval_required');
@@ -257,7 +257,7 @@ describe('paying a store order with the vault card', () => {
 
   it('answers a deployment without the rail that it has none', async () => {
     const id = await approvedOrder('buyer-norail');
-    const refused = await payVault(narrow.base, id);
+    const refused = await payVault(narrow.base, id, 'buyer-norail');
     const body = (await refused.json()) as Record<string, any>;
     assert.equal(refused.status, 503, JSON.stringify(body));
     assert.equal(body.error, 'rail_unavailable');
@@ -269,7 +269,7 @@ describe('paying a store order with the vault card', () => {
     await storeCard(userRef, 'usr_vault_1');
     plan = withDecision();
 
-    const answered = await payVault(api.base, id);
+    const answered = await payVault(api.base, id, userRef);
     const body = (await answered.json()) as Record<string, any>;
     assert.equal(answered.status, 200, JSON.stringify(body));
     assert.equal(body.order_id, id);
@@ -299,7 +299,7 @@ describe('paying a store order with the vault card', () => {
     assert.ok(target, 'the first order is still waiting for its payment');
     const expected = target.id;
     assert.equal(typeof id, 'string');
-    const answered = await payVault(api.base, expected);
+    const answered = await payVault(api.base, expected, 'buyer-card');
     const body = (await answered.json()) as Record<string, any>;
     assert.equal(answered.status, 200, JSON.stringify(body));
     assert.equal(body.already, true);
@@ -337,7 +337,7 @@ describe('paying a store order with the vault card', () => {
     assert.equal(order.receipt, 'vault:coa_1');
 
     // A second start answers the payment already made, not a new one.
-    const again = await payVault(api.base, target.id);
+    const again = await payVault(api.base, target.id, 'buyer-card');
     const echoed = (await again.json()) as Record<string, any>;
     assert.equal(again.status, 200);
     assert.equal(echoed.already, true);
@@ -351,7 +351,7 @@ describe('paying a store order with the vault card', () => {
     await storeCard(userRef, 'usr_vault_2');
     plan = withDecision();
 
-    const answered = await payVault(api.base, id);
+    const answered = await payVault(api.base, id, userRef);
     assert.equal(answered.status, 200, await answered.text());
     decide(DECLINED);
 
@@ -372,7 +372,7 @@ describe('paying a store order with the vault card', () => {
     await storeCard(userRef, 'usr_vault_3');
     plan = brokenStart(new CommerceError('merchant_unsupported', 'this checkout has no pay control to press'));
 
-    const refused = await payVault(api.base, id);
+    const refused = await payVault(api.base, id, userRef);
     const body = (await refused.json()) as Record<string, any>;
     assert.equal(refused.status, 422, JSON.stringify(body));
     assert.equal(body.error, 'merchant_unsupported');

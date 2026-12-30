@@ -228,7 +228,7 @@ describe('repeat-buy grants', () => {
     assert.match(String(first.body.next_step), /repeat grant covers this order/);
 
     // The order can be placed straight away, because its approval is recorded.
-    const placed = await call(`/v1/orders/${first.body.order_id}/place`, {});
+    const placed = await call(`/v1/orders/${first.body.order_id}/place`, { user_ref: userRef });
     assert.equal(placed.status, 200, JSON.stringify(placed.body));
     assert.equal(placed.body.merchant_order_ref, 'shop_order_1');
 

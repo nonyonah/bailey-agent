@@ -153,6 +153,9 @@ CREATE TABLE IF NOT EXISTS stock_passkeys (
 CREATE TABLE IF NOT EXISTS stock_challenges (
   id TEXT PRIMARY KEY, user_ref_hash TEXT NOT NULL, kind TEXT NOT NULL, challenge TEXT NOT NULL,
   subject TEXT, expires_at BIGINT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS stock_passkey_resets (
+  user_ref_hash TEXT NOT NULL, rp_id TEXT NOT NULL, authorized_at BIGINT NOT NULL,
+  expires_at BIGINT NOT NULL, used_at BIGINT, PRIMARY KEY(user_ref_hash, rp_id));
 CREATE TABLE IF NOT EXISTS stock_send_approvals (
   user_ref_hash TEXT NOT NULL, terms_hash TEXT NOT NULL, approved_at BIGINT NOT NULL, used_at BIGINT,
   PRIMARY KEY(user_ref_hash, terms_hash));
@@ -628,6 +631,8 @@ export class Store {
       ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS last4 TEXT;
       ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS exp_month INTEGER;
       ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS exp_year INTEGER;
+      ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS email TEXT;
+      ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS country_code TEXT;
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS rule TEXT NOT NULL DEFAULT '{"kind":"always"}';
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
       ALTER TABLE stock_attempts ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
@@ -925,6 +930,22 @@ export class Store {
     }
     await this.#all('UPDATE orders SET payment=$1, updated_at=$2 WHERE developer_id=$3 AND id=$4', [JSON.stringify(payment), now, developerId, id]);
     return this.order(developerId, id);
+  }
+
+  /**
+   * Claim the one payout slot for an order before the rail is called. Only one
+   * writer can move the payout from nothing to this claim, so a crash or a
+   * second instance can never send a second transfer; a claim that never got a
+   * processor id is never sent again.
+   */
+  async claimPayout(developerId: string, id: string, payout: StoredPayout, now = Date.now()): Promise<boolean> {
+    const rows = await this.#all<{ id: string }>(
+      `UPDATE orders SET payout=$1, updated_at=$2
+        WHERE developer_id=$3 AND id=$4 AND payout IS NULL AND status='awaiting_user'
+        RETURNING id`,
+      [JSON.stringify({ ...payout, updatedAt: now }), now, developerId, id],
+    );
+    return rows.length > 0;
   }
 
   /**
@@ -1725,6 +1746,12 @@ export class Store {
     return row ? toPasskey(row) : null;
   }
 
+  /**
+   * Enrol a passkey for one domain. It never replaces an existing one: two
+   * enrollments that raced each other, or a link replayed after the person
+   * already enrolled, must not overwrite the passkey that is there. Returns
+   * false when the person already has one on this domain.
+   */
   async saveStockPasskey(input: {
     userRefHash: string;
     /** The site (RP ID) the passkey was made on. Empty only for one saved before domains were recorded. */
@@ -1734,11 +1761,12 @@ export class Store {
     counter: number;
     transports: readonly string[];
     now?: number;
-  }): Promise<void> {
-    await this.#all(
+  }): Promise<boolean> {
+    const rows = await this.#all<{ credential_id: string }>(
       `INSERT INTO stock_passkeys(user_ref_hash,rp_id,credential_id,public_key,counter,transports,created_at)
        VALUES($1,$2,$3,$4,$5,$6,$7)
-       ON CONFLICT (user_ref_hash, rp_id) DO UPDATE SET credential_id=$3,public_key=$4,counter=$5,transports=$6,created_at=$7`,
+       ON CONFLICT (user_ref_hash, rp_id) DO NOTHING
+       RETURNING credential_id`,
       [
         input.userRefHash,
         input.rpId ?? '',
@@ -1749,6 +1777,72 @@ export class Store {
         input.now ?? Date.now(),
       ],
     );
+    return rows.length > 0;
+  }
+
+  /**
+   * Replace the passkey on a domain after a new one verified against a live
+   * reset authorization. Only called by that path, never by a plain enrollment.
+   */
+  async replaceStockPasskey(input: {
+    userRefHash: string;
+    rpId: string;
+    credentialId: string;
+    publicKey: Uint8Array;
+    counter: number;
+    transports: readonly string[];
+    now?: number;
+  }): Promise<boolean> {
+    const rows = await this.#all<{ credential_id: string }>(
+      `UPDATE stock_passkeys
+          SET credential_id=$3, public_key=$4, counter=$5, transports=$6, created_at=$7
+        WHERE user_ref_hash=$1 AND rp_id=$2
+        RETURNING credential_id`,
+      [
+        input.userRefHash,
+        input.rpId,
+        input.credentialId,
+        Buffer.from(input.publicKey),
+        input.counter,
+        input.transports.join(','),
+        input.now ?? Date.now(),
+      ],
+    );
+    return rows.length > 0;
+  }
+
+  /**
+   * Authorize one replacement of the passkey on a domain from the signed link.
+   * It expires on its own and is spent by the first enrollment that verifies,
+   * so the link alone never deletes the passkey a person still holds.
+   */
+  async authorizePasskeyReset(userRefHash: string, rpId: string, ttlMs: number, now = Date.now()): Promise<void> {
+    await this.#all(
+      `INSERT INTO stock_passkey_resets(user_ref_hash,rp_id,authorized_at,expires_at,used_at) VALUES($1,$2,$3,$4,NULL)
+       ON CONFLICT (user_ref_hash, rp_id) DO UPDATE SET authorized_at=$3, expires_at=$4, used_at=NULL`,
+      [userRefHash, rpId, now, now + Math.max(1, ttlMs)],
+    );
+  }
+
+  /** Whether a live reset authorization exists for this domain. */
+  async passkeyResetPending(userRefHash: string, rpId: string, now = Date.now()): Promise<boolean> {
+    const row = await this.#one<{ expires_at: string | number; used_at: string | number | null }>(
+      'SELECT expires_at,used_at FROM stock_passkey_resets WHERE user_ref_hash=$1 AND rp_id=$2',
+      [userRefHash, rpId],
+    );
+    if (row === undefined || (row.used_at !== null && row.used_at !== undefined)) return false;
+    return num(row.expires_at) > now;
+  }
+
+  /** Spend the reset authorization once; false when none was live or another call spent it. */
+  async claimPasskeyReset(userRefHash: string, rpId: string, now = Date.now()): Promise<boolean> {
+    const rows = await this.#all<{ rp_id: string }>(
+      `UPDATE stock_passkey_resets SET used_at=$3
+        WHERE user_ref_hash=$1 AND rp_id=$2 AND used_at IS NULL AND expires_at > $3
+        RETURNING rp_id`,
+      [userRefHash, rpId, now],
+    );
+    return rows.length > 0;
   }
 
   /**
@@ -1760,24 +1854,6 @@ export class Store {
       return;
     }
     await this.#all('UPDATE stock_passkeys SET counter=$2 WHERE user_ref_hash=$1 AND credential_id=$3', [userRefHash, counter, credentialId]);
-  }
-
-  /**
-   * Give the passkeys saved before domains were recorded the domain the
-   * deployment was reachable at when they were made, so they keep working
-   * there and are not counted on any other domain.
-   */
-  async adoptLegacyPasskeys(rpId: string): Promise<number> {
-    if (rpId === '') return 0;
-    const rows = await this.#all<{ credential_id: string }>(
-      `UPDATE stock_passkeys SET rp_id=$1
-        WHERE rp_id='' AND NOT EXISTS (
-          SELECT 1 FROM stock_passkeys other WHERE other.user_ref_hash = stock_passkeys.user_ref_hash AND other.rp_id = $1
-        )
-        RETURNING credential_id`,
-      [rpId],
-    );
-    return rows.length;
   }
 
   /** Drop the passkey a person enrolled for one domain, or the one named by its credential. */
@@ -2122,13 +2198,16 @@ export class Store {
     const email = input.email ?? null;
     const countryCode = input.countryCode ?? null;
     await this.#all(
-      `INSERT INTO crossmint_payment_methods(user_ref_hash,payment_method_id,linked_at,brand,last4,exp_month,exp_year) VALUES($1,$2,$3,$4,$5,$6,$7)
+      `INSERT INTO crossmint_payment_methods(user_ref_hash,payment_method_id,linked_at,brand,last4,exp_month,exp_year,email,country_code)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
        ON CONFLICT (user_ref_hash, payment_method_id) DO UPDATE SET linked_at=excluded.linked_at,
          brand=COALESCE(excluded.brand, crossmint_payment_methods.brand),
          last4=COALESCE(excluded.last4, crossmint_payment_methods.last4),
          exp_month=COALESCE(excluded.exp_month, crossmint_payment_methods.exp_month),
-         exp_year=COALESCE(excluded.exp_year, crossmint_payment_methods.exp_year)`,
-      [input.userRefHash, input.paymentMethodId, at, input.brand ?? null, input.last4 ?? null, input.expMonth ?? null, input.expYear ?? null],
+         exp_year=COALESCE(excluded.exp_year, crossmint_payment_methods.exp_year),
+         email=COALESCE(excluded.email, crossmint_payment_methods.email),
+         country_code=COALESCE(excluded.country_code, crossmint_payment_methods.country_code)`,
+      [input.userRefHash, input.paymentMethodId, at, input.brand ?? null, input.last4 ?? null, input.expMonth ?? null, input.expYear ?? null, email, countryCode],
     );
     await this.#all(
       `INSERT INTO crossmint_cards(user_ref_hash,payment_method_id,linked_at,email,country_code) VALUES($1,$2,$3,$4,$5)
@@ -2189,11 +2268,11 @@ export class Store {
    */
   async setCrossmintCard(userRefHash: string, paymentMethodId: string, at = Date.now()): Promise<boolean> {
     const rows = await this.#all<{ payment_method_id: string }>(
-      `INSERT INTO crossmint_cards(user_ref_hash,payment_method_id,linked_at)
-       SELECT $1,$2,$3 WHERE EXISTS (
-         SELECT 1 FROM crossmint_payment_methods WHERE user_ref_hash=$1 AND payment_method_id=$2
-       )
-       ON CONFLICT (user_ref_hash) DO UPDATE SET payment_method_id=excluded.payment_method_id, linked_at=excluded.linked_at
+      `INSERT INTO crossmint_cards(user_ref_hash,payment_method_id,linked_at,email,country_code)
+       SELECT $1,$2,$3,m.email,m.country_code FROM crossmint_payment_methods m
+        WHERE m.user_ref_hash=$1 AND m.payment_method_id=$2
+       ON CONFLICT (user_ref_hash) DO UPDATE SET payment_method_id=excluded.payment_method_id, linked_at=excluded.linked_at,
+         email=COALESCE(excluded.email, crossmint_cards.email), country_code=COALESCE(excluded.country_code, crossmint_cards.country_code)
        RETURNING payment_method_id`,
       [userRefHash, paymentMethodId, at],
     );
@@ -2219,7 +2298,10 @@ export class Store {
       await this.#all('DELETE FROM crossmint_cards WHERE user_ref_hash=$1 AND payment_method_id=$2', [userRefHash, paymentMethodId]);
     } else {
       await this.#all(
-        'UPDATE crossmint_cards SET payment_method_id=$2, linked_at=$3 WHERE user_ref_hash=$1 AND payment_method_id=$4',
+        `UPDATE crossmint_cards SET payment_method_id=$2, linked_at=$3,
+           email=COALESCE((SELECT email FROM crossmint_payment_methods m WHERE m.user_ref_hash=$1 AND m.payment_method_id=$2), email),
+           country_code=COALESCE((SELECT country_code FROM crossmint_payment_methods m WHERE m.user_ref_hash=$1 AND m.payment_method_id=$2), country_code)
+         WHERE user_ref_hash=$1 AND payment_method_id=$4`,
         [userRefHash, next.payment_method_id, num(next.linked_at), paymentMethodId],
       );
     }

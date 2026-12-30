@@ -60,13 +60,18 @@ if (signIn === 'unregistered') {
 
 // Every link a person opens (an order approval, a passkey, a card page, their
 // limits) and the passkey's own rpID and expected origin come from one public
-// base URL — never from the host an internal call happened to arrive on. A
-// placeholder or malformed value is skipped rather than sent to a person.
+// base URL — never from the host an internal call happened to arrive on. The
+// value is normalised first, then has to be https and not a placeholder: a bare
+// `localhost:8787` or an http address is skipped rather than sent to a person.
 const publicBase = (value: string): string => {
   const trimmed = value.trim();
-  if (trimmed === '' || isPlaceholderHost(trimmed)) return '';
+  if (trimmed === '') return '';
   try {
-    return new URL(/^https?:\/\//.test(trimmed) ? trimmed : `https://${trimmed}`).origin;
+    const parsed = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    if (parsed.protocol !== 'https:') return '';
+    if (parsed.username !== '' || parsed.password !== '' || parsed.search !== '' || parsed.hash !== '') return '';
+    if (isPlaceholderHost(parsed.origin)) return '';
+    return parsed.origin;
   } catch {
     return '';
   }
@@ -98,22 +103,6 @@ const passkeyOrigins = [
   hostOrigin(process.env.COMMERCE_MCP_PUBLIC_URL ?? ''),
   ...(process.env.COMMERCE_PASSKEY_ORIGINS ?? '').split(',').map(hostOrigin),
 ].filter((origin) => origin !== '');
-
-// A passkey saved before domains were recorded was made on the host the
-// deployment was reachable at then (the platform's own host, before the public
-// base URL took over): give it that domain so it keeps working there and is not
-// counted on any other.
-const legacyPasskeyHost = (() => {
-  for (const value of [process.env.RAILWAY_PUBLIC_DOMAIN ?? '', process.env.RENDER_EXTERNAL_URL ?? '']) {
-    const origin = hostOrigin(value);
-    if (origin !== '') return new URL(origin).hostname.toLowerCase();
-  }
-  return '';
-})();
-if (legacyPasskeyHost !== '') {
-  const adopted = await config.store.adoptLegacyPasskeys(legacyPasskeyHost).catch(() => 0);
-  if (adopted > 0) process.stdout.write(`adopted ${adopted} passkey(s) for ${legacyPasskeyHost}\n`);
-}
 
 // The compiled web app. It is built from frontend/ into frontend/dist in a
 // checkout, and copied to /app/web in the image.

@@ -176,6 +176,7 @@ describe('the cinema adapter pays on the cinema payment page', () => {
       quantity: 2,
       total: naira('20000.00'),
       maxSpend: naira('20000.00'),
+      termsHash: 'h'.repeat(43),
       approval: { challengeId: 'vault_ord', verifiedAt: Date.now(), termsHash: 'h'.repeat(43) },
     } as unknown as Parameters<CinemaAdapter['payByCard']>[0];
     const result = await cinema.payByCard(order, { userId: 'u', city: 'Enugu', device: 'desktop' }, { ...vault, id: 'sapiom' }, undefined, termsFor('card'));
@@ -238,6 +239,7 @@ describe('the cinema adapter pays on the cinema payment page', () => {
       quantity: 2,
       total: naira('20000.00'),
       maxSpend: naira('20000.00'),
+      termsHash: 'h'.repeat(43),
       approval: { challengeId: 'vault_ord', verifiedAt: Date.now(), termsHash: 'h'.repeat(43) },
       merchantOrderRef: 'bk_1',
       statusUrl: 'https://checkout.nomba.com/pay/abc12345',
@@ -671,6 +673,7 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
         total: naira('20000.00'),
         maxSpend: naira('20000.00'),
         userRefHash: 'u'.repeat(43),
+        termsHash: 'h'.repeat(43),
         approval: { challengeId: 'passkey_1', verifiedAt: Date.now(), termsHash: 'h'.repeat(43) },
       } as unknown as Parameters<CinemaAdapter['payByCard']>[0];
       const result = await cinema.payByCard(order, { userId: 'u', city: 'Enugu', device: 'desktop' }, crossmintVault(fixture.origin), undefined, termsFor('card'));
@@ -748,7 +751,7 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
       assert.equal(created.status, 201, JSON.stringify(created.body));
       const orderId = String(created.body.order_id);
       assert.match(String(created.body.approval_url), /\/approve\?order=/, 'the person approves the order with their passkey first');
-      const refused = await call(`/v1/orders/${orderId}/pay-card`, {});
+      const refused = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
       assert.equal(refused.status, 409, JSON.stringify(refused.body));
       assert.equal(refused.body.error, 'approval_required');
       assert.equal(filled.length, 0, 'nothing is filled before the passkey approval');
@@ -756,7 +759,7 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
       await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
         approval: { challengeId: 'test_approval', verifiedAt: Date.now(), termsHash: stored.termsHash },
       });
-      const started = await call(`/v1/orders/${orderId}/pay-card`, {});
+      const started = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
       assert.equal(started.status, 200, JSON.stringify(started.body));
       let read = started;
       for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
@@ -773,6 +776,193 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
       assert.equal(placed.status, 'placed');
       assert.equal(placed.merchantOrderRef, 'bk_1');
       assert.equal(placed.statusUrl, 'https://checkout.nomba.com/pay/abc12345');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await db.close();
+      await rm(directory, { recursive: true, force: true });
+      await fixture.close();
+    }
+  });
+
+  it('hands the booking’s payment page over when the vault cannot fill the card, and a retry never books again', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'commerce-cinema-handoff-'));
+    const db = new Store(path.join(directory, 'cinema.db'));
+    const developer = await db.registerDeveloper({ name: 'Cinema', testMode: true });
+    const developerId = developer.id;
+    const apiKey = developer.apiKey;
+    const filled: Array<[string, string]> = [];
+    const opened: string[] = [];
+    const audits: string[] = [];
+    const run = fakeNombaRun(filled, opened, audits);
+    const provider: BrowserProvider = { run: async (_context, work) => work(run) };
+    let booked = 0;
+    const registry = new AdapterRegistry();
+    registry.register(new CinemaAdapter({
+      provider,
+      showtime: async () => SHOWTIME,
+      booking: async () => {
+        booked += 1;
+        return { bookingId: `bk_${booked}`, paymentUrl: `https://checkout.nomba.com/pay/abc1234${booked}` };
+      },
+    }));
+    // A vault that cannot mint the card after the booking exists: the booking is
+    // real, so the person is handed the cinema's own payment page instead of a
+    // failed order and a retry that would book the seats a second time.
+    const refusingVault: CardVault = {
+      id: 'sapiom',
+      enabled: true,
+      merchantCheck: async () => 'supported',
+      prepare: async () => {
+        throw new CommerceError('rail_unavailable', 'the vault could not mint a card credential');
+      },
+      placeholder: async () => {
+        throw new Error('not reached');
+      },
+      status: async () => 'unknown',
+    };
+    const server = createApiServer({
+      store: db,
+      registry,
+      userSalt,
+      approvalSecret,
+      reviewBaseUrl: 'https://review.bailey.test/approve',
+      caps: () => caps,
+      vault: refusingVault,
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const call = async (route: string, body?: Record<string, unknown>) => {
+      const response = await fetch(`${base}${route}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      return { status: response.status, body: (await response.json()) as Record<string, any> };
+    };
+    try {
+      const quoteId = `qte_${'h'.repeat(24)}`;
+      await db.rememberQuote(developerId, quoteId, termsFor('card'));
+      const created = await call('/v1/orders', {
+        quote_id: quoteId,
+        idempotency_key: 'cinema-handoff-1',
+        max_spend: { amount: '20000.00', currency: 'NGN' },
+        user_ref: USER_REF,
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      const orderId = String(created.body.order_id);
+      const stored = await db.order(developerId, orderId);
+      await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+        approval: { challengeId: 'test_approval', verifiedAt: Date.now(), termsHash: stored.termsHash },
+      });
+      const started = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
+      assert.equal(started.status, 200, JSON.stringify(started.body));
+      let read = started;
+      for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        read = await call(`/v1/orders/${orderId}/pay-card`);
+      }
+      assert.equal(read.body.status, 'pending', JSON.stringify(read.body));
+      assert.equal(read.body.approval_url, 'https://checkout.nomba.com/pay/abc12341', 'the cinema’s own payment page is the handoff');
+      assert.match(String(read.body.next_step), /Send this payment page link to the person/);
+      assert.equal(booked, 1, 'one booking was made');
+      assert.deepEqual(filled, [], 'no card was filled');
+      const placed = await db.order(developerId, orderId);
+      assert.equal(placed.status, 'awaiting_user', 'the order still waits for the person to pay on the page');
+      assert.equal(placed.merchantOrderRef, 'bk_1', 'the booking is kept on the order');
+      assert.equal(placed.statusUrl, 'https://checkout.nomba.com/pay/abc12341');
+
+      // Asking again answers the same page and never books the seats again.
+      const again = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
+      assert.equal(again.status, 200, JSON.stringify(again.body));
+      assert.equal(again.body.status, 'pending');
+      assert.equal(again.body.approval_url, 'https://checkout.nomba.com/pay/abc12341');
+      assert.equal(booked, 1, 'the retry reused the booking instead of booking again');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await db.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the booking when the vault has no card yet, so adding one resumes the same booking', async () => {
+    const fixture = await crossmintFixture();
+    const directory = await mkdtemp(path.join(tmpdir(), 'commerce-cinema-savecard-'));
+    const db = new Store(path.join(directory, 'cinema.db'));
+    const developer = await db.registerDeveloper({ name: 'Cinema', testMode: true });
+    const developerId = developer.id;
+    const apiKey = developer.apiKey;
+    const filled: Array<[string, string]> = [];
+    const opened: string[] = [];
+    const audits: string[] = [];
+    const run = fakeNombaRun(filled, opened, audits);
+    const provider: BrowserProvider = { run: async (_context, work) => work(run) };
+    let booked = 0;
+    const registry = new AdapterRegistry();
+    registry.register(new CinemaAdapter({
+      provider,
+      showtime: async () => SHOWTIME,
+      booking: async () => {
+        booked += 1;
+        return { bookingId: `bk_${booked}`, paymentUrl: `https://checkout.nomba.com/pay/abc1234${booked}` };
+      },
+    }));
+    const noCardVault = new CrossmintVault({
+      clientKey: 'ck_test_1',
+      jwtFor: () => 'jwt_1',
+      paymentMethodFor: async () => null,
+      baseUrl: fixture.origin,
+    });
+    const server = createApiServer({
+      store: db,
+      registry,
+      userSalt,
+      approvalSecret,
+      reviewBaseUrl: 'https://review.bailey.test/approve',
+      caps: () => caps,
+      vault: noCardVault,
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const call = async (route: string, body?: Record<string, unknown>) => {
+      const response = await fetch(`${base}${route}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      return { status: response.status, body: (await response.json()) as Record<string, any> };
+    };
+    try {
+      const quoteId = `qte_${'k'.repeat(24)}`;
+      await db.rememberQuote(developerId, quoteId, termsFor('card'));
+      const created = await call('/v1/orders', {
+        quote_id: quoteId,
+        idempotency_key: 'cinema-savecard-1',
+        max_spend: { amount: '20000.00', currency: 'NGN' },
+        user_ref: USER_REF,
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      const orderId = String(created.body.order_id);
+      const stored = await db.order(developerId, orderId);
+      await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+        approval: { challengeId: 'test_approval', verifiedAt: Date.now(), termsHash: stored.termsHash },
+      });
+      const started = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
+      assert.equal(started.status, 200, JSON.stringify(started.body));
+      let read = started;
+      for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        read = await call(`/v1/orders/${orderId}/pay-card`);
+      }
+      assert.equal(read.body.status, 'pending', JSON.stringify(read.body));
+      assert.match(String(read.body.add_card_url), /\/crossmint\/card\?/, 'the add-card link is handed over');
+      assert.equal(booked, 1, 'the booking was made before the card step');
+      const kept = await db.order(developerId, orderId);
+      assert.equal(kept.merchantOrderRef, 'bk_1', 'the booking is kept on the order');
+      assert.equal(kept.statusUrl, 'https://checkout.nomba.com/pay/abc12341');
+      const again = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
+      assert.equal(again.status, 200, JSON.stringify(again.body));
+      assert.equal(again.body.add_card_url, read.body.add_card_url);
+      assert.equal(booked, 1, 'asking again never books the seats twice');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await db.close();
@@ -846,7 +1036,7 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
       await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
         approval: { challengeId: 'test_approval', verifiedAt: Date.now(), termsHash: stored.termsHash },
       });
-      const started = await call(`/v1/orders/${orderId}/pay-card`, {});
+      const started = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
       assert.equal(started.status, 200, JSON.stringify(started.body));
       let read = started;
       for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
@@ -1020,7 +1210,7 @@ describe('the cinema API pays on the cinema page with consent', () => {
   it('pays the card on the cinema page with no approval page of ours, and places the booking once it pays', async () => {
     const { orderId, approvalUrl } = await orderFor('card', 'cinema-card-1');
     assert.match(String(approvalUrl), /\/approve\?order=/);
-    const started = await call(`/v1/orders/${orderId}/pay-card`, {});
+    const started = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
     assert.equal(started.status, 200, JSON.stringify(started.body));
     assert.equal(started.body.status, 'paying');
     let read = started;
@@ -1086,7 +1276,7 @@ describe('the cinema API pays on the cinema page with consent', () => {
       const started = await fetch(`${offBase}/v1/orders/${order.order_id}/pay-card`, {
         method: 'POST',
         headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
-        body: '{}',
+        body: JSON.stringify({ user_ref: USER_REF }),
       });
       const startedBody = (await started.json()) as Record<string, any>;
       assert.equal(started.status, 200, JSON.stringify(startedBody));
@@ -1116,7 +1306,7 @@ describe('the cinema API pays on the cinema page with consent', () => {
     try {
       const { orderId, approvalUrl } = await orderFor('card', 'cinema-handoff-1', '25000.00', 'cinema:genesis:lekki-purple');
       assert.match(String(approvalUrl), /\/approve\?order=/);
-      const started = await call(`/v1/orders/${orderId}/pay-card`, {});
+      const started = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
       assert.equal(started.status, 200, JSON.stringify(started.body));
       let read = started;
       for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
@@ -1147,7 +1337,7 @@ describe('the cinema API pays on the cinema page with consent', () => {
   it('keeps the stored total at the basket total the cinema page stated when the card pays', async () => {
     const { orderId } = await orderFor('card', 'cinema-card-total-1', '25000.00');
     cardAmount = naira('20200.00');
-    const started = await call(`/v1/orders/${orderId}/pay-card`, {});
+    const started = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
     assert.equal(started.status, 200, JSON.stringify(started.body));
     let read = started;
     for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
@@ -1198,16 +1388,16 @@ describe('the cinema API pays on the cinema page with consent', () => {
 
   it('refuses pay-vault, place and pay-card on an account order, pointing at the cinema payment page', async () => {
     const card = await orderFor('card', 'cinema-refuse-1');
-    const vaultPay = await call(`/v1/orders/${card.orderId}/pay-vault`, {});
+    const vaultPay = await call(`/v1/orders/${card.orderId}/pay-vault`, { user_ref: USER_REF });
     assert.equal(vaultPay.status, 422);
     assert.equal(vaultPay.body.error, 'merchant_unsupported');
     assert.match(String(vaultPay.body.message), /pay-card|place-transfer/);
-    const place = await call(`/v1/orders/${card.orderId}/place`, {});
+    const place = await call(`/v1/orders/${card.orderId}/place`, { user_ref: USER_REF });
     assert.equal(place.status, 422);
     assert.equal(place.body.error, 'merchant_unsupported');
     assert.match(String(place.body.message), /pay-card|place-transfer/);
     const account = await orderFor('account', 'cinema-refuse-2');
-    const cardOnAccount = await call(`/v1/orders/${account.orderId}/pay-card`, {});
+    const cardOnAccount = await call(`/v1/orders/${account.orderId}/pay-card`, { user_ref: USER_REF });
     assert.equal(cardOnAccount.status, 422);
     assert.equal(cardOnAccount.body.error, 'merchant_unsupported');
     assert.match(String(cardOnAccount.body.message), /place-transfer/);
@@ -1252,7 +1442,7 @@ describe('the cinema API pays on the cinema page with consent', () => {
     // The quote's ninety seconds pass before the card step runs.
     const quoteId = `qte_${'cinemacardexpired'.padEnd(24, '0').slice(0, 24)}`;
     await db.rememberQuote(developerId, quoteId, { ...termsFor('card'), expiresAt: Date.now() - 1_000 });
-    const started = await call(`/v1/orders/${orderId}/pay-card`, {});
+    const started = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
     assert.equal(started.status, 200, JSON.stringify(started.body));
     let read = started;
     for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
@@ -1268,7 +1458,7 @@ describe('the cinema API pays on the cinema page with consent', () => {
   it('refuses to pay or place an order that has already failed', async () => {
     const { orderId } = await orderFor('card', 'cinema-card-failed');
     await db.recordEvent(developerId, orderId, { type: 'failed', actor: 'system' }, { now: Date.now() });
-    const card = await call(`/v1/orders/${orderId}/pay-card`, {});
+    const card = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
     assert.equal(card.status, 409, JSON.stringify(card.body));
     assert.equal(card.body.error, 'conflict');
     const transfer = await call(`/v1/orders/${orderId}/place-transfer`, { user_ref: USER_REF });
@@ -1344,7 +1534,7 @@ describe('a vault with its own approval gate still waits on the order passkey ap
     const refused = await fetch(`${base}/v1/orders/${body.order_id}/pay-card`, {
       method: 'POST',
       headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
-      body: '{}',
+      body: JSON.stringify({ user_ref: USER_REF }),
     });
     const refusedBody = (await refused.json()) as Record<string, any>;
     assert.equal(refused.status, 409, JSON.stringify(refusedBody));
@@ -1357,7 +1547,7 @@ describe('a vault with its own approval gate still waits on the order passkey ap
     const started = await fetch(`${base}/v1/orders/${body.order_id}/pay-card`, {
       method: 'POST',
       headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
-      body: '{}',
+      body: JSON.stringify({ user_ref: USER_REF }),
     });
     assert.equal(started.status, 200, await started.text());
   });

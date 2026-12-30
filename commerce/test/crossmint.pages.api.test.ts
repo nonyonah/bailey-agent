@@ -73,8 +73,15 @@ describe('the Crossmint vault pages', () => {
     enabled: true,
     clientKey: 'ck_test_123',
     userToken: async (userRefHash: string) => `jwt_${userRefHash}`,
-    listPaymentMethods: async () => [],
+    // The cards the person saved in the vault: the ownership record the route checks.
+    listPaymentMethods: async () => [
+      'pm_abc123', 'pm_def456', '7c1e5a93-2d4b-4f68-a0c9-3b8e6d2f1a47', 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d',
+      'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', 'pm_card_one', 'pm_card_two', 'pm_unremovable',
+    ].map((paymentMethodId) => ({ paymentMethodId, brand: null, last4: null, expMonth: null, expYear: null })),
     deletePaymentMethod: async (userRefHash: string, paymentMethodId: string) => {
+      if (paymentMethodId === 'pm_unremovable') {
+        throw new CommerceError('rail_unavailable', 'crossmint refused to delete the card');
+      }
       deleted.push({ userRefHash, paymentMethodId });
     },
     registerPaymentMethod: async (userRefHash: string, paymentMethodId: string, input: { email: string; countryCode: string; languageCode?: string }) => {
@@ -220,7 +227,7 @@ describe('the Crossmint vault pages', () => {
   it('mints a signed save-card link when no card is saved, and the link opens the session and files the card', async () => {
     startMode = 'save_card';
     const orderId = await orderFor('crossmint-pages-save-1');
-    const started = await call(`/v1/orders/${orderId}/pay-vault`, {});
+    const started = await call(`/v1/orders/${orderId}/pay-vault`, { user_ref: USER_REF });
     assert.equal(started.status, 200, JSON.stringify(started.body));
     assert.equal(started.body.status, 'needs_card');
     const addCardUrl = String(started.body.add_card_url);
@@ -389,12 +396,25 @@ describe('the Crossmint vault pages', () => {
       body: JSON.stringify({ u, until, sig, payment_method_id: 'not-a-pm-id', email: 'ada@example.com', country_code: 'NG' }),
     });
     assert.equal(badCard.status, 400);
+
+    // A card that is not in this person's vault is not filed or registered: the
+    // vault's own list is the ownership record, not the id a page hands over.
+    const beforeNotInVault = registered.length;
+    const notInVault = await fetch(`${base}/crossmint/cards`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_not_in_vault', email: 'ada@example.com', country_code: 'NG' }),
+    });
+    assert.equal(notInVault.status, 404, await notInVault.clone().text());
+    assert.equal(((await notInVault.json()) as Record<string, any>).error, 'not_found');
+    assert.equal(registered.length, beforeNotInVault, 'nothing was registered with Crossmint');
+    assert.equal((await db.crossmintCards(u)).some((card) => card.paymentMethodId === 'pm_not_in_vault'), false);
   });
 
   it('mints a signed allowance link bound to its order intent, and reads the intent only for that link', async () => {
     startMode = 'verify';
     const orderId = await orderFor('crossmint-pages-verify-1');
-    const started = await call(`/v1/orders/${orderId}/pay-vault`, {});
+    const started = await call(`/v1/orders/${orderId}/pay-vault`, { user_ref: USER_REF });
     assert.equal(started.status, 200, JSON.stringify(started.body));
     assert.equal(started.body.status, 'awaiting_verification');
     assert.equal(started.body.order_intent_id, 'oi_1');
@@ -460,7 +480,7 @@ describe('the Crossmint vault pages', () => {
       body: JSON.stringify({ u, until, sig, challenge_id: askedBody.challengeId, response: made.response }),
     });
 
-    const save = async (paymentMethodId: string, brand: string, last4: string, month: number, year: number) => {
+    const save = async (paymentMethodId: string, brand: string, last4: string, month: number, year: number, email = 'ada@example.com') => {
       const response = await fetch(`${base}/crossmint/cards`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -469,7 +489,7 @@ describe('the Crossmint vault pages', () => {
           until,
           sig,
           payment_method_id: paymentMethodId,
-          email: 'ada@example.com',
+          email,
           country_code: 'NG',
           brand,
           last4,
@@ -480,15 +500,16 @@ describe('the Crossmint vault pages', () => {
       assert.equal(response.status, 200, await response.clone().text());
       return (await response.json()) as Record<string, any>;
     };
+    const sessionNow = async () => (await (await fetch(`${base}/crossmint/session?${link.searchParams.toString()}`)).json()) as Record<string, any>;
 
-    const first = await save('pm_card_one', 'visa', '4242', 12, 2028);
+    const first = await save('pm_card_one', 'visa', '4242', 12, 2028, 'one@example.com');
     assert.equal(first.cards[0].payment_method_id, 'pm_card_one');
     assert.equal(first.cards[0].brand, 'visa');
     assert.equal(first.cards[0].last4, '4242');
     assert.equal(first.cards[0].expiry_month, 12);
     assert.equal(first.cards[0].expiry_year, 2028);
     assert.equal(first.cards[0].default, true);
-    await save('pm_card_two', 'mastercard', '4444', 6, 2029);
+    await save('pm_card_two', 'mastercard', '4444', 6, 2029, 'two@example.com');
 
     // The page reads the list from the session: newest first, the default marked.
     const listed = (await (await fetch(`${base}/crossmint/session?${link.searchParams.toString()}`)).json()) as Record<string, any>;
@@ -517,6 +538,10 @@ describe('the Crossmint vault pages', () => {
       ],
     );
     assert.equal((await db.crossmintCard(u))?.paymentMethodId, 'pm_card_one');
+    // The chosen card brings its own email and country, not the previous default's.
+    const pickedSession = await sessionNow();
+    assert.equal(pickedSession.email, 'one@example.com');
+    assert.equal(pickedSession.country_code, 'NG');
     const notMine = await fetch(`${base}/crossmint/cards/default`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -541,6 +566,9 @@ describe('the Crossmint vault pages', () => {
       [['pm_card_two', true]],
     );
     assert.deepEqual(deleted.at(-1), { userRefHash: u, paymentMethodId: 'pm_card_one' });
+    // The card that took over as default brings its own email with it.
+    const afterRemoveSession = await sessionNow();
+    assert.equal(afterRemoveSession.email, 'two@example.com');
 
     // Another person's card, or a card already gone, is not removed: nothing
     // changes and the vault is not asked.
@@ -574,6 +602,18 @@ describe('the Crossmint vault pages', () => {
       body: JSON.stringify({ u, until, sig: `${sig.slice(0, -1)}${sig.endsWith('0') ? '1' : '0'}`, payment_method_id: 'pm_card_two' }),
     });
     assert.equal(tampered.status, 410);
+
+    // A vault that refuses to delete the card leaves it listed here: nothing is
+    // unlinked while the vault still holds it, and the person can try again.
+    await save('pm_unremovable', 'visa', '5555', 1, 2030, 'three@example.com');
+    const refused = await fetch(`${base}/crossmint/cards/remove`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_unremovable' }),
+    });
+    assert.equal(refused.status, 503, await refused.clone().text());
+    const keptSession = await sessionNow();
+    assert.deepEqual(keptSession.cards.map((card: Record<string, any>) => card.payment_method_id), ['pm_unremovable']);
   });
 });
 

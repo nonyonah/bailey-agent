@@ -154,6 +154,21 @@ export class ClerkPeople {
   }
 }
 
+/**
+ * The phone number an alias carries, as one canonical key, so the same number
+ * writing on WhatsApp and on iMessage is one person instead of two accounts.
+ * Only a channel whose own webhook was verified produces an alias here, so the
+ * canonical key is never taken from an unverified number on a Clerk account.
+ */
+export function phoneIdentityKey(alias: string): string | null {
+  if (/^\d{6,15}$/.test(alias)) return `tel:+${alias}`;
+  if (alias.startsWith('photon:')) {
+    const handle = alias.split(':').slice(2).join(':');
+    return /^\+\d{6,15}$/.test(handle) ? `tel:${handle}` : null;
+  }
+  return null;
+}
+
 /** The alias table first, Clerk only when the number has never written before. */
 export class People {
   readonly #store: AgentStore;
@@ -167,7 +182,16 @@ export class People {
   async ensure(alias: string, at: number): Promise<string> {
     const known = await this.#store.identity(alias);
     if (known !== null) return known;
+    // A number that already wrote on another channel is the same person: the
+    // canonical phone key is filed when the first channel's alias is minted.
+    const phoneKey = phoneIdentityKey(alias);
+    if (phoneKey !== null) {
+      const samePhone = await this.#store.identity(phoneKey);
+      if (samePhone !== null) return this.#store.linkIdentity(alias, samePhone, at);
+    }
     const userRef = await this.#clerk.findOrCreate(alias);
-    return this.#store.linkIdentity(alias, userRef, at);
+    const linked = await this.#store.linkIdentity(alias, userRef, at);
+    if (phoneKey !== null) await this.#store.linkIdentity(phoneKey, linked, at).catch(() => undefined);
+    return linked;
   }
 }

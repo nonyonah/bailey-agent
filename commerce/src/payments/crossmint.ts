@@ -480,6 +480,19 @@ export function intentCharge(intent: CrossmintOrderIntent | null): { spent: numb
 }
 
 /**
+ * Whether an intent's own amounts say this order was paid in full: the charge
+ * is in the order's currency and at least its total. Any other positive spent
+ * amount — another currency, a partial charge — is not this order paid.
+ */
+export function intentPaidInFull(intent: CrossmintOrderIntent | null, expected: Money): boolean {
+  const charge = intentCharge(intent);
+  if (intent === null || charge === null || charge.spent <= 0) return false;
+  const currency = typeof intent.amount?.currency === 'string' ? intent.amount.currency.toUpperCase() : '';
+  if (currency !== expected.currency.toUpperCase()) return false;
+  return Math.round(charge.spent * 100) >= expected.units;
+}
+
+/**
  * Whether an order intent could still charge: it has not been cancelled or
  * expired, and the expiry it states has not passed. An intent that is neither
  * is live, whatever else its status says.
@@ -574,6 +587,8 @@ export class CrossmintVault implements CardVault {
   readonly #intents = new Map<string, string>();
   /** Intents an order passkey approval let charge from the encrypted-card rail. */
   readonly #approvedFallback = new Set<string>();
+  /** The total each intent was minted for, so a charge is only "paid" when it covers it. */
+  readonly #expected = new Map<string, Money>();
 
   constructor(options: CrossmintVaultOptions) {
     this.#clientKey = options.clientKey;
@@ -637,7 +652,7 @@ export class CrossmintVault implements CardVault {
         && Number(existing.amount.total) === Number(wanted.value)
       ) {
         this.#remember(existing.orderIntentId, userRefHash);
-        return this.#prepared(existing, purchase.passkeyApproved === true);
+        return this.#prepared(existing, purchase.passkeyApproved === true, purchase.total);
       }
       this.#intents.delete(idempotencyKey);
     }
@@ -667,7 +682,7 @@ export class CrossmintVault implements CardVault {
         if (oldest !== undefined) this.#intents.delete(oldest);
       }
     }
-    return this.#prepared(intent, purchase.passkeyApproved === true);
+    return this.#prepared(intent, purchase.passkeyApproved === true, purchase.total);
   }
 
   /** Whether this intent can charge an order the person already approved with their passkey. */
@@ -675,7 +690,8 @@ export class CrossmintVault implements CardVault {
     return cardRailReady(intent, { passkeyApproved: true, encryptedCard: this.#privateKey !== null });
   }
 
-  #prepared(intent: CrossmintOrderIntent, passkeyApproved = false): { transactionId: string; nextAction: string } {
+  #prepared(intent: CrossmintOrderIntent, passkeyApproved = false, expected?: Money): { transactionId: string; nextAction: string } {
+    if (expected !== undefined) this.#rememberExpected(intent.orderIntentId, expected);
     if (intent.status !== 'active') {
       throw new CommerceError('merchant_unsupported', `the Crossmint order intent is ${intent.status}`, { vault: 'crossmint' });
     }
@@ -750,7 +766,14 @@ export class CrossmintVault implements CardVault {
       const jwt = await this.#jwtFor(userRefHash);
       const intent = await this.#client.getOrderIntent(jwt, orderIntentId);
       const charge = intentCharge(intent);
-      if (charge !== null && charge.spent > 0) return 'paid';
+      if (charge !== null && charge.spent > 0) {
+        // A positive spent amount is not enough: it has to be this order's
+        // currency and cover its total. Anything else stays pending rather than
+        // reporting a partial or foreign charge as this order paid.
+        const expected = this.#expected.get(orderIntentId);
+        if (expected === undefined) return 'unknown';
+        return intentPaidInFull(intent, expected) ? 'paid' : 'pending';
+      }
       if (charge !== null && charge.reserved > 0) return 'pending';
       if (intent.status === 'expired' || intent.status === 'cancelled') return 'failed';
       if (intent.status === 'active') return 'pending';
@@ -785,6 +808,14 @@ export class CrossmintVault implements CardVault {
     if (this.#approvedFallback.size > 500) {
       const oldest = this.#approvedFallback.values().next().value;
       if (oldest !== undefined) this.#approvedFallback.delete(oldest);
+    }
+  }
+
+  #rememberExpected(orderIntentId: string, expected: Money): void {
+    this.#expected.set(orderIntentId, expected);
+    if (this.#expected.size > 500) {
+      const oldest = this.#expected.keys().next().value;
+      if (oldest !== undefined) this.#expected.delete(oldest);
     }
   }
 

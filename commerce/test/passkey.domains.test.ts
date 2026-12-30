@@ -364,7 +364,7 @@ describe('a passkey is made for one site and kept beside the other', () => {
     assert.equal(missing.status, 404, JSON.stringify(missing.body));
   });
 
-  it('replaces the passkey on this address from the signed link when the old one cannot be used', async () => {
+  it('replaces the passkey on this address from the signed link only once a new one verifies', async () => {
     const lostRef = 'photon:+2348000000013';
     const userRefHash = db.userRefHash(lostRef, userSalt);
     const link = await call(PUBLIC_HOST, `/v1/passkeys/link?user_ref=${encodeURIComponent(lostRef)}`);
@@ -386,28 +386,32 @@ describe('a passkey is made for one site and kept beside the other', () => {
       });
       assert.equal(verified.status, 201, JSON.stringify(verified.body));
     }
+    const lostCredential = (await db.stockPasskey(userRefHash, RAILWAY_HOST))?.credentialId;
+    assert.equal(typeof lostCredential, 'string');
 
     // Without a valid link nothing is reset.
     const refused = await call(RAILWAY_HOST, '/approve/passkey/reset', { ...params, sig: 'f'.repeat(40) });
     assert.equal(refused.status, 410, JSON.stringify(refused.body));
     assert.notEqual(await db.stockPasskey(userRefHash, RAILWAY_HOST), null);
 
-    // The signed link replaces the passkey on the address the page is on, and
-    // leaves the passkey on the other address alone.
+    // The signed link authorizes one replacement on the address the page is on;
+    // it does not delete the passkey that is there, so dismissing the prompt
+    // leaves the old one working.
     const reset = await call(RAILWAY_HOST, '/approve/passkey/reset', params);
     assert.equal(reset.status, 200, JSON.stringify(reset.body));
     assert.equal(reset.body.reset, true);
+    assert.equal(reset.body.replace_pending, true);
     assert.equal(reset.body.domain, RAILWAY_HOST);
     assert.deepEqual(
       reset.body.passkeys.map((entry: { domain: string; current: boolean }) => [entry.domain, entry.current]),
-      [[PUBLIC_HOST, false]],
+      [[PUBLIC_HOST, false], [RAILWAY_HOST, true]],
     );
-    assert.equal(await db.stockPasskey(userRefHash, RAILWAY_HOST), null);
+    assert.equal((await db.stockPasskey(userRefHash, RAILWAY_HOST))?.credentialId, lostCredential);
     assert.notEqual(await db.stockPasskey(userRefHash, PUBLIC_HOST), null);
-
-    // The page now asks for a passkey on this address again, and a new one can be made.
     const data = await call(RAILWAY_HOST, `/approve/data?${new URLSearchParams(params).toString()}`);
-    assert.equal(data.body.enrolled, false);
+    assert.equal(data.body.enrolled, true, 'the old passkey still works until a new one is enrolled');
+
+    // The page now asks for a passkey on this address again, and a new one replaces the old.
     const again = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...params });
     assert.equal(again.status, 200, JSON.stringify(again.body));
     const options = again.body.options as { challenge: string; rp: { id: string } };
@@ -420,14 +424,22 @@ describe('a passkey is made for one site and kept beside the other', () => {
       ...params,
     });
     assert.equal(verified.status, 201, JSON.stringify(verified.body));
-    assert.notEqual(await db.stockPasskey(userRefHash, RAILWAY_HOST), null);
+    const replaced = await db.stockPasskey(userRefHash, RAILWAY_HOST);
+    assert.equal(replaced?.credentialId, fresh.passkey.credentialId, 'the new passkey replaced the lost one');
+    assert.notEqual(replaced?.credentialId, lostCredential);
+
+    // The authorization is spent: another enrollment on this address is refused
+    // until the link authorizes a new replacement.
+    const replay = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...params });
+    assert.equal(replay.status, 409, JSON.stringify(replay.body));
+    assert.equal(replay.body.error, 'conflict');
 
     // The public-domain passkey was never touched.
     const stillPublic = await call(PUBLIC_HOST, `/approve/data?${new URLSearchParams(params).toString()}`);
     assert.equal(stillPublic.body.enrolled, true);
   });
 
-  it('adopts a passkey saved before domains were recorded onto the host it was made on', async () => {
+  it('leaves a passkey saved before domains were recorded off every domain, and lets the person enroll fresh there', async () => {
     const legacyRef = 'photon:+2348000000012';
     const userRefHash = db.userRefHash(legacyRef, userSalt);
     const made = registerPasskey({ challenge: 'legacy', origin: RAILWAY_ORIGIN, rpID: RAILWAY_HOST });
@@ -439,25 +451,30 @@ describe('a passkey is made for one site and kept beside the other', () => {
       transports: ['internal'],
     });
 
-    // Until adopted, a passkey with no domain is counted on no site.
+    // A passkey with no recorded domain is not guessed onto any host.
     const link = await call(PUBLIC_HOST, `/v1/passkeys/link?user_ref=${encodeURIComponent(legacyRef)}`);
     assert.equal(link.status, 200, JSON.stringify(link.body));
     assert.deepEqual(link.body.domains, []);
     const passkeyParams = linkParams(String(link.body.url));
     const onPublic = await call(PUBLIC_HOST, `/approve/data?${new URLSearchParams(passkeyParams).toString()}`);
     assert.equal(onPublic.body.enrolled, false, 'an unknown-domain passkey is not counted as set up');
-
-    // The deployment adopts it for the host it was reachable at then.
-    const adopted = await db.adoptLegacyPasskeys(RAILWAY_HOST);
-    assert.equal(adopted, 1);
     const onRailway = await call(RAILWAY_HOST, `/approve/data?${new URLSearchParams(passkeyParams).toString()}`);
-    assert.equal(onRailway.body.enrolled, true, 'adopted onto the host it was made on');
-    assert.deepEqual(
-      onRailway.body.passkeys.map((entry: { domain: string; current: boolean }) => [entry.domain, entry.current]),
-      [[RAILWAY_HOST, true]],
-    );
-    // The public domain still asks for its own passkey.
-    const stillPublic = await call(PUBLIC_HOST, `/approve/data?${new URLSearchParams(passkeyParams).toString()}`);
-    assert.equal(stillPublic.body.enrolled, false);
+    assert.equal(onRailway.body.enrolled, false, 'nor is it guessed onto the platform host');
+
+    // The person can still enroll a new passkey where they are: the legacy row
+    // does not block it, and the legacy row itself is left as it was.
+    const asked = await call(PUBLIC_HOST, '/approve/passkey/options', { kind: 'register', ...passkeyParams });
+    assert.equal(asked.status, 200, JSON.stringify(asked.body));
+    const options = asked.body.options as { challenge: string };
+    const fresh = registerPasskey({ challenge: options.challenge, origin: PUBLIC_ORIGIN, rpID: PUBLIC_HOST });
+    const verified = await call(PUBLIC_HOST, '/approve/passkey/verify', {
+      kind: 'register',
+      challenge_id: asked.body.challengeId,
+      response: fresh.response,
+      ...passkeyParams,
+    });
+    assert.equal(verified.status, 201, JSON.stringify(verified.body));
+    assert.notEqual(await db.stockPasskey(userRefHash, PUBLIC_HOST), null);
+    assert.equal((await db.stockPasskey(userRefHash))?.rpId, '', 'the legacy passkey was not rewritten onto a guessed domain');
   });
 });

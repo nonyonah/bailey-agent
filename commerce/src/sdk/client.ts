@@ -665,10 +665,10 @@ export class CommerceClient {
   }
 
   /** Cancel an order that has not been paid. Refused once money has moved. */
-  cancelOrder(orderId: string, userRef?: string) {
+  cancelOrder(orderId: string, userRef: string) {
     return this.#call<OrderView>(`/v1/orders/${encodeURIComponent(orderId)}/cancel`, {
       method: 'POST',
-      body: JSON.stringify(userRef ? { user_ref: userRef } : {}),
+      body: JSON.stringify({ user_ref: userRef }),
     });
   }
 
@@ -686,7 +686,7 @@ export class CommerceClient {
   }
 
   /** After the person approves: place the order and read the account to pay by hand. */
-  placeTransfer(orderId: string, delivery: StreetAddress, userRef?: string) {
+  placeTransfer(orderId: string, delivery: StreetAddress, userRef: string) {
     return this.#call<{
       order_id: string;
       status: string;
@@ -708,15 +708,15 @@ export class CommerceClient {
       next_step: string;
     }>(`/v1/orders/${encodeURIComponent(orderId)}/place-transfer`, {
       method: 'POST',
-      body: JSON.stringify({ address: delivery, ...(userRef ? { user_ref: userRef } : {}) }),
+      body: JSON.stringify({ address: delivery, user_ref: userRef }),
     });
   }
 
   /** After the person approves: pay the store's own checkout with the card they stored. */
-  payVault(orderId: string, delivery: StreetAddress, userRef?: string) {
+  payVault(orderId: string, delivery: StreetAddress, userRef: string) {
     return this.#call<VaultPaymentView>(`/v1/orders/${encodeURIComponent(orderId)}/pay-vault`, {
       method: 'POST',
-      body: JSON.stringify({ address: delivery, ...(userRef ? { user_ref: userRef } : {}) }),
+      body: JSON.stringify({ address: delivery, user_ref: userRef }),
     });
   }
 
@@ -725,7 +725,7 @@ export class CommerceClient {
    * merchant's own card step. The answer is the vault's approval link when the
    * person still has to approve, and the store's own page is the witness after.
    */
-  payCard(orderId: string, userRef?: string) {
+  payCard(orderId: string, userRef: string) {
     return this.#call<{
       readonly order_id: string;
       readonly status: 'paying' | 'paid' | 'pending' | 'failed';
@@ -744,7 +744,7 @@ export class CommerceClient {
       readonly reason?: string;
     }>(`/v1/orders/${encodeURIComponent(orderId)}/pay-card`, {
       method: 'POST',
-      body: JSON.stringify(userRef ? { user_ref: userRef } : {}),
+      body: JSON.stringify({ user_ref: userRef }),
     });
   }
 
@@ -760,7 +760,7 @@ export class CommerceClient {
    * pays the order; the person has already approved the ceiling, and the store's
    * app asks them for their PIN to release the money.
    */
-  placeOrder(orderId: string, userRef?: string) {
+  placeOrder(orderId: string, userRef: string) {
     return this.#call<{
       order_id: string;
       status: string;
@@ -771,7 +771,7 @@ export class CommerceClient {
       next_step: string;
     }>(`/v1/orders/${encodeURIComponent(orderId)}/place`, {
       method: 'POST',
-      body: JSON.stringify(userRef ? { user_ref: userRef } : {}),
+      body: JSON.stringify({ user_ref: userRef }),
     });
   }
 

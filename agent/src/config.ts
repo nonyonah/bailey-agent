@@ -30,8 +30,8 @@ export interface PhotonConfig {
   readonly webhookSecret: string;
   readonly apiBase: string;
   readonly apiVersion: string;
-  /** Our agent user id in Photon (`receivedBy.id`), when pinned. */
-  readonly senderId?: string;
+  /** Our agent user id in Photon (`receivedBy.id`): every event is pinned to it. */
+  readonly senderId: string;
 }
 
 export interface LlmConfig {
@@ -119,8 +119,13 @@ function photonFromEnv(env: NodeJS.ProcessEnv): PhotonConfig | undefined {
   if (!/^https?:\/\//.test(apiBase)) throw new Error('PHOTON_API_BASE must be an http(s) URL');
   const apiVersion = String(env.PHOTON_API_VERSION ?? '').trim() || '2026-07-01';
   if (!/^\d{4}-\d{2}-\d{2}$/.test(apiVersion)) throw new Error('PHOTON_API_VERSION must look like 2026-07-01');
-  const senderId = String(env.PHOTON_SENDER_ID ?? '').trim();
-  return { projectId, apiKey, webhookSecret, apiBase, apiVersion, ...(senderId === '' ? {} : { senderId }) };
+  // Pinned: without our own agent user id, an event addressed to another agent
+  // in the same project would be answered as this one.
+  const senderId = required(env, 'PHOTON_SENDER_ID', 8);
+  if (!senderId.startsWith('pho_usr_')) {
+    throw new Error('PHOTON_SENDER_ID must be the agent user id in Photon (pho_usr_…)');
+  }
+  return { projectId, apiKey, webhookSecret, apiBase, apiVersion, senderId };
 }
 
 export function loadAgentConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {

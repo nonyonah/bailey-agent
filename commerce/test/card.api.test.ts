@@ -116,7 +116,7 @@ async function startFresh(options: { adapter: MerchantAdapter; vault?: CardVault
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 }
 
-async function payCard(orderId: string, body: Record<string, unknown> = {}) {
+async function payCard(orderId: string, body: Record<string, unknown> = { user_ref: 'photon:+2348000000000' }) {
   const response = await fetch(`${base}/v1/orders/${orderId}/pay-card`, {
     method: 'POST',
     headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
@@ -384,7 +384,7 @@ describe('paying an approved order with the card vault', async () => {
   });
 
   it('keeps a pending card payment pending while the intent is unreadable, reserving or spent, and pays once it clears', async () => {
-    let mode: 'read-error' | 'unreadable' | 'reserved' | 'spent' | 'zero' = 'read-error';
+    let mode: 'read-error' | 'unreadable' | 'reserved' | 'partial' | 'foreign' | 'spent' | 'zero' = 'read-error';
     let runs = 0;
     const crossmintAdapter: MerchantAdapter = {
       ...paidAdapter(),
@@ -405,12 +405,18 @@ describe('paying an approved order with the card vault', async () => {
         if (mode === 'read-error') throw new Error('Crossmint could not be reached');
         if (mode === 'unreadable') return { orderIntentId: 'oi_1', status: 'active', amount: {}, rails: [] };
         if (mode === 'reserved') {
-          return { orderIntentId: 'oi_1', status: 'active', amount: { total: '10.00', spent: '0.00', reserved: '10.00', available: '0.00', currency: 'USD' }, rails: [] };
+          return { orderIntentId: 'oi_1', status: 'active', amount: { total: '6700.00', spent: '0.00', reserved: '6700.00', available: '0.00', currency: 'NGN' }, rails: [] };
         }
-        if (mode === 'spent') {
+        if (mode === 'partial') {
+          return { orderIntentId: 'oi_1', status: 'active', amount: { total: '6700.00', spent: '100.00', reserved: '0.00', available: '6600.00', currency: 'NGN' }, rails: [] };
+        }
+        if (mode === 'foreign') {
           return { orderIntentId: 'oi_1', status: 'active', amount: { total: '10.00', spent: '10.00', reserved: '0.00', available: '0.00', currency: 'USD' }, rails: [] };
         }
-        return { orderIntentId: 'oi_1', status: 'active', amount: { total: '10.00', spent: '0.00', reserved: '0.00', available: '10.00', currency: 'USD' }, rails: [] };
+        if (mode === 'spent') {
+          return { orderIntentId: 'oi_1', status: 'active', amount: { total: '6700.00', spent: '6700.00', reserved: '0.00', available: '0.00', currency: 'NGN' }, rails: [] };
+        }
+        return { orderIntentId: 'oi_1', status: 'active', amount: { total: '6700.00', spent: '0.00', reserved: '0.00', available: '6700.00', currency: 'NGN' }, rails: [] };
       },
     } as unknown as CardVault;
     await startFresh({ adapter: crossmintAdapter, vault: crossmintVault });
@@ -441,7 +447,18 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(reserved.body.status, 'pending');
     assert.equal(runs, 1);
 
-    // Money spent by the intent is recorded on the order rather than parking it.
+    // A partial charge, or one in another currency, is not this order paid: it
+    // stays pending rather than marking the order paid on any positive amount.
+    mode = 'partial';
+    const partial = await payCard(orderId);
+    assert.equal(partial.body.status, 'pending');
+    assert.equal((await db.order(developerId, orderId)).status, 'awaiting_user');
+    mode = 'foreign';
+    const foreign = await payCard(orderId);
+    assert.equal(foreign.body.status, 'pending');
+    assert.equal((await db.order(developerId, orderId)).status, 'awaiting_user');
+
+    // The full total spent by the intent is recorded on the order rather than parking it.
     mode = 'spent';
     const reconciled = await payCard(orderId);
     assert.equal(reconciled.status, 200, JSON.stringify(reconciled.body));

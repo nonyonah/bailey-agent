@@ -151,3 +151,12 @@ export function recordApproval<T extends Order>(order: T, approval: Approval, no
 }
 
 export const CUSTOMER_VISIBLE_STATUSES: readonly OrderStatus[] = ORDER_STATUSES;
+
+/**
+ * Whether an order carries an approval for its exact current terms. A card gate
+ * that only asks "is there an approval" would charge under consent given for
+ * different terms, so every gate asks this instead.
+ */
+export function approvalCovers(order: { readonly approval: Approval | null; readonly termsHash: string }): boolean {
+  return order.approval !== null && order.approval.termsHash === order.termsHash;
+}

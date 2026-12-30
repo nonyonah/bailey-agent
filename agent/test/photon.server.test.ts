@@ -141,6 +141,7 @@ describe('the Photon door, end to end', () => {
       photon: {
         client: new PhotonClient({ projectId: PROJECT_ID, apiKey: API_KEY, apiBase: `${photon.url}/v1` }),
         webhookSecret: SECRET,
+        senderId: 'pho_usr_agent',
       },
       store,
       people: new People({ store, clerk: new ClerkPeople({ secretKey: 'sk_test_abc', apiBase: clerk.url }) }),
@@ -217,6 +218,7 @@ describe('the Photon door, end to end', () => {
       photon: {
         client: new PhotonClient({ projectId: PROJECT_ID, apiKey: API_KEY, apiBase: `${photon.url}/v1` }),
         webhookSecret: SECRET,
+        senderId: 'pho_usr_agent',
       },
       store,
       people: new People({ store, clerk: new ClerkPeople({ secretKey: 'sk_test_abc', apiBase: clerk.url }) }),
@@ -271,9 +273,15 @@ describe('the Photon door, end to end', () => {
       const foreign = delivery(otherProject, 'pho_evt_4');
       const foreignDelivered = await fetch(`${url}/photon/webhook`, { method: 'POST', headers: foreign.headers, body: foreign.body });
       assert.equal(foreignDelivered.status, 200);
+      // An event addressed to another agent user in the same project is not ours.
+      const otherAgent = photonEvent('pho_msg_5', 'hello');
+      ((otherAgent.data as { object: { receivedBy: { id: string } } }).object.receivedBy.id) = 'pho_usr_someone_else';
+      const foreignAgent = delivery(otherAgent, 'pho_evt_5');
+      const foreignAgentDelivered = await fetch(`${url}/photon/webhook`, { method: 'POST', headers: foreignAgent.headers, body: foreignAgent.body });
+      assert.equal(foreignAgentDelivered.status, 200);
       await service.queue.idle();
-      assert.equal(model.prompts.length, 0, 'neither event reached the model');
-      assert.equal(photon.requests.length, 0, 'nothing was sent into the group Space or the foreign project');
+      assert.equal(model.prompts.length, 0, 'none of the events reached the model');
+      assert.equal(photon.requests.length, 0, 'nothing was sent into the group Space, the foreign project or the other agent');
       assert.equal(clerk.requests.length, 0);
     } finally {
       await service.close();

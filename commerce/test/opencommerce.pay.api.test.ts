@@ -212,7 +212,7 @@ describe('paying an opencommerce order with the vault card', () => {
       order_id: null,
     }];
     const before = asked.length;
-    const paid = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const paid = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-link' });
     assert.equal(paid.status, 200, JSON.stringify(paid.body));
     assert.equal(paid.body.status, 'awaiting_approval');
     assert.equal(paid.body.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
@@ -238,7 +238,7 @@ describe('paying an opencommerce order with the vault card', () => {
       approval_url: 'https://vault.agentcard.sh/approve/coa_1',
       order_id: null,
     }];
-    const again = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const again = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-link' });
     assert.equal(again.status, 200, JSON.stringify(again.body));
     assert.equal(again.body.already, true);
     assert.equal(again.body.approval_url, 'https://vault.agentcard.sh/approve/coa_1');
@@ -264,7 +264,7 @@ describe('paying an opencommerce order with the vault card', () => {
       approval_url: 'https://vault.agentcard.sh/approve/coa_1',
       order_id: null,
     }];
-    const waiting = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const waiting = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-approved' });
     assert.equal(waiting.status, 200, JSON.stringify(waiting.body));
     assert.equal(waiting.body.status, 'awaiting_approval');
     assert.equal((await apiStore.order(developer.id, orderId)).status, 'awaiting_user');
@@ -278,7 +278,7 @@ describe('paying an opencommerce order with the vault card', () => {
       cart: CART,
       carts: [CART],
     }];
-    const placed = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const placed = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-approved' });
     assert.equal(placed.status, 200, JSON.stringify(placed.body));
     assert.equal(placed.body.status, 'paid');
     assert.equal(placed.body.merchant_order_ref, 'ord_11');
@@ -304,7 +304,7 @@ describe('paying an opencommerce order with the vault card', () => {
       carts: [CART],
       order_id: null,
     }];
-    const paid = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const paid = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-sandbox-link' });
     assert.equal(paid.status, 200, JSON.stringify(paid.body));
     assert.equal(paid.body.status, 'awaiting_approval');
     assert.equal(paid.body.approval_url, 'https://vault.agentcard.sh/approve/coa_3');
@@ -326,7 +326,7 @@ describe('paying an opencommerce order with the vault card', () => {
       carts: [CART],
       order_id: null,
     }];
-    const waiting = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const waiting = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-sandbox-end' });
     assert.equal(waiting.status, 200, JSON.stringify(waiting.body));
     assert.equal(waiting.body.status, 'awaiting_approval');
     const held = (await apiStore.spend(developer.id, 'USD'))[0]?.units ?? 0;
@@ -343,7 +343,7 @@ describe('paying an opencommerce order with the vault card', () => {
       carts: [CART],
       order_id: null,
     }];
-    const ended = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const ended = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-sandbox-end' });
     assert.equal(ended.status, 402, JSON.stringify(ended.body));
     assert.equal(ended.body.error, 'payment_failed');
     assert.match(String(ended.body.message), /the person approved/i);
@@ -366,7 +366,7 @@ describe('paying an opencommerce order with the vault card', () => {
       carts: [CART],
       add_card_url: 'https://vault.agentcard.sh/card/coa_5',
     }];
-    const first = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const first = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-added-card' });
     assert.equal(first.status, 200, JSON.stringify(first.body));
     assert.equal(first.body.status, 'needs_card');
 
@@ -379,7 +379,7 @@ describe('paying an opencommerce order with the vault card', () => {
       approval_url: 'https://vault.agentcard.sh/approve/coa_5',
       order_id: null,
     }];
-    const second = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const second = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-added-card' });
     assert.equal(second.status, 200, JSON.stringify(second.body));
     assert.equal(second.body.status, 'awaiting_approval');
     assert.equal(second.body.approval_url, 'https://vault.agentcard.sh/approve/coa_5');
@@ -396,7 +396,7 @@ describe('paying an opencommerce order with the vault card', () => {
       carts: [CART],
       add_card_url: 'https://vault.agentcard.sh/card/coa_6',
     }];
-    const first = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const first = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-hold' });
     assert.equal(first.status, 200, JSON.stringify(first.body));
     assert.equal(first.body.status, 'needs_card');
     // The quote's own minutes are gone; the terms stand for a day while the person
@@ -420,7 +420,7 @@ describe('paying an opencommerce order with the vault card', () => {
       carts: [CART],
       order_id: null,
     }];
-    const waiting = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const waiting = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: userRef });
     assert.equal(waiting.status, 200, JSON.stringify(waiting.body));
     assert.equal(waiting.body.status, 'awaiting_verification');
     assert.equal(waiting.body.verification_url, 'https://in.sumsub.com/websdk/p/kyc_1');
@@ -446,7 +446,7 @@ describe('paying an opencommerce order with the vault card', () => {
       cart: CART,
       carts: [CART],
     }];
-    const placed = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const placed = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: userRef });
     assert.equal(placed.status, 200, JSON.stringify(placed.body));
     assert.equal(placed.body.status, 'paid');
     assert.equal(placed.body.merchant_order_ref, 'ord_kyc_1');
@@ -463,7 +463,7 @@ describe('paying an opencommerce order with the vault card', () => {
       carts: [CART],
     }];
     const before = asked.length;
-    const paid = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const paid = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-placed' });
     assert.equal(paid.status, 200, JSON.stringify(paid.body));
     assert.equal(paid.body.status, 'paid');
     assert.equal(paid.body.merchant_order_ref, 'ord_9');
@@ -482,7 +482,7 @@ describe('paying an opencommerce order with the vault card', () => {
     assert.equal(read.body.status, 'paid');
     assert.equal(read.body.merchant_order_ref, 'ord_9');
 
-    const again = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const again = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-placed' });
     assert.equal(again.status, 200, JSON.stringify(again.body));
     assert.equal(again.body.already, true);
     assert.equal(asked.length, before + 1, 'a placed order is never confirmed again');
@@ -498,7 +498,7 @@ describe('paying an opencommerce order with the vault card', () => {
       carts: [CART],
       add_card_url: 'https://vault.agentcard.sh/card/coa_2',
     }];
-    const paid = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const paid = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-nocard' });
     assert.equal(paid.status, 200, JSON.stringify(paid.body));
     assert.equal(paid.body.status, 'needs_card');
     assert.equal(paid.body.add_card_url, 'https://vault.agentcard.sh/card/coa_2');
@@ -525,7 +525,7 @@ describe('paying an opencommerce order with the vault card', () => {
       cart: OTHER_CART,
       carts: [OTHER_CART],
     }];
-    const refused = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const refused = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-other' });
     assert.equal(refused.status, 409, JSON.stringify(refused.body));
     assert.equal(refused.body.error, 'conflict');
     const order = await apiStore.order(developer.id, orderId);
@@ -547,7 +547,7 @@ describe('paying an opencommerce order with the vault card', () => {
       carts: [],
       order_id: null,
     }];
-    const failed = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const failed = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-unavailable' });
     assert.equal(failed.status, 503, JSON.stringify(failed.body));
     assert.equal(failed.body.error, 'store_unavailable');
     const order = await apiStore.order(developer.id, orderId);
@@ -562,7 +562,7 @@ describe('paying an opencommerce order with the vault card', () => {
     const held = (await apiStore.spend(developer.id, 'USD'))[0]?.units ?? 0;
     const terms = await apiStore.quote(developer.id, quoteId);
     await apiStore.rememberQuote(developer.id, quoteId, { ...terms, expiresAt: Date.now() - 1_000 });
-    const expired = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS });
+    const expired = await call(`/v1/orders/${orderId}/pay-vault`, { address: ADDRESS, user_ref: 'shopper-expired' });
     assert.equal(expired.status, 410, JSON.stringify(expired.body));
     assert.equal(expired.body.error, 'quote_expired');
     const order = await apiStore.order(developer.id, orderId);

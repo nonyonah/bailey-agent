@@ -253,36 +253,60 @@ export class CinemaAdapter implements MerchantAdapter {
         amount: order.total,
       };
     }
-    return provider.run(
-      {
-        userId: context.userId,
-        city: context.city,
-        device: context.device,
-        allowlist: [...this.allowlist, 'nomba.com', 'usenomba.com'],
-      },
-      async (run): Promise<CardCheckoutResult> => {
-        await run.open(paymentUrl);
-        await run.page.waitForLoadState('domcontentloaded').catch(() => undefined);
-        await run.page.waitForTimeout(2_500);
-        // The checkout opens on the transfer tab; the card form is behind its own tab.
-        const cardTab = run.page.getByRole('button', { name: /^card$/i }).first();
-        if ((await cardTab.count().catch(() => 0)) > 0) await cardTab.click({ timeout: 5_000 }).catch(() => undefined);
-        else await run.page.getByText(/^card$/i).first().click({ timeout: 5_000 }).catch(() => undefined);
-        await run.page.locator('#cardNumberField').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined);
-        const result = await payCheckoutByCard({
-          run,
-          vault,
-          order,
-          domain: new URL(paymentUrl).hostname,
-          submit: async () => {
-            const pay = run.page.getByRole('button', { name: /^pay\b/i }).first();
-            if ((await pay.count().catch(() => 0)) > 0) await pay.click({ timeout: 10_000 }).catch(() => undefined);
-            await run.page.waitForTimeout(4_000);
-          },
+    try {
+      return await provider.run(
+        {
+          userId: context.userId,
+          city: context.city,
+          device: context.device,
+          allowlist: [...this.allowlist, 'nomba.com', 'usenomba.com'],
+        },
+        async (run): Promise<CardCheckoutResult> => {
+          await run.open(paymentUrl);
+          await run.page.waitForLoadState('domcontentloaded').catch(() => undefined);
+          await run.page.waitForTimeout(2_500);
+          // The checkout opens on the transfer tab; the card form is behind its own tab.
+          const cardTab = run.page.getByRole('button', { name: /^card$/i }).first();
+          if ((await cardTab.count().catch(() => 0)) > 0) await cardTab.click({ timeout: 5_000 }).catch(() => undefined);
+          else await run.page.getByText(/^card$/i).first().click({ timeout: 5_000 }).catch(() => undefined);
+          await run.page.locator('#cardNumberField').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined);
+          const result = await payCheckoutByCard({
+            run,
+            vault,
+            order,
+            domain: new URL(paymentUrl).hostname,
+            submit: async () => {
+              const pay = run.page.getByRole('button', { name: /^pay\b/i }).first();
+              if ((await pay.count().catch(() => 0)) > 0) await pay.click({ timeout: 10_000 }).catch(() => undefined);
+              await run.page.waitForTimeout(4_000);
+            },
+          });
+          return { ...result, ...ref };
+        },
+      );
+    } catch (error) {
+      // The booking exists before the card is filled. When the vault cannot fill
+      // the page — no card saved yet, a refused fill, a rail that is off — the
+      // booking is still real: keep its reference on the order and hand the
+      // person the cinema's own payment page instead of losing the booking and
+      // booking the seats again on a retry. A card that may already have been
+      // submitted (an unexpected error) is not handed off again.
+      if (!(error instanceof CommerceError)) throw error;
+      if (error.code === 'approval_required' && error.details.next_action === 'save_card') {
+        throw new CommerceError(error.code, error.message, {
+          ...error.details,
+          merchant_order_ref: created.bookingId,
+          status_url: paymentUrl,
         });
-        return { ...result, ...ref };
-      },
-    );
+      }
+      return {
+        kind: 'pending',
+        transactionId: `handoff_${created.bookingId}`,
+        approvalUrl: paymentUrl,
+        ...ref,
+        amount: order.total,
+      };
+    }
   }
 
   /**
