@@ -306,6 +306,8 @@ export interface StartOrderRequest {
   readonly cardConsent?: CardConsent;
   /** The order this placement is for, so a retry resumes the same allowance. */
   readonly orderId?: string;
+  /** The order's current terms hash, so a consent for earlier terms never covers it. */
+  readonly termsHash?: string;
 }
 
 export interface MerchantOrderRef {

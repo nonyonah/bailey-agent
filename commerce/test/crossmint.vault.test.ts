@@ -357,21 +357,28 @@ describe('Crossmint rail choice', () => {
 describe('CrossmintVault', () => {
   const CONSENT_SECRET = 'v'.repeat(40);
   /** A signed consent for one exact total, the way the API mints one for an approved order. */
-  function consentFor(total: ReturnType<typeof moneyFromUnits>, options: { secret?: string; now?: number; orderId?: string } = {}) {
+  function consentFor(
+    total: ReturnType<typeof moneyFromUnits>,
+    options: { secret?: string; now?: number; orderId?: string; termsHash?: string; userRefHash?: string } = {},
+  ) {
     const at = options.now ?? Date.now();
     return mintCardConsent({
       secret: options.secret ?? CONSENT_SECRET,
       order: {
         id: options.orderId ?? 'ord_1',
-        termsHash: 'h'.repeat(43),
+        termsHash: options.termsHash ?? 'h'.repeat(43),
+        userRefHash: options.userRefHash ?? 'user_hash_abc',
         total,
-        approval: { challengeId: 'passkey_1', verifiedAt: at, termsHash: 'h'.repeat(43) },
+        approval: { challengeId: 'passkey_1', verifiedAt: at, termsHash: options.termsHash ?? 'h'.repeat(43) },
       },
       now: at,
     })!;
   }
 
-  function vaultFor(origin: string, options: { paymentMethod?: string | null; privateKey?: string; consentSecret?: string | null } = {}) {
+  function vaultFor(
+    origin: string,
+    options: { paymentMethod?: string | null; privateKey?: string; consentSecret?: string | null; now?: () => number } = {},
+  ) {
     return new CrossmintVault({
       clientKey: 'ck_1',
       origin: 'https://bailey.example',
@@ -380,6 +387,7 @@ describe('CrossmintVault', () => {
       paymentMethodFor: () => (options.paymentMethod === undefined ? 'pm_1' : options.paymentMethod),
       ...(options.consentSecret === null ? {} : { consentSecret: options.consentSecret ?? CONSENT_SECRET }),
       ...(options.privateKey ? { privateKey: options.privateKey } : {}),
+      ...(options.now ? { now: options.now } : {}),
     });
   }
 
@@ -391,6 +399,8 @@ describe('CrossmintVault', () => {
     total: moneyFromUnits(4250, 'USD'),
     lineItems: [{ title: 'Sticker pack', quantity: 1, unitAmount: '42.50' }],
     userRefHash: 'user_hash_abc',
+    orderId: 'ord_1',
+    termsHash: 'h'.repeat(43),
   };
 
   it('creates an order intent for the merchant and the exact total', async () => {
@@ -645,11 +655,27 @@ describe('CrossmintVault', () => {
         transactionId: 'oi_1',
         nextAction: 'verification_required',
       });
-      assert.equal(asking.railReadyForApprovedOrder(intent({ rails }), consentFor(purchase.total)), true);
+      const expected = { orderId: 'ord_1', termsHash: 'h'.repeat(43), userRefHash: 'user_hash_abc' };
+      assert.equal(asking.railReadyForApprovedOrder(intent({ rails }), consentFor(purchase.total), expected), true);
       assert.equal(
-        asking.railReadyForApprovedOrder(intent({ rails }), consentFor(moneyFromUnits(4300, 'USD'))),
+        asking.railReadyForApprovedOrder(intent({ rails }), consentFor(moneyFromUnits(4300, 'USD')), expected),
         false,
         'a consent for another total is not consent for this intent',
+      );
+      assert.equal(
+        asking.railReadyForApprovedOrder(intent({ rails }), consentFor(purchase.total, { orderId: 'ord_other' }), expected),
+        false,
+        'a consent for another order is not consent for this intent',
+      );
+      assert.equal(
+        asking.railReadyForApprovedOrder(intent({ rails }), consentFor(purchase.total, { termsHash: 'x'.repeat(43) }), expected),
+        false,
+        'a consent for earlier terms is not consent for this intent',
+      );
+      assert.equal(
+        asking.railReadyForApprovedOrder(intent({ rails }), consentFor(purchase.total, { userRefHash: 'user_hash_other' }), expected),
+        false,
+        'a consent for another person is not consent for this intent',
       );
 
       // With the order already approved by passkey, the saved card's encrypted
@@ -737,6 +763,155 @@ describe('CrossmintVault', () => {
         'order_6',
       );
       assert.equal(genuine.nextAction, 'payment_ready');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('binds a consent to its order, its terms and the person, and spends it once', async () => {
+    const jwe = await encryptedCard();
+    const rails = [
+      { rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] },
+      { rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] },
+    ];
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent({ rails }));
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        json(response, 200, intent({ rails }));
+        return;
+      }
+      if (call.method === 'POST' && call.path === '/order-intents/oi_1/credentials') {
+        json(response, 200, {
+          id: 'cred_4',
+          rail: 'encrypted-card',
+          amount: { value: '42.50', currency: 'USD' },
+          credential: { format: 'card', value: jwe },
+        });
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const vault = vaultFor(server.origin, { privateKey: ENCRYPTION_PEM });
+      const maxSpend = moneyFromUnits(5000, 'USD');
+      // A consent is for one order, one set of terms and one person: a token
+      // minted for anything else never lets the card rail skip verification.
+      const otherOrder = await vault.prepare(
+        { ...purchase, cardConsent: consentFor(purchase.total, { orderId: 'ord_other' }) },
+        maxSpend,
+        'order_a',
+      );
+      assert.equal(otherOrder.nextAction, 'verification_required', 'another order’s consent covers nothing');
+      const otherTerms = await vault.prepare(
+        { ...purchase, cardConsent: consentFor(purchase.total, { termsHash: 'x'.repeat(43) }) },
+        maxSpend,
+        'order_b',
+      );
+      assert.equal(otherTerms.nextAction, 'verification_required', 'a consent for earlier terms covers nothing');
+      const otherPerson = await vault.prepare(
+        { ...purchase, cardConsent: consentFor(purchase.total, { userRefHash: 'user_hash_other' }) },
+        maxSpend,
+        'order_c',
+      );
+      assert.equal(otherPerson.nextAction, 'verification_required', 'another person’s consent covers nothing');
+
+      // The genuine consent pays once; the same token presented again is spent.
+      const consent = consentFor(purchase.total);
+      const genuine = await vault.prepare({ ...purchase, cardConsent: consent }, maxSpend, 'order_d');
+      assert.equal(genuine.nextAction, 'payment_ready');
+      const replayed = await vault.prepare({ ...purchase, cardConsent: consent }, maxSpend, 'order_e');
+      assert.equal(replayed.nextAction, 'verification_required', 'a spent consent cannot skip verification a second time');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('lets a passkey fallback lapse when the consent that granted it expires', async () => {
+    const jwe = await encryptedCard();
+    const rails = [
+      { rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] },
+      { rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] },
+    ];
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent({ rails }));
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        json(response, 200, intent({ rails }));
+        return;
+      }
+      if (call.method === 'POST' && call.path === '/order-intents/oi_1/credentials') {
+        json(response, 200, {
+          id: 'cred_5',
+          rail: 'encrypted-card',
+          amount: { value: '42.50', currency: 'USD' },
+          credential: { format: 'card', value: jwe },
+        });
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      let clock = Date.now();
+      const vault = vaultFor(server.origin, { privateKey: ENCRYPTION_PEM, now: () => clock });
+      const prepared = await vault.prepare(
+        { ...purchase, cardConsent: consentFor(purchase.total, { now: clock }) },
+        moneyFromUnits(5000, 'USD'),
+        'order_1',
+      );
+      assert.equal(prepared.nextAction, 'payment_ready');
+      const card = await vault.placeholder('oi_1', purchase.total);
+      assert.equal(card.number, '4242424242424242');
+
+      // Once the consent that granted the fallback has expired, the network
+      // rail asks for the person's own passkey again.
+      clock += 6 * 60_000;
+      await assert.rejects(
+        () => vault.placeholder('oi_1', purchase.total),
+        (error: unknown) => error instanceof CommerceError && error.code === 'approval_required' && error.details.next_action === 'verification_required',
+      );
+      const expected = { orderId: 'ord_1', termsHash: 'h'.repeat(43), userRefHash: 'user_hash_abc' };
+      assert.equal(vault.railReadyForApprovedOrder(intent({ rails }), consentFor(purchase.total, { now: clock }), expected), true);
+      assert.equal(
+        vault.railReadyForApprovedOrder(intent({ rails }), consentFor(purchase.total, { now: clock - 6 * 60_000 }), expected),
+        false,
+        'an expired consent does not approve the order again',
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('never mints a second allowance when the remembered one could not be read', async () => {
+    let failRead = false;
+    let created = 0;
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        created += 1;
+        json(response, 200, intent());
+        return;
+      }
+      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
+        if (failRead) json(response, 500, {});
+        else json(response, 200, intent());
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const vault = vaultFor(server.origin);
+      const first = await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1');
+      assert.equal(first.transactionId, 'oi_1');
+      failRead = true;
+      await assert.rejects(
+        () => vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'),
+        (error: unknown) => error instanceof CommerceError && error.code === 'store_unavailable' && error.details.order_intent_id === 'oi_1',
+      );
+      assert.equal(created, 1, 'an unreadable allowance is never replaced with a second one');
     } finally {
       await server.close();
     }

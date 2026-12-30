@@ -4,6 +4,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Store, type Developer } from '../src/core/store.ts';
+import { openDb } from '../src/core/db.ts';
+import { approvalCovers } from '../src/core/order.ts';
 import { parseMoney } from '../src/core/money.ts';
 import { assertCaps, type Caps } from '../src/core/limits.ts';
 
@@ -290,6 +292,55 @@ describe('order lifecycle', async () => {
     await assert.rejects(() => store.recordUsage({ developerId: developer.id, source: 'rest', type: 'approved', merchant: 'jumia' }, salt),
       /user reference or its hash/,
     );
+  });
+
+  it('clears an approval when the total changes without terms it can bind to', async () => {
+    const order = await store.createOrder(orderInput(), caps);
+    await store.recordEvent(developer.id, order.id, { type: 'approval_opened', actor: 'system' });
+    await store.recordEvent(developer.id, order.id, { type: 'approval_verified', actor: 'human' }, {
+      approval: { challengeId: 'apt_' + 'd'.repeat(24), verifiedAt: Date.now(), termsHash: order.termsHash },
+    });
+    assert.equal(approvalCovers(await store.order(developer.id, order.id)), true);
+    // A changed total with new terms no longer matches the approval for the old ones.
+    await store.updateOrderTotal(developer.id, order.id, naira('5500.00'), Date.now(), 'terms-new');
+    const repriced = await store.order(developer.id, order.id);
+    assert.equal(repriced.termsHash, 'terms-new');
+    assert.equal(approvalCovers(repriced), false, 'the old approval does not cover the new terms');
+    // Without any terms hash to bind, the approval is cleared outright rather
+    // than falling back to the order’s current terms.
+    await store.updateOrderTotal(developer.id, order.id, naira('5600.00'), Date.now());
+    const cleared = await store.order(developer.id, order.id);
+    assert.equal(cleared.approval?.termsHash, '', 'an approval with no terms hash never falls back to the current terms');
+    assert.equal(approvalCovers(cleared), false);
+  });
+
+  it('backfills an approval terms hash that a legacy row stored as NULL', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'commerce-legacy-'));
+    try {
+      const file = path.join(dir, 'legacy.db');
+      const first = new Store(file);
+      const dev = await first.registerDeveloper({ name: 'Legacy', testMode: true });
+      const order = await first.createOrder(orderInput({ developerId: dev.id }), caps);
+      await first.recordEvent(dev.id, order.id, { type: 'approval_opened', actor: 'system' });
+      await first.recordEvent(dev.id, order.id, { type: 'approval_verified', actor: 'human' }, {
+        approval: { challengeId: 'apt_' + 'e'.repeat(24), verifiedAt: Date.now(), termsHash: order.termsHash },
+      });
+      await first.close();
+      const raw = openDb(file);
+      await raw.query('UPDATE orders SET approval_terms_hash = NULL WHERE id = $1', [order.id]);
+      await raw.close();
+      // The next boot binds the legacy approval to the terms it was given for.
+      const reopened = new Store(file);
+      try {
+        const migrated = await reopened.order(dev.id, order.id);
+        assert.equal(migrated.approval?.termsHash, migrated.termsHash);
+        assert.equal(approvalCovers(migrated), true);
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('refuses an agent or merchant the rail’s own step', async () => {

@@ -224,7 +224,7 @@ const readyVault = (calls: Array<{ purchase: unknown; maxSpend: unknown; key: st
 const consentFor = (orderId: string, total: ReturnType<typeof moneyFromUnits>) =>
   mintCardConsent({
     secret: 'c'.repeat(40),
-    order: { id: orderId, termsHash: 'h'.repeat(43), total, approval: { challengeId: 'passkey_1', verifiedAt: Date.now(), termsHash: 'h'.repeat(43) } },
+    order: { id: orderId, termsHash: 'h'.repeat(43), userRefHash: 'user_hash_abc', total, approval: { challengeId: 'passkey_1', verifiedAt: Date.now(), termsHash: 'h'.repeat(43) } },
   })!;
 
 describe('Crossmint item ids and task', () => {

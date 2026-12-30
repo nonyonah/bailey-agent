@@ -106,6 +106,8 @@ CREATE TABLE IF NOT EXISTS orders (
   checkout_url TEXT, merchant_order_ref TEXT, status_url TEXT, observed_at BIGINT,
   self_pays BOOLEAN NOT NULL DEFAULT FALSE, card_payment TEXT, vault_payment TEXT, card_intent TEXT,
   UNIQUE(developer_id, idempotency_key));
+CREATE TABLE IF NOT EXISTS order_leases (
+  order_id TEXT NOT NULL, kind TEXT NOT NULL, owner TEXT NOT NULL DEFAULT '', lease_until BIGINT NOT NULL, PRIMARY KEY(order_id, kind));
 CREATE TABLE IF NOT EXISTS reservations (
   order_id TEXT PRIMARY KEY REFERENCES orders(id), developer_id TEXT NOT NULL, currency TEXT NOT NULL,
   units BIGINT NOT NULL, status TEXT NOT NULL, created_at BIGINT NOT NULL, settled_at BIGINT);
@@ -581,7 +583,7 @@ function toOrder(row: OrderRow): StoredOrder {
   const verifiedAt = maybeNum(row.approval_verified_at);
   const approval: Approval | null =
     row.approval_challenge && verifiedAt
-      ? { challengeId: row.approval_challenge, verifiedAt, termsHash: row.approval_terms_hash ?? row.terms_hash }
+      ? { challengeId: row.approval_challenge, verifiedAt, termsHash: row.approval_terms_hash ?? '' }
       : null;
   return {
     id: row.id,
@@ -649,6 +651,7 @@ export class Store {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS vault_payment TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS card_intent TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS approval_terms_hash TEXT;
+      UPDATE orders SET approval_terms_hash = terms_hash WHERE approval_challenge IS NOT NULL AND approval_terms_hash IS NULL;
       ALTER TABLE crossmint_cards ADD COLUMN IF NOT EXISTS email TEXT;
       ALTER TABLE crossmint_cards ADD COLUMN IF NOT EXISTS country_code TEXT;
       ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS brand TEXT;
@@ -1403,7 +1406,7 @@ export class Store {
    * a `paying` run whose lease is still live belongs to another process and is
    * read, not started again; an expired lease (a dead process) may be taken.
    */
-  async claimCardRun(developerId: string, orderId: string, leaseMs: number, now = Date.now()): Promise<boolean> {
+  async claimCardRun(developerId: string, orderId: string, leaseMs: number, now = Date.now(), owner = ''): Promise<boolean> {
     const claimed = await this.#all<{ id: string }>(
       `UPDATE orders SET card_payment=$3
         WHERE id=$1 AND developer_id=$2
@@ -1413,9 +1416,58 @@ export class Store {
             OR COALESCE((card_payment::jsonb->>'lease_until')::bigint, 0) <= $4
           )
         RETURNING id`,
-      [orderId, developerId, JSON.stringify({ status: 'paying', started_at: now, lease_until: now + leaseMs }), now],
+      [orderId, developerId, JSON.stringify({ status: 'paying', started_at: now, lease_until: now + leaseMs, lease_owner: owner }), now],
     );
     return claimed.length > 0;
+  }
+
+  /**
+   * Extend a paying run's lease while its process is still alive; false when the
+   * lease was lost (taken over after it expired), so the run can stop before it
+   * submits anything.
+   */
+  async renewCardRun(developerId: string, orderId: string, leaseMs: number, now = Date.now(), owner = ''): Promise<boolean> {
+    const rows = await this.#all<{ id: string }>(
+      `UPDATE orders
+          SET card_payment = jsonb_set(card_payment::jsonb, '{lease_until}', to_jsonb($4::bigint))::text
+        WHERE id=$1 AND developer_id=$2
+          AND card_payment::jsonb->>'status' = 'paying'
+          AND card_payment::jsonb->>'lease_owner' = $5
+          AND COALESCE((card_payment::jsonb->>'lease_until')::bigint, 0) > $3
+        RETURNING id`,
+      [orderId, developerId, now, now + leaseMs, owner],
+    );
+    return rows.length > 0;
+  }
+
+  /**
+   * Take the lease to run a paying step for this order (a vault checkout, for
+   * one). One instance at a time: a live lease belongs to the instance that took
+   * it, and an expired one (a dead process) may be taken over.
+   */
+  async claimOrderLease(orderId: string, kind: string, leaseMs: number, now = Date.now(), owner = ''): Promise<boolean> {
+    const rows = await this.#all<{ order_id: string }>(
+      `INSERT INTO order_leases(order_id, kind, owner, lease_until) VALUES($1, $2, $3, $4)
+       ON CONFLICT (order_id, kind) DO UPDATE SET lease_until = EXCLUDED.lease_until, owner = EXCLUDED.owner
+         WHERE order_leases.lease_until <= $5
+       RETURNING order_id`,
+      [orderId, kind, owner, now + leaseMs, now],
+    );
+    return rows.length > 0;
+  }
+
+  /** Extend a lease this instance still holds; false when it was lost. */
+  async renewOrderLease(orderId: string, kind: string, leaseMs: number, now = Date.now(), owner = ''): Promise<boolean> {
+    const rows = await this.#all<{ order_id: string }>(
+      'UPDATE order_leases SET lease_until=$4 WHERE order_id=$1 AND kind=$2 AND owner=$5 AND lease_until > $3 RETURNING order_id',
+      [orderId, kind, now, now + leaseMs, owner],
+    );
+    return rows.length > 0;
+  }
+
+  /** Let go of a lease when the step finished (or failed). */
+  async releaseOrderLease(orderId: string, kind: string, owner = ''): Promise<void> {
+    await this.#all('DELETE FROM order_leases WHERE order_id=$1 AND kind=$2 AND owner=$3', [orderId, kind, owner]);
   }
 
   /** The store's own number for the order its checkout created, and where to watch it. */
@@ -1431,8 +1483,14 @@ export class Store {
    * is settled is what the person was asked to pay.
    */
   async updateOrderTotal(developerId: string, orderId: string, total: Money, now = Date.now(), termsHash?: string): Promise<void> {
+    // A changed total is a new consent: the new terms hash binds the order, and
+    // when no terms hash can be computed the old approval is cleared outright so
+    // it can never fall back to covering the new total.
     await this.#all(
-      'UPDATE orders SET total_units=$3, updated_at=$4, terms_hash=COALESCE($5, terms_hash) WHERE id=$1 AND developer_id=$2',
+      `UPDATE orders
+          SET total_units=$3, updated_at=$4, terms_hash=COALESCE($5, terms_hash),
+              approval_terms_hash=CASE WHEN $5::text IS NULL THEN NULL ELSE approval_terms_hash END
+        WHERE id=$1 AND developer_id=$2`,
       [orderId, developerId, total.units, now, termsHash ?? null],
     );
     await this.#all("UPDATE reservations SET units=$2 WHERE order_id=$1 AND status='held'", [orderId, total.units]);
