@@ -71,6 +71,16 @@ describe('the Channel3 discovery shelf', () => {
     assert.equal(item.url, 'https://www.amazon.com/dp/B0ANKER');
   });
 
+  it('says the shelf price is the lowest offer across sizes and the quote is the exact price', async () => {
+    const { impl } = fakeFetch(PRODUCTS);
+    const client = new Channel3Client({ apiKey: 'ch3_test_key', fetchImpl: impl });
+    const adapter = new Channel3Adapter({ client });
+    const found = await adapter.search({ query: 'anker power bank', limit: 5 }, CONTEXT);
+    assert.equal(found.items.length, 1);
+    assert.match(found.note ?? '', /lowest offer across/);
+    assert.match(found.note ?? '', /quote the product link/i);
+  });
+
   it('sends a market Channel3 supports, falling back to the US in dollars for Nigeria', async () => {
     const { seen, impl } = fakeFetch(PRODUCTS);
     const client = new Channel3Client({ apiKey: 'ch3_test_key', fetchImpl: impl });

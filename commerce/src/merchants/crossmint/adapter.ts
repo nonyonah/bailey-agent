@@ -98,23 +98,135 @@ function clean(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
 }
 
+type ContactField = 'email' | 'phone' | 'firstName' | 'lastName' | 'name' | 'street' | 'city' | 'state' | 'postalCode' | 'country';
+
+/**
+ * The names a store gives the same detail. A checkout asked for `postal` after
+ * the person answered `zip` or `postal_code`: one detail, three keys, so the
+ * answer is matched by what the key means, not only by its spelling.
+ */
+const FIELD_ALIASES: Readonly<Record<ContactField, readonly string[]>> = {
+  email: ['email', 'emailaddress', 'mail'],
+  phone: ['phone', 'phonenumber', 'mobile', 'mobilenumber', 'tel', 'telephone', 'cell', 'cellphone'],
+  firstName: ['firstname', 'first', 'givenname', 'fname'],
+  lastName: ['lastname', 'last', 'familyname', 'surname', 'lname'],
+  name: ['name', 'fullname', 'recipient', 'recipientname', 'cardholder', 'cardholdername', 'contactname'],
+  street: ['street', 'streetaddress', 'address', 'address1', 'addressline1', 'line1', 'addr', 'addressline'],
+  city: ['city', 'town', 'locality', 'suburb'],
+  state: ['state', 'province', 'region', 'county', 'stateprovince'],
+  postalCode: ['postal', 'postalcode', 'postcode', 'zip', 'zipcode', 'zip5', 'pincode', 'pin', 'postalzip'],
+  country: ['country', 'countrycode', 'nation'],
+};
+
+const SECTION_PREFIXES = ['billing', 'shipping', 'contact', 'address', 'buyer', 'customer', 'payer', 'payment', 'recipient', 'delivery', 'order', 'checkout', 'personal', 'user'];
+
+function normalizeKey(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+/** The spellings a key stands for: `billing.postal_code` → billingpostalcode, postalcode. */
+function keyCandidates(key: string): readonly string[] {
+  const out: string[] = [];
+  let current = normalizeKey(key);
+  if (current === '') return out;
+  out.push(current);
+  for (let pass = 0; pass < 3; pass += 1) {
+    const prefix = SECTION_PREFIXES.find((name) => current.startsWith(name) && current.length > name.length);
+    if (prefix === undefined) break;
+    current = current.slice(prefix.length);
+    if (!out.includes(current)) out.push(current);
+  }
+  return out;
+}
+
+/** Which detail a field asks for, read from its key, label and autocomplete hint. */
+function fieldSemantic(field: CrossmintFormField): ContactField | null {
+  const hint = hintOf(field);
+  if (/e-?mail/.test(hint)) return 'email';
+  if (/phone|mobile|\btel\b|telephone/.test(hint)) return 'phone';
+  if (/first.?name|given.?name/.test(hint)) return 'firstName';
+  if (/last.?name|family.?name|surname/.test(hint)) return 'lastName';
+  if (/zip|postal|postcode|pincode/.test(hint)) return 'postalCode';
+  if (/country/.test(hint)) return 'country';
+  if (/state|province|region/.test(hint)) return 'state';
+  if (/city|town/.test(hint)) return 'city';
+  if (/address|street|line.?1/.test(hint)) return 'street';
+  if (/full.?name|\bname\b|recipient|cardholder/.test(hint)) return 'name';
+  for (const candidate of keyCandidates(field.key)) {
+    for (const concept of Object.keys(FIELD_ALIASES) as ContactField[]) {
+      if (FIELD_ALIASES[concept].includes(candidate)) return concept;
+    }
+  }
+  return null;
+}
+
+/** The person's answer for a detail, whichever name they gave it under. */
+function answerBySemantic(semantic: ContactField, details: CheckoutDetails): string | undefined {
+  const aliases = FIELD_ALIASES[semantic];
+  for (const [key, value] of Object.entries(details.answers)) {
+    if (value.trim() === '') continue;
+    if (keyCandidates(key).some((candidate) => aliases.includes(candidate))) return value.trim();
+  }
+  switch (semantic) {
+    case 'email':
+      return details.email;
+    case 'phone':
+      return details.phone;
+    case 'firstName':
+      return details.firstName;
+    case 'lastName':
+      return details.lastName;
+    case 'name':
+      return details.name;
+    case 'street':
+      return details.street;
+    case 'city':
+      return details.city;
+    case 'state':
+      return details.state;
+    case 'postalCode':
+      return details.postalCode;
+    case 'country':
+      return details.country;
+  }
+}
+
+function splitName(name: string | undefined): { firstName?: string; lastName?: string } {
+  const cleaned = clean(name);
+  if (cleaned === undefined) return {};
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return {};
+  if (parts.length === 1) return { firstName: parts[0] };
+  return { firstName: parts[0], lastName: parts.slice(1).join(' ') };
+}
+
 function detailsFrom(request: QuoteRequest): CheckoutDetails {
   const address = request.delivery.type === 'address' ? request.delivery.address : undefined;
   const guest = request.guest;
+  const answers = Object.fromEntries(
+    Object.entries(request.answers ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+  );
+  const name = clean(guest?.name) ?? clean(address?.name);
+  const fromName = splitName(name);
+  const draft: CheckoutDetails = { answers };
+  const answered = (semantic: ContactField): string | undefined => answerBySemantic(semantic, draft);
+  const answeredName = answered('name');
+  const fullName = name ?? answeredName ?? ([answered('firstName'), answered('lastName')].filter((part): part is string => part !== undefined).join(' ') || undefined);
+  const fromFull = splitName(fullName);
+  const firstName = clean(guest?.firstName) ?? fromName.firstName ?? answered('firstName') ?? fromFull.firstName;
+  const lastName = clean(guest?.lastName) ?? fromName.lastName ?? answered('lastName') ?? fromFull.lastName;
   return {
-    email: clean(guest?.email) ?? clean(address?.email),
-    phone: clean(guest?.phone) ?? clean(address?.phone),
-    name: clean(guest?.name) ?? clean(address?.name),
-    firstName: clean(guest?.firstName),
-    lastName: clean(guest?.lastName),
-    street: clean(address?.street),
-    city: clean(address?.city),
-    state: clean(address?.state),
-    postalCode: clean(address?.postalCode),
-    country: clean(address?.country),
-    answers: Object.fromEntries(
-      Object.entries(request.answers ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
-    ),
+    email: clean(guest?.email) ?? clean(address?.email) ?? answered('email'),
+    phone: clean(guest?.phone) ?? clean(address?.phone) ?? answered('phone'),
+    ...(fullName === undefined ? {} : { name: fullName }),
+    ...(firstName === undefined ? {} : { firstName }),
+    ...(lastName === undefined ? {} : { lastName }),
+    street: clean(address?.street) ?? answered('street'),
+    city: clean(address?.city) ?? answered('city'),
+    state: clean(address?.state) ?? answered('state'),
+    postalCode: clean(address?.postalCode) ?? answered('postalCode'),
+    country: clean(address?.country) ?? answered('country'),
+    answers,
   };
 }
 
@@ -222,20 +334,23 @@ function optionValue(field: CrossmintFormField, value: unknown): unknown {
 
 /** One answer for a field, from what the person said, or undefined when we do not know. */
 function answerFor(field: CrossmintFormField, details: CheckoutDetails): unknown {
-  const hint = hintOf(field);
-  const explicit = details.answers[field.key];
-  let raw: string | undefined;
-  if (explicit !== undefined) raw = explicit;
-  else if (/e-?mail/.test(hint)) raw = details.email;
-  else if (/phone|mobile|\btel\b/.test(hint)) raw = details.phone;
-  else if (/first.?name|given.?name/.test(hint)) raw = details.firstName;
-  else if (/last.?name|family.?name|surname/.test(hint)) raw = details.lastName;
-  else if (/full.?name|^name\b|\bname$|recipient/.test(hint)) raw = details.name;
-  else if (/address|street|line.?1/.test(hint)) raw = details.street;
-  else if (/city|town/.test(hint)) raw = details.city;
-  else if (/state|province|region/.test(hint)) raw = details.state;
-  else if (/zip|postal/.test(hint)) raw = details.postalCode;
-  else if (/country/.test(hint)) raw = details.country;
+  let raw: string | undefined = details.answers[field.key];
+  if (raw === undefined) {
+    // The same key with other punctuation or case (`Size` for `size`).
+    const wanted = normalizeKey(field.key);
+    for (const [key, value] of Object.entries(details.answers)) {
+      if (normalizeKey(key) === wanted) {
+        raw = value;
+        break;
+      }
+    }
+  }
+  if (raw === undefined) {
+    // The person may have answered this same detail under another name in the
+    // quote (`zip` for `postal`, `postal_code` for `postal`, `billing.postal`).
+    const semantic = fieldSemantic(field);
+    if (semantic !== null) raw = answerBySemantic(semantic, details);
+  }
   if (raw === undefined) return undefined;
   const coerced = coerceAnswer(field, raw);
   if (coerced === undefined) return undefined;
@@ -386,9 +501,11 @@ export class CrossmintAdapter implements MerchantAdapter {
     return {
       items,
       cached: found.cached,
-      ...(items.length === 0
-        ? { note: found.note ?? 'A product link is bought on the store\'s own checkout. Find the product on the store\'s own site or catalogue first, then quote its link.' }
-        : {}),
+      ...(found.note !== undefined
+        ? { note: found.note }
+        : items.length === 0
+          ? { note: 'A product link is bought on the store\'s own checkout. Find the product on the store\'s own site or catalogue first, then quote its link.' }
+          : {}),
     };
   }
 
@@ -463,7 +580,9 @@ export class CrossmintAdapter implements MerchantAdapter {
       this.#remember(key, entry);
     } else {
       // A re-quote after the store asked a question carries the person's answers.
-      entry.details = details;
+      // Answers an earlier quote already gave are kept, so a second question never
+      // asks again for the first one's answer; a new answer wins over the old.
+      entry.details = { ...details, answers: { ...entry.details.answers, ...details.answers } };
     }
     const deadline = Date.now() + this.#waitMs;
     const run = await this.#advance(userId, entry, deadline);
@@ -472,6 +591,16 @@ export class CrossmintAdapter implements MerchantAdapter {
       return this.#termsFromPayment(request, run.requiredAction.request.interaction, details);
     }
     if (run.status === 'succeeded') {
+      if (entry.paymentSubmitted === true) {
+        // The payment answer already sent completed the checkout: the store has
+        // the order, and a fresh checkout over it would buy a second time. The
+        // order's own pay call records the placement from this same run.
+        throw new CommerceError(
+          'conflict',
+          'the checkout completed after the payment was submitted; call pay_with_vault with this order id again to record the placed order instead of quoting another',
+          { run_id: entry.runId, next_action: 'pay_with_vault' },
+        );
+      }
       // The run is spent: a new quote starts a new checkout.
       this.#runs.delete(key);
       if (attempt >= 1) {
@@ -543,6 +672,10 @@ export class CrossmintAdapter implements MerchantAdapter {
             total,
             lineItems: [{ title: request.terms.title, quantity: request.terms.quantity, unitAmount: formatMoney(request.terms.unitPrice) }],
             userRefHash: request.userRefHash,
+            // The person's own passkey over this order is the consent: a store
+            // whose card rail would otherwise ask for its own verification does
+            // not ask again while that approval is fresh.
+            passkeyApproved: request.passkeyApproved === true,
           },
           request.maxSpend,
           `crossmint_${entry.runId}`,

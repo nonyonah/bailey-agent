@@ -176,7 +176,12 @@ export class Channel3Adapter implements MerchantAdapter {
       cached: false,
       ...(items.length === 0
         ? { note: 'Nothing on the global shelf matched in a price Bailey can quote; try a product word the store would use, or a different store.' }
-        : {}),
+        : {
+            // The shelf lists the lowest offer across a product's sizes and
+            // colours; the store sets the price for the size picked, so the
+            // shelf price is not the price of every variant.
+            note: 'The price on each shelf result is the lowest offer across that product’s sizes and colours, not the price of every size. A store’s size can cost more: quote the product link to get the store’s own checkout total for the size before telling the person what it costs, and never promise the shelf price.',
+          }),
     };
   }
 

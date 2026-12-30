@@ -398,7 +398,7 @@ export const schemas = {
   },
   pay_card: {
     description:
-      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid. For a Viva cinema, it creates the booking and fills the vault card into the cinema\'s own payment page; the vault approval link, when one is returned, is the only link to send. For Genesis it is handoff-only: after the person\'s passkey approval, pay_card opens the booking to Genesis\'s own payment page and returns it as payment_url for the person to pay there by card; the vault card is never filled into Genesis, and nothing is paid until the order says paid.',
+      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid. For a Viva cinema, it creates the booking and fills the vault card into the cinema\'s own payment page; the vault approval link, when one is returned, is the only link to send. For Genesis it is handoff-only: after the person\'s passkey approval, pay_card opens the booking to Genesis\'s own payment page and returns it as payment_url for the person to pay there by card; the vault card is never filled into Genesis, and nothing is paid until the order says paid. A Crossmint store order (a product link quoted through the store\'s own checkout) is paid with pay_with_vault; pay_card on one answers through that path instead of failing.',
     inputSchema: z.object({
       order_id: z.string().min(1).max(64),
       user_ref: z.string().min(1).max(256).optional().describe('The person the order belongs to, when this service serves more than one.'),
@@ -414,7 +414,7 @@ export const schemas = {
   },
   pay_with_vault: {
     description:
-      'After the person approved a store order and stores a card in the vault: pay the store’s own checkout with that card and return the vault’s approval link. Nothing is paid until the person approves the store and the amount with their passkey; the card pays the store then, and the order reads paid when it does. Calling it again while the approval is still open answers the same link; calling it once the person says they approved reads the outcome — the placed order, or plainly that nothing was charged and no order was placed.',
+      'After the person approved a store order and stores a card in the vault: pay the store’s own checkout with that card and return the vault’s approval link. Nothing is paid until the person approves the store and the amount with their passkey; the card pays the store then, and the order reads paid when it does. Calling it again while the approval is still open answers the same link; calling it once the person says they approved reads the outcome — the placed order, or plainly that nothing was charged and no order was placed. A Crossmint store order is paid here. When the store’s checkout then asks for billing or contact details it did not have, the answer is awaiting_input with the fields it asks for: ask the person for those details, quote the same product link again with them in answers (the store’s key names, e.g. first_name, last_name, postal or zip), then call pay_with_vault with this same order id — do not start a new order; nothing was ordered before the details are given.',
     inputSchema: z.object({
       order_id: z.string().min(1).max(64),
       delivery: deliverySchema,
@@ -740,6 +740,40 @@ export function createToolHandlers(options: {
     }
     return paid;
   };
+  /**
+   * The answer pay_with_vault gave, with the one next step that fits it: a link
+   * to send, the fields the store's checkout still asks for, or the placed order.
+   */
+  const vaultPaymentResult = (paid: Awaited<ReturnType<CommerceClient['payVault']>>): ToolResult => {
+    if (paid.status === 'awaiting_input') {
+      return ok({
+        ...paid,
+        next_step: paid.next_step ?? 'The store’s checkout asked for details it does not have yet. Ask the person for them, quote the same link again with them in answers, then call pay_with_vault with this same order id. Nothing was ordered.',
+      });
+    }
+    if (paid.next_step && /pay-card|pay_card/i.test(paid.next_step)) {
+      return ok(paid);
+    }
+    return ok({
+      ...paid,
+      next_step: paid.approval_url
+        ? `Send this link to the person as a message of its own. They approve the store and the amount with their passkey in their vault, and the card pays the store then; nothing is paid before that.${relayStore(paid.reply)} If they also asked for another item, buy that one now and send its own approval link. Do not say a second link appears after they pay this one. Once they say they approved, call pay_with_vault with this order id again and say what the store said.`
+        : paid.add_card_url
+          ? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_with_vault with this order id again.'
+          : paid.verification_url
+            ? `${IDENTITY_WHY} Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.`
+            : paid.status === 'awaiting_verification'
+              ? paid.kyc_status === 'pending'
+                ? `${IDENTITY_WHY} The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.`
+                : `${IDENTITY_WHY} The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.`
+              : paid.merchant_order_ref
+                ? `The vault card paid the store and the order is placed. Give the person the order number ${paid.merchant_order_ref} and tell them the store will send tracking.${relayStore(paid.reply)} If they also asked for another item, buy that one now and send its own approval link. Do not say a second link appears after they pay this one.`
+                : paid.status === 'placing'
+                  ? 'The store is placing the order. Call pay_with_vault with this order id again in a few seconds to read the outcome; do not ask the person to approve again.'
+                  : 'The vault is paying the store now. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
+    });
+  };
+
   /**
    * A card charge refused because the person has not approved the order yet is a
    * wait on them, not a failure: the answer carries the link where they approve.
@@ -1148,6 +1182,17 @@ export function createToolHandlers(options: {
       } catch (error) {
         const waiting = await orderApprovalPending(input.order_id, error, 'pay_card');
         if (waiting !== null) return waiting;
+        const refused = error as { code?: string; details?: Record<string, unknown> };
+        // A store that takes the vault card through its own checkout (Crossmint)
+        // has no browser card step: pay_with_vault is its payment call, so a
+        // pay_card on it answers that path instead of dead-ending.
+        if (refused?.code === 'merchant_unsupported' && refused.details?.next_action === 'pay_with_vault') {
+          try {
+            return vaultPaymentResult(await options.client.payVault(input.order_id, undefined, who(input.user_ref)));
+          } catch (vaultError) {
+            return fail(vaultError);
+          }
+        }
         return fail(error);
       }
     },
@@ -1235,28 +1280,7 @@ export function createToolHandlers(options: {
 
     async payWithVault(input: { order_id: string; delivery: DeliveryInput; user_ref?: string }): Promise<ToolResult> {
       try {
-        const paid = await options.client.payVault(input.order_id, addressOf(input.delivery), who(input.user_ref));
-        if (paid.next_step && /pay-card|pay_card/i.test(paid.next_step)) {
-          return ok(paid);
-        }
-        return ok({
-          ...paid,
-          next_step: paid.approval_url
-            ? `Send this link to the person as a message of its own. They approve the store and the amount with their passkey in their vault, and the card pays the store then; nothing is paid before that.${relayStore(paid.reply)} If they also asked for another item, buy that one now and send its own approval link. Do not say a second link appears after they pay this one. Once they say they approved, call pay_with_vault with this order id again and say what the store said.`
-            : paid.add_card_url
-              ? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_with_vault with this order id again.'
-              : paid.verification_url
-                ? `${IDENTITY_WHY} Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.`
-                : paid.status === 'awaiting_verification'
-                  ? paid.kyc_status === 'pending'
-                    ? `${IDENTITY_WHY} The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.`
-                    : `${IDENTITY_WHY} The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.`
-                  : paid.merchant_order_ref
-                    ? `The vault card paid the store and the order is placed. Give the person the order number ${paid.merchant_order_ref} and tell them the store will send tracking.${relayStore(paid.reply)} If they also asked for another item, buy that one now and send its own approval link. Do not say a second link appears after they pay this one.`
-                    : paid.status === 'placing'
-                      ? 'The store is placing the order. Call pay_with_vault with this order id again in a few seconds to read the outcome; do not ask the person to approve again.'
-                      : 'The vault is paying the store now. Read the order to see it paid, and do not tell the person the money moved until the order says paid.',
-        });
+        return vaultPaymentResult(await options.client.payVault(input.order_id, addressOf(input.delivery), who(input.user_ref)));
       } catch (error) {
         const waiting = await orderApprovalPending(input.order_id, error, 'pay_with_vault');
         if (waiting !== null) return waiting;
