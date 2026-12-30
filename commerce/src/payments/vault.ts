@@ -55,6 +55,12 @@ export interface CardVaultPurchase {
   readonly orderId?: string;
   /** The order's current terms hash; a consent for earlier terms is refused. */
   readonly termsHash?: string;
+  /**
+   * Paid by the vault's own hosted checkout (Crossmint Agent Checkouts), which
+   * uses the encrypted-card rail inside its vault without a key of ours: any
+   * active card rail is payable there without a second approval.
+   */
+  readonly checkout?: boolean;
 }
 
 export interface CardVault {

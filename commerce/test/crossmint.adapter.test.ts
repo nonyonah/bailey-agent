@@ -497,6 +497,27 @@ describe('Crossmint form planning', () => {
     assert.deepEqual(plan.missing.map((field) => field.key), ['color']);
     assert.deepEqual(plan.protectedFields.map((field) => field.key), ['password']);
   });
+
+  it('answers a channel choice whose label mentions the code it delivers, mapping other spellings of its options', () => {
+    const plan = planForm(
+      {
+        kind: 'form',
+        fields: [
+          {
+            key: 'channel',
+            label: 'How should we send your verification code?',
+            required: true,
+            input: { kind: 'choice', selection: { kind: 'one' }, options: [{ value: 'EMAIL', label: 'E-mail' }, { value: 'SMS', label: 'Text message' }] },
+          },
+          { key: 'code', label: 'Verification code', required: true, handling: 'protected', input: { kind: 'text', display: 'masked' } },
+        ],
+      },
+      { ...details, answers: { channel: 'email' } },
+    );
+    assert.deepEqual(plan.protectedFields.map((field) => field.key), ['code'], 'the channel choice is not a secret; the code is');
+    assert.equal(plan.answers.channel, 'EMAIL', 'the answer maps to the option by its label or value, whatever the case');
+    assert.deepEqual(plan.missing, [], 'the channel the person chose is answered, not asked again');
+  });
 });
 
 describe('CrossmintAdapter quote', () => {
@@ -1163,6 +1184,119 @@ describe('CrossmintAdapter startOrder', () => {
         (error: unknown) => error instanceof CommerceError && error.code === 'approval_changed',
       );
       assert.equal(server.calls.filter((call) => call.path === '/run_1/messages').length, 0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('refuses a payment total the person did not approve, before preparing or answering it', async () => {
+    const server = await fixture({ run: paymentRun() });
+    try {
+      const vaultCalls: Array<{ purchase: unknown; maxSpend: unknown; key: string }> = [];
+      const adapter = adapterFor(server.origin, readyVault(vaultCalls));
+      const terms = await adapter.quote(quoteRequest(), context);
+      // The store's checkout adds a fee at payment: within the ceiling, but not
+      // the total the person approved.
+      server.runs.set('run_1', repricedPaymentRun('req_pay', '45.00'));
+      await assert.rejects(
+        () =>
+          adapter.startOrder(
+            {
+              terms,
+              approvalUrl: 'https://bailey.example/approve?order=ord_1',
+              maxSpend: moneyFromUnits(5000, 'USD'),
+              userRefHash: 'user_hash_abc',
+              orderId: 'ord_1',
+              approvedTotal: terms.total,
+            },
+            context,
+          ),
+        (error: unknown) => {
+          assert.ok(error instanceof CommerceError);
+          assert.equal(error.code, 'approval_changed');
+          assert.deepEqual((error.details.total as { units: number }).units, 4500);
+          return true;
+        },
+      );
+      assert.equal(vaultCalls.length, 0, 'no allowance was prepared for a total the person did not approve');
+      assert.equal(server.calls.filter((call) => call.path === '/run_1/messages').length, 0, 'the store was never answered at that total');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('restarts the checkout when the store’s question expired while the person was approving the allowance', async () => {
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) => (body.parts[0]?.response?.kind === 'payment' ? succeededRun() : null),
+    });
+    try {
+      const vaultCalls: Array<{ purchase: unknown; maxSpend: unknown; key: string }> = [];
+      const adapter = adapterFor(server.origin, readyVault(vaultCalls));
+      const terms = await adapter.quote(quoteRequest(), context);
+      // The payment question expires while the person is approving the allowance.
+      server.runs.set('run_1', { runId: 'run_1', status: 'failed', reason: 'input_expired' });
+      const placed = await adapter.startOrder(
+        {
+          terms,
+          approvalUrl: 'https://bailey.example/approve?order=ord_1',
+          maxSpend: moneyFromUnits(5000, 'USD'),
+          userRefHash: 'user_hash_abc',
+          orderId: 'ord_1',
+          approvedTotal: terms.total,
+        },
+        context,
+      );
+      assert.equal(placed.merchantOrderId, 'EX-1001');
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, 2, 'a fresh checkout was started for the same purchase');
+      assert.ok(server.calls.some((call) => call.path === '/run_2/messages'), 'the payment was answered on the fresh run');
+      assert.equal(vaultCalls.length, 1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('surfaces a decline the store states in its own words instead of a sign-in ask', async () => {
+    const declined: CrossmintCheckoutRun = {
+      runId: 'run_1',
+      status: 'awaiting_input',
+      requiredAction: {
+        requestId: 'req_verify',
+        request: {
+          question: 'Your payment was declined. Enter the code we sent to your email to verify your account.',
+          interaction: {
+            kind: 'form',
+            fields: [{ key: 'code', label: 'Verification code', required: true, handling: 'protected', input: { kind: 'text' } }],
+          },
+        },
+      },
+    };
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) => (body.parts[0]?.response?.kind === 'payment' ? declined : null),
+    });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const terms = await adapter.quote(quoteRequest(), context);
+      await assert.rejects(
+        () =>
+          adapter.startOrder(
+            {
+              terms,
+              approvalUrl: 'https://bailey.example/approve?order=ord_1',
+              maxSpend: moneyFromUnits(5000, 'USD'),
+              userRefHash: 'user_hash_abc',
+              approvedTotal: terms.total,
+            },
+            context,
+          ),
+        (error: unknown) => {
+          assert.ok(error instanceof CommerceError);
+          assert.equal(error.code, 'payment_failed');
+          assert.match(error.message, /declined/);
+          return true;
+        },
+      );
     } finally {
       await server.close();
     }

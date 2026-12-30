@@ -579,6 +579,17 @@ function toStockAttempt(row: StockAttemptRow): StockAttempt {
   };
 }
 
+/** Whether the card run on this order handed the person a page to pay on. */
+function handedOffPayment(cardPayment: string | null): boolean {
+  if (cardPayment === null || cardPayment === '') return false;
+  try {
+    const state = JSON.parse(cardPayment) as { handed_off?: unknown; payment_url?: unknown };
+    return state.handed_off === true || (typeof state.payment_url === 'string' && state.payment_url !== '');
+  } catch {
+    return false;
+  }
+}
+
 function toOrder(row: OrderRow): StoredOrder {
   const verifiedAt = maybeNum(row.approval_verified_at);
   const approval: Approval | null =
@@ -1363,8 +1374,8 @@ export class Store {
    */
   async ordersToObserve(input: { now?: number; limit?: number } = {}): Promise<Array<{ developerId: string; orderId: string }>> {
     const now = input.now ?? Date.now();
-    const rows = await this.#all<{ id: string; developer_id: string; status: string; status_url: string | null; observed_at: string | number | null; created_at: string | number }>(
-      `SELECT id,developer_id,status,status_url,observed_at,created_at FROM orders
+    const rows = await this.#all<{ id: string; developer_id: string; status: string; status_url: string | null; observed_at: string | number | null; created_at: string | number; card_payment: string | null }>(
+      `SELECT id,developer_id,status,status_url,observed_at,created_at,card_payment FROM orders
        WHERE status_url IS NOT NULL AND status IN ('awaiting_user','paid','placed')
        ORDER BY COALESCE(observed_at, 0) ASC LIMIT $1`,
       [input.limit ?? 20],
@@ -1372,8 +1383,12 @@ export class Store {
     return rows
       .filter((row) => {
         if (now - num(row.created_at) > 14 * 86_400_000) return false;
-        const payment = paymentWatchUrl(row.status_url);
-        const interval = row.status === 'awaiting_user' ? (payment ? 15_000 : 30 * 60_000) : 60 * 60_000;
+        // A page the person was just handed to pay on (a payment checkout, or a
+        // booking handed off to their own page) is read every 15 seconds while
+        // they pay, so the order settles while they watch it.
+        const handedOff = handedOffPayment(row.card_payment);
+        const watch = paymentWatchUrl(row.status_url) || handedOff;
+        const interval = row.status === 'awaiting_user' ? (watch ? 15_000 : 30 * 60_000) : 60 * 60_000;
         const last = row.observed_at === null ? 0 : num(row.observed_at);
         return last === 0 || now - last >= interval;
       })

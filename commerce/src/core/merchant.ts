@@ -308,6 +308,11 @@ export interface StartOrderRequest {
   readonly orderId?: string;
   /** The order's current terms hash, so a consent for earlier terms never covers it. */
   readonly termsHash?: string;
+  /**
+   * The total the person approved for this order. A store checkout that states a
+   * different total is a new consent: it is never charged on the old approval.
+   */
+  readonly approvedTotal?: Money;
 }
 
 export interface MerchantOrderRef {

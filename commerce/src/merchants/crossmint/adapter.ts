@@ -144,11 +144,16 @@ function sectionOf(key: string): AddressSection | null {
  */
 const PROTECTED_FIELD = /^(password|passwd|passcode|pin|pincode|otp|code|onetimecode|verificationcode|authcode|smscode|bvn|cvc|cvv|securitycode|cardnumber|cardnumberconfirm|pan|expiry|expirydate|expiration|expirationdate|expmonth|expyear|cvv2|cvc2)$/i;
 const PROTECTED_LABEL = /\b(cvv|cvc|password|passcode|pin|otp|one[- ]time code|verification code|security code|card number|card expiry|expiry date|expiration date|bvn)\b/i;
+/** A store's own words for a payment that did not go through. */
+const DECLINED_TEXT = /\b(declin\w*|insufficient funds?|not (?:been )?(?:charged|approved|successful|completed)|rejected|failed|unsuccessful|could not (?:be )?(?:processed|completed))\b/i;
 
 /** Whether this form field asks for a secret the person must never be asked for in chat. */
 function isProtectedField(field: CrossmintFormField): boolean {
   if (field.handling === 'protected') return true;
   if (keyCandidates(field.key).some((candidate) => PROTECTED_FIELD.test(candidate))) return true;
+  // A choice field (how to receive a code: email or SMS) is not itself a secret,
+  // even when its label mentions the code it will deliver.
+  if (optionsOf(field).length > 0 || selectionKind(field) !== '') return false;
   const label = `${field.label ?? ''}`.toLowerCase();
   return label !== '' && PROTECTED_LABEL.test(label);
 }
@@ -347,6 +352,7 @@ function coerceAnswer(field: CrossmintFormField, value: string): unknown {
 function optionValue(field: CrossmintFormField, value: unknown): unknown {
   const options = optionsOf(field);
   if (options.length === 0) return value;
+  const fold = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]+/g, '');
   const pick = (entry: unknown): unknown => {
     if (typeof entry !== 'string') return undefined;
     const byValue = options.find((option) => option.value === entry);
@@ -354,6 +360,15 @@ function optionValue(field: CrossmintFormField, value: unknown): unknown {
     const lower = entry.toLowerCase();
     const byLabel = options.find((option) => (option.label ?? '').toLowerCase() === lower);
     if (byLabel) return byLabel.value;
+    // The same choice spelled with other case or punctuation (`email` for
+    // `EMAIL`, `E-mail` or `Email address`): one option, never a guess.
+    const folded = fold(entry);
+    if (folded !== '') {
+      const byFoldedValue = options.filter((option) => fold(option.value) === folded);
+      if (byFoldedValue.length === 1) return byFoldedValue[0]?.value;
+      const byFoldedLabel = options.filter((option) => fold(option.label ?? '') === folded);
+      if (byFoldedLabel.length === 1) return byFoldedLabel[0]?.value;
+    }
     // A prefix only answers when it names exactly one option: "10" must not pick
     // between "10 (Regular)" and "10 (Wide)".
     const byPrefix = options.filter((option) => {
@@ -436,13 +451,19 @@ function fieldSummary(field: CrossmintFormField): Record<string, unknown> {
 }
 
 interface RunEntry {
-  readonly runId: string;
+  /** The checkout run; a fresh one replaces it when the store's question expired. */
+  runId: string;
   details: CheckoutDetails;
   readonly answered: Set<string>;
   /** The task the run was started with: a different address or quantity is a different run. */
   readonly taskHash: string;
   readonly deliveryHash: string;
   readonly quantity: number;
+  /** What the checkout was started with, so an expired run can be restarted for the same purchase. */
+  readonly startUrl: string;
+  readonly task: string;
+  readonly maxCost: { readonly amount: string; readonly currency: string };
+  readonly profileId: string;
   /** True once the payment request has been answered: a timeout now may still have charged. */
   paymentSubmitted?: boolean;
   /** The order intent minted for this run's payment, with the total it covers. */
@@ -604,10 +625,12 @@ export class CrossmintAdapter implements MerchantAdapter {
       // A cinema prices in naira wherever the person lives; a store prices in the
       // currency its delivery country uses.
       const currency = isCinemaUrl(url) ? 'NGN' : currencyFor(request.delivery);
+      const task = checkoutTask(quantity, details, request.showing);
+      const maxCost = { amount: this.#maxCost[currency], currency };
       const { runId } = await this.#client.createCheckout(userId, {
         startUrl: url,
-        task: checkoutTask(quantity, details, request.showing),
-        maxCost: { amount: this.#maxCost[currency], currency },
+        task,
+        maxCost,
         profileId,
       });
       entry = {
@@ -617,6 +640,10 @@ export class CrossmintAdapter implements MerchantAdapter {
         taskHash,
         deliveryHash: hashTerms(request.delivery),
         quantity,
+        startUrl: url,
+        task,
+        maxCost,
+        profileId,
       };
       this.#remember(key, entry);
     } else {
@@ -674,6 +701,19 @@ export class CrossmintAdapter implements MerchantAdapter {
     const userId = context.userId;
     const deadline = Date.now() + this.#waitMs;
     let run = await this.#advance(userId, entry, deadline);
+    // The store's question expired while the person was approving the allowance:
+    // a fresh checkout for the same purchase is started, so the verified
+    // allowance can still pay it instead of asking for a second verification.
+    if (run.status === 'failed' && run.reason === 'input_expired' && entry.paymentSubmitted !== true) {
+      const fresh = await this.#client.createCheckout(userId, {
+        startUrl: entry.startUrl,
+        task: entry.task,
+        maxCost: entry.maxCost,
+        profileId: entry.profileId,
+      });
+      entry.runId = fresh.runId;
+      run = await this.#advance(userId, entry, Date.now() + this.#waitMs);
+    }
     if (run.status === 'succeeded') return this.#placed(run, url, entry.runId, entry.orderIntent?.id);
     if (isFinalCheckout(run.status)) throw this.#finalError(run, entry.runId, entry.paymentSubmitted === true);
 
@@ -714,6 +754,21 @@ export class CrossmintAdapter implements MerchantAdapter {
           { run_id: entry.runId, request_id: requestId },
         );
       }
+      // The total the person approved is what their approval covers: a checkout
+      // that states another total (a fee added at payment, a changed basket) is
+      // a new consent, never charged on the old approval. The caller re-prices
+      // the order and asks the person to approve the new total before anything
+      // is prepared or submitted.
+      if (entry.paymentSubmitted !== true) {
+        const approved = request.approvedTotal ?? request.terms.total;
+        if (total.currency !== approved.currency || compareMoney(total, approved) !== 0) {
+          throw new CommerceError(
+            'approval_changed',
+            `the store's total is now ${formatMoney(total)} ${total.currency}, not the ${formatMoney(approved)} ${approved.currency} the person approved; the new total needs their approval before it is charged`,
+            { total, approved },
+          );
+        }
+      }
       // A new payment request goes through the vault again with the order's own
       // key, so the same allowance is reused (or refused if it may be charging)
       // instead of a second one being minted beside it.
@@ -729,6 +784,10 @@ export class CrossmintAdapter implements MerchantAdapter {
             total,
             lineItems: [{ title: request.terms.title, quantity: request.terms.quantity, unitAmount: formatMoney(request.terms.unitPrice) }],
             userRefHash: request.userRefHash,
+            // Paid through Agent Checkouts: Crossmint pays with the order intent
+            // itself and can use the encrypted-card rail inside its vault without
+            // a key of ours, so no second card-network approval is asked for.
+            checkout: true,
             // The order and its terms the consent must match: a consent for
             // another order, another person or earlier terms covers nothing here.
             ...(request.orderId === undefined ? {} : { orderId: request.orderId }),
@@ -780,11 +839,11 @@ export class CrossmintAdapter implements MerchantAdapter {
         return id !== undefined && id !== requestId && !entry.answered.has(id);
       }, true);
       if (run.status === 'succeeded') return this.#placed(run, url, entry.runId, entry.orderIntent?.id);
-      if (isFinalCheckout(run.status)) throw this.#finalError(run, entry.runId);
+      if (isFinalCheckout(run.status)) throw this.#finalError(run, entry.runId, entry.paymentSubmitted === true);
       if (run.status === 'awaiting_input' && isFormInteraction(run.requiredAction?.request?.interaction)) {
         run = await this.#advance(userId, entry, deadline);
         if (run.status === 'succeeded') return this.#placed(run, url, entry.runId, entry.orderIntent?.id);
-        if (isFinalCheckout(run.status)) throw this.#finalError(run, entry.runId);
+        if (isFinalCheckout(run.status)) throw this.#finalError(run, entry.runId, entry.paymentSubmitted === true);
       }
     }
     throw new CommerceError('outcome_unknown', 'the checkout is still running; read the order again before trying anything else', {
@@ -866,7 +925,21 @@ export class CrossmintAdapter implements MerchantAdapter {
       }
       const plan = planForm(interaction, entry.details);
       if (plan.protectedFields.length > 0) {
-        throw new CommerceError('merchant_blocked', 'the store asked for a password or one-time code; the person must sign in there themselves', {
+        const asked = `${action.request?.question ?? ''} ${plan.protectedFields.map((field) => field.label ?? '').join(' ')}`.trim();
+        // A store that asks for a one-time code or password right after the card
+        // payment was submitted is often reporting the decline in its own words:
+        // those words are surfaced as the payment failing instead of being hidden
+        // behind a sign-in ask.
+        if (entry.paymentSubmitted === true && DECLINED_TEXT.test(asked)) {
+          throw new CommerceError('payment_failed', `the store says the payment did not go through: ${action.request?.question?.trim() || asked || 'the card payment was declined'}`, {
+            run_id: entry.runId,
+            request_id: requestId,
+            code: 'merchant.payment_declined',
+          });
+        }
+        throw new CommerceError('merchant_blocked', entry.paymentSubmitted === true
+          ? 'the store asked for a password or one-time code after the card payment was submitted; the payment may have been declined or the store wants the account signed in — the person must sign in there themselves'
+          : 'the store asked for a password or one-time code; the person must sign in there themselves', {
           run_id: entry.runId,
           request_id: requestId,
           next_action: 'sign_in_required',
@@ -1037,7 +1110,12 @@ export class CrossmintAdapter implements MerchantAdapter {
         return new CommerceError('payment_failed', message, { run_id: runId, code });
       }
       if (code === 'merchant.human_verification_required' || code === 'merchant.access_blocked') {
-        return new CommerceError('merchant_blocked', message, { run_id: runId, code, next_action: 'person_must_complete' });
+        if (paid && DECLINED_TEXT.test(message)) {
+          return new CommerceError('payment_failed', `the store says the payment did not go through: ${message}`, { run_id: runId, code });
+        }
+        return new CommerceError('merchant_blocked', paid
+          ? `${message} (the card payment had already been submitted; the store may have declined it or may want the account signed in)`
+          : message, { run_id: runId, code, next_action: 'person_must_complete' });
       }
       if (code === 'merchant.checkout_error') {
         return new CommerceError('store_unavailable', message, { run_id: runId, code });

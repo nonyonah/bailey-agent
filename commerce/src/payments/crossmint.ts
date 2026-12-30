@@ -777,7 +777,7 @@ export class CrossmintVault implements CardVault {
       ) {
         this.#remember(existing.orderIntentId, userRefHash);
         if (binding !== null) this.#rememberBinding(existing.orderIntentId, binding);
-        return this.#prepared(existing, purchase.cardConsent, purchase.total);
+        return this.#prepared(existing, purchase.cardConsent, purchase.total, purchase.checkout === true);
       }
       // A live allowance at another total was never charged and never submitted
       // (a submitted payment is never prepared again): the store repriced, so a
@@ -812,7 +812,7 @@ export class CrossmintVault implements CardVault {
         if (oldest !== undefined) this.#intents.delete(oldest);
       }
     }
-    return this.#prepared(intent, purchase.cardConsent, purchase.total);
+    return this.#prepared(intent, purchase.cardConsent, purchase.total, purchase.checkout === true);
   }
 
   /**
@@ -869,7 +869,7 @@ export class CrossmintVault implements CardVault {
     return cardRailReady(intent, { passkeyApproved: approved, encryptedCard: this.#privateKey !== null });
   }
 
-  #prepared(intent: CrossmintOrderIntent, consent?: CardConsent, total?: Money): { transactionId: string; nextAction: string } {
+  #prepared(intent: CrossmintOrderIntent, consent?: CardConsent, total?: Money, checkout = false): { transactionId: string; nextAction: string } {
     if (total !== undefined) this.#rememberExpected(intent.orderIntentId, total);
     if (intent.status !== 'active') {
       throw new CommerceError('merchant_unsupported', `the Crossmint order intent is ${intent.status}`, { vault: 'crossmint' });
@@ -879,12 +879,15 @@ export class CrossmintVault implements CardVault {
     const verdict = expectedTotal !== undefined && binding !== undefined
       ? this.#consentVerdict(consent, { total: expectedTotal, ...binding })
       : { ok: false, expiresAt: 0 };
-    const { rail, pending } = usableCardRail(intent, {
-      passkeyApproved: verdict.ok && this.#privateKey !== null,
-      encryptedCard: this.#privateKey !== null,
-    });
+    // A hosted Crossmint checkout pays with the order intent itself: Crossmint
+    // uses the encrypted-card rail inside its own vault (no key of ours needed)
+    // beside the card network rails, so any active card rail is payable without
+    // a second approval. Only our own card fill needs the key and the consent.
+    const { rail, pending } = usableCardRail(intent, checkout
+      ? { passkeyApproved: true, encryptedCard: true }
+      : { passkeyApproved: verdict.ok && this.#privateKey !== null, encryptedCard: this.#privateKey !== null });
     if (rail !== null) {
-      if (rail.rail === 'encrypted-card' && pending && verdict.ok && consent !== undefined) {
+      if (!checkout && rail.rail === 'encrypted-card' && pending && verdict.ok && consent !== undefined) {
         // The consent is spent on this one allowance and its fallback lapses
         // when the token would: it never stands in for a later charge.
         this.#spendConsent(consent);
