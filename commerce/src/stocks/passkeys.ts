@@ -73,11 +73,22 @@ export class Passkeys {
 
   /**
    * Authorize one replacement of the passkey on this domain from the signed
-   * link. It does not delete the existing passkey: the old one keeps working
-   * until a new one verifies, and the authorization is spent then.
+   * passkey link. It does not delete the existing passkey: the old one keeps
+   * working until a new one verifies, and the authorization is spent then. The
+   * link itself can arm this once and never re-arm it; the authorization also
+   * cannot outlive the link that asked for it.
    */
-  async authorizeReset(userRefHash: string): Promise<void> {
-    await this.#store.authorizePasskeyReset(userRefHash, this.#rpID, PASSKEY_RESET_WINDOW_MS, this.#now());
+  async authorizeReset(
+    userRefHash: string,
+    link: { readonly sig: string; readonly until: number },
+  ): Promise<'authorized' | 'pending' | 'used'> {
+    const now = this.#now();
+    const expiresAt = Math.min(now + PASSKEY_RESET_WINDOW_MS, link.until * 1000);
+    if (expiresAt <= now) {
+      throw new CommerceError('quote_expired', 'this link has expired; open a fresh passkey link');
+    }
+    const linkHash = createHash('sha256').update(link.sig).digest('hex');
+    return this.#store.authorizePasskeyReset(userRefHash, this.#rpID, expiresAt, linkHash, now);
   }
 
   /**
@@ -137,7 +148,12 @@ export class Passkeys {
     };
     // A plain enrollment never replaces a passkey that is already there: a
     // second tab, or a replayed link, cannot overwrite the person's passkey.
-    if (await this.#store.saveStockPasskey(enrollment)) return;
+    if (await this.#store.saveStockPasskey(enrollment)) {
+      // A passkey saved before domains were recorded is retired now that this
+      // person has one for a real address; it never lives on beside it.
+      await this.#store.revokeLegacyStockPasskeys(userRefHash);
+      return;
+    }
     // Replacing one needs the live authorization from the signed link, spent
     // here so the link can replace it once and not again.
     if (!(await this.#store.claimPasskeyReset(userRefHash, this.#rpID, this.#now()))) {
@@ -146,6 +162,7 @@ export class Passkeys {
     if (!(await this.#store.replaceStockPasskey(enrollment))) {
       throw new CommerceError('conflict', 'the passkey on this address changed while it was being replaced; nothing was replaced');
     }
+    await this.#store.revokeLegacyStockPasskeys(userRefHash);
   }
 
   /**

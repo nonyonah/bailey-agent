@@ -175,6 +175,23 @@ describe('who a WhatsApp number is', () => {
     }
   });
 
+  it('joins a number that only has an older alias filed to the account that alias already belongs to', async () => {
+    const clerk = await fakeClerk();
+    try {
+      await store.linkIdentity('photon:imessage:+2348012345691', 'user_legacy', 500);
+      const people = new People({ store, clerk: new ClerkPeople({ secretKey: 'sk_test_abc', apiBase: clerk.apiBase }) });
+      // WhatsApp digits and the canonical key both land on the existing person.
+      assert.equal(await people.ensure('2348012345691', 1000), 'user_legacy');
+      assert.equal(await store.identity('tel:+2348012345691'), 'user_legacy');
+      assert.equal(await store.identity('2348012345691'), 'user_legacy');
+      // A second channel for the same number joins them too, still without Clerk.
+      assert.equal(await people.ensure('photon:whatsapp:+2348012345691', 2000), 'user_legacy');
+      assert.equal(clerk.calls.length, 0, 'no second account minted for a known number');
+    } finally {
+      await clerk.close();
+    }
+  });
+
   it('files a Photon person under their channel alias, with the phone number when the handle is one', async () => {
     const clerk = await fakeClerk();
     try {

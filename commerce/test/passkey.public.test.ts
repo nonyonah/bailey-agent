@@ -107,6 +107,7 @@ const crossmintVaultStub = {
     throw new Error('not used in this test');
   },
   status: async () => 'pending',
+  listPaymentMethods: async () => [{ paymentMethodId: 'pm_abc123', brand: null, last4: null, expMonth: null, expYear: null }],
   registerPaymentMethod: async (userRefHash: string, paymentMethodId: string, details: { email: string; countryCode: string }) => {
     registeredCards.push({ userRefHash, paymentMethodId, email: details.email, countryCode: details.countryCode });
   },

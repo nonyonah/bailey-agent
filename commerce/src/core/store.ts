@@ -104,7 +104,7 @@ CREATE TABLE IF NOT EXISTS orders (
   user_ref_hash TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
   payment TEXT, payout TEXT, failure_reason TEXT, city TEXT NOT NULL DEFAULT 'Lagos', device TEXT NOT NULL DEFAULT 'desktop',
   checkout_url TEXT, merchant_order_ref TEXT, status_url TEXT, observed_at BIGINT,
-  self_pays BOOLEAN NOT NULL DEFAULT FALSE, card_payment TEXT,
+  self_pays BOOLEAN NOT NULL DEFAULT FALSE, card_payment TEXT, vault_payment TEXT,
   UNIQUE(developer_id, idempotency_key));
 CREATE TABLE IF NOT EXISTS reservations (
   order_id TEXT PRIMARY KEY REFERENCES orders(id), developer_id TEXT NOT NULL, currency TEXT NOT NULL,
@@ -155,7 +155,7 @@ CREATE TABLE IF NOT EXISTS stock_challenges (
   subject TEXT, expires_at BIGINT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS stock_passkey_resets (
   user_ref_hash TEXT NOT NULL, rp_id TEXT NOT NULL, authorized_at BIGINT NOT NULL,
-  expires_at BIGINT NOT NULL, used_at BIGINT, PRIMARY KEY(user_ref_hash, rp_id));
+  expires_at BIGINT NOT NULL, used_at BIGINT, link_hash TEXT, PRIMARY KEY(user_ref_hash, rp_id));
 CREATE TABLE IF NOT EXISTS stock_send_approvals (
   user_ref_hash TEXT NOT NULL, terms_hash TEXT NOT NULL, approved_at BIGINT NOT NULL, used_at BIGINT,
   PRIMARY KEY(user_ref_hash, terms_hash));
@@ -208,7 +208,7 @@ CREATE TABLE IF NOT EXISTS user_locations (
 const ROW_ORDER =
   'id,developer_id,merchant,quote_id,terms_hash,title,quantity,total_units,currency,max_spend_units,status,' +
   'approval_challenge,approval_verified_at,receipt,user_ref_hash,created_at,updated_at,payment,city,device,checkout_url,' +
-  'merchant_order_ref,status_url,observed_at,self_pays,payout,failure_reason,card_payment';
+  'merchant_order_ref,status_url,observed_at,self_pays,payout,failure_reason,card_payment,vault_payment';
 
 interface OrderRow {
   checkout_url: string | null;
@@ -216,6 +216,7 @@ interface OrderRow {
   status_url: string | null;
   self_pays: boolean | number;
   card_payment: string | null;
+  vault_payment: string | null;
   id: string;
   developer_id: string;
   merchant: string;
@@ -265,6 +266,8 @@ export interface StoredOrder extends Order {
   readonly observedAt: number | null;
   /** Where the card payment run for this order stands, kept across a restart. */
   readonly cardPayment?: Record<string, unknown> | null;
+  /** Where the vault card payment run for this order stands, kept across a restart. */
+  readonly vaultPayment?: Record<string, unknown> | null;
 }
 
 /** The two chains a stock buy can settle on. */
@@ -596,6 +599,7 @@ function toOrder(row: OrderRow): StoredOrder {
     observedAt: row.observed_at === null ? null : num(row.observed_at),
     selfPays: Boolean(row.self_pays),
     cardPayment: row.card_payment ? (JSON.parse(row.card_payment) as Record<string, unknown>) : null,
+    vaultPayment: row.vault_payment ? (JSON.parse(row.vault_payment) as Record<string, unknown>) : null,
   };
 }
 
@@ -630,6 +634,7 @@ export class Store {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS observed_at BIGINT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS self_pays BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS card_payment TEXT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS vault_payment TEXT;
       ALTER TABLE crossmint_cards ADD COLUMN IF NOT EXISTS email TEXT;
       ALTER TABLE crossmint_cards ADD COLUMN IF NOT EXISTS country_code TEXT;
       ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS brand TEXT;
@@ -639,6 +644,7 @@ export class Store {
       ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS email TEXT;
       ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS country_code TEXT;
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS rule TEXT NOT NULL DEFAULT '{"kind":"always"}';
+      ALTER TABLE stock_passkey_resets ADD COLUMN IF NOT EXISTS link_hash TEXT;
       ALTER TABLE stock_plans ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
       ALTER TABLE stock_attempts ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'base';
       ALTER TABLE developers ADD COLUMN IF NOT EXISTS revoked_at BIGINT;
@@ -1364,6 +1370,14 @@ export class Store {
     await this.#all('UPDATE orders SET card_payment=$3 WHERE id=$1 AND developer_id=$2', [orderId, developerId, JSON.stringify(state)]);
   }
 
+  /**
+   * Where the vault card payment run for this order stands. Kept on the order
+   * so a restarted process still knows the links already handed to the person.
+   */
+  async setVaultPayment(developerId: string, orderId: string, state: Record<string, unknown>): Promise<void> {
+    await this.#all('UPDATE orders SET vault_payment=$3 WHERE id=$1 AND developer_id=$2', [orderId, developerId, JSON.stringify(state)]);
+  }
+
   /** The store's own number for the order its checkout created, and where to watch it. */
   async setMerchantPlaced(orderId: string, placed: { ref: string | null; statusUrl: string | null }, now = Date.now()): Promise<void> {
     await this.#all('UPDATE orders SET merchant_order_ref=COALESCE($2, merchant_order_ref), status_url=COALESCE($3, status_url), updated_at=$4 WHERE id=$1', [
@@ -1825,16 +1839,45 @@ export class Store {
   }
 
   /**
-   * Authorize one replacement of the passkey on a domain from the signed link.
+   * Authorize one replacement of the passkey on a domain from one signed link.
    * It expires on its own and is spent by the first enrollment that verifies,
-   * so the link alone never deletes the passkey a person still holds.
+   * so the link alone never deletes the passkey a person still holds. A link
+   * that spent its replacement cannot re-arm itself: a fresh link is needed.
+   * Returns `authorized` when this call armed it, `pending` when a live
+   * authorization already stood (never extended), and `used` when this same
+   * link already spent its one replacement.
    */
-  async authorizePasskeyReset(userRefHash: string, rpId: string, ttlMs: number, now = Date.now()): Promise<void> {
-    await this.#all(
-      `INSERT INTO stock_passkey_resets(user_ref_hash,rp_id,authorized_at,expires_at,used_at) VALUES($1,$2,$3,$4,NULL)
-       ON CONFLICT (user_ref_hash, rp_id) DO UPDATE SET authorized_at=$3, expires_at=$4, used_at=NULL`,
-      [userRefHash, rpId, now, now + Math.max(1, ttlMs)],
+  async authorizePasskeyReset(
+    userRefHash: string,
+    rpId: string,
+    expiresAt: number,
+    linkHash: string,
+    now = Date.now(),
+  ): Promise<'authorized' | 'pending' | 'used'> {
+    // Arm it when none was live (missing, expired, or spent by another link).
+    const armed = await this.#all<{ rp_id: string }>(
+      `UPDATE stock_passkey_resets SET authorized_at=$3, expires_at=$4, used_at=NULL, link_hash=$5
+        WHERE user_ref_hash=$1 AND rp_id=$2
+          AND ((used_at IS NULL AND expires_at <= $3) OR (used_at IS NOT NULL AND link_hash IS DISTINCT FROM $5))
+        RETURNING rp_id`,
+      [userRefHash, rpId, now, expiresAt, linkHash],
     );
+    if (armed.length > 0) return 'authorized';
+    const inserted = await this.#all<{ rp_id: string }>(
+      `INSERT INTO stock_passkey_resets(user_ref_hash,rp_id,authorized_at,expires_at,used_at,link_hash) VALUES($1,$2,$3,$4,NULL,$5)
+       ON CONFLICT (user_ref_hash, rp_id) DO NOTHING
+       RETURNING rp_id`,
+      [userRefHash, rpId, now, expiresAt, linkHash],
+    );
+    if (inserted.length > 0) return 'authorized';
+    const row = await this.#one<{ expires_at: string | number; used_at: string | number | null; link_hash: string | null }>(
+      'SELECT expires_at,used_at,link_hash FROM stock_passkey_resets WHERE user_ref_hash=$1 AND rp_id=$2',
+      [userRefHash, rpId],
+    );
+    if (row === undefined) return 'pending';
+    const used = row.used_at !== null && row.used_at !== undefined;
+    if (used && row.link_hash === linkHash) return 'used';
+    return 'pending';
   }
 
   /** Whether a live reset authorization exists for this domain. */
@@ -1867,6 +1910,15 @@ export class Store {
       return;
     }
     await this.#all('UPDATE stock_passkeys SET counter=$2 WHERE user_ref_hash=$1 AND credential_id=$3', [userRefHash, counter, credentialId]);
+  }
+
+  /**
+   * A passkey saved before domains were recorded answers every domain; once the
+   * person enrols a fresh passkey for a real domain the legacy row is revoked so
+   * it never lives on beside it.
+   */
+  async revokeLegacyStockPasskeys(userRefHash: string): Promise<void> {
+    await this.#all("DELETE FROM stock_passkeys WHERE user_ref_hash=$1 AND rp_id=''", [userRefHash]);
   }
 
   /** Drop the passkey a person enrolled for one domain, or the one named by its credential. */

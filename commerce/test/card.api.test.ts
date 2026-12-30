@@ -385,7 +385,7 @@ describe('paying an approved order with the card vault', async () => {
   });
 
   it('keeps a pending card payment pending while the intent is unreadable, reserving or spent, and pays once it clears', async () => {
-    let mode: 'read-error' | 'unreadable' | 'reserved' | 'partial' | 'foreign' | 'spent' | 'zero' = 'read-error';
+    let mode: 'read-error' | 'unreadable' | 'reserved' | 'partial' | 'foreign' | 'spent' | 'over' | 'zero' = 'read-error';
     let runs = 0;
     const crossmintAdapter: MerchantAdapter = {
       ...paidAdapter(),
@@ -416,6 +416,9 @@ describe('paying an approved order with the card vault', async () => {
         }
         if (mode === 'spent') {
           return { orderIntentId: 'oi_1', status: 'active', amount: { total: '6700.00', spent: '6700.00', reserved: '0.00', available: '0.00', currency: 'NGN' }, rails: [] };
+        }
+        if (mode === 'over') {
+          return { orderIntentId: 'oi_1', status: 'active', amount: { total: '6700.00', spent: '7000.00', reserved: '0.00', available: '0.00', currency: 'NGN' }, rails: [] };
         }
         return { orderIntentId: 'oi_1', status: 'active', amount: { total: '6700.00', spent: '0.00', reserved: '0.00', available: '6700.00', currency: 'NGN' }, rails: [] };
       },
@@ -466,6 +469,22 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(reconciled.body.status, 'paid');
     assert.equal((await db.order(developerId, orderId)).status, 'paid');
     assert.equal(runs, 1, 'the charge the intent recorded was not charged a second time');
+
+    // A charge above the approved total is still recorded as this order paid,
+    // with the excess surfaced instead of hidden behind the total.
+    const overOrder = await placedOrder(true);
+    runs = 0;
+    mode = 'read-error';
+    await payCard(overOrder);
+    await settledCardPayment(overOrder);
+    mode = 'over';
+    const over = await payCard(overOrder);
+    assert.equal(over.status, 200, JSON.stringify(over.body));
+    assert.equal(over.body.status, 'paid');
+    assert.deepEqual(over.body.overcharged, { currency: 'NGN', units: 30000 }, 'the excess is stated in the order currency');
+    assert.match(String(over.body.next_step), /more than this order/);
+    assert.equal((await db.order(developerId, overOrder)).status, 'paid');
+    assert.equal((await readOrder(overOrder)).body.card_payment.overcharged.units, 30000, 'the excess stays on the order');
 
     // Nothing charged and nothing held: the same order resumes with a fresh run.
     const secondOrder = await placedOrder(true);

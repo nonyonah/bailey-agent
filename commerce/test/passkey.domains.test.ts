@@ -18,6 +18,7 @@ import { Store } from '../src/core/store.ts';
 import { parseMoney } from '../src/core/money.ts';
 import type { CardVault } from '../src/payments/vault.ts';
 import { registerPasskey, signInWithPasskey, type TestPasskey } from './webauthn.ts';
+import { approveLink, passkeyLink } from '../src/api/limitslink.ts';
 
 const PUBLIC_ORIGIN = 'https://bailey.riftlabs.xyz';
 const PUBLIC_HOST = 'bailey.riftlabs.xyz';
@@ -434,6 +435,43 @@ describe('a passkey is made for one site and kept beside the other', () => {
     assert.equal(replay.status, 409, JSON.stringify(replay.body));
     assert.equal(replay.body.error, 'conflict');
 
+    // The same signed link cannot re-arm itself: replaying the reset is refused,
+    // so one link replaces the passkey at most once.
+    const rearmed = await call(RAILWAY_HOST, '/approve/passkey/reset', params);
+    assert.equal(rearmed.status, 409, JSON.stringify(rearmed.body));
+    assert.equal(rearmed.body.error, 'conflict');
+    assert.match(String(rearmed.body.message), /already replaced/);
+    const afterReplay = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...params });
+    assert.equal(afterReplay.status, 409, 'the spent link did not reopen enrollment');
+
+    // A payment approval link is not a passkey link: it can never replace a passkey.
+    const paymentLink = approveLink({
+      secret: approvalSecret,
+      origin: RAILWAY_ORIGIN,
+      userRefHash,
+      terms: { chain: 'base', asset: 'usdc', to: `0x${'1'.repeat(40)}`, amount: '1.00' },
+    });
+    const paymentParams = linkParams(paymentLink.url);
+    const notPasskey = await call(RAILWAY_HOST, '/approve/passkey/reset', paymentParams);
+    assert.equal(notPasskey.status, 403, JSON.stringify(notPasskey.body));
+    assert.equal(notPasskey.body.error, 'forbidden');
+    const stillSpent = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...paymentParams });
+    assert.equal(stillSpent.status, 409, 'a payment link authorized nothing');
+
+    // A fresh passkey link authorizes one more replacement.
+    const freshParams = linkParams(passkeyLink({
+      secret: approvalSecret,
+      origin: RAILWAY_ORIGIN,
+      userRefHash,
+      now: Date.now() + 60_000,
+    }).url);
+    const reauthorized = await call(RAILWAY_HOST, '/approve/passkey/reset', freshParams);
+    assert.equal(reauthorized.status, 200, JSON.stringify(reauthorized.body));
+    assert.equal(reauthorized.body.reset, true);
+    assert.equal(reauthorized.body.replace_pending, true);
+    const reopened = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...freshParams });
+    assert.equal(reopened.status, 200, JSON.stringify(reopened.body));
+
     // The public-domain passkey was never touched.
     const stillPublic = await call(PUBLIC_HOST, `/approve/data?${new URLSearchParams(params).toString()}`);
     assert.equal(stillPublic.body.enrolled, true);
@@ -475,6 +513,6 @@ describe('a passkey is made for one site and kept beside the other', () => {
     });
     assert.equal(verified.status, 201, JSON.stringify(verified.body));
     assert.notEqual(await db.stockPasskey(userRefHash, PUBLIC_HOST), null);
-    assert.equal((await db.stockPasskey(userRefHash))?.rpId, '', 'the legacy passkey was not rewritten onto a guessed domain');
+    assert.equal(await db.stockPasskey(userRefHash, ''), null, 'the legacy passkey was revoked once a fresh passkey was enrolled');
   });
 });

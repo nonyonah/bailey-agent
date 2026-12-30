@@ -371,10 +371,16 @@ describe('paying an approved order’s transfer instruction', () => {
       const first = send();
       while (payout.paid.length === sent) await new Promise((resolve) => setTimeout(resolve, 5));
       const second = await send();
-      assert.equal(second.status, 409);
+      assert.equal(second.status, 200, await second.clone().text());
+      const secondBody = (await second.json()) as Record<string, any>;
+      assert.equal(secondBody.status, 'pending', 'a fresh claim with no processor id answers pending, never a stuck conflict');
+      assert.match(String(secondBody.next_step), /reconcile/);
+      assert.equal(payout.paid.length, sent + 1, 'the second call never sends a second payout');
       release();
       const firstAnswer = await first;
       assert.equal(firstAnswer.status, 200, await firstAnswer.clone().text());
+      const firstBody = (await firstAnswer.json()) as Record<string, any>;
+      assert.equal(firstBody.status, 'paid');
       assert.equal(payout.paid.length, sent + 1, 'only one payout was sent');
     } finally {
       release();
@@ -401,8 +407,11 @@ describe('paying an approved order’s transfer instruction', () => {
     };
     payout.failWith = new Error('the rail connection dropped');
     try {
-      const failed = await send(details);
-      assert.notEqual(failed.status, 200);
+      const unanswered = await send(details);
+      assert.equal(unanswered.status, 200, await unanswered.clone().text());
+      const unansweredBody = (await unanswered.json()) as Record<string, any>;
+      assert.equal(unansweredBody.status, 'pending', 'an unanswered rail call is unknown, not failed');
+      assert.match(String(unansweredBody.next_step), /reconcile/);
       assert.equal(payout.paid.length, sent + 1);
       // The claim was already on the order while the rail was being called.
       assert.equal(claimedDuring.reference, `payout_${id}`);
@@ -411,16 +420,69 @@ describe('paying an approved order’s transfer instruction', () => {
       const after = await store.order(developer.id, id);
       assert.equal(after.status, 'awaiting_user', 'nothing is marked paid or failed on an unanswered rail call');
       assert.equal(after.payout?.id, null);
-      // The retry does not call the rail again: a payout that went out without an
-      // id to verify is never assumed unsent.
+      // While the claim is fresh the retry answers pending and does not call the
+      // rail again: a payout that went out without an id is never assumed unsent.
       payout.during = null;
       payout.failWith = null;
       const again = await send(details);
-      assert.equal(again.status, 409);
-      assert.match(String(((await again.json()) as Record<string, any>).message), /without an id to verify/);
+      assert.equal(again.status, 200, await again.clone().text());
+      const againBody = (await again.json()) as Record<string, any>;
+      assert.equal(againBody.status, 'pending');
+      assert.match(String(againBody.next_step), /reconcile/);
       assert.equal(payout.paid.length, sent + 1, 'the rail was asked once, not twice');
+      // An unverifiable claim that never resolves is retired after its window:
+      // the order fails with a clear next step instead of waiting forever.
+      const stale = await store.order(developer.id, id);
+      const old = Date.now() - 5 * 60_000;
+      await store.recordPayout(developer.id, id, { ...stale.payout!, createdAt: old, updatedAt: old }, old);
+      const retired = await send(details);
+      assert.equal(retired.status, 200, await retired.clone().text());
+      const retiredBody = (await retired.json()) as Record<string, any>;
+      assert.equal(retiredBody.status, 'failed');
+      assert.match(String(retiredBody.next_step), /check with the processor/i);
+      assert.equal(payout.paid.length, sent + 1, 'retiring a claim never sends it again');
+      const ended = await store.order(developer.id, id);
+      assert.equal(ended.status, 'failed');
+      assert.equal(ended.payout?.status, 'failed');
+      assert.equal(ended.receipt, null);
     } finally {
       payout.during = null;
+      payout.failWith = null;
+    }
+  });
+
+  it('records a refusal the rail stated as a failed payout and fails the order', async () => {
+    const id = await approvedOrder('claim2');
+    const developer = (await store.developerByKey(api.key))!;
+    const send = (body: unknown) =>
+      fetch(`${api.base}/v1/orders/${id}/pay-transfer`, {
+        method: 'POST',
+        headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
+        body: JSON.stringify({ user_ref: 'buyer-1', ...(body as Record<string, unknown>) }),
+      });
+    const details = { bank_code: '090175', account_number: '0690000032' };
+    const sent = payout.paid.length;
+    payout.failWith = new CommerceError('rail_unavailable', 'flutterwave refused the transfer: Invalid account number', {
+      processor: 'flutterwave',
+      status: 400,
+    });
+    try {
+      const refused = await send(details);
+      assert.equal(refused.status, 200, await refused.clone().text());
+      const body = (await refused.json()) as Record<string, any>;
+      assert.equal(body.status, 'failed');
+      assert.match(String(body.reason), /refused the transfer/);
+      assert.match(String(body.next_step), /Nothing was paid/);
+      assert.equal(payout.paid.length, sent + 1);
+      const ended = await store.order(developer.id, id);
+      assert.equal(ended.status, 'failed');
+      assert.equal(ended.payout?.status, 'failed');
+      // A failed payout is never sent again.
+      payout.failWith = null;
+      const again = await send(details);
+      assert.equal(again.status, 409, await again.clone().text());
+      assert.equal(payout.paid.length, sent + 1);
+    } finally {
       payout.failWith = null;
     }
   });

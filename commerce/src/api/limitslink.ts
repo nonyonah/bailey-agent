@@ -150,6 +150,18 @@ export function approveLink(input: {
 }
 
 /**
+ * The placeholder terms a passkey link is signed over: it names nothing of
+ * anybody's. Only this link may replace a passkey — a transfer approval link
+ * signed over real terms can never be turned into a passkey replacement.
+ */
+export const PASSKEY_LINK_TERMS = { chain: 'base', asset: 'usdc', to: `0x${'0'.repeat(40)}`, amount: '0.00' } as const;
+
+/** Whether an approval link is the passkey management link, not a payment link. */
+export function isPasskeyLinkTerms(terms: { chain: string; asset: string; to: string; amount: string }): boolean {
+  return termsDigest(terms) === termsDigest(PASSKEY_LINK_TERMS);
+}
+
+/**
  * A link where the person creates their passkey, before any transfer exists.
  *
  * The ceremony needs a signed link to prove who it is for, and it needs terms only
@@ -166,7 +178,7 @@ export function passkeyLink(input: {
 }): { url: string; expires_at: string } {
   const at = input.now ?? Date.now();
   const expiresAt = Math.floor(at / 1000) + (input.ttlSeconds ?? LIMITS_TTL_SECONDS);
-  const terms = { chain: 'base', asset: 'usdc', to: `0x${'0'.repeat(40)}`, amount: '0.00' };
+  const terms = { ...PASSKEY_LINK_TERMS };
   const sig = approveSignature(input.secret, input.userRefHash, expiresAt, termsDigest(terms));
   const query = new URLSearchParams({
     u: input.userRefHash,
@@ -261,7 +273,7 @@ export function readApproveLink(input: {
   sig: string | null;
   terms: { chain: string; asset: string; to: string; amount: string };
   now?: number;
-}): { ok: true; userRefHash: string } | { ok: false; reason: string } {
+}): { ok: true; userRefHash: string; expiresAt: number } | { ok: false; reason: string } {
   const userRefHash = String(input.userRefHash ?? '');
   if (!HASH.test(userRefHash)) return { ok: false, reason: 'This link is missing who it is for.' };
   const expiresAt = Number(input.until ?? '');
@@ -277,7 +289,7 @@ export function readApproveLink(input: {
   if (a.length !== b.length || !timingSafeEqual(a, b)) {
     return { ok: false, reason: 'This link was not made here, or the transfer changed since it was made.' };
   }
-  return { ok: true, userRefHash };
+  return { ok: true, userRefHash, expiresAt };
 }
 
 /**

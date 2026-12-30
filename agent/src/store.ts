@@ -95,6 +95,20 @@ export class AgentStore {
     return rows[0]?.user_ref ?? null;
   }
 
+  /**
+   * The account an older alias for this phone number already belongs to, for a
+   * person who wrote before the canonical `tel:` key was filed.
+   */
+  async identityByPhone(digits: string): Promise<string | null> {
+    const rows = await this.#db.query<{ user_ref: string }>(
+      `SELECT user_ref FROM wa_people
+        WHERE wa_id = $1 OR wa_id = $2 OR wa_id LIKE $3 OR wa_id LIKE $4
+        ORDER BY created_at ASC LIMIT 1`,
+      [digits, `tel:+${digits}`, `photon:%:+${digits}`, `photon:%:${digits}`],
+    );
+    return rows[0]?.user_ref ?? null;
+  }
+
   /** File a channel alias under an account. The first answer wins. */
   async linkIdentity(waId: string, userRef: string, at: number): Promise<string> {
     await this.#db.query(

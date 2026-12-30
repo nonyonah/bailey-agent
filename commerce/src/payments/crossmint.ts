@@ -493,6 +493,21 @@ export function intentPaidInFull(intent: CrossmintOrderIntent | null, expected: 
 }
 
 /**
+ * How much more than this order's total the intent says the card spent, in the
+ * total's own minor units, when the charge is in the order's currency and above
+ * its total. `null` when the charge is another currency, partial, or exact: an
+ * overcharge is still this order paid, but the excess is the person's to know.
+ */
+export function intentChargeExcess(intent: CrossmintOrderIntent | null, expected: Money): number | null {
+  const charge = intentCharge(intent);
+  if (intent === null || charge === null || charge.spent <= 0) return null;
+  const currency = typeof intent.amount?.currency === 'string' ? intent.amount.currency.toUpperCase() : '';
+  if (currency !== expected.currency.toUpperCase()) return null;
+  const excess = Math.round(charge.spent * 100) - expected.units;
+  return excess > 0 ? excess : null;
+}
+
+/**
  * Whether an order intent could still charge: it has not been cancelled or
  * expired, and the expiry it states has not passed. An intent that is neither
  * is live, whatever else its status says.
