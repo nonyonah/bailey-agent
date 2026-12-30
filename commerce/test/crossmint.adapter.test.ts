@@ -387,6 +387,30 @@ describe('Crossmint form planning', () => {
     assert.deepEqual(plan.answers, {});
   });
 
+  it('answers the same detail whichever key the person or the store used for it', () => {
+    const plan = planForm(
+      {
+        kind: 'form',
+        fields: [
+          { key: 'billing.first_name', label: 'First name', required: true, input: { kind: 'text' } },
+          { key: 'billing.last_name', label: 'Last name', required: true, input: { kind: 'text' } },
+          { key: 'postal', label: 'Postal code', required: true, input: { kind: 'text' } },
+          { key: 'billing.postal_code', label: 'Postal code', required: true, input: { kind: 'text' } },
+          { key: 'zip', label: 'ZIP', required: true, input: { kind: 'text' } },
+        ],
+      },
+      { ...details, postalCode: undefined, answers: { first: 'Ada', last: 'Obi', zip: '10001' } },
+    );
+    assert.deepEqual(plan.missing, []);
+    assert.deepEqual(plan.answers, {
+      'billing.first_name': 'Ada',
+      'billing.last_name': 'Obi',
+      postal: '10001',
+      'billing.postal_code': '10001',
+      zip: '10001',
+    });
+  });
+
   it('names the fields it cannot answer and flags protected ones', () => {
     const plan = planForm(
       {
@@ -582,6 +606,45 @@ describe('CrossmintAdapter quote', () => {
       assert.deepEqual((answer?.body as { parts: Array<{ response: unknown }> }).parts[0]?.response, {
         kind: 'form',
         answers: { size: 'M' },
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('answers a store’s billing form from the person’s name and the quote answers under other keys', async () => {
+    const billingRun: CrossmintCheckoutRun = {
+      runId: 'run_1',
+      status: 'awaiting_input',
+      requiredAction: {
+        requestId: 'req_billing',
+        request: {
+          interaction: {
+            kind: 'form',
+            fields: [
+              { key: 'billing.first_name', label: 'First name', required: true, input: { kind: 'text' } },
+              { key: 'billing.last_name', label: 'Last name', required: true, input: { kind: 'text' } },
+              { key: 'postal', label: 'Postal code', required: true, input: { kind: 'text' } },
+            ],
+          },
+        },
+      },
+    };
+    const server = await fixture({
+      run: billingRun,
+      onMessage: (body) => (body.parts[0]?.response?.kind === 'form' ? paymentRun() : null),
+    });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const terms = await adapter.quote(quoteRequest({
+        guest: { name: 'Ada Obi', email: 'ada@example.com', phone: '+2348012345678' },
+        answers: { zip: '10001' },
+      }), context);
+      assert.equal(terms.total.units, 4250);
+      const answer = server.calls.find((call) => call.path === '/run_1/messages');
+      assert.deepEqual((answer?.body as { parts: Array<{ response: unknown }> }).parts[0]?.response, {
+        kind: 'form',
+        answers: { 'billing.first_name': 'Ada', 'billing.last_name': 'Obi', postal: '10001' },
       });
     } finally {
       await server.close();
@@ -900,6 +963,44 @@ describe('CrossmintAdapter startOrder', () => {
     }
   });
 
+  it('passes the order’s fresh passkey approval to the vault so the card rail does not verify again', async () => {
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) => (body.parts[0]?.response?.kind === 'payment' ? succeededRun() : null),
+    });
+    try {
+      const vaultCalls: Array<{ purchase: unknown; maxSpend: unknown; key: string }> = [];
+      const adapter = adapterFor(server.origin, readyVault(vaultCalls));
+      const terms = await adapter.quote(quoteRequest(), context);
+      const request: StartOrderRequest = {
+        terms,
+        approvalUrl: 'https://bailey.example/approve?order=ord_1',
+        maxSpend: moneyFromUnits(5000, 'USD'),
+        userRefHash: 'user_hash_abc',
+        passkeyApproved: true,
+      };
+      await adapter.startOrder(request, context);
+      assert.equal((vaultCalls[0]!.purchase as { passkeyApproved?: boolean }).passkeyApproved, true);
+
+      // Without a fresh approval the vault's own verification is what pays.
+      const second = await fixture({
+        run: paymentRun(),
+        onMessage: (body) => (body.parts[0]?.response?.kind === 'payment' ? succeededRun() : null),
+      });
+      try {
+        const unapproved: Array<{ purchase: unknown; maxSpend: unknown; key: string }> = [];
+        const plain = adapterFor(second.origin, readyVault(unapproved));
+        const plainTerms = await plain.quote(quoteRequest(), context);
+        await plain.startOrder({ ...request, terms: plainTerms, passkeyApproved: false }, context);
+        assert.equal((unapproved[0]!.purchase as { passkeyApproved?: boolean }).passkeyApproved, false);
+      } finally {
+        await second.close();
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
   it('asks for the passkey approval when the card rail is pending verification', async () => {
     const server = await fixture({
       run: paymentRun(),
@@ -1149,6 +1250,62 @@ describe('CrossmintAdapter startOrder', () => {
         (error: unknown) => error instanceof CommerceError && error.code === 'conflict',
       );
       assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, createsBefore);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('never starts a new checkout when the submitted payment completed the run while the person was answering', async () => {
+    const billingRun: CrossmintCheckoutRun = {
+      runId: 'run_1',
+      status: 'awaiting_input',
+      requiredAction: {
+        requestId: 'req_billing',
+        request: {
+          interaction: {
+            kind: 'form',
+            fields: [{ key: 'gift_note', label: 'Gift note', required: true, input: { kind: 'text' } }],
+          },
+        },
+      },
+    };
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) => {
+        const kind = body.parts[0]?.response?.kind;
+        if (kind === 'payment') return billingRun;
+        if (kind === 'form') return succeededRun();
+        return null;
+      },
+    });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const terms = await adapter.quote(quoteRequest(), context);
+      const request: StartOrderRequest = {
+        terms,
+        approvalUrl: 'https://bailey.example/approve?order=ord_1',
+        maxSpend: moneyFromUnits(5000, 'USD'),
+        userRefHash: 'user_hash_abc',
+        passkeyApproved: true,
+      };
+      await assert.rejects(
+        () => adapter.startOrder(request, context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'invalid_input' && (error.details.missing as string[])[0] === 'gift_note',
+      );
+      // The person answers; the checkout completes on the payment already submitted.
+      await assert.rejects(
+        () => adapter.quote(quoteRequest({ answers: { gift_note: 'Happy birthday' } }), context),
+        (error: unknown) => {
+          assert.ok(error instanceof CommerceError);
+          assert.equal(error.code, 'conflict');
+          assert.equal(error.details.next_action, 'pay_with_vault');
+          return true;
+        },
+      );
+      assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/').length, 1, 'no second checkout was started');
+      // The order's own pay call records the placement from the same run.
+      const placed = await adapter.startOrder(request, context);
+      assert.equal(placed.merchantOrderId, 'EX-1001');
     } finally {
       await server.close();
     }

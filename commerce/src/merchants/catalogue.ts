@@ -34,16 +34,21 @@ export function combinedCatalogue(sources: readonly CatalogueSource[]): Catalogu
     }
     const limit = Math.min(Math.max(input.limit || 10, 1), 30);
     const kept = items.slice(0, limit);
+    const notes = answered
+      .map((result) => result.note?.trim() ?? '')
+      .filter((note) => note !== '');
     return {
       items: kept,
       cached: answered.every((result) => result.cached),
       ...(kept.length === 0
         ? {
             note:
-              answered.find((result) => result.note)?.note ??
+              notes[0] ??
               'Nothing on the global shelf matched in a price Bailey can quote; try a product word the store would use, or a different store.',
           }
-        : {}),
+        : notes.length > 0
+          ? { note: notes.join(' ') }
+          : {}),
     };
   };
 }

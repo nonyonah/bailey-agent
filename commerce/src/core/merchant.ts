@@ -296,6 +296,12 @@ export interface StartOrderRequest {
    * this shopper; without the id the refusal stands and no link can be fetched.
    */
   readonly vaultUserId?: string;
+  /**
+   * True when the person approved this exact order with their passkey and that
+   * approval is fresh: a store whose card rail would otherwise ask for its own
+   * verification may charge with the card it already holds.
+   */
+  readonly passkeyApproved?: boolean;
 }
 
 export interface MerchantOrderRef {

@@ -186,6 +186,14 @@ describe('several discovery shelves behind one catalogue', () => {
     assert.deepEqual(found.items.map((entry) => entry.url), ['https://a.test/1', 'https://shared.test/x', 'https://b.test/2']);
   });
 
+  it('keeps a shelf’s note beside its items, so a lowest-price caveat reaches the caller', async () => {
+    const channel3 = async () => ({ ...result([item('https://a.test/1', 'A')]), note: 'The price is the lowest offer across sizes.' });
+    const shopify = async () => result([item('https://b.test/2', 'B')]);
+    const found = await combinedCatalogue([channel3, shopify])({ query: 'shoes', limit: 5 }, CONTEXT);
+    assert.equal(found.items.length, 2);
+    assert.equal(found.note, 'The price is the lowest offer across sizes.');
+  });
+
   it('answers with the shelf that worked when the other fails', async () => {
     const failing = async (): Promise<SearchResult> => {
       throw new Error('Channel3 did not answer in time');

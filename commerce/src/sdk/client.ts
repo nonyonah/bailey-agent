@@ -50,6 +50,14 @@ export interface VaultPaymentView {
   merchant_order_ref?: string | null;
   /** What the store said, when it said anything. */
   reply?: string | null;
+  /** The fields the store's checkout asked for, when it waits on the person's answers. */
+  fields?: unknown[];
+  /** The keys of those fields, as the store named them. */
+  missing_fields?: string[];
+  /** The store's own question, when it asked one. */
+  question?: string | null;
+  /** The store's checkout run, when it is still open. */
+  run_id?: string | null;
   next_step: string;
 }
 
@@ -712,11 +720,15 @@ export class CommerceClient {
     });
   }
 
-  /** After the person approves: pay the store's own checkout with the card they stored. */
-  payVault(orderId: string, delivery: StreetAddress, userRef: string) {
+  /**
+   * After the person approves: pay the store's own checkout with the card they stored.
+   * A store that takes the vault card through its own checkout needs no address
+   * here: its cart was built from the quote, so delivery may be left out.
+   */
+  payVault(orderId: string, delivery: StreetAddress | undefined, userRef: string) {
     return this.#call<VaultPaymentView>(`/v1/orders/${encodeURIComponent(orderId)}/pay-vault`, {
       method: 'POST',
-      body: JSON.stringify({ address: delivery, user_ref: userRef }),
+      body: JSON.stringify({ ...(delivery === undefined ? {} : { address: delivery }), user_ref: userRef }),
     });
   }
 

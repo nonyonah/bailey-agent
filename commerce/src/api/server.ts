@@ -1044,6 +1044,14 @@ export function createApiServer(options: ApiOptions) {
     reply?: string | null;
     /** The store's checkout run, when the store is still preparing it. */
     run_id?: string | null;
+    /** The fields the store's checkout asked for, when it waits on the person's answers. */
+    fields?: unknown[];
+    /** The keys of those fields, as the store named them. */
+    missing_fields?: string[];
+    /** The store's own question, when it asked one. */
+    question?: string | null;
+    /** What the caller should do next, when the run waits on the person. */
+    next_step?: string | null;
   };
   const vaultPayments = new Map<string, VaultPaymentView>();
 
@@ -5127,6 +5135,13 @@ export function createApiServer(options: ApiOptions) {
       const approved = approvalCovers(order) ? order.approval : null;
       if (approved === null && vault?.enabled === true) requireOrderApproval(order, originOf(request), 'pay-card');
       if (!adapter.payByCard) {
+        if (adapter.rails.includes('card_vault')) {
+          throw new CommerceError(
+            'merchant_unsupported',
+            `${order.merchant} takes the vault card through the store’s own checkout: call POST /v1/orders/:id/pay-vault (the pay_with_vault tool) for this order, not pay_card.`,
+            { order_id: id, next_action: 'pay_with_vault' },
+          );
+        }
         throw new CommerceError('merchant_unsupported', `${order.merchant} cannot be paid by card`);
       }
       // The run must reuse the session the person linked, and a session is keyed by
@@ -5365,7 +5380,9 @@ export function createApiServer(options: ApiOptions) {
           send(response, 200, {
             order_id: id,
             ...running,
-            next_step: running.status === 'awaiting_approval'
+            next_step: running.status === 'awaiting_input'
+              ? (running.next_step ?? 'The store’s checkout asked for details it does not have yet. Ask the person for them, quote the same link again with them in answers, then call POST /v1/orders/:id/pay-vault again with this order id; nothing was ordered.')
+              : running.status === 'awaiting_approval'
               ? relay(approvalStep, running.reply)
               : running.status === 'needs_card'
                 ? running.add_card_url
@@ -5458,7 +5475,7 @@ export function createApiServer(options: ApiOptions) {
       // approval link while the person has not answered it yet. Asking it again is
       // how the outcome is read once they have: the placed order, or the sandbox's
       // nothing-charged answer. A browser checkout is read from its own run instead.
-      const waitingOnPerson = known !== undefined && (known.status === 'awaiting_approval' || known.status === 'needs_card' || known.status === 'awaiting_verification');
+      const waitingOnPerson = known !== undefined && (known.status === 'awaiting_approval' || known.status === 'needs_card' || known.status === 'awaiting_verification' || known.status === 'awaiting_input');
       if (!cardThroughStore) {
         if (known && known.status === 'awaiting_approval') {
           send(response, 200, { order_id: id, ...known, already: true, next_step: approvalStep });
@@ -5521,6 +5538,10 @@ export function createApiServer(options: ApiOptions) {
               approvalUrl: `${originOf(request)}/approve?order=${id}`,
               maxSpend: order.maxSpend,
               userRefHash: order.userRefHash,
+              // A fresh passkey approval over this exact order is the consent: a
+              // store whose card rail would otherwise ask for its own verification
+              // does not ask the person again.
+              passkeyApproved: approvalFresh(order),
               ...(vaultUser === null ? {} : { vaultUserId: vaultUser.userId }),
             },
             orderContext(order),
@@ -5586,6 +5607,40 @@ export function createApiServer(options: ApiOptions) {
           const verificationUrl = detailVerificationUrl ?? (orderIntentId !== null && crossmintVault !== null
             ? crossmintVerifyLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash: order.userRefHash, orderIntentId, now: at }).url
             : null);
+          // The store's checkout asked for details it does not have yet (a billing
+          // form that appears after the payment request): a wait on the person, not
+          // a failure. The order stays open and the same checkout run keeps the
+          // answers the next quote carries.
+          if (error instanceof CommerceError && error.code === 'invalid_input' && Array.isArray(error.details.fields)) {
+            await holdQuoteForLink(developer.id, order, terms, at);
+            const missingKeys = Array.isArray(error.details.missing)
+              ? error.details.missing.filter((key): key is string => typeof key === 'string')
+              : [];
+            const question = typeof error.details.question === 'string' ? error.details.question : null;
+            const inputRunId = typeof error.details.run_id === 'string' ? error.details.run_id : null;
+            const listed = missingKeys.length > 0 ? missingKeys.join(', ') : 'more details';
+            const askNext = `The store’s checkout asks for ${listed} before it can be paid. Ask the person for those details, quote the same link again with them in answers { ${missingKeys.map((key) => `"${key}": "..."`).join(', ')} }, then call POST /v1/orders/:id/pay-vault again with this same order id. Nothing was ordered and the order is still open; do not start a new order.`;
+            Object.assign(entry, {
+              status: 'awaiting_input',
+              approval_url: null,
+              add_card_url: null,
+              verification_url: null,
+              kyc_status: null,
+              order_intent_id: null,
+              fields: error.details.fields,
+              missing_fields: missingKeys,
+              ...(question === null ? {} : { question }),
+              ...(inputRunId === null ? {} : { run_id: inputRunId }),
+              reason: error.message,
+              next_step: askNext,
+            });
+            send(response, 200, {
+              order_id: id,
+              ...entry,
+              ...(retrying ? { already: true } : {}),
+            });
+            return;
+          }
           if (saveCard && orderIntentId === null && approvalUrl === null && addCardUrl === null && kycStatus === null) {
             await holdQuoteForLink(developer.id, order, terms, at);
             Object.assign(entry, {

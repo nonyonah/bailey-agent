@@ -1426,3 +1426,62 @@ describe('repeat buys granted by the person', async () => {
     assert.equal(seen.some((entry) => entry.tool === 'placeTransfer'), true);
   });
 });
+
+describe('paying a Crossmint store order through the vault', () => {
+  it('routes a pay_card on a Crossmint order to pay_with_vault instead of dead-ending', async () => {
+    const seen: string[] = [];
+    const client = {
+      async payCard(orderId: string) {
+        seen.push(`card:${orderId}`);
+        throw new ApiError({
+          error: 'merchant_unsupported',
+          message: 'crossmint takes the vault card through the store’s own checkout: call POST /v1/orders/:id/pay-vault (the pay_with_vault tool) for this order, not pay_card.',
+          status: 422,
+          next_action: 'pay_with_vault',
+          order_id: orderId,
+        });
+      },
+      async payVault(orderId: string, delivery: unknown, userRef: string) {
+        seen.push(`vault:${orderId}:${delivery === undefined ? 'no-address' : 'address'}:${userRef}`);
+        return {
+          order_id: orderId,
+          status: 'awaiting_input',
+          authorization_id: null,
+          fields: [{ key: 'postal', label: 'Postal code', required: true }],
+          missing_fields: ['postal'],
+          next_step: 'The store’s checkout asks for postal before it can be paid. Ask the person for those details, quote the same link again with them in answers { "postal": "..." }, then call POST /v1/orders/:id/pay-vault again with this same order id. Nothing was ordered and the order is still open; do not start a new order.',
+        };
+      },
+    } as unknown as Parameters<typeof createToolHandlers>[0]['client'];
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-9' });
+    const paid = text(await handlers.payCard({ order_id: 'ord_000000000000000000000010' })) as Record<string, unknown>;
+    assert.equal(paid.status, 'awaiting_input');
+    assert.deepEqual(paid.missing_fields, ['postal']);
+    assert.match(String(paid.next_step), /quote the same link again/);
+    assert.deepEqual(seen, ['card:ord_000000000000000000000010', 'vault:ord_000000000000000000000010:no-address:person-9']);
+  });
+
+  it('answers awaiting_input from pay_with_vault with the fields and the quote-again step', async () => {
+    const client = {
+      async payVault() {
+        return {
+          order_id: 'ord_000000000000000000000011',
+          status: 'awaiting_input',
+          authorization_id: null,
+          fields: [{ key: 'postal', label: 'Postal code', required: true }],
+          missing_fields: ['postal'],
+          next_step: 'The store’s checkout asks for postal before it can be paid. Ask the person for those details, quote the same link again with them in answers { "postal": "..." }, then call POST /v1/orders/:id/pay-vault again with this same order id.',
+        };
+      },
+    } as unknown as Parameters<typeof createToolHandlers>[0]['client'];
+    const handlers = createToolHandlers({ client, defaultUserRef: 'person-9' });
+    const address = { name: 'Nonso Onah', phone: '+2348012345678', street: '12 Admiralty Way', city: 'Lekki', state: 'Lagos' };
+    const paid = text(await handlers.payWithVault({
+      order_id: 'ord_000000000000000000000011',
+      delivery: { address },
+    })) as Record<string, unknown>;
+    assert.equal(paid.status, 'awaiting_input');
+    assert.deepEqual(paid.missing_fields, ['postal']);
+    assert.match(String(paid.next_step), /quote the same link again/);
+  });
+});
