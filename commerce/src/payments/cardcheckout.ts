@@ -14,7 +14,8 @@ import type { Run } from '../browser/session.ts';
 import { injectCard, type InjectionReport } from '../browser/card.ts';
 import { CommerceError } from '../core/errors.ts';
 import { formatMoney, type Money } from '../core/money.ts';
-import { approvalCovers, approvalFresh } from '../core/order.ts';
+import type { CardConsent } from '../core/consent.ts';
+import { approvalCovers } from '../core/order.ts';
 import type { StoredOrder } from '../core/store.ts';
 import type { CardVault } from './vault.ts';
 
@@ -28,6 +29,8 @@ export interface CardCheckoutDeps {
   readonly submit?: () => Promise<void>;
   /** The order's ceiling. Defaults to the max_spend the person approved. */
   readonly maxSpend?: Money;
+  /** The person's signed consent to charge this order's exact total. */
+  readonly cardConsent?: CardConsent;
   /** Sleep between status reads; tests pass a no-op so no real time passes. */
   readonly wait?: (ms: number) => Promise<void>;
   /**
@@ -92,20 +95,17 @@ export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutRes
       lineItems: [{ title: order.title, quantity: 1, unitAmount: formatMoney(order.total) }],
       userRefHash: order.userRefHash,
       // The person's passkey approval over this exact order is the consent the
-      // card is charged under; a vault need not ask them a second time. An
-      // approval for other terms is not consent for these, and an old approval
-      // no longer stands in for the card network's own verification.
-      passkeyApproved: approvalFresh(order),
+      // card is charged under; a vault need not ask them a second time. It is a
+      // signed token bound to this order's total, so a changed total or an old
+      // approval never stands in for the card network's own verification.
+      ...(deps.cardConsent === undefined ? {} : { cardConsent: deps.cardConsent }),
     },
     deps.maxSpend ?? order.maxSpend,
     order.id,
   );
-  try {
-    await deps.onTransaction?.(prepared.transactionId);
-  } catch {
-    // The caller still holds the transaction in memory; failing to record it
-    // must not stop a payment the person already approved.
-  }
+  // Record the transaction before anything can be submitted: a charge this
+  // process could not record must not go out, or a restart would see nothing.
+  await deps.onTransaction?.(prepared.transactionId);
 
   if (prepared.nextAction !== 'payment_ready') {
     await run.audit('card_handoff', { transaction: prepared.transactionId, next_action: prepared.nextAction });

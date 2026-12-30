@@ -141,7 +141,10 @@ export function transition<T extends Order>(order: T, event: OrderEvent, now = D
  * for it and `canTransition` refuses it by design.
  */
 export function recordApproval<T extends Order>(order: T, approval: Approval, now = Date.now()): T {
-  if (order.approval) throw new CommerceError('conflict', 'order already carries an approval');
+  // An approval for the order's current terms stands and is not replaced; one
+  // given for earlier terms (a total the merchant changed since) is superseded
+  // by the person's fresh approval of the new terms.
+  if (order.approval && approvalCovers(order)) throw new CommerceError('conflict', 'order already carries an approval');
   if (order.status !== 'awaiting_user') throw new CommerceError('conflict', 'an order only takes approval while awaiting the user');
   if (approval.termsHash !== order.termsHash) throw new CommerceError('approval_changed', 'approval terms do not match the order');
   if (!Number.isFinite(approval.verifiedAt) || approval.verifiedAt <= 0) {

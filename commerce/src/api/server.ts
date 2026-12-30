@@ -21,14 +21,15 @@ import type { ChowdeckConnections } from '../merchants/chowdeck/connection.ts';
 import type { AdapterRegistry, MerchantAdapter, MerchantContext, OrderMode, QuoteTerms, SearchItem, Traveler } from '../core/merchant.ts';
 import { processorRail, type PayoutRail, type ProcessorRail } from '../payments/rails.ts';
 import { reconcileOrder } from '../jobs/reconcile.ts';
-import { formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
+import { convertMoney, formatMoney, parseMoney, type Currency, type Money } from '../core/money.ts';
 import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
+import { mintCardConsent, type CardConsent } from '../core/consent.ts';
 import { assertNoChatSecret } from '../core/chatsecret.ts';
 import { DisabledVault, type CardVault } from '../payments/vault.ts';
 import { cardRailReady, intentCharge, intentChargeExcess, intentLive, intentPaidInFull, type CrossmintOrderIntent, type CrossmintSavedCard, type CrossmintVault } from '../payments/crossmint.ts';
 import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
-import { assertCaps, type Caps } from '../core/limits.ts';
+import { assertCaps, breachOf, type Caps } from '../core/limits.ts';
 import { FixedRate, pinnedRate, type FxRate } from '../core/fx.ts';
 import { buyStock } from '../stocks/buy.ts';
 import { userWallet } from '../stocks/walletstore.ts';
@@ -81,7 +82,7 @@ import { normaliseTerms, termsHash, type SendTerms } from '../stocks/sendterms.t
 import { webAppAt, type WebApp } from './web.ts';
 import { buildSolTransfer } from '../swaps/transfer.ts';
 import { SOLANA_USDC, associatedTokenAddress } from '../swaps/spl.ts';
-import { approvalCovers, approvalFresh, TERMINAL_STATUSES, type OrderStatus } from '../core/order.ts';
+import { approvalCovers, TERMINAL_STATUSES, type OrderStatus } from '../core/order.ts';
 import type { MerchantQueue } from '../jobs/queue.ts';
 import type { RepeatGrant, Store, StoredOrder, StoredPayment, StoredPayout } from '../core/store.ts';
 import { orderUpdatedPayload, verify, type WebhookSender } from './webhooks.ts';
@@ -140,6 +141,8 @@ export interface ApiOptions {
   readonly vaultWebhook?: { readonly secret: string; readonly clientId: string | null } | null;
   /** The leg that can buy from a store speaking UCP, when the operator set a vault key. */
   readonly payments?: UcpPurchases;
+  /** How long after a run started an explicit card retry waits before starting again. */
+  readonly cardRetryGraceMs?: number;
   /** The rail that pays a merchant's transfer instruction, when the operator set one. */
   readonly payout?: PayoutRail;
   /** How a Nomba or Paystack checkout page is read; tests stand in for the network. */
@@ -214,6 +217,8 @@ const PAYMENT_METHOD_ID = /^(?:pm_[A-Za-z0-9_-]{4,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9
 const LINK_QUOTE_HOLD_MS = 24 * 60 * 60_000;
 /** How long a payout claim with no processor id may stay open before it is retired. */
 const PAYOUT_CLAIM_TTL_MS = 2 * 60_000;
+/** How long one instance's claim to start a card run on an order lasts. */
+const CARD_RUN_LEASE_MS = 60_000;
 
 /** The rail a stock request names. Base stays the default so no old caller changes. */
 export function chainOf(value: unknown): 'base' | 'solana' {
@@ -238,7 +243,7 @@ async function recordVaultApproval(
   authorizationId: string,
   at: number,
 ): Promise<void> {
-  if (order.approval !== null) return;
+  if (approvalCovers(order)) return;
   await store.recordEvent(developerId, order.id, { type: 'approval_verified', actor: 'human' }, {
     now: at,
     approval: { challengeId: `vault_${authorizationId}`, verifiedAt: at, termsHash: order.termsHash },
@@ -455,10 +460,72 @@ export function createApiServer(options: ApiOptions) {
   /** The card run state for an order: the live run, else what the order recorded. */
   const cardStateFor = (order: Pick<StoredOrder, 'id' | 'cardPayment'>): Record<string, unknown> | undefined =>
     cardPayments.get(order.id) ?? order.cardPayment ?? undefined;
-  /** Keep the card run state in memory and on the order, so a restart still knows it. */
-  const rememberCardPayment = async (developerId: string, orderId: string, state: Record<string, unknown>): Promise<void> => {
+  /**
+   * A persisted run never carries our own signed links: they are bearer tokens
+   * for this person's vault, so the order keeps only a marker and the link is
+   * minted fresh on read. Links a vault itself issued are not ours to mint and
+   * stay as they are.
+   */
+  const redactRunLinks = (state: Record<string, unknown>): Record<string, unknown> => {
+    const out: Record<string, unknown> = { ...state };
+    const signed = (value: unknown, path: RegExp): boolean => typeof value === 'string' && path.test(value);
+    if (signed(out.approval_url, /\/crossmint\/(verify|card)\?/)) {
+      out.approval_link = /\/crossmint\/card\?/.test(String(out.approval_url)) ? 'crossmint_card' : 'crossmint_verify';
+      delete out.approval_url;
+    } else if (signed(out.approval_url, /\/approve\?order=/)) {
+      out.approval_link = 'order_approve';
+      delete out.approval_url;
+    }
+    if (signed(out.verification_url, /\/crossmint\/verify\?/)) {
+      out.verification_link = 'crossmint_verify';
+      delete out.verification_url;
+    }
+    if (signed(out.add_card_url, /\/crossmint\/card\?/)) {
+      out.add_card_link = 'crossmint_card';
+      delete out.add_card_url;
+    }
+    if (out.approval_link !== undefined || out.verification_link !== undefined || out.add_card_link !== undefined) out.links_redacted = true;
+    return out;
+  };
+
+  /** Re-mint the signed links a persisted run carried, for this request's origin. */
+  const restoreRunLinks = (order: Pick<StoredOrder, 'id' | 'userRefHash' | 'termsHash'>, state: Record<string, unknown>, origin: string, at: number): Record<string, unknown> => {
+    if (state.links_redacted !== true) return state;
+    const out: Record<string, unknown> = { ...state };
+    const intentId = typeof out.card_transaction === 'string' && out.card_transaction !== ''
+      ? out.card_transaction
+      : (typeof out.order_intent_id === 'string' ? out.order_intent_id : '');
+    if (out.approval_link === 'order_approve') {
+      out.approval_url = orderApproveLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, orderId: order.id, termsHash: order.termsHash, now: at }).url;
+    }
+    if (out.approval_link === 'crossmint_verify' && intentId !== '') {
+      out.approval_url = crossmintVerifyLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, orderIntentId: intentId, now: at }).url;
+    }
+    if (out.approval_link === 'crossmint_card') {
+      out.approval_url = crossmintCardLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, now: at }).url;
+    }
+    if (out.verification_link === 'crossmint_verify' && intentId !== '') {
+      out.verification_url = crossmintVerifyLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, orderIntentId: intentId, now: at }).url;
+    }
+    if (out.add_card_link === 'crossmint_card') {
+      out.add_card_url = crossmintCardLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, now: at }).url;
+    }
+    return out;
+  };
+
+  /**
+   * Keep the card run state in memory and on the order, so a restart still
+   * knows it. A write that fails is never silent: the state carries the warning
+   * so every answer built from it says the run was not persisted.
+   */
+  const rememberCardPayment = async (developerId: string, orderId: string, state: Record<string, unknown>): Promise<boolean> => {
     cardPayments.set(orderId, state);
-    await store.setCardPayment(developerId, orderId, state).catch(() => undefined);
+    const saved = await store.setCardPayment(developerId, orderId, redactRunLinks(state)).then(() => true).catch(() => false);
+    if (!saved) {
+      state.persisted = false;
+      state.persistence_warning = 'the card run state could not be saved on the order; a restart will not know this run — read the order and the vault before charging again';
+    }
+    return saved;
   };
   /**
    * Orders whose card payment is being set up right now, from the moment the
@@ -1064,12 +1131,22 @@ export function createApiServer(options: ApiOptions) {
   };
   const vaultPayments = new Map<string, VaultPaymentView>();
   /** The vault run for an order: the live one, else what the order recorded. */
-  const vaultStateFor = (order: Pick<StoredOrder, 'id' | 'vaultPayment'>): VaultPaymentView | undefined =>
-    vaultPayments.get(order.id) ?? ((order.vaultPayment ?? undefined) as VaultPaymentView | undefined);
+  const vaultStateFor = (order: Pick<StoredOrder, 'id' | 'vaultPayment' | 'userRefHash' | 'termsHash'>, origin: string, at: number): VaultPaymentView | undefined => {
+    const live = vaultPayments.get(order.id);
+    if (live !== undefined) return live;
+    const stored = order.vaultPayment ?? undefined;
+    if (stored === undefined) return undefined;
+    return restoreRunLinks(order, stored, origin, at) as VaultPaymentView;
+  };
   /** Keep the vault run in memory and on the order, so a restart keeps its links. */
   const rememberVaultPayment = async (developerId: string, orderId: string, state: VaultPaymentView): Promise<void> => {
     vaultPayments.set(orderId, state);
-    await store.setVaultPayment(developerId, orderId, state as unknown as Record<string, unknown>).catch(() => undefined);
+    const saved = await store.setVaultPayment(developerId, orderId, redactRunLinks(state as unknown as Record<string, unknown>)).then(() => true).catch(() => false);
+    if (!saved) {
+      const writable = state as unknown as Record<string, unknown>;
+      writable.persisted = false;
+      writable.persistence_warning = 'the vault run state could not be saved on the order; a restart will not know it — read the order and the vault before paying again';
+    }
   };
 
   // Sign-up is for a demo deployment: a few keys per address per hour, and a cap
@@ -1238,6 +1315,62 @@ export function createApiServer(options: ApiOptions) {
     if (!options.registry.has('crossmint')) return null;
     const adapter = options.registry.get('crossmint') as { vault?: CardVault };
     return adapter.vault?.id === 'crossmint' ? (adapter.vault as CrossmintVault) : null;
+  };
+
+  /** The person's signed consent to charge this order's exact total, when it has one. */
+  const cardConsentFor = (order: StoredOrder, at: number): CardConsent | undefined =>
+    mintCardConsent({ secret: options.approvalSecret, order, now: at }) ?? undefined;
+
+  /**
+   * The card allowance this order already has, adopted into the vault before a
+   * retry so a restarted process resumes it instead of minting a second one.
+   */
+  const adoptStoredCardIntent = (order: StoredOrder, at: number): string | null => {
+    const stored = order.cardIntent ?? null;
+    if (stored === null) return null;
+    const vault = crossmintVaultOf();
+    if (vault === null || typeof vault.adoptIntent !== 'function') return null;
+    const consent = cardConsentFor(order, at);
+    vault.adoptIntent({
+      userRefHash: order.userRefHash,
+      orderIntentId: stored.intentId,
+      expected: stored.total,
+      ...(consent === undefined ? {} : { cardConsent: consent }),
+      idempotencyKey: order.id,
+    });
+    return stored.intentId;
+  };
+
+  /**
+   * Record a total the merchant's own checkout stated, after re-checking the
+   * person's caps and binding the new total's terms. A changed total is a new
+   * consent: the approval given for the old total no longer covers the order
+   * until the person approves the new one.
+   */
+  const repriceOrder = async (
+    caps: Caps,
+    developerId: string,
+    order: StoredOrder,
+    total: Money,
+    terms: QuoteTerms | null,
+    at: number,
+  ): Promise<{ ok: true } | { ok: false; message: string; breach?: unknown }> => {
+    const capCurrency = caps.perOrder.currency;
+    const rate = await ngnPerUsd();
+    const used = await store.spend(developerId, capCurrency, at, rate);
+    const own = convertMoney(order.total, capCurrency, rate);
+    const others = used.map((entry) => ({ window: entry.window, units: Math.max(0, entry.units - own.units) }));
+    const breach = breachOf(others, convertMoney(total, capCurrency, rate), caps);
+    if (breach !== null) {
+      return {
+        ok: false,
+        message: `the new total ${formatMoney(total)} ${total.currency} would exceed the ${breach.window} spend cap of ${formatMoney(breach.cap)} ${breach.cap.currency}`,
+        breach,
+      };
+    }
+    const newTermsHash = terms === null ? null : hashTerms({ ...terms, total });
+    await store.updateOrderTotal(developerId, order.id, total, at, newTermsHash ?? undefined);
+    return { ok: true };
   };
 
   const sendShell = async (response: ServerResponse) => {
@@ -1864,7 +1997,7 @@ export function createApiServer(options: ApiOptions) {
       if (method === 'POST' && path === '/approve/order/passkey/options') {
         const kind = body.kind === 'register' ? 'register' : 'approve';
         if (kind === 'approve') {
-          if (order.approval !== null) throw new CommerceError('conflict', 'this order was already approved');
+          if (approvalCovers(order)) throw new CommerceError('conflict', 'this order was already approved');
           if (order.status !== 'awaiting_user') throw new CommerceError('conflict', `this order is ${order.status} and can no longer be approved`);
         }
         const options = kind === 'register'
@@ -1883,7 +2016,7 @@ export function createApiServer(options: ApiOptions) {
           send(response, 201, { enrolled: true });
           return;
         }
-        if (order.approval !== null) {
+        if (approvalCovers(order)) {
           send(response, 200, { approved: true, already: true, order_id: order.id });
           return;
         }
@@ -1907,7 +2040,7 @@ export function createApiServer(options: ApiOptions) {
           // Another tab may have approved the same order first: answer that only
           // when the order really carries an approval now, never on a blind conflict.
           const latest = await store.orderByAnyDeveloper(order.id).catch(() => null);
-          if (latest !== null && latest.approval !== null) {
+          if (latest !== null && approvalCovers(latest)) {
             send(response, 200, { approved: true, already: true, order_id: order.id });
             return;
           }
@@ -4217,6 +4350,9 @@ export function createApiServer(options: ApiOptions) {
 
     if (method === 'POST' && path === '/v1/quote') {
       const body = await readBody(request);
+      // A password, PIN, one-time code, card or BVN never travels through the
+      // quote's answers either: the person types those on the store's own page.
+      assertNoChatSecret(body);
       const itemId = typeof body.item_id === 'string' ? body.item_id : '';
       // A basket names its lines instead of one item; the first line is the item the
       // quote is filed under, and every line is priced by the store's own checkout.
@@ -4698,7 +4834,9 @@ export function createApiServer(options: ApiOptions) {
       const id = payCardMatch[1] as string;
       const order = await store.order(developer.id, id);
       const live = cardPayments.get(id);
-      const running = live ?? order.cardPayment ?? undefined;
+      const running = live ?? (order.cardPayment === null || order.cardPayment === undefined
+        ? undefined
+        : restoreRunLinks(order, order.cardPayment, originOf(request), at));
       if (!running && cardStarts.has(id)) {
         send(response, 200, {
           order_id: id,
@@ -4721,7 +4859,14 @@ export function createApiServer(options: ApiOptions) {
         });
         return;
       }
-      send(response, 200, { order_id: id, ...running });
+      // A card charge of a total the person has not approved yet waits on their
+      // fresh passkey approval: the link is minted fresh for this read.
+      const awaitingApproval = running.approval_required === true ? await pendingOrderApproval(order, originOf(request)) : null;
+      send(response, 200, {
+        order_id: id,
+        ...running,
+        ...(awaitingApproval === null ? {} : { approval_url: awaitingApproval.url, approval_expires_at: awaitingApproval.expires_at }),
+      });
       return;
     }
     if (payCardMatch && method === 'POST') {
@@ -4755,23 +4900,34 @@ export function createApiServer(options: ApiOptions) {
       const crossmintVault = vault?.id === 'crossmint' ? (vault as CrossmintVault) : null;
       // A vault that can carry an order passkey approval with its encrypted card
       // says so; one without that rail still waits on the network's own passkey.
-      // The encrypted-card fallback is only ready while the person's approval of
-      // this exact order is fresh; an old approval, or one for other terms, waits
-      // on the vault's own verification like a plain card order does.
-      const orderApproved = approvalFresh(order);
+      // The encrypted-card fallback is only ready while a signed consent for this
+      // exact order and total is fresh; an old approval, another total, or a token
+      // that is not ours waits on the vault's own verification like a plain card order.
+      const consent = cardConsentFor(order, at);
       const railReady = (intent: CrossmintOrderIntent): boolean =>
-        orderApproved && typeof crossmintVault?.railReadyForApprovedOrder === 'function'
-          ? crossmintVault.railReadyForApprovedOrder(intent)
+        typeof crossmintVault?.railReadyForApprovedOrder === 'function'
+          ? crossmintVault.railReadyForApprovedOrder(intent, consent)
           : cardRailReady(intent);
       // The run state is the live one when this process holds it, else what the
       // order recorded, so a restarted process still knows a run was in flight.
       const liveRun = cardPayments.get(id);
-      const storedRun = order.cardPayment ?? null;
+      const storedRun = order.cardPayment === null || order.cardPayment === undefined
+        ? null
+        : restoreRunLinks(order, order.cardPayment, originOf(request), at);
       let running: Record<string, unknown> | undefined = liveRun;
       if (liveRun === undefined && storedRun !== null) {
         running = storedRun.status === 'paying'
           ? { ...storedRun, status: 'pending', outcome_unknown: true }
           : storedRun;
+      }
+      // An order that already has a card allowance is reconciled against it before
+      // anything new is started: a charge on it is recorded paid, an unused live
+      // allowance needs the explicit retry, and no second allowance is minted.
+      if (running === undefined && order.cardIntent !== null && order.cardIntent !== undefined && crossmintVault !== null) {
+        const intentId = adoptStoredCardIntent(order, at);
+        if (intentId !== null) {
+          running = { status: 'pending', card_transaction: intentId, started_at: order.cardIntent.at };
+        }
       }
       // A failed card run is terminal: asking again answers the same failure
       // instead of starting another charge on an order that already failed.
@@ -4866,6 +5022,7 @@ export function createApiServer(options: ApiOptions) {
         }
         const done: Record<string, unknown> = {
           ...(typeof state.card_transaction === 'string' ? { card_transaction: state.card_transaction } : {}),
+          ...(state.charged === undefined ? {} : { charged: state.charged }),
           status: 'failed',
           reason,
           next_step: nextStep,
@@ -4880,15 +5037,21 @@ export function createApiServer(options: ApiOptions) {
       // recorded as paid, an in-flight charge is never doubled, and only an
       // allowance proven unused may be tried again.
       if (running !== undefined && running.outcome_unknown === true) {
-        const cardTx = typeof running.card_transaction === 'string' ? running.card_transaction : '';
+        const cardTx = typeof running.card_transaction === 'string' && running.card_transaction !== ''
+          ? running.card_transaction
+          : (order.cardIntent?.intentId ?? '');
         let verdict:
           | { kind: 'paid'; transactionId: string; excess: number | null }
-          | { kind: 'failed'; reason: string; nextStep: string }
-          | { kind: 'in_flight' | 'not_charged' | 'unknown'; nextStep: string };
+          | { kind: 'failed'; reason: string; nextStep: string; charged?: { currency: Currency; units: number } }
+          | { kind: 'in_flight' | 'not_charged' | 'unknown'; nextStep: string; charged?: { currency: Currency; units: number } };
         if (cardTx === '') {
+          // Nothing was submitted: the vault records its transaction before the
+          // store's pay button is clicked, so a run with no transaction id never
+          // reached the card step. The same order retries safely; a fresh order
+          // would risk paying twice.
           verdict = {
-            kind: 'unknown',
-            nextStep: 'The card payment was interrupted before its transaction was recorded, so whether it charged is unknown. Read the order with GET /v1/orders/:id; if it is still awaiting_user, do not pay this order again — quote again for a fresh order.',
+            kind: 'not_charged',
+            nextStep: 'The card payment was interrupted before anything was submitted, so nothing was charged. Call pay_card with this order id and {"retry": true} to try again on the same order; nothing is charged twice.',
           };
         } else if (crossmintVault !== null) {
           const intent = await crossmintVault.readIntent(order.userRefHash, cardTx).catch(() => null);
@@ -4899,12 +5062,27 @@ export function createApiServer(options: ApiOptions) {
               nextStep: 'The card was submitted but its outcome could not be read just now. Call pay_card with this order id again to reconcile it; do not start a fresh order or charge the card again until it says paid or failed.',
             };
           } else if (charge !== null && charge.spent > 0) {
-            verdict = intentPaidInFull(intent, order.total)
-              ? { kind: 'paid', transactionId: cardTx, excess: intentChargeExcess(intent, order.total) }
-              : {
-                  kind: 'in_flight',
-                  nextStep: 'The card allowance shows a charge that is not this order’s full total in its currency, so the order is not marked paid. Read the order before saying anything was paid; do not start a second charge.',
-                };
+            if (intentPaidInFull(intent, order.total)) {
+              verdict = { kind: 'paid', transactionId: cardTx, excess: intentChargeExcess(intent, order.total) };
+            } else {
+              // Spent, but not this order's full total in its currency: the amount
+              // is surfaced, and once the allowance can no longer charge the order
+              // resolves as failed instead of waiting pending forever.
+              const charged = { currency: order.total.currency, units: Math.round(charge.spent * 100) };
+              const shown = `${formatMoney(charged)} ${charged.currency}`;
+              verdict = intentLive(intent, at)
+                ? {
+                    kind: 'in_flight',
+                    charged,
+                    nextStep: `The card allowance shows a charge of ${shown} that is not this order’s full total of ${formatMoney(order.total)} ${order.total.currency}, so the order is not marked paid. Read the order before saying anything was paid; do not start a second charge.`,
+                  }
+                : {
+                    kind: 'failed',
+                    charged,
+                    reason: `the card was charged ${shown}, not this order’s total of ${formatMoney(order.total)} ${order.total.currency}; nothing more will be charged`,
+                    nextStep: `The card was charged ${shown}, which is not this order’s full total, and the allowance can no longer charge. The order is failed; say plainly what was charged and do not start another charge.`,
+                  };
+            }
           } else if (intent.status === 'expired' || intent.status === 'cancelled') {
             verdict = {
               kind: 'failed',
@@ -4948,11 +5126,17 @@ export function createApiServer(options: ApiOptions) {
           return;
         }
         if (verdict.kind === 'failed') {
-          await answerCardFailed(verdict.reason, running, verdict.nextStep);
+          await answerCardFailed(verdict.reason, { ...running, ...(verdict.charged === undefined ? {} : { charged: verdict.charged }) }, verdict.nextStep);
           return;
         }
-        if (verdict.kind === 'not_charged' && body.retry === true) {
-          // Proven unused: the caller may start the run again on the same allowance.
+        // A retry is honoured only after a short grace window: an authorisation
+        // posted moments ago may not show on the allowance yet, and retrying
+        // inside that window is how one charge gets submitted twice.
+        const runStartedAt = typeof running.started_at === 'number' ? running.started_at : at;
+        const retryGraceMs = options.cardRetryGraceMs ?? 15_000;
+        const settling = verdict.kind === 'not_charged' && body.retry === true && at - runStartedAt < retryGraceMs;
+        if (verdict.kind === 'not_charged' && body.retry === true && !settling) {
+          // Proven unused after the grace window: the caller may start the run again on the same allowance.
           running = undefined;
         } else {
           const state: Record<string, unknown> = {
@@ -4960,7 +5144,10 @@ export function createApiServer(options: ApiOptions) {
             status: 'pending',
             outcome_unknown: verdict.kind !== 'not_charged',
             ...(verdict.kind === 'not_charged' ? { can_retry: true } : {}),
-            next_step: verdict.nextStep,
+            ...(verdict.charged === undefined ? {} : { charged: verdict.charged }),
+            next_step: settling
+              ? 'The card payment was submitted moments ago and the allowance still shows no charge; give it a few seconds, then call pay_card with this order id and {"retry": true}. Nothing is charged twice.'
+              : verdict.nextStep,
           };
           await rememberCardPayment(developer.id, id, state);
           send(response, 200, { order_id: id, ...state });
@@ -4991,6 +5178,43 @@ export function createApiServer(options: ApiOptions) {
           order_id: id,
           ...running,
           next_step: 'The card is paying the store. Read this again in a few seconds; nothing is paid until it says paid.',
+        });
+        return;
+      }
+      // A charge of a new total that already went through, now that the person
+      // approved that total, is recorded paid from the same run: nothing more is
+      // charged, and without their approval it stays pending above.
+      if (running?.status === 'pending' && running.approval_required === true && approvalCovers(order)) {
+        const tx = typeof running.card_transaction === 'string' ? running.card_transaction : '';
+        await recordVaultApproval(store, developer.id, order, tx, at);
+        const paid = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
+          now: at,
+          receipt: `card:${tx}`,
+        }).catch(() => null);
+        if (paid === null) {
+          send(response, 200, {
+            order_id: id,
+            ...running,
+            next_step: 'The card shows the full amount charged and the person approved the new total, but the order could not record the payment. Read the order with GET /v1/orders/:id before saying anything was paid.',
+          });
+          return;
+        }
+        notify(paid);
+        const done: Record<string, unknown> = {
+          ...running,
+          status: 'paid',
+          outcome_unknown: false,
+          card_transaction: tx,
+          settled_at: Date.now(),
+        };
+        delete done.approval_required;
+        delete done.approval_expires_at;
+        delete done.can_retry;
+        await rememberCardPayment(developer.id, id, done);
+        send(response, 200, {
+          order_id: id,
+          ...done,
+          next_step: 'The vault card paid the store at the total the person approved. Read the order to see it placed, and do not tell the person the money moved until the order says paid.',
         });
         return;
       }
@@ -5035,11 +5259,24 @@ export function createApiServer(options: ApiOptions) {
           }
           if (charge !== null && charge.spent > 0) {
             // Spent, but not this order's full total in its currency: not paid, and
-            // not a reason to start a second charge over it either.
+            // not a reason to start a second charge over it either. The amount is
+            // surfaced, and once the allowance can no longer charge the order is
+            // failed instead of waiting pending forever.
+            const charged = { currency: order.total.currency, units: Math.round(charge.spent * 100) };
+            const shown = `${formatMoney(charged)} ${charged.currency}`;
+            if (!intentLive(intent, at)) {
+              await answerCardFailed(
+                `the card was charged ${shown}, not this order’s total of ${formatMoney(order.total)} ${order.total.currency}; nothing more will be charged`,
+                { ...running, charged },
+                `The card was charged ${shown}, which is not this order’s full total, and the allowance can no longer charge. The order is failed; say plainly what was charged and do not start another charge.`,
+              );
+              return;
+            }
             send(response, 200, {
               order_id: id,
               ...running,
-              next_step: 'The card intent shows a charge that is not this order’s full total in its currency, so the order is not marked paid. Read the order before saying anything was paid; do not start a second charge.',
+              charged,
+              next_step: `The card intent shows a charge of ${shown} that is not this order’s full total of ${formatMoney(order.total)} ${order.total.currency}, so the order is not marked paid. Read the order before saying anything was paid; do not start a second charge.`,
             });
             return;
           }
@@ -5054,6 +5291,51 @@ export function createApiServer(options: ApiOptions) {
               ...running,
               next_step: 'The card payment is still pending at the store. Call pay_card with this order id again in a few seconds to read the outcome; do not say it is paid until it says paid.',
             });
+            return;
+          }
+          // A run whose card was already filled into the store's page is never
+          // resumed into a second fill: the allowance showing no charge yet may be
+          // a charge that has not landed. Only a dead allowance may be retried,
+          // and only on the explicit retry flag.
+          const wasFilled = Array.isArray(running.filled)
+            ? running.filled.length > 0
+            : typeof running.filled === 'number' && running.filled > 0;
+          if (wasFilled) {
+            if (intentLive(intent, at)) {
+              send(response, 200, {
+                order_id: id,
+                ...running,
+                status: 'pending',
+                next_step: 'The card was filled into the store’s page and the allowance shows no charge yet. Call pay_card with this order id again in a few seconds to read the outcome; do not say it is paid until it says paid, and do not start a second charge.',
+              });
+              return;
+            }
+            if (body.retry !== true) {
+              const state: Record<string, unknown> = {
+                ...running,
+                status: 'pending',
+                outcome_unknown: false,
+                can_retry: true,
+                next_step: 'The card was not charged: the allowance expired before it was used. Call pay_card with this order id and {"retry": true} to try again; nothing is charged twice.',
+              };
+              await rememberCardPayment(developer.id, id, state);
+              send(response, 200, { order_id: id, ...state });
+              return;
+            }
+          }
+          // A dead allowance is only replaced on the explicit retry flag: a
+          // restarted process must not quietly mint a second allowance over one
+          // that expired unused.
+          if (intent !== null && !intentLive(intent, at) && body.retry !== true) {
+            const state: Record<string, unknown> = {
+              ...running,
+              status: 'pending',
+              outcome_unknown: false,
+              can_retry: true,
+              next_step: 'The card was not charged: the allowance expired before it was used. Call pay_card with this order id and {"retry": true} to try again; nothing is charged twice.',
+            };
+            await rememberCardPayment(developer.id, id, state);
+            send(response, 200, { order_id: id, ...state });
             return;
           }
           if (intent === null) {
@@ -5074,12 +5356,40 @@ export function createApiServer(options: ApiOptions) {
               userRefHash: order.userRefHash,
               orderIntentId: intentId,
               expected: order.total,
-              passkeyApproved: orderApproved,
+              ...(consent === undefined ? {} : { cardConsent: consent }),
               idempotencyKey: order.id,
             });
           }
           crossmintResume = true;
         }
+      }
+      // A vault run that already injected the card and came back pending (the
+      // store has not confirmed yet) is read from the vault, never started again:
+      // a second run could charge the same order twice.
+      if (
+        crossmintVault === null
+        && running?.status === 'pending'
+        && typeof running.card_transaction === 'string'
+        && running.card_transaction !== ''
+        && typeof running.approval_url !== 'string'
+        && typeof running.payment_url !== 'string'
+      ) {
+        const outcome = await vault?.status(running.card_transaction).catch(() => 'unknown' as const) ?? 'unknown';
+        if (outcome === 'paid') {
+          await answerCardPaid(running.card_transaction, running, null);
+          return;
+        }
+        if (outcome === 'failed') {
+          await answerCardFailed('the card payment did not go through; nothing was charged', running, 'The card payment failed and nothing was charged. Say so plainly; a fresh order is needed to try again.');
+          return;
+        }
+        send(response, 200, {
+          order_id: id,
+          ...running,
+          status: 'pending',
+          next_step: 'The card payment is still pending at the store. Call pay_card with this order id again in a few seconds to read the outcome; do not say it is paid until it says paid, and do not start a second charge.',
+        });
+        return;
       }
       if (running && (running.status === 'paid' || typeof running.payment_url === 'string' || (typeof running.approval_url === 'string' && !crossmintResume))) {
         send(response, 200, {
@@ -5135,7 +5445,16 @@ export function createApiServer(options: ApiOptions) {
       // that can open its own card step still has a page to hand the person: that
       // page is the payment, and nothing is charged here.
       if ((!vault || !vault.enabled) && approvalCovers(order) && typeof handPayment === 'function') {
-        await rememberCardPayment(developer.id, id, { status: 'paying', started_at: at });
+        const leased = await store.claimCardRun(developer.id, id, CARD_RUN_LEASE_MS, at).catch(() => true);
+        if (!leased) {
+          send(response, 200, {
+            order_id: id,
+            ...(running ?? { status: 'paying', started_at: at }),
+            next_step: 'Another instance is starting the card payment for this order right now. Call pay_card with this order id again in a few seconds; nothing is paid twice.',
+          });
+          return;
+        }
+        await rememberCardPayment(developer.id, id, { status: 'paying', started_at: at, lease_until: at + CARD_RUN_LEASE_MS });
         void (async () => {
           try {
             const handed = await handPayment(
@@ -5206,7 +5525,18 @@ export function createApiServer(options: ApiOptions) {
       const origin = originOf(request);
       const priorApprovalUrl = typeof running?.approval_url === 'string' ? running.approval_url : undefined;
       const priorAddCardUrl = typeof running?.add_card_url === 'string' ? running.add_card_url : undefined;
-      await rememberCardPayment(developer.id, id, { status: 'paying', started_at: at });
+      // One card run at a time across processes too: the order's own row is the
+      // lease, so a second instance reads the run instead of charging in parallel.
+      const leased = await store.claimCardRun(developer.id, id, CARD_RUN_LEASE_MS, at).catch(() => true);
+      if (!leased) {
+        send(response, 200, {
+          order_id: id,
+          ...(running ?? { status: 'paying', started_at: at }),
+          next_step: 'Another instance is paying this order with the card right now. Call pay_card with this order id again in a few seconds; nothing is charged twice.',
+        });
+        return;
+      }
+      await rememberCardPayment(developer.id, id, { status: 'paying', started_at: at, lease_until: at + CARD_RUN_LEASE_MS });
       void (async () => {
         try {
           const result = await payByCard(
@@ -5216,11 +5546,28 @@ export function createApiServer(options: ApiOptions) {
             item,
             terms ?? undefined,
             {
+              ...(consent === undefined ? {} : { cardConsent: consent }),
               onTransaction: async (transactionId: string) => {
-                await rememberCardPayment(developer.id, id, { status: 'paying', card_transaction: transactionId, started_at: at });
+                const saved = await rememberCardPayment(developer.id, id, {
+                  status: 'paying',
+                  card_transaction: transactionId,
+                  started_at: at,
+                  lease_until: at + CARD_RUN_LEASE_MS,
+                });
+                if (crossmintVault !== null) {
+                  await store.setCardIntent(developer.id, id, { intentId: transactionId, total: order.total, at }).catch(() => undefined);
+                }
+                // Never submit a card charge this process could not record: a
+                // restart would see nothing and could submit a second one.
+                if (!saved) throw new CommerceError('rail_unavailable', 'the card run could not be recorded on the order, so nothing was submitted');
               },
             },
           );
+          // One allowance per order: keep the intent id on the order so a restart
+          // or a retry resumes this allowance instead of minting a second one.
+          if (crossmintVault !== null && typeof result.transactionId === 'string' && result.transactionId !== '' && !result.transactionId.startsWith('handoff_')) {
+            await store.setCardIntent(developer.id, id, { intentId: result.transactionId, total: order.total, at }).catch(() => undefined);
+          }
           // A cinema booking is created before its payment page is paid: the
           // booking number and the page to watch are kept on the order even when
           // the card has not settled yet.
@@ -5230,10 +5577,47 @@ export function createApiServer(options: ApiOptions) {
               statusUrl: result.statusUrl ?? null,
             }, at);
           }
-          // The cinema's own basket states the final total (a booking fee, for one):
-          // keep the stored total what the person is actually asked to pay.
-          if (result.amount && result.amount.currency === order.total.currency && result.amount.units !== order.total.units && result.amount.units <= order.maxSpend.units) {
-            await store.updateOrderTotal(developer.id, id, result.amount, at);
+          // The merchant's own checkout states the final total (a booking fee, for
+          // one). A total different from the approved one is a new consent: the
+          // person's caps are re-checked, the new total and its terms are recorded
+          // (so the old approval no longer covers the order), and a charge of the
+          // new total waits for their fresh approval before the order is paid.
+          let repriced: Money | null = null;
+          if (result.amount && result.amount.currency === order.total.currency && result.amount.units !== order.total.units) {
+            const shown = `${formatMoney(result.amount)} ${result.amount.currency}`;
+            const approvedShown = `${formatMoney(order.total)} ${order.total.currency}`;
+            const tooHigh = result.amount.units > order.maxSpend.units;
+            const priced = tooHigh
+              ? { ok: false as const, message: `the store charged ${shown}, above the ${formatMoney(order.maxSpend)} ${order.maxSpend.currency} the person approved` }
+              : await repriceOrder(await capsFor(order.userRefHash), developer.id, order, result.amount, terms, at);
+            if (!priced.ok) {
+              await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at, reason: priced.message }).catch(() => null);
+              await rememberCardPayment(developer.id, id, {
+                status: 'failed',
+                card_transaction: result.transactionId,
+                charged: result.amount,
+                reason: priced.message,
+                settled_at: Date.now(),
+                next_step: `${priced.message[0]?.toUpperCase() ?? ''}${priced.message.slice(1)}. The card was charged ${shown}; the order is failed. Say plainly what was charged and do not start another charge.`,
+              });
+              return;
+            }
+            repriced = result.amount;
+            if (result.kind === 'paid') {
+              const fresh = await store.order(developer.id, id).catch(() => order);
+              const approval = await pendingOrderApproval(fresh, origin);
+              await rememberCardPayment(developer.id, id, {
+                status: 'pending',
+                outcome_unknown: false,
+                card_transaction: result.transactionId,
+                charged: repriced,
+                approval_required: true,
+                ...(approval === null ? {} : { approval_url: approval.url, approval_expires_at: approval.expires_at }),
+                settled_at: Date.now(),
+                next_step: `The store charged ${shown}, not the ${approvedShown} the person approved. Send them the order's approval link (GET /v1/orders/:id shows approval_url) as a message of its own so they approve the new total, then call pay_card with this order id again to record it paid; nothing more is charged.`,
+              });
+              return;
+            }
           }
           if (result.kind === 'paid') {
             await recordVaultApproval(store, developer.id, order, result.transactionId, at);
@@ -5413,7 +5797,7 @@ export function createApiServer(options: ApiOptions) {
       const approvalStep = cardThroughStore ? merchantApprovalNextStep : approvalNextStep;
 
       if (method === 'GET') {
-        const running = vaultStateFor(order);
+        const running = vaultStateFor(order, originOf(request), at);
         if (running && running.status !== 'paid' && running.status !== 'failed') {
           send(response, 200, {
             order_id: id,
@@ -5497,7 +5881,7 @@ export function createApiServer(options: ApiOptions) {
           throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
         }
       }
-      const known = vaultStateFor(order);
+      const known = vaultStateFor(order, originOf(request), at);
       if (recorded) {
         send(response, 200, {
           order_id: id,
@@ -5566,9 +5950,14 @@ export function createApiServer(options: ApiOptions) {
               reason: null,
             };
         if (!retrying) await rememberVaultPayment(developer.id, id, entry);
+        // The order's one card allowance is adopted before the store is asked to
+        // place it: a retry or a restarted process resumes that allowance instead
+        // of minting a second one.
+        adoptStoredCardIntent(order, at);
         // The shopper's own id in the vault is where an identity check is read for
         // them: without it a `kyc_required` refusal has no page to hand back.
         const vaultUser = await vaultUserFor(order.userRefHash, at).catch(() => null);
+        const consent = cardConsentFor(order, at);
         try {
           const placed = await viaQueue(order.merchant, () => adapter.startOrder(
             {
@@ -5576,14 +5965,18 @@ export function createApiServer(options: ApiOptions) {
               approvalUrl: `${originOf(request)}/approve?order=${id}`,
               maxSpend: order.maxSpend,
               userRefHash: order.userRefHash,
-              // A fresh passkey approval over this exact order is the consent: a
-              // store whose card rail would otherwise ask for its own verification
-              // does not ask the person again.
-              passkeyApproved: approvalFresh(order),
+              orderId: order.id,
+              // The person's signed consent to this exact order's total: a store
+              // whose card rail would otherwise ask for its own verification does
+              // not ask the person again while the consent covers the total.
+              ...(consent === undefined ? {} : { cardConsent: consent }),
               ...(vaultUser === null ? {} : { vaultUserId: vaultUser.userId }),
             },
             orderContext(order),
           ));
+          if (typeof placed.orderIntentId === 'string' && placed.orderIntentId !== '') {
+            await store.setCardIntent(developer.id, id, { intentId: placed.orderIntentId, total: order.total, at }).catch(() => undefined);
+          }
           await store.setMerchantPlaced(id, { ref: placed.merchantOrderId, statusUrl: placed.url ?? null }, at);
           await recordVaultApproval(store, developer.id, order, placed.merchantOrderId, at);
           const paid = await store.recordEvent(
@@ -5632,6 +6025,14 @@ export function createApiServer(options: ApiOptions) {
           const orderIntentId = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.order_intent_id === 'string'
             ? error.details.order_intent_id
             : null;
+          if (orderIntentId !== null) {
+            // Keep the one allowance on the order so the retry after the person
+            // approves resumes it instead of minting a second one.
+            const intentTotal = error instanceof CommerceError && error.details.total !== undefined && typeof error.details.total === 'object' && error.details.total !== null
+              ? (error.details.total as Money)
+              : order.total;
+            await store.setCardIntent(developer.id, id, { intentId: orderIntentId, total: intentTotal, at }).catch(() => undefined);
+          }
           // No card saved in the Crossmint vault yet: a wait on the person, not a
           // failure. The save flow stores the payment method, and this order is
           // paid after that.
@@ -6314,7 +6715,8 @@ export function createApiServer(options: ApiOptions) {
             });
           }
           if (amount.units !== order.total.units) {
-            await store.updateOrderTotal(developer.id, id, amount, at);
+            const priced = await repriceOrder(await capsFor(order.userRefHash), developer.id, order, amount, terms, at);
+            if (!priced.ok) throw new CommerceError('spend_cap', priced.message, { amount, ...(priced.breach === undefined ? {} : { breach: priced.breach }) });
           }
           send(response, 200, {
             order_id: id,
@@ -6346,8 +6748,10 @@ export function createApiServer(options: ApiOptions) {
         }
         if (amount.units !== order.total.units) {
           // The cinema's own basket states the final total (a booking fee, for one):
-          // keep the stored total what the person is actually asked to pay.
-          await store.updateOrderTotal(developer.id, id, amount, at);
+          // the caps are re-checked and the new total's terms are bound before the
+          // account details are handed out.
+          const priced = await repriceOrder(await capsFor(order.userRefHash), developer.id, order, amount, terms, at);
+          if (!priced.ok) throw new CommerceError('spend_cap', priced.message, { amount, ...(priced.breach === undefined ? {} : { breach: priced.breach }) });
         }
         send(response, 200, {
           order_id: id,
@@ -6620,7 +7024,7 @@ export function createApiServer(options: ApiOptions) {
         // A card approval already sent can still be answered, and answering it pays
         // the store. Cancelling would leave that link dangerous, so it is refused
         // until the approval is answered or allowed to expire.
-        const openCard = vaultStateFor(order);
+        const openCard = vaultStateFor(order, originOf(request), at);
         if (openCard && (openCard.status === 'awaiting_approval' || openCard.status === 'starting')) {
           throw new CommerceError('conflict', 'a card approval is open on this order; answer it or let it expire before cancelling', {
             approval_url: openCard.approval_url,

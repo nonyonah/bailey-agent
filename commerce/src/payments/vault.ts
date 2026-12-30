@@ -14,6 +14,7 @@
 import { CommerceError } from '../core/errors.ts';
 import type { FxRate } from '../core/fx.ts';
 import { compareMoney, type Money } from '../core/money.ts';
+import type { CardConsent } from '../core/consent.ts';
 import { CrossmintVault } from './crossmint.ts';
 import { signCrossmintJwt } from './crossmintjwt.ts';
 
@@ -44,11 +45,12 @@ export interface CardVaultPurchase {
   /** The user the card belongs to, for a vault that holds a card per person. */
   readonly userRefHash?: string;
   /**
-   * True when the person already approved this exact order and total with their
-   * passkey. A vault whose card rail would otherwise ask for a second approval
-   * of its own may then charge with the card it already holds.
+   * The person's signed consent to charge this exact total for this order. A
+   * vault whose card rail would otherwise ask for a second approval of its own
+   * may then charge with the card it already holds; a consent for another total,
+   * another order, or an expired one is not consent.
    */
-  readonly passkeyApproved?: boolean;
+  readonly cardConsent?: CardConsent;
 }
 
 export interface CardVault {
@@ -376,6 +378,7 @@ export function vaultFromEnv(
       paymentMethodFor: async (userRefHash) => (paymentMethodFor ? paymentMethodFor(userRefHash) : null),
       ...(encryptedKey ? { privateKey: encryptedKey } : {}),
       ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
+      ...(env.COMMERCE_APPROVAL_SECRET ? { consentSecret: env.COMMERCE_APPROVAL_SECRET } : {}),
       fetchImpl,
     });
   }
