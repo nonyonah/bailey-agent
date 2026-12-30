@@ -22,6 +22,11 @@ Recorded where the brief left room; each is a decision, not a finding.
   fixture store.
 - No user accounts and no address book: quotes take coordinates or the address
   itself every time. `user_ref` is stored only as a salted hash.
+- The developer API key is the trust boundary for the raw HTTP and SDK routes: a
+  server-side caller holding the key may act for any `user_ref` it names, which is
+  how one integration serves many people. MCP tools, which run for one signed-in
+  person, bind `user_ref` to that person, and paying an order asserts the order
+  belongs to the caller's `user_ref`.
 - NGN only, USDC on Base, one approval site per rail, and chat text can never
   approve anything.
 

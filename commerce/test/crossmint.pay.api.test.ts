@@ -165,6 +165,8 @@ describe('paying a Crossmint store order through pay-vault', () => {
   let developerId: string;
   let fixture: { origin: string; calls: Recorded[]; close: () => Promise<void> };
   let server: ReturnType<typeof createApiServer>;
+  let vault: CardVault & CrossmintVault;
+  let registry: AdapterRegistry;
   const prepared: Array<{ purchase: CardVaultPurchase; maxSpend: unknown; key: string }> = [];
 
   before(async () => {
@@ -175,7 +177,7 @@ describe('paying a Crossmint store order through pay-vault', () => {
     developerId = developer.id;
     apiKey = developer.apiKey;
     let minted = 0;
-    const vault = {
+    vault = {
       id: 'crossmint' as const,
       enabled: true,
       clientKey: 'ck_test_123',
@@ -197,7 +199,7 @@ describe('paying a Crossmint store order through pay-vault', () => {
         rails: [],
       }),
     };
-    const registry = new AdapterRegistry();
+    registry = new AdapterRegistry();
     registry.register(new CrossmintAdapter({
       client: new CrossmintCheckoutsClient({ serverKey: 'sk_test', baseUrl: fixture.origin }),
       vault: vault as never,
@@ -282,6 +284,30 @@ describe('paying a Crossmint store order through pay-vault', () => {
     assert.equal(read.status, 200, JSON.stringify(read.body));
     assert.equal(read.body.status, 'awaiting_input');
     assert.deepEqual(read.body.missing_fields, ['postal']);
+
+    // A restarted process still knows the checkout ask and the details it wants:
+    // the vault run state is kept on the order, not only in memory.
+    const restarted = createApiServer({
+      store: db,
+      registry,
+      userSalt,
+      approvalSecret,
+      reviewBaseUrl: 'https://review.bailey.test/approve',
+      caps: () => caps,
+      vault,
+    });
+    await new Promise<void>((resolve) => restarted.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = (restarted.address() as { port: number }).port;
+      const reread = await fetch(`http://127.0.0.1:${port}/v1/orders/${orderId}/pay-vault`, { headers: { 'x-api-key': apiKey } });
+      assert.equal(reread.status, 200, await reread.clone().text());
+      const rereadBody = (await reread.json()) as Record<string, any>;
+      assert.equal(rereadBody.status, 'awaiting_input');
+      assert.deepEqual(rereadBody.missing_fields, ['postal']);
+      assert.equal(rereadBody.fields.length, 1);
+    } finally {
+      await new Promise<void>((resolve) => restarted.close(() => resolve()));
+    }
 
     // The person answers under their own name for the detail; the store's form still gets its key.
     const requoted = await call('/v1/quote', {

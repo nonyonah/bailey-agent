@@ -188,6 +188,14 @@ export class People {
     if (phoneKey !== null) {
       const samePhone = await this.#store.identity(phoneKey);
       if (samePhone !== null) return this.#store.linkIdentity(alias, samePhone, at);
+      // Someone who wrote before the canonical key existed has only their old
+      // alias filed; find it by the number so a second channel joins them.
+      const digits = phoneKey.startsWith('tel:+') ? phoneKey.slice(5) : '';
+      const earlier = digits === '' ? null : await this.#store.identityByPhone(digits).catch(() => null);
+      if (earlier !== null) {
+        await this.#store.linkIdentity(phoneKey, earlier, at).catch(() => undefined);
+        return this.#store.linkIdentity(alias, earlier, at);
+      }
     }
     const userRef = await this.#clerk.findOrCreate(alias);
     const linked = await this.#store.linkIdentity(alias, userRef, at);

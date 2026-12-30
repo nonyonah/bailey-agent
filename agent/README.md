@@ -43,10 +43,12 @@ person, session, link policy and commerce tools.
    anything reads it. Photon gets its 200 at once.
 2. Only a one-to-one Space is read: a group Space is refused before any turn, so
    no approval or identity link is ever posted where other people can see it.
-   The event must name this project (`data.projectId`), and when
-   `PHOTON_SENDER_ID` is set it must name that agent user (`receivedBy.id`).
-   Reactions, attachments and other non-text messages are ignored — only text
-   becomes a turn.
+   The event must name this project (`data.projectId`) and this agent user
+   (`receivedBy.id` = `PHOTON_SENDER_ID`): without the pin another agent user in
+   the same project would be answered as this one, so Photon is not configured
+   without it. A WhatsApp-only deployment sets no `PHOTON_*` variable and never
+   reads it. Reactions, attachments and other non-text messages are ignored —
+   only text becomes a turn.
 3. The message id is claimed in Postgres (`wa_messages`): a redelivery is not a
    second message and never buys twice.
 4. The person is resolved to an account under the alias
@@ -88,7 +90,7 @@ person, session, link policy and commerce tools.
 | `PHOTON_API_KEY` | for Photon | Project API key `pho_sk_…` (or account service key `pho_ask_…`) with `project:read`, `project:write` and `platforms:write`. |
 | `PHOTON_WEBHOOK_SECRET` | for Photon | The webhook destination's `whsec_…` signing secret. |
 | `PHOTON_API_BASE` | no | Default `https://api.photon.codes/v1`; tests point it at a local server. |
-| `PHOTON_SENDER_ID` | no | Our agent user id in Photon (`receivedBy.id`); an event naming another agent user is refused. |
+| `PHOTON_SENDER_ID` | for Photon | Our agent user id in Photon (`receivedBy.id`); an event naming another agent user is refused, so it is required whenever Photon is configured. |
 | `PHOTON_API_VERSION` | no | Default `2026-07-01`. |
 | `COMMERCE_API_URL` | yes | The commerce API base URL (the same one the MCP server takes). |
 | `COMMERCE_API_KEY` | yes | A commerce developer key (20+ characters). Calls this service makes are counted as `bailey`. |

@@ -26,7 +26,7 @@ import { canonicalJson, hashTerms } from '../core/ids.ts';
 import { assertNoCardData } from '../core/carddata.ts';
 import { assertNoChatSecret } from '../core/chatsecret.ts';
 import { DisabledVault, type CardVault } from '../payments/vault.ts';
-import { cardRailReady, intentCharge, intentLive, intentPaidInFull, type CrossmintOrderIntent, type CrossmintSavedCard, type CrossmintVault } from '../payments/crossmint.ts';
+import { cardRailReady, intentCharge, intentChargeExcess, intentLive, intentPaidInFull, type CrossmintOrderIntent, type CrossmintSavedCard, type CrossmintVault } from '../payments/crossmint.ts';
 import { eventNamesOurClient, parseAgentcardEvent, verifyAgentcardSignature } from '../payments/vaultwebhook.ts';
 import { assertCaps, type Caps } from '../core/limits.ts';
 import { FixedRate, pinnedRate, type FxRate } from '../core/fx.ts';
@@ -59,7 +59,7 @@ import {
   rulesForPerson,
   sendCaps,
 } from '../stocks/personlimits.ts';
-import { approveLink, crossmintCardLink, crossmintVerifyLink, grantLink, limitsLink, orderApproveLink, passkeyLink, readApproveLink, readCrossmintCardLink, readCrossmintVerifyLink, readGrantLink, readLimitsLink, readOrderApproveLink, readVaultPageLink } from './limitslink.ts';
+import { approveLink, crossmintCardLink, crossmintVerifyLink, grantLink, isPasskeyLinkTerms, limitsLink, orderApproveLink, passkeyLink, readApproveLink, readCrossmintCardLink, readCrossmintVerifyLink, readGrantLink, readLimitsLink, readOrderApproveLink, readVaultPageLink } from './limitslink.ts';
 import { grantSubject, grantTerms, grantTermsHash, grantView, readGrantRequest } from '../core/grants.ts';
 import { CARD_LIMIT, cardPresetName, readCardLimit, type VaultCardView, type VaultPresets } from '../payments/vaultpreset.ts';
 import type { VaultCheckouts } from '../payments/vaultcheckout.ts';
@@ -212,6 +212,8 @@ const PAYMENT_METHOD_ID = /^(?:pm_[A-Za-z0-9_-]{4,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9
  * terms are kept for a day so the order can still be confirmed when they come back.
  */
 const LINK_QUOTE_HOLD_MS = 24 * 60 * 60_000;
+/** How long a payout claim with no processor id may stay open before it is retired. */
+const PAYOUT_CLAIM_TTL_MS = 2 * 60_000;
 
 /** The rail a stock request names. Base stays the default so no old caller changes. */
 export function chainOf(value: unknown): 'base' | 'solana' {
@@ -303,9 +305,15 @@ function orderPaidOnRecord(order: StoredOrder): boolean {
  */
 async function assertVaultOwnsCard(vault: CrossmintVault, userRefHash: string, paymentMethodId: string): Promise<void> {
   const list = (vault as { listPaymentMethods?: (userRefHash: string) => Promise<CrossmintSavedCard[]> }).listPaymentMethods;
-  if (typeof list !== 'function') return;
+  // Ownership is proven by the vault's own list, never assumed: a vault that
+  // cannot be read fails closed rather than filing a card nobody proved is theirs.
+  if (typeof list !== 'function') {
+    throw new CommerceError('rail_unavailable', 'the card vault cannot confirm that card belongs to this person; nothing was linked');
+  }
   const cards = await list.call(vault, userRefHash).catch(() => null);
-  if (cards === null) return;
+  if (cards === null) {
+    throw new CommerceError('rail_unavailable', 'the card vault could not be reached to confirm that card belongs to this person; nothing was linked');
+  }
   if (!cards.some((card) => card.paymentMethodId === paymentMethodId)) {
     throw new CommerceError('not_found', 'that card is not saved in this person’s vault; nothing was linked');
   }
@@ -326,6 +334,7 @@ function orderView(order: StoredOrder, approvalRequired = order.status === 'awai
             ...(typeof cardPayment?.reason === 'string' ? { reason: cardPayment.reason } : {}),
             ...(typeof cardPayment?.started_at === 'number' ? { started_at: new Date(cardPayment.started_at).toISOString() } : {}),
             ...(typeof cardPayment?.settled_at === 'number' ? { settled_at: new Date(cardPayment.settled_at).toISOString() } : {}),
+            ...(cardPayment?.overcharged !== undefined ? { overcharged: cardPayment.overcharged } : {}),
           },
         }),
     merchant: order.merchant,
@@ -1054,6 +1063,14 @@ export function createApiServer(options: ApiOptions) {
     next_step?: string | null;
   };
   const vaultPayments = new Map<string, VaultPaymentView>();
+  /** The vault run for an order: the live one, else what the order recorded. */
+  const vaultStateFor = (order: Pick<StoredOrder, 'id' | 'vaultPayment'>): VaultPaymentView | undefined =>
+    vaultPayments.get(order.id) ?? ((order.vaultPayment ?? undefined) as VaultPaymentView | undefined);
+  /** Keep the vault run in memory and on the order, so a restart keeps its links. */
+  const rememberVaultPayment = async (developerId: string, orderId: string, state: VaultPaymentView): Promise<void> => {
+    vaultPayments.set(orderId, state);
+    await store.setVaultPayment(developerId, orderId, state as unknown as Record<string, unknown>).catch(() => undefined);
+  };
 
   // Sign-up is for a demo deployment: a few keys per address per hour, and a cap
   // for the process, so an open endpoint cannot fill the database.
@@ -1998,15 +2015,27 @@ export function createApiServer(options: ApiOptions) {
       // The signed link lets them replace the passkey on this address only;
       // passkeys on other addresses are still removed with a passkey step-up.
       if (method === 'POST' && path === '/approve/passkey/reset') {
+        // Replacing a passkey is only offered on the passkey management link
+        // itself: a transfer approval link is minted per payment and sent in
+        // chat, and must never be able to replace the passkey that approves it.
+        if (!isPasskeyLinkTerms(terms)) {
+          throw new CommerceError('forbidden', 'a passkey can only be replaced from the passkey link itself, not from a payment approval link');
+        }
         const here = passkeyHostFor(request);
         const had = (await store.stockPasskey(link.userRefHash, here)) !== null;
         // The link authorizes one replacement on this address; it never deletes
         // the passkey the person still holds. A new passkey has to verify first,
-        // so dismissing the prompt leaves the old one working.
-        if (had) await keys.authorizeReset(link.userRefHash);
+        // so dismissing the prompt leaves the old one working. The same link
+        // cannot arm a second replacement after it spent its one.
+        let state: 'authorized' | 'pending' | 'used' = 'authorized';
+        if (had) state = await keys.authorizeReset(link.userRefHash, { sig: pick('sig'), until: link.expiresAt });
+        if (state === 'used') {
+          throw new CommerceError('conflict', 'this link already replaced the passkey on this address once; open a fresh passkey link to replace it again');
+        }
         send(response, 200, {
           reset: had,
           replace_pending: had,
+          ...(state === 'pending' ? { already: true } : {}),
           domain: here,
           expires_in_seconds: Math.round(PASSKEY_RESET_WINDOW_MS / 1000),
           passkeys: await passkeysView(link.userRefHash, request),
@@ -4769,8 +4798,16 @@ export function createApiServer(options: ApiOptions) {
         return;
       }
       /** Record a full charge the vault confirms on the order and answer it paid. */
-      const answerCardPaid = async (transactionId: string, state: Record<string, unknown>): Promise<void> => {
+      const answerCardPaid = async (transactionId: string, state: Record<string, unknown>, excess: number | null = null): Promise<void> => {
         const current = await store.order(developer.id, id).catch(() => null) ?? order;
+        // A charge above the approved total is still this order paid, but the
+        // excess is the person's to know: it travels on every paid answer and is
+        // kept on the order's card payment, never hidden behind the total.
+        const over = excess !== null && excess > 0 ? { currency: order.total.currency, units: excess } : null;
+        const overField = over === null ? {} : { overcharged: over };
+        const overStep = over === null
+          ? ''
+          : ` The card was charged ${formatMoney(over)} ${over.currency} more than this order’s total of ${formatMoney(order.total)} ${order.total.currency}; say plainly that they were charged more than quoted, and that the excess will be looked into.`;
         if (current.status === 'awaiting_user') {
           await recordVaultApproval(store, developer.id, current, transactionId, at).catch(() => undefined);
           const paid = await store.recordEvent(developer.id, id, { type: 'payment_confirmed', actor: 'rail' }, {
@@ -4788,24 +4825,24 @@ export function createApiServer(options: ApiOptions) {
             return;
           }
           notify(paid);
-          const done: Record<string, unknown> = { ...state, status: 'paid', outcome_unknown: false, card_transaction: transactionId, settled_at: Date.now() };
+          const done: Record<string, unknown> = { ...state, ...overField, status: 'paid', outcome_unknown: false, card_transaction: transactionId, settled_at: Date.now() };
           delete done.can_retry;
           await rememberCardPayment(developer.id, id, done);
           send(response, 200, {
             order_id: id,
             ...done,
-            next_step: 'The vault card paid the store. Read the order to see it placed, and do not tell the person the money moved until the order says paid.',
+            next_step: `The vault card paid the store. Read the order to see it placed, and do not tell the person the money moved until the order says paid.${overStep}`,
           });
           return;
         }
         if (orderPaidOnRecord(current)) {
-          const done: Record<string, unknown> = { ...state, status: 'paid', outcome_unknown: false, card_transaction: transactionId, settled_at: Date.now() };
+          const done: Record<string, unknown> = { ...state, ...overField, status: 'paid', outcome_unknown: false, card_transaction: transactionId, settled_at: Date.now() };
           delete done.can_retry;
           await rememberCardPayment(developer.id, id, done);
           send(response, 200, {
             order_id: id,
             ...done,
-            next_step: 'The vault card paid the store. Read the order to see it placed, and do not tell the person the money moved until the order says paid.',
+            next_step: `The vault card paid the store. Read the order to see it placed, and do not tell the person the money moved until the order says paid.${overStep}`,
           });
           return;
         }
@@ -4814,9 +4851,10 @@ export function createApiServer(options: ApiOptions) {
         send(response, 200, {
           order_id: id,
           ...state,
+          ...overField,
           status: 'failed',
           reason: `the order is ${current.status} and cannot take this payment`,
-          next_step: `The card shows the full amount spent, but this order is ${current.status} and was not marked paid. Do not tell the person it is paid; read the order before anything else.`,
+          next_step: `The card shows the full amount spent, but this order is ${current.status} and was not marked paid. Do not tell the person it is paid; read the order before anything else.${overStep}`,
         });
       };
       /** Record a card run that definitely did not charge, and answer it failed. */
@@ -4844,7 +4882,7 @@ export function createApiServer(options: ApiOptions) {
       if (running !== undefined && running.outcome_unknown === true) {
         const cardTx = typeof running.card_transaction === 'string' ? running.card_transaction : '';
         let verdict:
-          | { kind: 'paid'; transactionId: string }
+          | { kind: 'paid'; transactionId: string; excess: number | null }
           | { kind: 'failed'; reason: string; nextStep: string }
           | { kind: 'in_flight' | 'not_charged' | 'unknown'; nextStep: string };
         if (cardTx === '') {
@@ -4862,7 +4900,7 @@ export function createApiServer(options: ApiOptions) {
             };
           } else if (charge !== null && charge.spent > 0) {
             verdict = intentPaidInFull(intent, order.total)
-              ? { kind: 'paid', transactionId: cardTx }
+              ? { kind: 'paid', transactionId: cardTx, excess: intentChargeExcess(intent, order.total) }
               : {
                   kind: 'in_flight',
                   nextStep: 'The card allowance shows a charge that is not this order’s full total in its currency, so the order is not marked paid. Read the order before saying anything was paid; do not start a second charge.',
@@ -4891,7 +4929,7 @@ export function createApiServer(options: ApiOptions) {
           }
         } else {
           const outcome = await vault?.status(cardTx).catch(() => 'unknown' as const) ?? 'unknown';
-          if (outcome === 'paid') verdict = { kind: 'paid', transactionId: cardTx };
+          if (outcome === 'paid') verdict = { kind: 'paid', transactionId: cardTx, excess: null };
           else if (outcome === 'failed') {
             verdict = {
               kind: 'failed',
@@ -4906,7 +4944,7 @@ export function createApiServer(options: ApiOptions) {
           }
         }
         if (verdict.kind === 'paid') {
-          await answerCardPaid(verdict.transactionId, running);
+          await answerCardPaid(verdict.transactionId, running, verdict.excess);
           return;
         }
         if (verdict.kind === 'failed') {
@@ -4992,7 +5030,7 @@ export function createApiServer(options: ApiOptions) {
           // forever. A positive spent amount in another currency, or less than
           // the total, is not this order paid and stays pending.
           if (charge !== null && charge.spent > 0 && intentPaidInFull(intent, order.total)) {
-            await answerCardPaid(intentId, running);
+            await answerCardPaid(intentId, running, intentChargeExcess(intent, order.total));
             return;
           }
           if (charge !== null && charge.spent > 0) {
@@ -5375,7 +5413,7 @@ export function createApiServer(options: ApiOptions) {
       const approvalStep = cardThroughStore ? merchantApprovalNextStep : approvalNextStep;
 
       if (method === 'GET') {
-        const running = vaultPayments.get(id);
+        const running = vaultStateFor(order);
         if (running && running.status !== 'paid' && running.status !== 'failed') {
           send(response, 200, {
             order_id: id,
@@ -5459,7 +5497,7 @@ export function createApiServer(options: ApiOptions) {
           throw new CommerceError('quote_expired', 'the quote expired; prepare a fresh quote');
         }
       }
-      const known = vaultPayments.get(id);
+      const known = vaultStateFor(order);
       if (recorded) {
         send(response, 200, {
           order_id: id,
@@ -5527,7 +5565,7 @@ export function createApiServer(options: ApiOptions) {
               charged_kind: null,
               reason: null,
             };
-        if (!retrying) vaultPayments.set(id, entry);
+        if (!retrying) await rememberVaultPayment(developer.id, id, entry);
         // The shopper's own id in the vault is where an identity check is read for
         // them: without it a `kyc_required` refusal has no page to hand back.
         const vaultUser = await vaultUserFor(order.userRefHash, at).catch(() => null);
@@ -5567,6 +5605,7 @@ export function createApiServer(options: ApiOptions) {
             reason: null,
             reply: placed.reply ?? null,
           });
+          await rememberVaultPayment(developer.id, id, entry);
           send(response, 200, {
             order_id: id,
             ...entry,
@@ -5634,6 +5673,7 @@ export function createApiServer(options: ApiOptions) {
               reason: error.message,
               next_step: askNext,
             });
+            await rememberVaultPayment(developer.id, id, entry);
             send(response, 200, {
               order_id: id,
               ...entry,
@@ -5652,6 +5692,7 @@ export function createApiServer(options: ApiOptions) {
               order_intent_id: null,
               reason: 'no card is saved in the vault for this person yet',
             });
+            await rememberVaultPayment(developer.id, id, entry);
             send(response, 200, {
               order_id: id,
               ...entry,
@@ -5671,6 +5712,7 @@ export function createApiServer(options: ApiOptions) {
               add_card_url: null,
               reason: null,
             });
+            await rememberVaultPayment(developer.id, id, entry);
             send(response, 200, {
               order_id: id,
               ...entry,
@@ -5691,15 +5733,18 @@ export function createApiServer(options: ApiOptions) {
             const storeReply = error instanceof CommerceError && typeof error.details.reply === 'string' ? error.details.reply : null;
             if (approvalUrl !== null) {
               Object.assign(entry, { status: 'awaiting_approval', approval_url: approvalUrl, add_card_url: null, verification_url: null, kyc_status: null, reason: null, reply: storeReply });
+              await rememberVaultPayment(developer.id, id, entry);
               send(response, 200, { order_id: id, ...entry, ...(retrying ? { already: true } : {}), next_step: relay(approvalStep, storeReply) });
               return;
             }
             if (addCardUrl !== null) {
               Object.assign(entry, { status: 'needs_card', add_card_url: addCardUrl, approval_url: null, verification_url: null, kyc_status: null, reason: error instanceof Error ? error.message : null });
+              await rememberVaultPayment(developer.id, id, entry);
               send(response, 200, { order_id: id, ...entry, ...(retrying ? { already: true } : {}), next_step: addCardNextStep });
               return;
             }
             Object.assign(entry, { status: 'awaiting_verification', verification_url: verificationUrl, kyc_status: kycStatus, approval_url: null, add_card_url: null, reason: null });
+            await rememberVaultPayment(developer.id, id, entry);
             send(response, 200, {
               order_id: id,
               ...entry,
@@ -5722,6 +5767,7 @@ export function createApiServer(options: ApiOptions) {
             const placingReply = typeof error.details.reply === 'string' ? error.details.reply : null;
             const runId = typeof error.details.run_id === 'string' ? error.details.run_id : null;
             Object.assign(entry, { status: 'placing', reason: null, reply: placingReply, ...(runId === null ? {} : { run_id: runId }) });
+            await rememberVaultPayment(developer.id, id, entry);
             send(response, 200, {
               order_id: id,
               ...entry,
@@ -5735,6 +5781,7 @@ export function createApiServer(options: ApiOptions) {
             return;
           }
           Object.assign(entry, { status: 'failed', reason: error instanceof Error ? error.message : 'the store did not place the order' });
+          await rememberVaultPayment(developer.id, id, entry);
           // A buy that failed before anything was placed ends this order: nothing
           // more will be paid for it, so what it held against the person's caps is
           // released. Only an outcome the store is still deciding keeps its hold.
@@ -5775,7 +5822,7 @@ export function createApiServer(options: ApiOptions) {
         charged_kind: null,
         reason: null,
       };
-      vaultPayments.set(id, entry);
+      await rememberVaultPayment(developer.id, id, entry);
       // The run outlives this response: its outcome is recorded on the order when it
       // lands, so the order carries the payment even if nobody asks again.
       void started.decision
@@ -5788,6 +5835,7 @@ export function createApiServer(options: ApiOptions) {
             charged_kind: decided.chargedKind,
             reason: decided.reason,
           });
+          await rememberVaultPayment(developer.id, id, entry);
           try {
             if (paid) {
               await recordVaultApproval(store, developer.id, order, decided.authorizationId, now());
@@ -5814,6 +5862,7 @@ export function createApiServer(options: ApiOptions) {
           status: 'failed',
           reason: error instanceof Error ? error.message : 'the checkout could not be paid with the vault card',
         });
+        await rememberVaultPayment(developer.id, id, entry);
         // The checkout never started, so nothing was paid and the order is still the
         // person's to pay another way. Failing it here would release the hold and
         // leave them with no order to finish.
@@ -5826,6 +5875,7 @@ export function createApiServer(options: ApiOptions) {
         expires_at: capture.expiresAt,
         status: entry.status === 'starting' ? (capture.approvalUrl ? 'awaiting_approval' : 'approved') : entry.status,
       });
+      await rememberVaultPayment(developer.id, id, entry);
       send(response, 200, {
         order_id: id,
         ...entry,
@@ -5913,7 +5963,30 @@ export function createApiServer(options: ApiOptions) {
           throw new CommerceError('conflict', 'the payout for this order failed; it cannot be sent again');
         }
         if (prior.id === null) {
-          throw new CommerceError('conflict', 'a payout for this order was sent without an id to verify it; nothing was sent twice');
+          // A claim with no processor id cannot be verified with the rail. While
+          // it is fresh the rail may still be answering; after the claim window it
+          // is retired so the order never waits forever on a payout nobody can
+          // read again.
+          if (at - prior.createdAt < PAYOUT_CLAIM_TTL_MS) {
+            send(response, 200, {
+              order_id: id,
+              status: 'pending',
+              transfer: transferView(prior),
+              next_step: 'A payout for this order was sent but the rail has not given an id to verify it. Call pay-transfer again in a few seconds to reconcile it; nothing is sent twice.',
+            });
+            return;
+          }
+          await store.recordPayout(developer.id, id, { ...prior, status: 'failed', updatedAt: at }, at);
+          const status = await recordFailed('a payout for this order was sent without a processor id and could not be verified; check with the processor before paying the merchant another way');
+          send(response, 200, {
+            order_id: id,
+            status: status === 'failed' ? 'failed' : 'pending',
+            transfer: transferView(prior),
+            next_step: status === 'failed'
+              ? 'A payout for this order was sent but the rail never gave an id to verify it, so it cannot be checked here. This order is failed; check with the processor before paying the merchant another way, and nothing is sent twice.'
+              : `A payout for this order was sent but the rail never gave an id to verify it, and this order is ${status}; read the order before saying anything was paid.`,
+          });
+          return;
         }
         // A processor id only means something to the rail that issued it: a
         // deployment that pays through another rail cannot verify it, and asks
@@ -6011,14 +6084,51 @@ export function createApiServer(options: ApiOptions) {
           }
           throw new CommerceError('conflict', `this order is ${fresh.status}; nothing can be paid on it`);
         }
-        const result = await payout.pay({
-          bank: bank_code,
-          accountNumber: account_number,
-          ...(account_name ? { accountName: account_name } : {}),
-          amount: order.total,
-          reference,
-          reason: `${order.merchant} ${order.title}`.slice(0, 100),
-        });
+        let result: Awaited<ReturnType<typeof payout.pay>>;
+        try {
+          result = await payout.pay({
+            bank: bank_code,
+            accountNumber: account_number,
+            ...(account_name ? { accountName: account_name } : {}),
+            amount: order.total,
+            reference,
+            reason: `${order.merchant} ${order.title}`.slice(0, 100),
+          });
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : 'the payout rail did not answer';
+          // A refusal the rail itself stated (a 4xx, or an account it named as
+          // wrong) means no transfer was created: the claim is recorded failed and
+          // the order ends. Anything else is an unanswered call: the transfer may
+          // or may not have been sent, so the claim stays with no processor id and
+          // is never sent again; a later call reconciles it.
+          const statedRefusal = error instanceof CommerceError && (
+            error.code === 'invalid_input'
+            || error.code === 'merchant_unsupported'
+            || (error.code === 'rail_unavailable' && typeof error.details.status === 'number' && error.details.status >= 400 && error.details.status < 500)
+          );
+          if (statedRefusal) {
+            await store.recordPayout(developer.id, id, { ...claim, status: 'failed', updatedAt: at }, at);
+            const status = await recordFailed(reason);
+            send(response, 200, {
+              order_id: id,
+              status: status === 'failed' ? 'failed' : 'pending',
+              transfer: transferView(claim),
+              reason,
+              next_step: status === 'failed'
+                ? `The payout rail refused the transfer (${reason}); this order is failed. Nothing was paid.`
+                : `The payout rail refused the transfer (${reason}), but this order is ${status}; read the order before saying anything was paid.`,
+            });
+            return;
+          }
+          send(response, 200, {
+            order_id: id,
+            status: 'pending',
+            transfer: transferView(claim),
+            reason,
+            next_step: 'The payout rail did not answer, so whether the transfer was sent is unknown. Call pay-transfer again in a few seconds to reconcile it; nothing is sent twice.',
+          });
+          return;
+        }
         const recorded: StoredPayout = {
           ...claim,
           id: result.id,
@@ -6510,7 +6620,7 @@ export function createApiServer(options: ApiOptions) {
         // A card approval already sent can still be answered, and answering it pays
         // the store. Cancelling would leave that link dangerous, so it is refused
         // until the approval is answered or allowed to expire.
-        const openCard = vaultPayments.get(id);
+        const openCard = vaultStateFor(order);
         if (openCard && (openCard.status === 'awaiting_approval' || openCard.status === 'starting')) {
           throw new CommerceError('conflict', 'a card approval is open on this order; answer it or let it expire before cancelling', {
             approval_url: openCard.approval_url,

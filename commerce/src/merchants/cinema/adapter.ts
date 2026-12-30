@@ -245,6 +245,26 @@ export class CinemaAdapter implements MerchantAdapter {
       });
     }
     const ref = { merchantOrderRef: created.bookingId, statusUrl: paymentUrl };
+    // A page already handed to the person — or one a card was already filled
+    // into — is never card-filled again on a retry: they may have paid it
+    // already. The booking and its page stay as they are, and the page is
+    // answered again as a handoff.
+    const prior = order.cardPayment ?? null;
+    const handedOver = existing !== null && prior !== null && (
+      prior.approval_url === paymentUrl
+      || prior.payment_url === paymentUrl
+      || (typeof prior.filled === 'number' && prior.filled > 0)
+      || (typeof prior.card_transaction === 'string' && prior.card_transaction.startsWith('handoff_'))
+    );
+    if (handedOver) {
+      return {
+        kind: 'pending',
+        transactionId: `handoff_${created.bookingId}`,
+        approvalUrl: paymentUrl,
+        ...ref,
+        amount: order.total,
+      };
+    }
     // Viva's payment page is Nomba. The issued-card vault (Sapiom) and the
     // Crossmint vault both fill the card into that form once the person has
     // approved the order with their passkey; a vault without a card fill hands

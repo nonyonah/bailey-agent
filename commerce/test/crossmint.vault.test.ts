@@ -20,6 +20,7 @@ import {
   crossmintEncryptionPublicKey,
   decryptCrossmintCard,
   intentCharge,
+  intentChargeExcess,
   intentLive,
   intentPaidInFull,
   pendingCardRail,
@@ -326,6 +327,17 @@ describe('Crossmint rail choice', () => {
     assert.equal(intentPaidInFull(withAmount({ spent: '42.50', currency: 'NGN' }), expected), false, 'another currency is not the order paid');
     assert.equal(intentPaidInFull(withAmount({ spent: '0.00' }), expected), false);
     assert.equal(intentPaidInFull(null, expected), false);
+  });
+
+  it('names the excess when the card spent more than the order total, in the order currency only', () => {
+    const expected = moneyFromUnits(4250, 'USD');
+    const withAmount = (amount: Record<string, unknown>) => intent({ amount: { total: '42.50', spent: '0.00', reserved: '0.00', available: '42.50', currency: 'USD', ...amount } as never });
+    assert.equal(intentChargeExcess(withAmount({ spent: '42.50' }), expected), null, 'the exact total is not an overcharge');
+    assert.equal(intentChargeExcess(withAmount({ spent: '42.49' }), expected), null, 'a partial charge is not an overcharge');
+    assert.equal(intentChargeExcess(withAmount({ spent: '50.00' }), expected), 750, 'the excess is in the total currency minor units');
+    assert.equal(intentChargeExcess(withAmount({ spent: '50.00', currency: 'NGN' }), expected), null, 'another currency is not this order overcharged');
+    assert.equal(intentChargeExcess(withAmount({ spent: '0.00' }), expected), null);
+    assert.equal(intentChargeExcess(null, expected), null);
   });
 
   it('treats every intent that has not expired or been cancelled as live', () => {

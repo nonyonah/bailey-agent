@@ -251,6 +251,82 @@ describe('the cinema adapter pays on the cinema payment page', () => {
     assert.equal(result.statusUrl, 'https://checkout.nomba.com/pay/abc12345');
   });
 
+  it('never fills the card into a cinema payment page that was already handed to the person', async () => {
+    const filled: Array<[string, string]> = [];
+    const opened: string[] = [];
+    const run = {
+      page: {
+        url: () => 'https://checkout.nomba.com/pay/abc12345',
+        waitForLoadState: async () => undefined,
+        waitForTimeout: async () => undefined,
+        getByRole: () => ({ first: () => ({ count: async () => 1, click: async () => undefined }) }),
+        getByText: () => ({ first: () => ({ click: async () => undefined }) }),
+        locator: (selector: string) => ({
+          first: () => ({
+            count: async () => (/cc-name|cardholder/i.test(selector) ? 0 : 1),
+            isVisible: async () => !/cc-name|cardholder/i.test(selector),
+            waitFor: async () => undefined,
+            evaluate: async () => 'input',
+            fill: async (value: string) => {
+              filled.push([selector, value]);
+            },
+          }),
+        }),
+        frames: () => [],
+      },
+      open: async (url: string) => {
+        opened.push(url);
+      },
+      audit: async () => undefined,
+    } as unknown as Run;
+    const provider: BrowserProvider = { run: async (_context, work) => work(run) };
+    let booked = 0;
+    const cinema = new CinemaAdapter({
+      provider,
+      showtime: async () => SHOWTIME,
+      booking: async () => {
+        booked += 1;
+        return { bookingId: 'bk_1', paymentUrl: 'https://checkout.nomba.com/pay/abc12345' };
+      },
+    });
+    const baseOrder = {
+      id: `ord_${'f'.repeat(24)}`,
+      merchant: 'cinema',
+      title: 'Viva Enugu. The Angry Birds Movie 3.',
+      quantity: 2,
+      total: naira('20000.00'),
+      maxSpend: naira('20000.00'),
+      userRefHash: 'u'.repeat(43),
+      termsHash: 'h'.repeat(43),
+      approval: { challengeId: 'vault_ord', verifiedAt: Date.now(), termsHash: 'h'.repeat(43) },
+      merchantOrderRef: 'bk_1',
+      statusUrl: 'https://checkout.nomba.com/pay/abc12345',
+    };
+    // A page handed over as pending (no card filled) is never card-filled on a
+    // retry: the person may have paid it already.
+    const handed = {
+      ...baseOrder,
+      cardPayment: { status: 'pending', approval_url: 'https://checkout.nomba.com/pay/abc12345' },
+    } as unknown as Parameters<CinemaAdapter['payByCard']>[0];
+    const afterHandoff = await cinema.payByCard(handed, { userId: 'u', city: 'Enugu', device: 'desktop' }, { ...vault, id: 'sapiom' }, undefined, termsFor('card'));
+    assert.equal(booked, 0, 'the booking was reused');
+    assert.equal(afterHandoff.kind, 'pending');
+    assert.equal(afterHandoff.approvalUrl, 'https://checkout.nomba.com/pay/abc12345');
+    assert.deepEqual(opened, [], 'the handed-over page was not opened again');
+    assert.deepEqual(filled, [], 'no card was filled into a page the person may have paid');
+    // A card already filled into the page (and possibly submitted) is not filled twice.
+    const submitted = {
+      ...baseOrder,
+      cardPayment: { status: 'pending', filled: 3, card_transaction: 'card_1' },
+    } as unknown as Parameters<CinemaAdapter['payByCard']>[0];
+    const again = await cinema.payByCard(submitted, { userId: 'u', city: 'Enugu', device: 'desktop' }, { ...vault, id: 'sapiom' }, undefined, termsFor('card'));
+    assert.equal(again.kind, 'pending');
+    assert.equal(again.approvalUrl, 'https://checkout.nomba.com/pay/abc12345');
+    assert.equal(booked, 0);
+    assert.deepEqual(opened, []);
+    assert.deepEqual(filled, []);
+  });
+
   it('hands a Viva card order to the Nomba page when the vault has no approval gate of its own', async () => {
     let booked = 0;
     const cinema = new CinemaAdapter({

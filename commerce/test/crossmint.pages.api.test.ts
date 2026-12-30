@@ -64,6 +64,7 @@ describe('the Crossmint vault pages', () => {
   let developerId: string;
   let server: ReturnType<typeof createApiServer>;
   let startMode: 'save_card' | 'verify' | 'placed' = 'save_card';
+  let vaultListFails = false;
   const seenIntents: Array<{ userRefHash: string; orderIntentId: string }> = [];
 
   const registered: Array<{ userRefHash: string; paymentMethodId: string; email: string; countryCode: string; languageCode?: string }> = [];
@@ -74,10 +75,13 @@ describe('the Crossmint vault pages', () => {
     clientKey: 'ck_test_123',
     userToken: async (userRefHash: string) => `jwt_${userRefHash}`,
     // The cards the person saved in the vault: the ownership record the route checks.
-    listPaymentMethods: async () => [
-      'pm_abc123', 'pm_def456', '7c1e5a93-2d4b-4f68-a0c9-3b8e6d2f1a47', 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d',
-      'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', 'pm_card_one', 'pm_card_two', 'pm_unremovable',
-    ].map((paymentMethodId) => ({ paymentMethodId, brand: null, last4: null, expMonth: null, expYear: null })),
+    listPaymentMethods: async () => {
+      if (vaultListFails) throw new CommerceError('rail_unavailable', 'the vault did not answer');
+      return [
+        'pm_abc123', 'pm_def456', '7c1e5a93-2d4b-4f68-a0c9-3b8e6d2f1a47', 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d',
+        'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e', 'pm_card_one', 'pm_card_two', 'pm_unremovable',
+      ].map((paymentMethodId) => ({ paymentMethodId, brand: null, last4: null, expMonth: null, expYear: null }));
+    },
     deletePaymentMethod: async (userRefHash: string, paymentMethodId: string) => {
       if (paymentMethodId === 'pm_unremovable') {
         throw new CommerceError('rail_unavailable', 'crossmint refused to delete the card');
@@ -409,6 +413,44 @@ describe('the Crossmint vault pages', () => {
     assert.equal(((await notInVault.json()) as Record<string, any>).error, 'not_found');
     assert.equal(registered.length, beforeNotInVault, 'nothing was registered with Crossmint');
     assert.equal((await db.crossmintCards(u)).some((card) => card.paymentMethodId === 'pm_not_in_vault'), false);
+  });
+
+  it('fails closed when the vault cannot confirm a card belongs to the person, and files nothing', async () => {
+    vaultListFails = true;
+    try {
+      const hash = db.userRefHash(USER_REF, userSalt);
+      const filedBefore = (await db.crossmintCards(hash)).map((card) => card.paymentMethodId).sort();
+      const refused = await call('/v1/crossmint/cards', {
+        user_ref: USER_REF,
+        payment_method_id: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d',
+        email: 'ada@example.com',
+        country_code: 'NG',
+      });
+      assert.equal(refused.status, 503, JSON.stringify(refused.body));
+      assert.equal(refused.body.error, 'rail_unavailable');
+      assert.deepEqual(
+        (await db.crossmintCards(hash)).map((card) => card.paymentMethodId).sort(),
+        filedBefore,
+        'nothing was filed while ownership could not be proven',
+      );
+      const before = registered.length;
+      // The signed card page fails closed the same way: nothing registered, nothing linked.
+      const status = await call(`/v1/vault/card?user_ref=${encodeURIComponent(USER_REF)}`);
+      const link = new URL(String(status.body.page_url));
+      const u = link.searchParams.get('u') ?? '';
+      const until = link.searchParams.get('until') ?? '';
+      const sig = link.searchParams.get('sig') ?? '';
+      const pageRefused = await fetch(`${base}/crossmint/cards`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ u, until, sig, payment_method_id: 'pm_abc123', email: 'ada@example.com', country_code: 'NG' }),
+      });
+      assert.equal(pageRefused.status, 503, await pageRefused.clone().text());
+      assert.equal(((await pageRefused.json()) as Record<string, any>).error, 'rail_unavailable');
+      assert.equal(registered.length, before, 'nothing was registered with Crossmint');
+    } finally {
+      vaultListFails = false;
+    }
   });
 
   it('mints a signed allowance link bound to its order intent, and reads the intent only for that link', async () => {
