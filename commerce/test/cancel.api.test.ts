@@ -197,7 +197,7 @@ describe('cancelling an order money has moved on', () => {
     const id = await newOrder(userRef);
     await approve(id);
     await apiStore.linkVaultUser({ userRefHash: apiStore.userRefHash(userRef, SALT), userId: 'usr_cancel_1', testMode: true });
-    const started = await call('POST', `/v1/orders/${id}/pay-vault`, { address: ADDRESS });
+    const started = await call('POST', `/v1/orders/${id}/pay-vault`, { address: ADDRESS, user_ref: userRef });
     assert.equal(started.status, 200, JSON.stringify(started.body));
     assert.equal(started.body.status, 'awaiting_approval');
 

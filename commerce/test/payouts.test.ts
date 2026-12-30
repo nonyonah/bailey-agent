@@ -153,19 +153,27 @@ describe('choosing the payout rail', () => {
 });
 
 class FakePayout implements PayoutRail {
-  readonly id = 'flutterwave' as const;
+  id: 'paystack' | 'flutterwave' = 'flutterwave';
   readonly paid: PayoutRequest[] = [];
+  statusCalls = 0;
   /** A promise the test releases, to hold a payout in flight while another call arrives. */
   gate: Promise<void> | null = null;
+  /** Runs inside pay(), before it answers: lets a test see the order mid-flight. */
+  during: (() => Promise<void> | void) | null = null;
+  /** When set, pay() throws it instead of answering. */
+  failWith: Error | null = null;
   result: PayoutResult = { rail: 'flutterwave', reference: 'payout_ord', id: '4242', status: 'paid', needsOtp: false };
 
   async pay(request: PayoutRequest): Promise<PayoutResult> {
     this.paid.push(request);
+    if (this.during) await this.during();
     if (this.gate) await this.gate;
+    if (this.failWith) throw this.failWith;
     return { ...this.result, reference: request.reference };
   }
 
   async status(_id: string): Promise<PayoutOutcome> {
+    this.statusCalls += 1;
     return this.result.status;
   }
 }
@@ -223,11 +231,11 @@ after(async () => {
   await api.close();
 });
 
-const pay = (body: unknown) =>
+const pay = (body: Record<string, unknown>) =>
   fetch(`${api.base}/v1/orders/${orderId}/pay-transfer`, {
     method: 'POST',
     headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ user_ref: 'buyer-1', ...body }),
   });
 
 /** A fresh approved order waiting on its transfer, for tests that need their own. */
@@ -293,7 +301,7 @@ describe('paying an approved order’s transfer instruction', () => {
       fetch(`${api.base}/v1/orders/${id}/pay-transfer`, {
         method: 'POST',
         headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ user_ref: 'buyer-1', ...(body as Record<string, unknown>) }),
       });
     const details = { bank_code: '090175', account_number: '0690000032', account_name: 'Supermart Ltd' };
     payout.result = { rail: 'flutterwave', reference: 'payout_ord', id: '9001', status: 'pending', needsOtp: true };
@@ -357,7 +365,7 @@ describe('paying an approved order’s transfer instruction', () => {
       fetch(`${api.base}/v1/orders/${id}/pay-transfer`, {
         method: 'POST',
         headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
-        body: JSON.stringify({ bank_code: '090175', account_number: '0690000032' }),
+        body: JSON.stringify({ bank_code: '090175', account_number: '0690000032', user_ref: 'buyer-1' }),
       });
     try {
       const first = send();
@@ -371,6 +379,111 @@ describe('paying an approved order’s transfer instruction', () => {
     } finally {
       release();
       payout.gate = null;
+      payout.result = { rail: 'flutterwave', reference: 'payout_ord', id: '4242', status: 'paid', needsOtp: false };
+    }
+  });
+
+  it('claims the payout on the order before the rail is called, so a rail failure never sends it twice', async () => {
+    const id = await approvedOrder('claim1');
+    const developer = (await store.developerByKey(api.key))!;
+    const send = (body: unknown) =>
+      fetch(`${api.base}/v1/orders/${id}/pay-transfer`, {
+        method: 'POST',
+        headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
+        body: JSON.stringify({ user_ref: 'buyer-1', ...(body as Record<string, unknown>) }),
+      });
+    const details = { bank_code: '090175', account_number: '0690000032' };
+    const sent = payout.paid.length;
+    let claimedDuring: Record<string, any> = {};
+    payout.during = async () => {
+      const during = await store.order(developer.id, id);
+      claimedDuring = during.payout as unknown as Record<string, any>;
+    };
+    payout.failWith = new Error('the rail connection dropped');
+    try {
+      const failed = await send(details);
+      assert.notEqual(failed.status, 200);
+      assert.equal(payout.paid.length, sent + 1);
+      // The claim was already on the order while the rail was being called.
+      assert.equal(claimedDuring.reference, `payout_${id}`);
+      assert.equal(claimedDuring.status, 'pending');
+      assert.equal(claimedDuring.id, null, 'no processor id yet while the rail call is in flight');
+      const after = await store.order(developer.id, id);
+      assert.equal(after.status, 'awaiting_user', 'nothing is marked paid or failed on an unanswered rail call');
+      assert.equal(after.payout?.id, null);
+      // The retry does not call the rail again: a payout that went out without an
+      // id to verify is never assumed unsent.
+      payout.during = null;
+      payout.failWith = null;
+      const again = await send(details);
+      assert.equal(again.status, 409);
+      assert.match(String(((await again.json()) as Record<string, any>).message), /without an id to verify/);
+      assert.equal(payout.paid.length, sent + 1, 'the rail was asked once, not twice');
+    } finally {
+      payout.during = null;
+      payout.failWith = null;
+    }
+  });
+
+  it('refuses to verify a pending payout on a rail that did not issue it', async () => {
+    const id = await approvedOrder('rail1');
+    const developer = (await store.developerByKey(api.key))!;
+    const send = (body: unknown) =>
+      fetch(`${api.base}/v1/orders/${id}/pay-transfer`, {
+        method: 'POST',
+        headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
+        body: JSON.stringify({ user_ref: 'buyer-1', ...(body as Record<string, unknown>) }),
+      });
+    const details = { bank_code: '090175', account_number: '0690000032' };
+    payout.result = { rail: 'flutterwave', reference: 'payout_ord', id: '9200', status: 'pending', needsOtp: false };
+    const callsBefore = payout.statusCalls;
+    try {
+      const held = await send(details);
+      assert.equal(held.status, 200, await held.clone().text());
+      // The deployment now pays through the other processor: the pending payout's
+      // id belongs to the old rail and is not asked of the new one.
+      payout.id = 'paystack';
+      const wrongRail = await send(details);
+      assert.equal(wrongRail.status, 409, await wrongRail.clone().text());
+      const wrongRailBody = (await wrongRail.json()) as Record<string, any>;
+      assert.equal(wrongRailBody.payout_rail, 'flutterwave');
+      assert.equal(payout.statusCalls, callsBefore, 'the other rail was never asked about this id');
+      const still = await store.order(developer.id, id);
+      assert.equal(still.payout?.rail, 'flutterwave');
+      assert.equal(still.status, 'awaiting_user');
+    } finally {
+      payout.id = 'flutterwave';
+      payout.result = { rail: 'flutterwave', reference: 'payout_ord', id: '4242', status: 'paid', needsOtp: false };
+    }
+  });
+
+  it('does not report a failed order as paid when the rail says the transfer went through', async () => {
+    const id = await approvedOrder('terminal1');
+    const developer = (await store.developerByKey(api.key))!;
+    const send = (body: unknown) =>
+      fetch(`${api.base}/v1/orders/${id}/pay-transfer`, {
+        method: 'POST',
+        headers: { 'x-api-key': api.key, 'content-type': 'application/json' },
+        body: JSON.stringify({ user_ref: 'buyer-1', ...(body as Record<string, unknown>) }),
+      });
+    const details = { bank_code: '090175', account_number: '0690000032' };
+    payout.result = { rail: 'flutterwave', reference: 'payout_ord', id: '9300', status: 'pending', needsOtp: false };
+    try {
+      const held = await send(details);
+      assert.equal(held.status, 200, await held.clone().text());
+      // The order ends while the transfer is still settling.
+      await store.recordEvent(developer.id, id, { type: 'failed', actor: 'system' });
+      payout.result = { rail: 'flutterwave', reference: 'payout_ord', id: '9300', status: 'paid', needsOtp: false };
+      const answered = await send(details);
+      assert.equal(answered.status, 409, await answered.clone().text());
+      const body = (await answered.json()) as Record<string, any>;
+      assert.match(String(body.message), /not marked paid/);
+      assert.equal(body.order_status, 'failed');
+      const after = await store.order(developer.id, id);
+      assert.equal(after.status, 'failed', 'a terminal order stays terminal');
+      assert.equal(after.payout?.status, 'paid', 'the payout record says what the rail said');
+      assert.equal(after.receipt, null);
+    } finally {
       payout.result = { rail: 'flutterwave', reference: 'payout_ord', id: '4242', status: 'paid', needsOtp: false };
     }
   });

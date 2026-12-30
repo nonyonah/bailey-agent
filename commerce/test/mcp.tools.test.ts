@@ -158,11 +158,16 @@ describe('a stock tool asked by a signed-in caller', async () => {
     assert.equal(((text(result) as { base: { address: string } }).base.address), `0x${'11'.repeat(20)}`);
   });
 
-  it('prefers a user_ref the caller names over the signed-in one', async () => {
+  it('refuses a user_ref that names someone other than the signed-in person', async () => {
     const { seen, client } = recorder();
     const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
-    await handlers.stockWallets({ user_ref: 'someone-else' });
-    assert.deepEqual(seen, [{ tool: 'stockWallets', userRef: 'someone-else' }]);
+    const result = await handlers.stockWallets({ user_ref: 'someone-else' }) as { isError?: boolean };
+    assert.equal(result.isError, true);
+    assert.match((text(result as never) as { message?: string }).message ?? '', /acts as the signed-in person/);
+    assert.deepEqual(seen, [], 'the API is never asked to act for someone else');
+    // Naming the signed-in person itself is the same call.
+    await handlers.stockWallets({ user_ref: 'person-7' });
+    assert.deepEqual(seen, [{ tool: 'stockWallets', userRef: 'person-7' }]);
   });
 
   it('refuses plainly when there is nobody to act for, instead of inventing a wallet', async () => {
@@ -977,16 +982,25 @@ describe('a quote for a connected store account', async () => {
     assert.equal(asked.args.options.userRef, 'person-7');
   });
 
-  it('takes the reference the caller names over the signed-in one', async () => {
+  it('refuses to quote as someone other than the signed-in person', async () => {
     const { seen, client } = recorder();
     const handlers = createToolHandlers({ client, defaultUserRef: 'person-7' });
-    await handlers.quote({
+    const result = (await handlers.quote({
       item_id: 'chowdeck:160308:4603940',
       delivery: { address: ADDRESS },
       user_ref: 'someone-else',
+    })) as { isError?: boolean };
+    assert.equal(result.isError, true);
+    assert.match((text(result as never) as { message?: string }).message ?? '', /acts as the signed-in person/);
+    assert.equal(seen.find((entry) => entry.tool === 'quote'), undefined, 'the store is never asked as someone else');
+    // The signed-in person itself is still quoted as them.
+    await handlers.quote({
+      item_id: 'chowdeck:160308:4603940',
+      delivery: { address: ADDRESS },
+      user_ref: 'person-7',
     });
     const asked = seen.find((entry) => entry.tool === 'quote') as { args: { options: { userRef?: string } } };
-    assert.equal(asked.args.options.userRef, 'someone-else');
+    assert.equal(asked.args.options.userRef, 'person-7');
   });
 
   it('quotes without a person when nobody is named, instead of refusing', async () => {

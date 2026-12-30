@@ -290,11 +290,18 @@ function httpsUrl(value: string, name: string): string {
   return value.replace(/\/$/, '');
 }
 
-/** A placeholder host is a link that reaches nothing, which mid-payment is worse than none. */
+/**
+ * A placeholder host is a link that reaches nothing, which mid-payment is worse
+ * than none. The scheme is filled in first: a bare `localhost:8787` parses as a
+ * URL whose hostname is empty, which would otherwise read as a real host.
+ */
 export function isPlaceholderHost(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed === '') return false;
   try {
-    const host = new URL(value).hostname.toLowerCase();
-    return host === 'localhost' || host === '127.0.0.1' || /(^|\.)example\.(com|test|org)$/.test(host);
+    const normalised = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const host = new URL(normalised).hostname.toLowerCase();
+    return host === '' || host === 'localhost' || host === '127.0.0.1' || /(^|\.)example\.(com|test|org)$/.test(host);
   } catch {
     return false;
   }

@@ -215,12 +215,12 @@ describe('the order passkey approval gate', () => {
     assert.ok(asked.body.challengeId);
 
     // The card is refused with the same approval link, and nothing is charged.
-    const refusedVault = await call(`/v1/orders/${orderId}/pay-vault`, {});
+    const refusedVault = await call(`/v1/orders/${orderId}/pay-vault`, { user_ref: USER_REF });
     assert.equal(refusedVault.status, 409, JSON.stringify(refusedVault.body));
     assert.equal(refusedVault.body.error, 'approval_required');
     assert.match(String(refusedVault.body.approval_url), new RegExp(`/approve\\?order=${orderId}&`));
     assert.equal(prepared, 0, 'nothing was charged before the approval');
-    const refusedCard = await call(`/v1/orders/${orderId}/pay-card`, {});
+    const refusedCard = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
     assert.equal(refusedCard.status, 409, JSON.stringify(refusedCard.body));
     assert.equal(refusedCard.body.error, 'approval_required');
     assert.match(String(refusedCard.body.approval_url), /\/approve\?order=/);
@@ -241,7 +241,7 @@ describe('the order passkey approval gate', () => {
     assert.equal(already.status, 200, JSON.stringify(already.body));
     assert.equal(already.body.approved, true);
     assert.equal(already.body.already, true);
-    const paid = await call(`/v1/orders/${orderId}/pay-vault`, {});
+    const paid = await call(`/v1/orders/${orderId}/pay-vault`, { user_ref: USER_REF });
     assert.equal(paid.status, 200, JSON.stringify(paid.body));
     assert.equal(paid.body.status, 'paid');
     assert.equal(paid.body.merchant_order_ref, 'store_order_1');
@@ -261,7 +261,7 @@ describe('the order passkey approval gate', () => {
     const orderId = String(created.body.order_id);
     // The quote's ninety seconds pass while the person reads the link.
     await db.rememberQuote(developerId, quoteId, { ...termsFor('vaulted_card'), expiresAt: Date.now() - 1_000 });
-    const refused = await call(`/v1/orders/${orderId}/pay-vault`, {});
+    const refused = await call(`/v1/orders/${orderId}/pay-vault`, { user_ref: USER_REF });
     assert.equal(refused.status, 409, JSON.stringify(refused.body));
     assert.equal(refused.body.error, 'approval_required');
     assert.match(String(refused.body.approval_url), /\/approve\?order=/);
@@ -287,11 +287,11 @@ describe('the order passkey approval gate', () => {
 
   it('pays a card order with pay-card once the approval is recorded', async () => {
     const { orderId } = await orderFor('vaulted_card', 'card-gate-2');
-    const refused = await call(`/v1/orders/${orderId}/pay-card`, {});
+    const refused = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
     assert.equal(refused.status, 409, JSON.stringify(refused.body));
     assert.equal(refused.body.error, 'approval_required');
     await approve(orderId);
-    const started = await call(`/v1/orders/${orderId}/pay-card`, {});
+    const started = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
     assert.equal(started.status, 200, JSON.stringify(started.body));
     let read = started;
     for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {

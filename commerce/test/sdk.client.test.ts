@@ -54,9 +54,13 @@ describe('the SDK client', () => {
     assert.equal(seen[1]?.body.user_ref, 'photon:+2348000000000');
     assert.deepEqual(seen[1]?.body.address, address);
 
-    // Without a userRef the body stays empty; the server then refuses those two
-    // endpoints for want of the owner.
-    await client.cancelOrder('ord_000000000000000000000001');
-    assert.deepEqual(seen[2]?.body, {});
+    // Every person-scoped call names the person: the server refuses one that
+    // does not, so the client never sends a call without it.
+    await client.payCard('ord_000000000000000000000001', 'photon:+2348000000000');
+    await client.payVault('ord_000000000000000000000001', address, 'photon:+2348000000000');
+    await client.placeOrder('ord_000000000000000000000001', 'photon:+2348000000000');
+    assert.deepEqual(seen[2]?.body, { user_ref: 'photon:+2348000000000' });
+    assert.equal(seen[3]?.body.user_ref, 'photon:+2348000000000');
+    assert.equal(seen[4]?.body.user_ref, 'photon:+2348000000000');
   });
 });

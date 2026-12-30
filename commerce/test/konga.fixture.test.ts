@@ -761,7 +761,7 @@ describe('konga sign-in through the API', async () => {
       assert.equal(ordered.status, 201, orderedText);
       const order = JSON.parse(orderedText) as { order_id: string };
 
-      const placed = await post(`/v1/orders/${order.order_id}/place`, {});
+      const placed = await post(`/v1/orders/${order.order_id}/place`, { user_ref: userRef });
       const placedText = await placed.clone().text();
       assert.equal(placed.status, 200, placedText);
       const placedBody = JSON.parse(placedText) as { status: string; cart_url?: string; login_required?: boolean };

@@ -656,8 +656,22 @@ export function createToolHandlers(options: {
     return delivery.address;
   };
 
+  /**
+   * The person a tool input names, refused when it names someone other than the
+   * signed-in person this server is already acting for: a tool call cannot
+   * choose another person's order or wallet by passing their user_ref.
+   */
+  const namedRef = (value?: string): string => {
+    const named = (value ?? '').trim();
+    const bound = (options.defaultUserRef ?? '').trim();
+    if (bound !== '' && named !== '' && named !== bound) {
+      throw new CommerceError('invalid_input', 'this call acts as the signed-in person; user_ref cannot name someone else');
+    }
+    return named;
+  };
+
   const who = (value?: string): string => {
-    const resolved = (value ?? options.defaultUserRef ?? '').trim();
+    const resolved = namedRef(value) || (options.defaultUserRef ?? '').trim();
     if (!resolved) {
       throw new CommerceError('invalid_input', 'this call needs a signed-in person or an explicit user_ref');
     }
@@ -669,7 +683,7 @@ export function createToolHandlers(options: {
    * the order to them, so one person's message can never pay or cancel another's.
    */
   const ownerRef = (value?: string): string | undefined => {
-    const resolved = (value ?? options.defaultUserRef ?? '').trim();
+    const resolved = namedRef(value) || (options.defaultUserRef ?? '').trim();
     return resolved === '' ? undefined : resolved;
   };
 
@@ -764,7 +778,7 @@ export function createToolHandlers(options: {
       check_out?: string;
     }): Promise<ToolResult> {
       try {
-        const userRef = input.user_ref ?? options.defaultUserRef;
+        const userRef = ownerRef(input.user_ref);
         const searchBudgetMs = Number(process.env.COMMERCE_MCP_SEARCH_TIMEOUT_MS ?? 30_000);
         const searchBudget = Number.isFinite(searchBudgetMs) && searchBudgetMs > 0 ? searchBudgetMs : 30_000;
         const searched = await withBudget(options.client.search(input.query, {
@@ -892,7 +906,7 @@ export function createToolHandlers(options: {
       user_ref?: string;
     }): Promise<ToolResult> {
       try {
-        const ref = (input.user_ref ?? options.defaultUserRef ?? '').trim();
+        const ref = ownerRef(input.user_ref) ?? '';
         // opencommerce holds a purchase per thread, not a numbered shop cart.
         if (input.merchant === 'opencommerce') {
           const cleared = await options.client.clearCart(input.merchant, {
@@ -1103,7 +1117,7 @@ export function createToolHandlers(options: {
 
     async payCard(input: { order_id: string; user_ref?: string }): Promise<ToolResult> {
       try {
-        const paid = await settleCard(input.order_id, await options.client.payCard(input.order_id, ownerRef(input.user_ref)));
+        const paid = await settleCard(input.order_id, await options.client.payCard(input.order_id, who(input.user_ref)));
         const orderPin = paid.order_pin ?? undefined;
         const approvalUrl = paid.approval_url ?? undefined;
         const paymentUrl = paid.payment_url ?? undefined;
@@ -1140,7 +1154,7 @@ export function createToolHandlers(options: {
 
     async placeOrder(input: { order_id: string; user_ref?: string }): Promise<ToolResult> {
       try {
-        const placed = await options.client.placeOrder(input.order_id, ownerRef(input.user_ref));
+        const placed = await options.client.placeOrder(input.order_id, who(input.user_ref));
         const cartUrl = placed.cart_url ?? undefined;
         if (cartUrl !== undefined) await options.deliverLink?.({ orderId: input.order_id, url: cartUrl });
         return ok({
@@ -1221,7 +1235,7 @@ export function createToolHandlers(options: {
 
     async payWithVault(input: { order_id: string; delivery: DeliveryInput; user_ref?: string }): Promise<ToolResult> {
       try {
-        const paid = await options.client.payVault(input.order_id, addressOf(input.delivery), ownerRef(input.user_ref));
+        const paid = await options.client.payVault(input.order_id, addressOf(input.delivery), who(input.user_ref));
         if (paid.next_step && /pay-card|pay_card/i.test(paid.next_step)) {
           return ok(paid);
         }
@@ -1251,7 +1265,7 @@ export function createToolHandlers(options: {
           // The generic vault checkout could not drive this store (Konga, Jumia): its
           // own card step is asked instead, filling the same vault card into the
           // store's checkout, and the run is read back through pay_card.
-          const byMerchant = await options.client.payCard(input.order_id, ownerRef(input.user_ref)).catch((cardError: unknown) => cardError);
+          const byMerchant = await options.client.payCard(input.order_id, who(input.user_ref)).catch((cardError: unknown) => cardError);
           // An ApiError carries a numeric status too, so only a real card answer
           // (an object that is not an Error, with a card status) may be read as one.
           if (!(byMerchant instanceof Error) && byMerchant !== null && typeof byMerchant === 'object' && 'status' in byMerchant) {
@@ -1312,7 +1326,7 @@ export function createToolHandlers(options: {
         // A quote is priced as the person, because a store connection is filed under
         // their reference: without it the store is asked as the caller and answers
         // "not connected" for an account that plainly is.
-        const ref = (input.user_ref ?? options.defaultUserRef ?? '').trim();
+        const ref = ownerRef(input.user_ref) ?? '';
         const view = await options.client.quote(itemId, toDelivery(input.delivery), {
           quantity: input.quantity,
           mode: input.mode,
@@ -1738,7 +1752,7 @@ export function createToolHandlers(options: {
 
     async vaultLink(input: { user_ref?: string }): Promise<ToolResult> {
       try {
-        return ok(await options.client.vaultLink(input.user_ref ?? options.defaultUserRef));
+        return ok(await options.client.vaultLink(who(input.user_ref)));
       } catch (error) {
         return fail(error);
       }

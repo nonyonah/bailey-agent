@@ -43,7 +43,7 @@ export interface PhotonChannelOptions {
   /** The destination's `whsec_…` signing secret. */
   readonly webhookSecret: string;
   /** Our agent user id in Photon (`receivedBy.id`): an event naming another is refused. */
-  readonly senderId?: string;
+  readonly senderId: string;
 }
 
 export interface AgentServerOptions {
@@ -361,7 +361,7 @@ export function createAgentService(options: AgentServerOptions): AgentService {
       sendJson(response, 200, { ok: true });
       for (const message of parsePhotonInbound(payload, headerOf(request, 'webhook-id') ?? '', now(), {
         projectId: options.photon.client.projectId,
-        ...(options.photon.senderId === undefined ? {} : { senderId: options.photon.senderId }),
+        senderId: options.photon.senderId,
       })) {
         const alias = photonAlias(message);
         void queue.run(alias, () => handlePhoton(message)).catch((error: unknown) => fail(message.id, alias, photonReply(message, 'fallback'), error));

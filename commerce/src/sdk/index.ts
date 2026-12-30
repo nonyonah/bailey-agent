@@ -96,7 +96,7 @@ export function buyTool(options: BuyToolOptions) {
       // Jumia and Konga are paid by the person on the store's own page: the cart
       // is filled in their session and the cart link is what they open.
       if (order.merchant === 'jumia' || order.merchant === 'konga') {
-        const placed = await client.placeOrder(order.order_id);
+        const placed = await client.placeOrder(order.order_id, request.userRef);
         const cartUrl = placed.cart_url ?? undefined;
         if (cartUrl !== undefined) {
           await options.sendLink({

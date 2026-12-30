@@ -14,6 +14,7 @@ import type { Run } from '../browser/session.ts';
 import { injectCard, type InjectionReport } from '../browser/card.ts';
 import { CommerceError } from '../core/errors.ts';
 import { formatMoney, type Money } from '../core/money.ts';
+import { approvalCovers } from '../core/order.ts';
 import type { StoredOrder } from '../core/store.ts';
 import type { CardVault } from './vault.ts';
 
@@ -63,7 +64,7 @@ export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutRes
   if (!vault.enabled) {
     throw new CommerceError('rail_unavailable', 'the card vault is off; pay this by transfer or hand the page to the person');
   }
-  if (!order.approval) {
+  if (!approvalCovers(order)) {
     throw new CommerceError('approval_required', 'the person has not approved this order yet');
   }
 
@@ -85,8 +86,9 @@ export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutRes
       lineItems: [{ title: order.title, quantity: 1, unitAmount: formatMoney(order.total) }],
       userRefHash: order.userRefHash,
       // The person's passkey approval over this exact order is the consent the
-      // card is charged under; a vault need not ask them a second time.
-      passkeyApproved: order.approval !== null,
+      // card is charged under; a vault need not ask them a second time. An
+      // approval for other terms is not consent for these.
+      passkeyApproved: approvalCovers(order),
     },
     deps.maxSpend ?? order.maxSpend,
     order.id,

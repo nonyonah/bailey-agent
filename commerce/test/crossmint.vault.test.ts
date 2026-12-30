@@ -21,6 +21,7 @@ import {
   decryptCrossmintCard,
   intentCharge,
   intentLive,
+  intentPaidInFull,
   pendingCardRail,
   pickCardRail,
   type CrossmintOrderIntent,
@@ -314,6 +315,17 @@ describe('Crossmint rail choice', () => {
     assert.equal(intentCharge(intent({ amount: { spent: 'three', reserved: '0.00' } as never })), null);
     assert.equal(intentCharge(intent({ amount: undefined as never })), null);
     assert.equal(intentCharge(null), null);
+  });
+
+  it('counts a charge as paid in full only in the order currency and covering its total', () => {
+    const expected = moneyFromUnits(4250, 'USD');
+    const withAmount = (amount: Record<string, unknown>) => intent({ amount: { total: '42.50', spent: '0.00', reserved: '0.00', available: '42.50', currency: 'USD', ...amount } as never });
+    assert.equal(intentPaidInFull(withAmount({ spent: '42.50' }), expected), true);
+    assert.equal(intentPaidInFull(withAmount({ spent: '50.00' }), expected), true, 'more than the total covers it');
+    assert.equal(intentPaidInFull(withAmount({ spent: '42.49' }), expected), false, 'a partial charge is not the order paid');
+    assert.equal(intentPaidInFull(withAmount({ spent: '42.50', currency: 'NGN' }), expected), false, 'another currency is not the order paid');
+    assert.equal(intentPaidInFull(withAmount({ spent: '0.00' }), expected), false);
+    assert.equal(intentPaidInFull(null, expected), false);
   });
 
   it('treats every intent that has not expired or been cancelled as live', () => {
@@ -823,6 +835,10 @@ describe('CrossmintVault', () => {
       const vault = vaultFor(server.origin);
       await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1');
       assert.equal(await vault.status('oi_1'), 'pending');
+      current = intent({ amount: { total: '42.50', spent: '10.00', reserved: '0.00', available: '32.50', currency: 'USD' } });
+      assert.equal(await vault.status('oi_1'), 'pending', 'a partial charge is not this order paid');
+      current = intent({ amount: { total: '42.50', spent: '42.50', reserved: '0.00', available: '0.00', currency: 'NGN' } });
+      assert.equal(await vault.status('oi_1'), 'pending', 'a charge in another currency is not this order paid');
       current = intent({ amount: { total: '42.50', spent: '42.50', reserved: '0.00', available: '0.00', currency: 'USD' } });
       assert.equal(await vault.status('oi_1'), 'paid');
       current = intent({ status: 'expired', amount: { total: '42.50', spent: '0.00', reserved: '0.00', available: '42.50', currency: 'USD' } });

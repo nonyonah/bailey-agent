@@ -20,6 +20,8 @@ import { termsHash, type SendTerms } from './sendterms.ts';
 
 /** A challenge is good for ninety seconds; an approval, for the page's session. */
 const CHALLENGE_MS = 90_000;
+/** How long a signed link may authorize replacing the passkey on its domain. */
+export const PASSKEY_RESET_WINDOW_MS = 10 * 60_000;
 /** How long an approved transfer waits for the send that claims it. */
 export const APPROVAL_WINDOW_MS = 5 * 60_000;
 
@@ -70,13 +72,23 @@ export class Passkeys {
   }
 
   /**
+   * Authorize one replacement of the passkey on this domain from the signed
+   * link. It does not delete the existing passkey: the old one keeps working
+   * until a new one verifies, and the authorization is spent then.
+   */
+  async authorizeReset(userRefHash: string): Promise<void> {
+    await this.#store.authorizePasskeyReset(userRefHash, this.#rpID, PASSKEY_RESET_WINDOW_MS, this.#now());
+  }
+
+  /**
    * The options the page hands to `navigator.credentials.create`. A passkey is
    * made for one site, so a person can enrol one on each domain that serves
-   * their pages; only a passkey already made for this site is refused.
+   * their pages; only a passkey already made for this site is refused, unless
+   * the signed link authorized replacing it.
    */
   async registrationOptions(userRefHash: string): Promise<{ challengeId: string; options: unknown }> {
-    if (await this.#store.stockPasskey(userRefHash, this.#rpID)) {
-      throw new CommerceError('conflict', 'this person already has a passkey for this address; remove it first to create a new one');
+    if ((await this.#store.stockPasskey(userRefHash, this.#rpID)) && !(await this.#store.passkeyResetPending(userRefHash, this.#rpID, this.#now()))) {
+      throw new CommerceError('conflict', 'this person already has a passkey for this address; replace it from the passkey link first');
     }
     const options = await generateRegistrationOptions({
       rpName: this.#rpName,
@@ -114,7 +126,7 @@ export class Passkeys {
     if (!verified.verified || !verified.registrationInfo) {
       throw new CommerceError('approval_required', 'the passkey could not be verified; nothing was enrolled');
     }
-    await this.#store.saveStockPasskey({
+    const enrollment = {
       userRefHash,
       rpId: this.#rpID,
       credentialId: verified.registrationInfo.credential.id,
@@ -122,13 +134,29 @@ export class Passkeys {
       counter: verified.registrationInfo.credential.counter,
       transports: response.response.transports ?? [],
       now: this.#now(),
-    });
+    };
+    // A plain enrollment never replaces a passkey that is already there: a
+    // second tab, or a replayed link, cannot overwrite the person's passkey.
+    if (await this.#store.saveStockPasskey(enrollment)) return;
+    // Replacing one needs the live authorization from the signed link, spent
+    // here so the link can replace it once and not again.
+    if (!(await this.#store.claimPasskeyReset(userRefHash, this.#rpID, this.#now()))) {
+      throw new CommerceError('conflict', 'this person already has a passkey for this address; nothing was replaced');
+    }
+    if (!(await this.#store.replaceStockPasskey(enrollment))) {
+      throw new CommerceError('conflict', 'the passkey on this address changed while it was being replaced; nothing was replaced');
+    }
   }
 
-  /** The passkeys that can answer a ceremony on this site: the ones made here. */
+  /**
+   * The passkeys that can answer a ceremony on this site: the ones made here,
+   * and any saved before domains were recorded (the authenticator itself only
+   * offers a credential on the site it was made for, and the assertion is
+   * verified against this site's own rpID).
+   */
   async #candidates(userRefHash: string): Promise<StoredPasskey[]> {
     const all = await this.#store.stockPasskeys(userRefHash);
-    return all.filter((passkey) => passkey.rpId === this.#rpID);
+    return all.filter((passkey) => passkey.rpId === this.#rpID || passkey.rpId === '');
   }
 
   /** The options the page hands to `navigator.credentials.get`, bound to one subject. */
@@ -182,9 +210,12 @@ export class Passkeys {
     // check, whichever domain it was made on.
     const passkey = await this.#store.stockPasskeyByCredential(userRefHash, String(response.id ?? ''));
     if (!passkey) throw new CommerceError('approval_required', 'this person has no passkey for that credential; nothing was approved');
-    if (passkey.rpId !== this.#rpID) {
-      throw new CommerceError('approval_required', `this passkey was made for ${passkey.rpId === '' ? 'another address' : passkey.rpId}; create a passkey on this address to approve here`, {
-        ...(passkey.rpId === '' ? {} : { passkey_domain: passkey.rpId }),
+    // A passkey saved before domains were recorded carries no domain; the
+    // assertion still has to verify against this site's own rpID, which only
+    // succeeds when it was made for this site.
+    if (passkey.rpId !== this.#rpID && passkey.rpId !== '') {
+      throw new CommerceError('approval_required', `this passkey was made for ${passkey.rpId}; create a passkey on this address to approve here`, {
+        passkey_domain: passkey.rpId,
       });
     }
     const verified = await verifyAuthenticationResponse({

@@ -160,6 +160,21 @@ describe('who a WhatsApp number is', () => {
     }
   });
 
+  it('treats the same phone number on another channel as the same person', async () => {
+    const clerk = await fakeClerk();
+    try {
+      const people = new People({ store, clerk: new ClerkPeople({ secretKey: 'sk_test_abc', apiBase: clerk.apiBase }) });
+      const first = await people.ensure('2348012345690', 1000);
+      // The same number writes on iMessage: the same person, no second account.
+      const second = await people.ensure('photon:imessage:+2348012345690', 2000);
+      assert.equal(second, first);
+      assert.equal(clerk.calls.filter((call) => call.method === 'POST').length, 1, 'one Clerk user for one number');
+      assert.equal(await store.identity('photon:imessage:+2348012345690'), first);
+    } finally {
+      await clerk.close();
+    }
+  });
+
   it('files a Photon person under their channel alias, with the phone number when the handle is one', async () => {
     const clerk = await fakeClerk();
     try {

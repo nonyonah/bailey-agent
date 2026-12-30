@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { loadRuntimeConfig } from '../src/config.ts';
+import { isPlaceholderHost, loadRuntimeConfig } from '../src/config.ts';
 
 let directory: string | null = null;
 let configs: Array<{ store: { close(): void } }> = [];
@@ -154,5 +154,22 @@ describe('runtime config', async () => {
     // The public base must still be https: an approval link over http leaks it.
     const insecure = await env({ COMMERCE_REVIEW_BASE_URL: undefined, PUBLIC_BASE_URL: 'http://bailey.riftlabs.xyz' });
     assert.throws(() => loadRuntimeConfig(insecure as NodeJS.ProcessEnv), /must be https/);
+  });
+
+  it('reads a scheme-less placeholder host as a placeholder, not a real one', async () => {
+    assert.equal(isPlaceholderHost('localhost:8787'), true, 'a bare localhost:port is not a real host');
+    assert.equal(isPlaceholderHost('localhost'), true);
+    assert.equal(isPlaceholderHost('127.0.0.1:3000'), true);
+    assert.equal(isPlaceholderHost('example.com'), true);
+    assert.equal(isPlaceholderHost('http://localhost:8787'), true);
+    assert.equal(isPlaceholderHost('bailey.riftlabs.xyz'), false);
+    assert.equal(isPlaceholderHost('https://bailey.riftlabs.xyz'), false);
+    // A scheme-less placeholder PUBLIC_BASE_URL is skipped for the host's own origin.
+    const placeholder = boot(await env({
+      PUBLIC_BASE_URL: 'localhost:8787',
+      COMMERCE_REVIEW_BASE_URL: undefined,
+      RAILWAY_PUBLIC_DOMAIN: 'bailey-commerce-production.up.railway.app',
+    }));
+    assert.equal(placeholder.reviewBaseUrl, 'https://bailey-commerce-production.up.railway.app');
   });
 });
