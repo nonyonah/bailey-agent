@@ -67,7 +67,7 @@ export interface CardVault {
   readonly id: 'sapiom' | 'agentcard' | 'crossmint' | 'none';
   readonly enabled: boolean;
   merchantCheck(domain: string): Promise<MerchantCheck>;
-  prepare(purchase: CardVaultPurchase, maxSpend: Money, idempotencyKey: string): Promise<{ transactionId: string; nextAction: string; approvalUrl?: string }>;
+  prepare(purchase: CardVaultPurchase, maxSpend: Money, idempotencyKey: string): Promise<{ transactionId: string; nextAction: string; approvalUrl?: string; reason?: string; rail?: string }>;
   placeholder(transactionId: string, expected: Money): Promise<PlaceholderCard>;
   status(transactionId: string): Promise<'paid' | 'pending' | 'failed' | 'unknown'>;
   /** The newest card this vault issued for the user, when the rail tracks them. */

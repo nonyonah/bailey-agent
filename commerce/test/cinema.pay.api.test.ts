@@ -641,13 +641,15 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
     body: any;
   }
 
-  async function crossmintFixture(options: { pendingNetwork?: boolean; encryptedJwe?: string } = {}) {
+  async function crossmintFixture(options: { pendingNetwork?: boolean; encryptedJwe?: string; encryptedActive?: boolean } = {}) {
     const calls: CrossmintCall[] = [];
     let charged = false;
     const rails = options.pendingNetwork === true
       ? [
           { rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] },
-          { rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] },
+          ...(options.encryptedActive === false
+            ? []
+            : [{ rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] }]),
         ]
       : [{ rail: 'agentic-token', provider: 'vic', status: 'active', credentialFormats: ['card', 'network-token'] }];
     const intent = () => ({
@@ -1160,6 +1162,84 @@ describe('a Crossmint vault fills the Nomba card form for a Viva order', () => {
       assert.equal(minted?.body.rail, 'encrypted-card');
       const placed = await db.order(developerId, orderId);
       assert.equal(placed.status, 'placed');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await db.close();
+      await rm(directory, { recursive: true, force: true });
+      await fixture.close();
+    }
+  });
+
+  it('does not ask for a second Crossmint verification when the encrypted card cannot fill Nomba', async () => {
+    const fixture = await crossmintFixture({ pendingNetwork: true, encryptedActive: false });
+    const directory = await mkdtemp(path.join(tmpdir(), 'commerce-cinema-crossmint-'));
+    const db = new Store(path.join(directory, 'cinema.db'));
+    const developer = await db.registerDeveloper({ name: 'Cinema', testMode: true });
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const filled: Array<[string, string]> = [];
+    const opened: string[] = [];
+    const audits: string[] = [];
+    const run = fakeNombaRun(filled, opened, audits);
+    const provider: BrowserProvider = { run: async (_context, work) => work(run) };
+    const registry = new AdapterRegistry();
+    registry.register(new CinemaAdapter({
+      provider,
+      showtime: async () => SHOWTIME,
+      booking: async () => ({ bookingId: 'bk_1', paymentUrl: 'https://checkout.nomba.com/pay/abc12345' }),
+    }));
+    const server = createApiServer({
+      store: db,
+      registry,
+      userSalt,
+      approvalSecret,
+      reviewBaseUrl: 'https://review.bailey.test/approve',
+      caps: () => caps,
+      vault: crossmintVault(fixture.origin, pem),
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const call = async (route: string, body?: Record<string, unknown>) => {
+      const response = await fetch(`${base}${route}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { 'x-api-key': developer.apiKey, 'content-type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      return { status: response.status, body: (await response.json()) as Record<string, any> };
+    };
+    try {
+      const quoteId = `qte_${'e'.repeat(24)}`;
+      await db.rememberQuote(developer.id, quoteId, termsFor('card'));
+      const created = await call('/v1/orders', {
+        quote_id: quoteId,
+        idempotency_key: 'crossmint-cinema-no-rail-1',
+        max_spend: { amount: '20000.00', currency: 'NGN' },
+        user_ref: USER_REF,
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      assert.match(String(created.body.paying), /vault card is filled into Nomba/);
+      const orderId = String(created.body.order_id);
+      const stored = await db.order(developer.id, orderId);
+      await db.recordEvent(developer.id, orderId, { type: 'approval_verified', actor: 'human' }, {
+        approval: { challengeId: 'test_approval', verifiedAt: Date.now(), termsHash: stored.termsHash },
+      });
+      const started = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
+      assert.equal(started.status, 200, JSON.stringify(started.body));
+      let read = started;
+      for (let attempt = 0; attempt < 50 && read.body.status === 'paying'; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        read = await call(`/v1/orders/${orderId}/pay-card`);
+      }
+      assert.equal(read.body.status, 'pending', JSON.stringify(read.body));
+      assert.equal(read.body.approval_url, undefined, 'a passkey-approved Viva fill does not mint a second verification link');
+      assert.match(String(read.body.reason), /encrypted-card rail is not active/);
+      assert.equal(read.body.rail, 'encrypted-card');
+      assert.equal(filled.length, 0, 'nothing was filled into Nomba');
+      assert.equal(
+        fixture.calls.some((call_) => call_.path === '/order-intents/oi_1/credentials'),
+        false,
+        'no card credential is minted when the encrypted rail cannot carry the fill',
+      );
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await db.close();

@@ -893,7 +893,7 @@ export class CrossmintVault implements CardVault {
     return cardRailReady(intent, { passkeyApproved: approved, encryptedCard: this.#privateKey !== null });
   }
 
-  #prepared(intent: CrossmintOrderIntent, consent?: CardConsent, total?: Money, checkout = false): { transactionId: string; nextAction: string } {
+  #prepared(intent: CrossmintOrderIntent, consent?: CardConsent, total?: Money, checkout = false): { transactionId: string; nextAction: string; reason?: string; rail?: string } {
     if (total !== undefined) this.#rememberExpected(intent.orderIntentId, total);
     if (intent.status !== 'active') {
       throw new CommerceError('merchant_unsupported', `the Crossmint order intent is ${intent.status}`, { vault: 'crossmint' });
@@ -903,13 +903,14 @@ export class CrossmintVault implements CardVault {
     const verdict = expectedTotal !== undefined && binding !== undefined
       ? this.#consentVerdict(consent, { total: expectedTotal, ...binding })
       : { ok: false, expiresAt: 0 };
+    const keyPresent = this.#privateKey !== null;
     // A hosted Crossmint checkout pays with the order intent itself: Crossmint
     // uses the encrypted-card rail inside its own vault (no key of ours needed)
     // beside the card network rails, so any active card rail is payable without
     // a second approval. Only our own card fill needs the key and the consent.
     const { rail, pending } = usableCardRail(intent, checkout
       ? { passkeyApproved: true, encryptedCard: true }
-      : { passkeyApproved: verdict.ok && this.#privateKey !== null, encryptedCard: this.#privateKey !== null });
+      : { passkeyApproved: verdict.ok && keyPresent, encryptedCard: keyPresent });
     if (rail !== null) {
       if (!checkout && verdict.ok && consent !== undefined) {
         // Any use of the consent spends it on this one allowance, whichever rail
@@ -918,11 +919,26 @@ export class CrossmintVault implements CardVault {
         this.#spendConsent(consent, intent.orderIntentId);
         if (rail.rail === 'encrypted-card' && pending) this.#rememberFallback(intent.orderIntentId, verdict.expiresAt);
       }
-      return { transactionId: intent.orderIntentId, nextAction: 'payment_ready' };
+      return { transactionId: intent.orderIntentId, nextAction: 'payment_ready', rail: rail.rail };
+    }
+    // The person already approved this exact order. A card-network verification
+    // would be a second ask. If the encrypted rail cannot carry the fill, say
+    // why and stop — do not send them to approve the allowance again.
+    if (!checkout && pending && verdict.ok) {
+      this.#approvedFallback.delete(intent.orderIntentId);
+      const encryptedActive = (Array.isArray(intent.rails) ? intent.rails : []).some(
+        (entry) => entry.rail === 'encrypted-card' && entry.status === 'active',
+      );
+      const reason = !keyPresent
+        ? 'the encrypted-card key is not configured on this deployment, so the vault card cannot be filled'
+        : !encryptedActive
+          ? 'the encrypted-card rail is not active on this card allowance, so the vault card cannot be filled'
+          : 'the encrypted-card rail cannot carry this fill';
+      return { transactionId: intent.orderIntentId, nextAction: 'encrypted_card_unavailable', reason, rail: 'encrypted-card' };
     }
     if (pending) {
       this.#approvedFallback.delete(intent.orderIntentId);
-      return { transactionId: intent.orderIntentId, nextAction: 'verification_required' };
+      return { transactionId: intent.orderIntentId, nextAction: 'verification_required', rail: 'agentic-token' };
     }
     throw new CommerceError('merchant_unsupported', 'the saved card has no usable rail for this purchase', {
       vault: 'crossmint',

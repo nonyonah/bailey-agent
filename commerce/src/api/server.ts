@@ -3071,7 +3071,7 @@ export function createApiServer(options: ApiOptions) {
       notify(stored);
       send(response, 201, {
         ...orderView(stored, await cardApprovalNeeded(stored)),
-        paying: paymentModeStatement(stored.merchant, terms.mode, { genesis: isGenesisTerms(terms) }),
+        paying: paymentModeStatement(stored.merchant, terms.mode, { genesis: isGenesisTerms(terms), card: terms.paymentMethod === 'card' && !isGenesisTerms(terms) }),
         checkout_url: productUrl,
         next_step: 'No approval page is opened for this order: call POST /v1/orders/:id/place-transfer to drive the store, place the order and hand back the account and order number to pay from their own bank.',
       });
@@ -4515,8 +4515,8 @@ export function createApiServer(options: ApiOptions) {
         payment_method: terms.paymentMethod,
         mode: terms.mode,
         payment_modes: paymentModeChoices(terms.merchant, modes, { genesis: isGenesisTerms(terms) }),
-        say_this: paymentModesLine(terms.merchant, modes, { genesis: isGenesisTerms(terms) }),
-        paying: paymentModeStatement(terms.merchant, terms.mode, { genesis: isGenesisTerms(terms) }),
+        say_this: paymentModesLine(terms.merchant, modes, { genesis: isGenesisTerms(terms), card: terms.paymentMethod === 'card' && !isGenesisTerms(terms) }),
+        paying: paymentModeStatement(terms.merchant, terms.mode, { genesis: isGenesisTerms(terms), card: terms.paymentMethod === 'card' && !isGenesisTerms(terms) }),
         expires_at: new Date(terms.expiresAt).toISOString(),
       });
       return;
@@ -4653,7 +4653,7 @@ export function createApiServer(options: ApiOptions) {
       send(response, 201, {
         ...orderView(stored, await cardApprovalNeeded(stored)),
         payment_method: terms.paymentMethod,
-        paying: paymentModeStatement(stored.merchant, mode, { genesis: isGenesisTerms(terms) }),
+        paying: paymentModeStatement(stored.merchant, mode, { genesis: isGenesisTerms(terms), card: terms.paymentMethod === 'card' && !isGenesisTerms(terms) }),
         ...(usedGrant === null
           ? {}
           : { repeat_grant: grantView(usedGrant, at) }),
@@ -4683,7 +4683,7 @@ export function createApiServer(options: ApiOptions) {
               }
             : vaultOwnApproval
               ? {
-                  next_step: 'No approval page of ours is opened for this cinema: the vault asks the person for their passkey over this exact total. Call POST /v1/orders/:id/pay-card: it creates the booking and fills the vault card into the cinema payment page. The vault approval link, when there is one, is the only link to send.',
+                  next_step: 'No approval page of ours is opened for this cinema: the person already approved this order with their passkey. Call POST /v1/orders/:id/pay-card: it creates the booking and fills the vault card into Nomba. Do not send a second Crossmint verification link. If the encrypted card cannot be filled, the result says why and nothing is charged.',
                 }
               : {
                   next_step: 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to create the booking and get the cinema\'s payment page link. Send that link to the person as a message of its own; they confirm and pay there by card or bank transfer. Nothing is paid until they do.',
@@ -5752,7 +5752,8 @@ export function createApiServer(options: ApiOptions) {
           // active has been approved; a pending charge there is not a new approval.
           let crossmintApprovalUrl: string | undefined;
           let vaultApprovalLink = false;
-          if (result.kind === 'pending') {
+          const fillBlocked = result.kind === 'pending' && typeof result.reason === 'string' && result.reason !== '';
+          if (result.kind === 'pending' && !fillBlocked) {
             if (result.approvalUrl) {
               crossmintApprovalUrl = result.approvalUrl;
             } else if (crossmintVault !== null) {
@@ -5783,6 +5784,8 @@ export function createApiServer(options: ApiOptions) {
             status: result.kind,
             card_transaction: result.transactionId,
             ...(result.kind === 'pending' && result.handedOff === true ? { handed_off: true } : {}),
+            ...(result.kind === 'pending' && typeof result.reason === 'string' ? { reason: result.reason } : {}),
+            ...(result.kind === 'pending' && typeof result.rail === 'string' ? { rail: result.rail } : {}),
             ...(handoffPage !== undefined ? { payment_url: handoffPage } : result.kind === 'pending' && crossmintApprovalUrl ? { approval_url: crossmintApprovalUrl } : {}),
             ...(result.kind !== 'failed' && 'injection' in result ? { filled: result.injection.filled } : {}),
             // A store that hands out a delivery PIN states it after payment; it
@@ -5793,6 +5796,8 @@ export function createApiServer(options: ApiOptions) {
               ? {
                   next_step: handoffPage !== undefined
                     ? 'Send payment_url to the person as a message of its own: they pay on Genesis’s own payment page by card. Nothing is paid until they do; do not say it is paid until the order says paid. Watch it with observe_order (POST /v1/orders/:id/observe): it reads the same page and moves the order to paid or failed when the store says so.'
+                    : fillBlocked
+                      ? `${result.reason}. Nothing was charged, and there is no second verification link to send. Do not ask the person to approve the card allowance again.`
                     : vaultApprovalLink
                       ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call pay_card with this order id again to pay the cinema. Nothing is paid before that.'
                       : typeof result.approvalUrl === 'string' && result.approvalUrl !== ''
