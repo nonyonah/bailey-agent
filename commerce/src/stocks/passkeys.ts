@@ -33,11 +33,11 @@ export interface PasskeyOrigin {
 /**
  * The signed link a page was opened from, as the enrolment needs it: a stable
  * binding for the exact link (its signature hash) and whether this link is the
- * passkey management link — the only one allowed to replace an existing passkey.
+ * passkey management link — the only one allowed to create or replace a passkey.
  */
 export interface RegistrationLink {
   readonly binding: string;
-  readonly mayReplace: boolean;
+  readonly mayEnroll: boolean;
 }
 
 export function passkeyOrigin(origin: string): PasskeyOrigin {
@@ -108,11 +108,16 @@ export class Passkeys {
    * the signed link authorized replacing it.
    */
   async registrationOptions(userRefHash: string, link?: RegistrationLink): Promise<{ challengeId: string; options: unknown }> {
-    // Replacing a passkey is only offered from the passkey link itself, and
-    // only while the reset that same link armed is live: a payment or grant
-    // link opened during that window cannot start a replacement.
+    // Creating or replacing a passkey is only offered from the passkey
+    // management link itself: an order, grant, card or payment link is minted
+    // for something else and sent in chat, and must never be able to enrol the
+    // credential that approves it. Replacing an existing passkey also needs the
+    // reset that same link armed and that is still live.
+    if (link?.mayEnroll !== true) {
+      throw new CommerceError('forbidden', 'a passkey can only be created from the passkey link itself, not from a payment or card link; ask Bailey for your passkey link');
+    }
     if (await this.#store.stockPasskey(userRefHash, this.#rpID)) {
-      const armedByThisLink = link?.mayReplace === true && (await this.#store.passkeyResetPending(userRefHash, this.#rpID, this.#now(), link.binding));
+      const armedByThisLink = await this.#store.passkeyResetPending(userRefHash, this.#rpID, this.#now(), link.binding);
       if (!armedByThisLink) {
         throw new CommerceError('conflict', 'this person already has a passkey for this address; replace it from the passkey link first');
       }
@@ -141,6 +146,11 @@ export class Passkeys {
   }
 
   async verifyRegistration(userRefHash: string, challengeId: string, response: RegistrationResponseJSON, link?: RegistrationLink): Promise<void> {
+    // A first enrolment is only accepted from the passkey management link,
+    // bound to that link's signature like a replacement.
+    if (link?.mayEnroll !== true) {
+      throw new CommerceError('forbidden', 'a passkey can only be created from the passkey link itself, not from a payment or card link; ask Bailey for your passkey link');
+    }
     const stored = await this.#store.takeStockChallenge(challengeId, userRefHash, this.#now());
     if (!stored || stored.kind !== 'register') {
       throw new CommerceError('approval_required', 'that enrollment expired; open the page again');
@@ -171,11 +181,8 @@ export class Passkeys {
     // second tab, or a replayed link, cannot overwrite the person's passkey.
     // Saving it also retires any legacy row in the same write.
     if (await this.#store.saveStockPasskey(enrollment)) return;
-    // Replacing one needs the passkey link itself and the live authorization
-    // that same link armed, spent here so it can replace once and not again.
-    if (link?.mayReplace !== true) {
-      throw new CommerceError('conflict', 'this person already has a passkey for this address; replace it from the passkey link first');
-    }
+    // Replacing one needs the live authorization the passkey link armed, spent
+    // here so it can replace once and not again.
     if (!(await this.#store.claimPasskeyReset(userRefHash, this.#rpID, this.#now(), link.binding))) {
       throw new CommerceError('conflict', 'this person already has a passkey for this address; nothing was replaced');
     }
@@ -199,7 +206,7 @@ export class Passkeys {
   async approvalOptionsFor(userRefHash: string, subject: string): Promise<{ challengeId: string; options: unknown }> {
     const candidates = await this.#candidates(userRefHash);
     if (candidates.length === 0) {
-      throw new CommerceError('approval_required', 'this person has no passkey yet on this address: create your passkey on this page first');
+      throw new CommerceError('approval_required', 'this person has no passkey yet on this address: create your passkey from the passkey link Bailey sent first');
     }
     const options = await generateAuthenticationOptions({
       rpID: this.#rpID,

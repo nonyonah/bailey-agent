@@ -221,6 +221,12 @@ const VAULT_RUN_LEASE_MS = 120_000;
 const PAYOUT_CLAIM_TTL_MS = 2 * 60_000;
 /** How long one instance's claim to start a card run on an order lasts. */
 const CARD_RUN_LEASE_MS = 60_000;
+/**
+ * The order lease both paying routes take: a card run (`pay_card`) and a vault
+ * checkout (`pay_with_vault`) for the same order contend on this one lock, so
+ * one order is never placed or charged by two runs at once whichever route asks.
+ */
+const PAY_LEASE = 'pay';
 
 /** The rail a stock request names. Base stays the default so no old caller changes. */
 export function chainOf(value: unknown): 'base' | 'solana' {
@@ -1269,11 +1275,11 @@ export function createApiServer(options: ApiOptions) {
 
   /**
    * The signed link an enrolment is bound to, by the hash of its signature.
-   * Only the passkey management link may replace an existing passkey.
+   * Only the passkey management link may create or replace a passkey.
    */
-  const registrationLinkFor = (sig: string, mayReplace = false): { binding: string; mayReplace: boolean } => ({
+  const registrationLinkFor = (sig: string, mayEnroll = false): { binding: string; mayEnroll: boolean } => ({
     binding: createHash('sha256').update(sig).digest('hex'),
-    mayReplace,
+    mayEnroll,
   });
 
   /** Where a person's passkeys live, for the page that manages them: the site, when it was made, and whether it is this one. */
@@ -1698,8 +1704,8 @@ export function createApiServer(options: ApiOptions) {
           // The URL the Crossmint console's custom JWT auth must point at, so a
           // page that cannot verify the token can name it instead of guessing.
           jwks_url: `${originOf(request)}/.well-known/jwks.json`,
-          // The card page creates the passkey before it saves a card: the
-          // passkey is what approves every charge, so no card is ready without one.
+          // The passkey is created from the passkey link and approves every
+          // charge, so no card is ready without one and the card page only reads it.
           enrolled: passkey !== null,
           enrolled_at: passkey?.createdAt ?? null,
           passkeys: await passkeysView(link.userRefHash, request),
@@ -1743,7 +1749,7 @@ export function createApiServer(options: ApiOptions) {
         // site the card page is on: the passkey is what approves every charge, so
         // the card page creates it first.
         if ((await store.stockPasskey(link.userRefHash, passkeyHostFor(request))) === null) {
-          throw new CommerceError('approval_required', 'create your passkey on the card page before saving a card; nothing was linked', {
+          throw new CommerceError('approval_required', 'create your passkey from the passkey link Bailey sent first, then save a card; nothing was linked', {
             next_action: 'create_passkey',
           });
         }
@@ -3852,9 +3858,9 @@ export function createApiServer(options: ApiOptions) {
       const body = await readBody(request);
       const userRefHash = store.userRefHash(userRefOf(body, true) as string, options.userSalt);
       // A card is not ready for payment until the person has a passkey: the
-      // passkey is what approves every charge, so the card page creates it first.
+      // passkey is what approves every charge and is created from the passkey link.
       if ((await store.stockPasskey(userRefHash)) === null) {
-        throw new CommerceError('approval_required', 'the person has no passkey yet: send them the card page link so they create their passkey, then save the card', {
+        throw new CommerceError('approval_required', 'the person has no passkey yet: send them their passkey link so they create their passkey, then send the card page link to save the card', {
           next_action: 'create_passkey',
         });
       }
@@ -5512,8 +5518,12 @@ export function createApiServer(options: ApiOptions) {
       // page is the payment, and nothing is charged here.
       if ((!vault || !vault.enabled) && approvalCovers(order) && typeof handPayment === 'function') {
         const handOwner = randomUUID();
-        const leased = await store.claimCardRun(developer.id, id, CARD_RUN_LEASE_MS, at, handOwner).catch(() => true);
+        // A lease that cannot be recorded fails closed: nothing is started on a
+        // claim the store could not confirm.
+        const handLeased = await store.claimOrderLease(id, PAY_LEASE, CARD_RUN_LEASE_MS, at, handOwner).catch(() => false);
+        const leased = handLeased && await store.claimCardRun(developer.id, id, CARD_RUN_LEASE_MS, at, handOwner).catch(() => false);
         if (!leased) {
+          if (handLeased) await store.releaseOrderLease(id, PAY_LEASE, handOwner).catch(() => undefined);
           send(response, 200, {
             order_id: id,
             ...(running ?? { status: 'paying', started_at: at }),
@@ -5527,6 +5537,7 @@ export function createApiServer(options: ApiOptions) {
           const until = now() + CARD_RUN_LEASE_MS;
           handPaying.lease_until = until;
           void store.renewCardRun(developer.id, id, CARD_RUN_LEASE_MS, now(), handOwner).catch(() => undefined);
+          void store.renewOrderLease(id, PAY_LEASE, CARD_RUN_LEASE_MS, now(), handOwner).catch(() => undefined);
         }, CARD_RUN_LEASE_MS / 3);
         handRenew.unref?.();
         void (async () => {
@@ -5545,6 +5556,7 @@ export function createApiServer(options: ApiOptions) {
             });
           } finally {
             clearInterval(handRenew);
+            await store.releaseOrderLease(id, PAY_LEASE, handOwner).catch(() => undefined);
           }
         })();
         send(response, 200, {
@@ -5606,8 +5618,13 @@ export function createApiServer(options: ApiOptions) {
       // The lease is renewed while this process is alive, so a long run never
       // loses it, and a renewal that fails stops the run before it submits.
       const runOwner = randomUUID();
-      const leased = await store.claimCardRun(developer.id, id, CARD_RUN_LEASE_MS, at, runOwner).catch(() => true);
+      // The same order lease a vault checkout takes, so pay_card and pay_vault
+      // never run for one order at once; a lease the store cannot record fails
+      // closed (nothing is charged).
+      const payLeased = await store.claimOrderLease(id, PAY_LEASE, CARD_RUN_LEASE_MS, at, runOwner).catch(() => false);
+      const leased = payLeased && await store.claimCardRun(developer.id, id, CARD_RUN_LEASE_MS, at, runOwner).catch(() => false);
       if (!leased) {
+        if (payLeased) await store.releaseOrderLease(id, PAY_LEASE, runOwner).catch(() => undefined);
         send(response, 200, {
           order_id: id,
           ...(running ?? { status: 'paying', started_at: at }),
@@ -5621,6 +5638,7 @@ export function createApiServer(options: ApiOptions) {
         const until = now() + CARD_RUN_LEASE_MS;
         paying.lease_until = until;
         void store.renewCardRun(developer.id, id, CARD_RUN_LEASE_MS, now(), runOwner).catch(() => undefined);
+        void store.renewOrderLease(id, PAY_LEASE, CARD_RUN_LEASE_MS, now(), runOwner).catch(() => undefined);
       }, CARD_RUN_LEASE_MS / 3);
       renewTimer.unref?.();
       void (async () => {
@@ -5848,6 +5866,7 @@ export function createApiServer(options: ApiOptions) {
           });
         } finally {
           clearInterval(renewTimer);
+          await store.releaseOrderLease(id, PAY_LEASE, runOwner).catch(() => undefined);
         }
       })();
       send(response, 200, {
@@ -6050,7 +6069,9 @@ export function createApiServer(options: ApiOptions) {
         // is renewed while this process is alive and released when the call
         // answers, so a retry after a crash waits out the lease at most.
         const vaultOwner = randomUUID();
-        const vaultLeased = await store.claimOrderLease(id, 'pay_vault', VAULT_RUN_LEASE_MS, at, vaultOwner).catch(() => true);
+        // A lease that cannot be recorded fails closed: no checkout is placed or
+        // charged on a claim the store could not confirm.
+        const vaultLeased = await store.claimOrderLease(id, PAY_LEASE, VAULT_RUN_LEASE_MS, at, vaultOwner).catch(() => false);
         if (!vaultLeased) {
           send(response, 200, {
             order_id: id,
@@ -6060,7 +6081,7 @@ export function createApiServer(options: ApiOptions) {
           return;
         }
         const vaultRenew = setInterval(() => {
-          void store.renewOrderLease(id, 'pay_vault', VAULT_RUN_LEASE_MS, now(), vaultOwner).catch(() => undefined);
+          void store.renewOrderLease(id, PAY_LEASE, VAULT_RUN_LEASE_MS, now(), vaultOwner).catch(() => undefined);
         }, VAULT_RUN_LEASE_MS / 3);
         vaultRenew.unref?.();
         if (!retrying) await rememberVaultPayment(developer.id, id, entry);
@@ -6346,7 +6367,7 @@ export function createApiServer(options: ApiOptions) {
           throw error;
         } finally {
           clearInterval(vaultRenew);
-          await store.releaseOrderLease(id, 'pay_vault', vaultOwner).catch(() => undefined);
+          await store.releaseOrderLease(id, PAY_LEASE, vaultOwner).catch(() => undefined);
         }
       }
       const checkouts = options.vaultCheckouts ?? null;

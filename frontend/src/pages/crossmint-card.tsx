@@ -1,4 +1,3 @@
-import { startRegistration } from "@simplewebauthn/browser";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CrossmintPaymentMethodManagement,
@@ -18,8 +17,8 @@ import { explainVault } from "@/lib/crossmint";
  * The card is typed into the vault's own form and never reaches our server:
  * what comes back is a payment method id, which the server registers for Order
  * Intents as the card's owner and files against the person. The passkey comes
- * first: it is what approves every charge, so the page creates it before a card
- * is saved and a card without one is never treated as ready to pay.
+ * first: it is what approves every charge, and it is created from the passkey
+ * link Bailey sends, never from this page — a card without one is not ready.
  */
 type Stage = "loading" | "closed" | "passkey" | "cards" | "done";
 
@@ -136,7 +135,6 @@ export function CrossmintCardPage() {
   const [ready, setReady] = useState(false);
   const [complete, setComplete] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [enrolling, setEnrolling] = useState(false);
   const [adding, setAdding] = useState(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
@@ -239,53 +237,6 @@ export function CrossmintCardPage() {
     );
     target?.focus();
   }, [menuFor, confirming]);
-
-  const createPasskey = useCallback(async () => {
-    setEnrolling(true);
-    setProblem(null);
-    try {
-      const asked = await fetch("/crossmint/passkey/options", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ u: link.u, until: link.until, sig: link.sig }),
-      });
-      const body = (await asked.json().catch(() => ({}))) as {
-        challengeId?: string;
-        options?: never;
-        enrolled?: boolean;
-        message?: string;
-      };
-      if (!asked.ok) {
-        setProblem(body.message ?? "The passkey setup could not start.");
-        return;
-      }
-      if (body.enrolled === true) {
-        setStage("cards");
-        return;
-      }
-      if (!body.challengeId || !body.options) {
-        setProblem(body.message ?? "The passkey setup could not start.");
-        return;
-      }
-      const response = await startRegistration({ optionsJSON: body.options });
-      const verified = await fetch("/crossmint/passkey/verify", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ u: link.u, until: link.until, sig: link.sig, challenge_id: body.challengeId, response }),
-      });
-      const answer = (await verified.json().catch(() => ({}))) as { enrolled?: boolean; message?: string };
-      if (!verified.ok || answer.enrolled !== true) {
-        setProblem(answer.message ?? "The passkey could not be saved.");
-        return;
-      }
-      setStage("cards");
-    } catch (error) {
-      const dismissed = error instanceof Error && error.name === "NotAllowedError";
-      setProblem(dismissed ? "The passkey prompt was dismissed." : "The passkey could not be created.");
-    } finally {
-      setEnrolling(false);
-    }
-  }, [link.u, link.until, link.sig]);
 
   const store = useCallback(
     async (paymentMethod: CrossmintPaymentMethod) => {
@@ -433,19 +384,23 @@ export function CrossmintCardPage() {
       ) : null}
       {stage === "passkey" ? (
         <FlowCard
-          title="Create your passkey"
-          lede="Create a passkey with your fingerprint, Face ID or screen lock. It is what approves every payment with your card — no password needed, and it stays on this device."
+          title="Create your passkey first"
+          lede="A passkey with your fingerprint, Face ID or screen lock is what approves every payment with your card — no password needed, and it stays on this device. It is created from the passkey link Bailey sent you in chat."
         >
           {problem ? <FlowProblem>{problem}</FlowProblem> : null}
           {otherDomains.length > 0 ? (
             <p className="flow-help">
-              You have a passkey on {otherDomains.join(", ")}. A passkey only works on the address it was made on, so create one here to
-              save a card.
+              You have a passkey on {otherDomains.join(", ")}. A passkey only works on the address it was made on: open your passkey link
+              on this address to create one here, then open this card page again.
             </p>
           ) : null}
+          <p className="flow-help">
+            Open the passkey link from your chat with Bailey, create your passkey on this address, then come back to this card page to save
+            a card. Ask Bailey for a fresh passkey link if you no longer have one.
+          </p>
           <div className="flow-buttons">
-            <FlowButton onClick={() => void createPasskey()} busy={enrolling}>
-              Create your passkey
+            <FlowButton variant="quiet" onClick={() => window.close()}>
+              Close this page
             </FlowButton>
           </div>
         </FlowCard>

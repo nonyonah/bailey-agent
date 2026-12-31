@@ -619,8 +619,8 @@ export class CrossmintVault implements CardVault {
   readonly #intents = new Map<string, string>();
   /** Intents an order passkey approval let charge from the encrypted-card rail, until that consent expires. */
   readonly #approvedFallback = new Map<string, number>();
-  /** Consent nonces already spent on an allowance, until they expire. */
-  readonly #spentNonces = new Map<string, number>();
+  /** Consent nonces already spent, and the intent each was spent on, until they expire. */
+  readonly #spentNonces = new Map<string, { readonly until: number; readonly intentId: string }>();
   /** The order, terms and person each intent was prepared for, so a consent must match them. */
   readonly #bindings = new Map<string, { readonly orderId: string; readonly termsHash: string; readonly userRefHash: string }>();
   /** The total each intent was minted for, so a charge is only "paid" when it covers it. */
@@ -652,9 +652,9 @@ export class CrossmintVault implements CardVault {
     expected: { readonly total: Money; readonly orderId: string; readonly termsHash: string; readonly userRefHash: string },
   ): { ok: boolean; expiresAt: number } {
     if (consent === undefined) return { ok: false, expiresAt: 0 };
-    const spentUntil = this.#spentNonces.get(consent.nonce);
-    if (spentUntil !== undefined) {
-      if (spentUntil > this.#now()) return { ok: false, expiresAt: 0 };
+    const spent = this.#spentNonces.get(consent.nonce);
+    if (spent !== undefined) {
+      if (spent.until > this.#now()) return { ok: false, expiresAt: 0 };
       this.#spentNonces.delete(consent.nonce);
     }
     const verdict = verifyCardConsent({
@@ -679,13 +679,25 @@ export class CrossmintVault implements CardVault {
     return { orderId: purchase.orderId, termsHash: purchase.termsHash, userRefHash };
   }
 
-  /** Spend a consent once: the same token never skips verification for a second allowance. */
-  #spendConsent(consent: CardConsent): void {
-    this.#spentNonces.set(consent.nonce, consent.expires_at);
+  /**
+   * Spend a consent once: the same token never skips verification for a second
+   * allowance, whichever path accepted it. The intent it was spent on is kept so
+   * the same request re-presenting it for that same intent stays idempotent.
+   */
+  #spendConsent(consent: CardConsent, intentId: string): void {
+    this.#spentNonces.set(consent.nonce, { until: consent.expires_at, intentId });
     if (this.#spentNonces.size > 1000) {
       const at = this.#now();
-      for (const [nonce, until] of this.#spentNonces) if (until <= at) this.#spentNonces.delete(nonce);
+      for (const [nonce, spent] of this.#spentNonces) if (spent.until <= at) this.#spentNonces.delete(nonce);
     }
+  }
+
+  /** Whether this token was already spent on this exact intent and still stands. */
+  #spentOn(consent: CardConsent | undefined, intentId: string): number | null {
+    if (consent === undefined) return null;
+    const spent = this.#spentNonces.get(consent.nonce);
+    if (spent === undefined || spent.intentId !== intentId || spent.until <= this.#now()) return null;
+    return spent.until;
   }
 
   #rememberBinding(orderIntentId: string, binding: { orderId: string; termsHash: string; userRefHash: string }): void {
@@ -836,8 +848,17 @@ export class CrossmintVault implements CardVault {
     if (binding !== null) this.#rememberBinding(input.orderIntentId, binding);
     else this.#bindings.delete(input.orderIntentId);
     const verdict = binding === null ? { ok: false, expiresAt: 0 } : this.#consentVerdict(input.cardConsent, { total: input.expected, ...binding });
-    if (verdict.ok) this.#rememberFallback(input.orderIntentId, verdict.expiresAt);
-    else this.#approvedFallback.delete(input.orderIntentId);
+    if (verdict.ok && input.cardConsent !== undefined) {
+      // Adopting an intent under a consent spends it on that intent.
+      this.#spendConsent(input.cardConsent, input.orderIntentId);
+      this.#rememberFallback(input.orderIntentId, verdict.expiresAt);
+    } else {
+      // The same token already spent on this same intent keeps the grant it
+      // made; anything else lapses the fallback.
+      const granted = this.#spentOn(input.cardConsent, input.orderIntentId);
+      if (granted !== null) this.#rememberFallback(input.orderIntentId, granted);
+      else this.#approvedFallback.delete(input.orderIntentId);
+    }
     if (input.idempotencyKey) {
       this.#intents.set(input.idempotencyKey, input.orderIntentId);
       if (this.#intents.size > 500) {
@@ -865,6 +886,9 @@ export class CrossmintVault implements CardVault {
     const verdict = total !== null && orderId !== undefined && termsHash !== undefined && userRefHash !== undefined
       ? this.#consentVerdict(consent, { total, orderId, termsHash, userRefHash })
       : { ok: false, expiresAt: 0 };
+    // Accepting the consent to approve this intent spends it on that intent: the
+    // same token can never approve another one.
+    if (verdict.ok && consent !== undefined) this.#spendConsent(consent, intent.orderIntentId);
     const approved = verdict.ok || this.#fallbackLive(intent.orderIntentId);
     return cardRailReady(intent, { passkeyApproved: approved, encryptedCard: this.#privateKey !== null });
   }
@@ -887,11 +911,12 @@ export class CrossmintVault implements CardVault {
       ? { passkeyApproved: true, encryptedCard: true }
       : { passkeyApproved: verdict.ok && this.#privateKey !== null, encryptedCard: this.#privateKey !== null });
     if (rail !== null) {
-      if (!checkout && rail.rail === 'encrypted-card' && pending && verdict.ok && consent !== undefined) {
-        // The consent is spent on this one allowance and its fallback lapses
-        // when the token would: it never stands in for a later charge.
-        this.#spendConsent(consent);
-        this.#rememberFallback(intent.orderIntentId, verdict.expiresAt);
+      if (!checkout && verdict.ok && consent !== undefined) {
+        // Any use of the consent spends it on this one allowance, whichever rail
+        // it approved; its fallback lapses when the token would, so it never
+        // stands in for a later charge.
+        this.#spendConsent(consent, intent.orderIntentId);
+        if (rail.rail === 'encrypted-card' && pending) this.#rememberFallback(intent.orderIntentId, verdict.expiresAt);
       }
       return { transactionId: intent.orderIntentId, nextAction: 'payment_ready' };
     }

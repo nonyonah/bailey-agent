@@ -1,4 +1,4 @@
-import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
+import { startAuthentication } from "@simplewebauthn/browser";
 import { useCallback, useEffect, useState } from "react";
 import {
   FlowButton,
@@ -107,52 +107,41 @@ export function GrantApprovePage() {
     };
   }, [query]);
 
-  const passkey = useCallback(
-    async (kind: "register" | "approve") => {
-      setStage("working");
-      setProblem(null);
-      try {
-        const asked = await fetch("/approve/grant/passkey/options", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ kind, ...linkParams(query) }),
-        });
-        const body = (await asked.json()) as { challengeId?: string; options?: never; message?: string };
-        if (!asked.ok || !body.challengeId || !body.options) {
-          setProblem(body.message ?? "The passkey request could not start.");
-          setStage(kind === "register" ? "need-passkey" : "ready");
-          return;
-        }
-        const response =
-          kind === "register"
-            ? await startRegistration({ optionsJSON: body.options })
-            : await startAuthentication({ optionsJSON: body.options });
-        const verified = await fetch("/approve/grant/passkey/verify", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ kind, challenge_id: body.challengeId, response, ...linkParams(query) }),
-        });
-        const answer = (await verified.json()) as { enrolled?: boolean; approved?: boolean; grant?: GrantView; message?: string };
-        if (!verified.ok) {
-          setProblem(answer.message ?? "That did not go through.");
-          setStage(kind === "register" ? "need-passkey" : "ready");
-          return;
-        }
-        if (kind === "register") {
-          setData((current) => (current ? { ...current, enrolled: true } : current));
-          setStage("ready");
-          return;
-        }
-        if (answer.grant) setData((current) => (current ? { ...current, grant: answer.grant as GrantView } : current));
-        setStage("approved");
-      } catch (error) {
-        const dismissed = error instanceof Error && error.name === "NotAllowedError";
-        setProblem(dismissed ? "The passkey prompt was dismissed." : "The passkey could not be used.");
-        setStage(kind === "register" ? "need-passkey" : "ready");
+  const passkey = useCallback(async () => {
+    setStage("working");
+    setProblem(null);
+    try {
+      const asked = await fetch("/approve/grant/passkey/options", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "approve", ...linkParams(query) }),
+      });
+      const body = (await asked.json()) as { challengeId?: string; options?: never; message?: string };
+      if (!asked.ok || !body.challengeId || !body.options) {
+        setProblem(body.message ?? "The passkey request could not start.");
+        setStage("ready");
+        return;
       }
-    },
-    [query],
-  );
+      const response = await startAuthentication({ optionsJSON: body.options });
+      const verified = await fetch("/approve/grant/passkey/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "approve", challenge_id: body.challengeId, response, ...linkParams(query) }),
+      });
+      const answer = (await verified.json()) as { enrolled?: boolean; approved?: boolean; grant?: GrantView; message?: string };
+      if (!verified.ok) {
+        setProblem(answer.message ?? "That did not go through.");
+        setStage("ready");
+        return;
+      }
+      if (answer.grant) setData((current) => (current ? { ...current, grant: answer.grant as GrantView } : current));
+      setStage("approved");
+    } catch (error) {
+      const dismissed = error instanceof Error && error.name === "NotAllowedError";
+      setProblem(dismissed ? "The passkey prompt was dismissed." : "The passkey could not be used.");
+      setStage("ready");
+    }
+  }, [query]);
 
   const grant = data?.grant ?? null;
   const closeable = !["approved", "working", "loading", "closed", "cancelled"].includes(stage);
@@ -164,19 +153,26 @@ export function GrantApprovePage() {
       {stage === "closed" ? <FlowCard title="This link is closed" lede={problem ?? "Open a fresh link from your assistant."} /> : null}
 
       {stage === "need-passkey" && grant ? (
-        <FlowCard title="Create your passkey" lede="Create a passkey with your fingerprint, Face ID or screen lock. It is what approves this — no password needed.">
+        <FlowCard
+          title="Create your passkey first"
+          lede="A passkey with your fingerprint, Face ID or screen lock is what approves this — no password needed. It is created from the passkey link Bailey sent you in chat."
+        >
           {problem ? <FlowProblem>{problem}</FlowProblem> : null}
           {(data?.passkeys ?? []).some((entry) => !entry.current) ? (
             <p className="flow-help">
               You have a passkey on {(data?.passkeys ?? []).filter((entry) => !entry.current).map((entry) => entry.domain).join(", ")}. A
-              passkey only works on the address it was made on, so create one here to approve this.
+              passkey only works on the address it was made on: open your passkey link on this address to create one here, then open this
+              link again.
             </p>
           ) : null}
           <GrantPanel grant={grant} />
+          <p className="flow-help">
+            Open the passkey link from your chat with Bailey, create your passkey on this address, then come back to this link to allow
+            repeat buys. Ask Bailey for a fresh passkey link if you no longer have one.
+          </p>
           <FlowButtons>
-            <FlowButton onClick={() => void passkey("register")}>Create your passkey</FlowButton>
-            <FlowButton variant="quiet" onClick={() => setStage("ready")}>
-              Maybe later
+            <FlowButton variant="quiet" onClick={() => window.close()}>
+              Close this page
             </FlowButton>
           </FlowButtons>
         </FlowCard>
@@ -189,12 +185,14 @@ export function GrantApprovePage() {
         >
           {problem ? <FlowProblem>{problem}</FlowProblem> : null}
           <GrantPanel grant={grant} />
+          {data?.enrolled ? null : (
+            <p className="flow-help">
+              This address has no passkey yet. Open your passkey link from Bailey on this address to create one, then open this link again
+              to allow repeat buys.
+            </p>
+          )}
           <FlowButtons>
-            {data?.enrolled ? (
-              <FlowButton onClick={() => void passkey("approve")}>Allow repeat buys</FlowButton>
-            ) : (
-              <FlowButton onClick={() => void passkey("register")}>Create your passkey</FlowButton>
-            )}
+            {data?.enrolled ? <FlowButton onClick={() => void passkey()}>Allow repeat buys</FlowButton> : null}
             <FlowButton variant="danger" onClick={() => setStage("cancelled")}>
               Cancel
             </FlowButton>

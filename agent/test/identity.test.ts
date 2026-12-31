@@ -212,6 +212,31 @@ describe('who a WhatsApp number is', () => {
     }
   });
 
+  it('never joins a number whose digits are only the tail of a longer number', async () => {
+    const clerk = await fakeClerk();
+    try {
+      // A stranger's alias ends with the same digits as this number.
+      await store.linkIdentity('photon:imessage:+12348012345693', 'user_stranger', 500);
+      assert.equal(await store.identityByPhone('2348012345693'), null, 'a suffix is not the same number');
+      assert.deepEqual(await store.phoneAliases('2348012345693'), []);
+      assert.equal(await store.mergePhoneAliases('2348012345693', 'user_other'), 0, 'nothing is re-pointed by a suffix');
+      assert.equal(await store.identity('photon:imessage:+12348012345693'), 'user_stranger');
+      const people = new People({ store, clerk: new ClerkPeople({ secretKey: 'sk_test_abc', apiBase: clerk.apiBase }) });
+      const userRef = await people.ensure('2348012345693', 1000);
+      assert.notEqual(userRef, 'user_stranger', 'the stranger’s account is not joined');
+      assert.equal(clerk.calls.filter((call) => call.method === 'POST').length, 1, 'the number gets its own account');
+      assert.equal(await store.identity('photon:imessage:+12348012345693'), 'user_stranger', 'the stranger’s alias stays where it was');
+      // The exact number still matches however it was written.
+      assert.equal(await store.identityByPhone('2348012345693'), userRef);
+      assert.deepEqual(
+        (await store.phoneAliases('2348012345693')).map((entry) => entry.waId).sort(),
+        ['2348012345693', 'tel:+2348012345693'].sort(),
+      );
+    } finally {
+      await clerk.close();
+    }
+  });
+
   it('files a Photon person under their channel alias, with the phone number when the handle is one', async () => {
     const clerk = await fakeClerk();
     try {

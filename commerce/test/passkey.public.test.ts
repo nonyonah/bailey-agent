@@ -171,6 +171,9 @@ describe('one public base URL for approval links, passkey domain and card page',
       publicUrl: PUBLIC_ORIGIN,
       caps: () => caps,
       vault,
+      // The passkey page's own routes sit with the stocks routes; this test
+      // only uses the passkey link and its ceremonies.
+      stocks: {} as never,
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -214,7 +217,7 @@ describe('one public base URL for approval links, passkey domain and card page',
     assert.equal(account.approval_url, undefined);
   });
 
-  it('refuses a passkey sign-in when none exists, registers one on first use, then approves and pays the order', async () => {
+  it('refuses a passkey sign-in when none exists, enrols only from the passkey link, then approves and pays the order', async () => {
     const created = await cinemaOrder('card', 'cinema-card-register', ORDER_REF);
     const orderId = String(created.order_id);
     const params = linkParams(String(created.approval_url));
@@ -226,17 +229,26 @@ describe('one public base URL for approval links, passkey domain and card page',
     assert.match(String(signIn.body.message), /no passkey yet/i);
     assert.match(String(signIn.body.message), /create your passkey/i);
 
-    // First use: the page creates the passkey on the public domain.
-    const asked = await call('/approve/order/passkey/options', { kind: 'register', ...params });
+    // The order link is not the passkey link: it cannot enrol the first passkey.
+    const byOrder = await call('/approve/order/passkey/options', { kind: 'register', ...params });
+    assert.equal(byOrder.status, 403, JSON.stringify(byOrder.body));
+    assert.equal(byOrder.body.error, 'forbidden');
+    assert.match(String(byOrder.body.message), /passkey link/i);
+
+    // First use: the passkey link creates the passkey on the public domain.
+    const link = await call(`/v1/passkeys/link?user_ref=${encodeURIComponent(ORDER_REF)}`);
+    assert.equal(link.status, 200, JSON.stringify(link.body));
+    const passkeyParams = linkParams(String(link.body.url));
+    const asked = await call('/approve/passkey/options', { kind: 'register', ...passkeyParams });
     assert.equal(asked.status, 200, JSON.stringify(asked.body));
     const options = asked.body.options as { challenge: string; rp: { id: string; name: string } };
     assert.equal(options.rp.id, PUBLIC_HOST, 'the passkey rpID comes from PUBLIC_BASE_URL');
     const made = registerPasskey({ challenge: options.challenge, origin: PUBLIC_ORIGIN, rpID: PUBLIC_HOST });
-    const verified = await call('/approve/order/passkey/verify', {
+    const verified = await call('/approve/passkey/verify', {
       kind: 'register',
       challenge_id: asked.body.challengeId,
       response: made.response,
-      ...params,
+      ...passkeyParams,
     });
     assert.equal(verified.status, 201, JSON.stringify(verified.body));
     assert.equal(verified.body.enrolled, true);
@@ -247,10 +259,15 @@ describe('one public base URL for approval links, passkey domain and card page',
     assert.equal(pageBody.enrolled, true, 'the new passkey is recorded against the person');
     assert.equal(typeof pageBody.enrolled_at, 'number');
 
-    // A second registration is refused: the person already has their passkey.
+    // The order link can never register a passkey, and a fresh passkey link is
+    // refused too once the person already has one on this address.
     const again = await call('/approve/order/passkey/options', { kind: 'register', ...params });
-    assert.equal(again.status, 409, JSON.stringify(again.body));
-    assert.equal(again.body.error, 'conflict');
+    assert.equal(again.status, 403, JSON.stringify(again.body));
+    assert.equal(again.body.error, 'forbidden');
+    const freshLink = linkParams(String((await call(`/v1/passkeys/link?user_ref=${encodeURIComponent(ORDER_REF)}`)).body.url));
+    const second = await call('/approve/passkey/options', { kind: 'register', ...freshLink });
+    assert.equal(second.status, 409, JSON.stringify(second.body));
+    assert.equal(second.body.error, 'conflict');
 
     // Now the person can approve this exact order with the passkey they just made.
     const approveOptions = await call('/approve/order/passkey/options', { kind: 'approve', ...params });
@@ -289,7 +306,7 @@ describe('one public base URL for approval links, passkey domain and card page',
     assert.equal((await db.order(developerId, orderId)).status, 'placed');
   });
 
-  it('creates the passkey on the card page before a card is saved, and marks the card ready only then', async () => {
+  it('will not create a passkey on the card page, and marks the card ready only once the passkey exists from the passkey link', async () => {
     const card = await call(`/v1/vault/card?user_ref=${encodeURIComponent(CARD_REF)}`);
     assert.equal(card.status, 200, JSON.stringify(card.body));
     assert.equal(card.body.linked, false);
@@ -319,15 +336,25 @@ describe('one public base URL for approval links, passkey domain and card page',
     assert.match(String(refused.body.message), /passkey/i);
     assert.equal(registeredCards.length, 0, 'nothing was registered with the vault');
 
-    // The card page registers the passkey on the public domain first.
+    // The card link is not the passkey link: the card page cannot enrol a passkey.
     const asked = await call('/crossmint/passkey/options', params);
-    assert.equal(asked.status, 200, JSON.stringify(asked.body));
-    const options = asked.body.options as { challenge: string; rp: { id: string } };
+    assert.equal(asked.status, 403, JSON.stringify(asked.body));
+    assert.equal(asked.body.error, 'forbidden');
+    assert.match(String(asked.body.message), /passkey link/i);
+
+    // The passkey link creates the passkey on the public domain.
+    const passkeyLink = await call(`/v1/passkeys/link?user_ref=${encodeURIComponent(CARD_REF)}`);
+    assert.equal(passkeyLink.status, 200, JSON.stringify(passkeyLink.body));
+    const passkeyParams = linkParams(String(passkeyLink.body.url));
+    const passkeyAsked = await call('/approve/passkey/options', { kind: 'register', ...passkeyParams });
+    assert.equal(passkeyAsked.status, 200, JSON.stringify(passkeyAsked.body));
+    const options = passkeyAsked.body.options as { challenge: string; rp: { id: string } };
     assert.equal(options.rp.id, PUBLIC_HOST);
     const made = registerPasskey({ challenge: options.challenge, origin: PUBLIC_ORIGIN, rpID: PUBLIC_HOST });
-    const verified = await call('/crossmint/passkey/verify', {
-      ...params,
-      challenge_id: asked.body.challengeId,
+    const verified = await call('/approve/passkey/verify', {
+      kind: 'register',
+      ...passkeyParams,
+      challenge_id: passkeyAsked.body.challengeId,
       response: made.response,
     });
     assert.equal(verified.status, 201, JSON.stringify(verified.body));

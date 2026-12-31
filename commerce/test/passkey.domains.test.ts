@@ -139,13 +139,17 @@ function linkParams(url: string): Record<string, string> {
   return Object.fromEntries(new URL(url).searchParams);
 }
 
-async function enroll(host: string, params: Record<string, string>, origin: string, rpID: string): Promise<TestPasskey> {
-  const asked = await call(host, '/approve/order/passkey/options', { kind: 'register', ...params });
+async function enroll(host: string, userRef: string, origin: string, rpID: string): Promise<TestPasskey> {
+  // A passkey is created from the passkey management link, never from an order link.
+  const link = await call(host, `/v1/passkeys/link?user_ref=${encodeURIComponent(userRef)}`);
+  assert.equal(link.status, 200, JSON.stringify(link.body));
+  const params = linkParams(String(link.body.url));
+  const asked = await call(host, '/approve/passkey/options', { kind: 'register', ...params });
   assert.equal(asked.status, 200, JSON.stringify(asked.body));
   const options = asked.body.options as { challenge: string; rp: { id: string } };
   assert.equal(options.rp.id, rpID, 'the passkey is made for the address the page is on');
   const made = registerPasskey({ challenge: options.challenge, origin, rpID });
-  const verified = await call(host, '/approve/order/passkey/verify', {
+  const verified = await call(host, '/approve/passkey/verify', {
     kind: 'register',
     challenge_id: asked.body.challengeId,
     response: made.response,
@@ -212,8 +216,18 @@ describe('a passkey is made for one site and kept beside the other', () => {
     assert.equal(before.body.enrolled, false);
     assert.deepEqual(before.body.passkeys, []);
 
-    // The person makes their passkey on the public domain.
-    const publicPasskey = await enroll(PUBLIC_HOST, params, PUBLIC_ORIGIN, PUBLIC_HOST);
+    // The order link is not the passkey link: it cannot enrol the first passkey.
+    const byOrder = await call(PUBLIC_HOST, '/approve/order/passkey/options', { kind: 'register', ...params });
+    assert.equal(byOrder.status, 403, JSON.stringify(byOrder.body));
+    assert.equal(byOrder.body.error, 'forbidden');
+    assert.equal(
+      (await call(PUBLIC_HOST, `/approve/order/data?${new URLSearchParams(params).toString()}`)).body.enrolled,
+      false,
+      'nothing was enrolled from the order link',
+    );
+
+    // The person makes their passkey on the public domain from their passkey link.
+    const publicPasskey = await enroll(PUBLIC_HOST, USER_REF, PUBLIC_ORIGIN, PUBLIC_HOST);
     const afterPublic = await call(PUBLIC_HOST, `/approve/order/data?${new URLSearchParams(params).toString()}`);
     assert.equal(afterPublic.body.enrolled, true, 'enrolled on the site the passkey was made on');
     assert.deepEqual(afterPublic.body.passkeys.map((entry: { domain: string; current: boolean }) => [entry.domain, entry.current]), [[PUBLIC_HOST, true]]);
@@ -236,7 +250,7 @@ describe('a passkey is made for one site and kept beside the other', () => {
     assert.match(String(refused.body.message), /no passkey yet/i);
 
     // A second passkey is made on the Railway host and kept beside the first.
-    const railwayPasskey = await enroll(RAILWAY_HOST, params, RAILWAY_ORIGIN, RAILWAY_HOST);
+    const railwayPasskey = await enroll(RAILWAY_HOST, USER_REF, RAILWAY_ORIGIN, RAILWAY_HOST);
     const both = await call(RAILWAY_HOST, `/approve/order/data?${new URLSearchParams(params).toString()}`);
     assert.equal(both.body.enrolled, true, 'now enrolled on the Railway host');
     assert.deepEqual(
@@ -244,10 +258,15 @@ describe('a passkey is made for one site and kept beside the other', () => {
       [[PUBLIC_HOST, false], [RAILWAY_HOST, true]],
     );
 
-    // A third passkey on a site that already has one is refused; the other stays.
+    // The order link can never enrol a passkey; a fresh passkey link on a site
+    // that already has one is refused too, and the passkey there stays.
     const again = await call(RAILWAY_HOST, '/approve/order/passkey/options', { kind: 'register', ...params });
-    assert.equal(again.status, 409, JSON.stringify(again.body));
-    assert.equal(again.body.error, 'conflict');
+    assert.equal(again.status, 403, JSON.stringify(again.body));
+    assert.equal(again.body.error, 'forbidden');
+    const railwayLink = await call(RAILWAY_HOST, `/v1/passkeys/link?user_ref=${encodeURIComponent(USER_REF)}`);
+    const secondOnSameSite = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...linkParams(String(railwayLink.body.url)) });
+    assert.equal(secondOnSameSite.status, 409, JSON.stringify(secondOnSameSite.body));
+    assert.equal(secondOnSameSite.body.error, 'conflict');
 
     // The order is approved on the Railway host with the passkey made there.
     const approved = await approve(RAILWAY_HOST, params, railwayPasskey, RAILWAY_ORIGIN, RAILWAY_HOST);
@@ -456,7 +475,8 @@ describe('a passkey is made for one site and kept beside the other', () => {
     assert.equal(notPasskey.status, 403, JSON.stringify(notPasskey.body));
     assert.equal(notPasskey.body.error, 'forbidden');
     const stillSpent = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...paymentParams });
-    assert.equal(stillSpent.status, 409, 'a payment link authorized nothing');
+    assert.equal(stillSpent.status, 403, 'a payment link can never enrol a passkey');
+    assert.equal(stillSpent.body.error, 'forbidden');
 
     // A fresh passkey link authorizes one more replacement.
     const freshParams = linkParams(passkeyLink({
@@ -510,8 +530,8 @@ describe('a passkey is made for one site and kept beside the other', () => {
       terms: { chain: 'base', asset: 'usdc', to: `0x${'2'.repeat(40)}`, amount: '2.00' },
     }).url);
     const byPayment = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...paymentParams });
-    assert.equal(byPayment.status, 409, JSON.stringify(byPayment.body));
-    assert.equal(byPayment.body.error, 'conflict');
+    assert.equal(byPayment.status, 403, JSON.stringify(byPayment.body));
+    assert.equal(byPayment.body.error, 'forbidden');
 
     // A different passkey link cannot spend the authorization this link armed.
     const otherParams = linkParams(passkeyLink({
@@ -525,7 +545,7 @@ describe('a passkey is made for one site and kept beside the other', () => {
     assert.equal(byOther.body.error, 'conflict');
 
     // The challenge is bound to the link that asked for it: a challenge minted
-    // for the passkey link cannot be verified with another link's signature.
+    // for the passkey link cannot be verified with another passkey link's signature.
     const sameLink = await call(RAILWAY_HOST, '/approve/passkey/options', { kind: 'register', ...passkeyParams });
     assert.equal(sameLink.status, 200, JSON.stringify(sameLink.body));
     const replacement = registerPasskey({ challenge: (sameLink.body.options as { challenge: string }).challenge, origin: RAILWAY_ORIGIN, rpID: RAILWAY_HOST });
@@ -533,7 +553,7 @@ describe('a passkey is made for one site and kept beside the other', () => {
       kind: 'register',
       challenge_id: sameLink.body.challengeId,
       response: replacement.response,
-      ...paymentParams,
+      ...otherParams,
     });
     assert.equal(crossed.status, 409, JSON.stringify(crossed.body));
     assert.equal(crossed.body.error, 'approval_required');

@@ -646,6 +646,15 @@ export class Store {
 
   async #init(): Promise<void> {
     await this.#db.exec(SCHEMA);
+    // The approval terms column is added once. Rows approved before it existed
+    // carry the terms they were approved for from that one backfill; once the
+    // column exists a NULL in it is a deliberate fail-closed clear (a total
+    // changed with no new terms to bind it) and is never refilled, or a restart
+    // would revive an approval that was cleared.
+    const approvalTermsKnown = (await this.#db.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name='orders' AND column_name='approval_terms_hash'`,
+    )).length > 0;
     // Additive only: a column a newer build needs on a database an older one made.
     await this.#db.exec(`
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment TEXT;
@@ -662,7 +671,6 @@ export class Store {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS vault_payment TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS card_intent TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS approval_terms_hash TEXT;
-      UPDATE orders SET approval_terms_hash = terms_hash WHERE approval_challenge IS NOT NULL AND approval_terms_hash IS NULL;
       ALTER TABLE crossmint_cards ADD COLUMN IF NOT EXISTS email TEXT;
       ALTER TABLE crossmint_cards ADD COLUMN IF NOT EXISTS country_code TEXT;
       ALTER TABLE crossmint_payment_methods ADD COLUMN IF NOT EXISTS brand TEXT;
@@ -683,6 +691,12 @@ export class Store {
         SELECT user_ref_hash, payment_method_id, linked_at FROM crossmint_cards
         ON CONFLICT (user_ref_hash, payment_method_id) DO NOTHING;
     `);
+    if (!approvalTermsKnown) {
+      await this.#db.exec(
+        `UPDATE orders SET approval_terms_hash = terms_hash
+          WHERE approval_challenge IS NOT NULL AND approval_verified_at IS NOT NULL AND approval_terms_hash IS NULL`,
+      );
+    }
     // A passkey belongs to one domain now: widen a table made when it was one per person.
     const passkeyKey = await this.#db.query<{ attname: string }>(
       `SELECT a.attname FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)

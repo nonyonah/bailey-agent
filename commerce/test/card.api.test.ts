@@ -36,7 +36,9 @@ const paidAdapter = (): MerchantAdapter => ({
 
 const caps = {
   perOrder: parseMoney('50000.00', 'NGN'),
-  daily: parseMoney('200000.00', 'NGN'),
+  // Every test in this file pays an order in the same store: the daily window
+  // is roomy enough that the cap is not what this file is testing.
+  daily: parseMoney('400000.00', 'NGN'),
   weekly: parseMoney('500000.00', 'NGN'),
   monthly: parseMoney('2000000.00', 'NGN'),
 };
@@ -441,15 +443,15 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(await db.renewCardRun(developerId, orderId, 60_000, t + 91_000, 'owner_a'), false, 'an expired lease cannot be renewed');
     assert.equal(await db.claimCardRun(developerId, orderId, 60_000, t + 91_000, 'owner_b'), true, 'an expired lease may be taken over');
 
-    // Vault runs: one lease per order and kind, released by its owner only.
-    assert.equal(await db.claimOrderLease(orderId, 'pay_vault', 120_000, t, 'v1'), true);
-    assert.equal(await db.claimOrderLease(orderId, 'pay_vault', 120_000, t + 1, 'v2'), false, 'a live vault lease belongs to one instance');
-    assert.equal(await db.renewOrderLease(orderId, 'pay_vault', 120_000, t + 60_000, 'v2'), false, 'another instance cannot renew it');
-    assert.equal(await db.renewOrderLease(orderId, 'pay_vault', 120_000, t + 60_000, 'v1'), true);
-    await db.releaseOrderLease(orderId, 'pay_vault', 'v2');
-    assert.equal(await db.claimOrderLease(orderId, 'pay_vault', 120_000, t + 70_000, 'v2'), false, 'a release by a non-owner frees nothing');
-    await db.releaseOrderLease(orderId, 'pay_vault', 'v1');
-    assert.equal(await db.claimOrderLease(orderId, 'pay_vault', 120_000, t + 70_000, 'v2'), true, 'the owner’s release frees the lease at once');
+    // Paying runs: one lease per order and kind, released by its owner only.
+    assert.equal(await db.claimOrderLease(orderId, 'pay', 120_000, t, 'v1'), true);
+    assert.equal(await db.claimOrderLease(orderId, 'pay', 120_000, t + 1, 'v2'), false, 'a live paying lease belongs to one instance');
+    assert.equal(await db.renewOrderLease(orderId, 'pay', 120_000, t + 60_000, 'v2'), false, 'another instance cannot renew it');
+    assert.equal(await db.renewOrderLease(orderId, 'pay', 120_000, t + 60_000, 'v1'), true);
+    await db.releaseOrderLease(orderId, 'pay', 'v2');
+    assert.equal(await db.claimOrderLease(orderId, 'pay', 120_000, t + 70_000, 'v2'), false, 'a release by a non-owner frees nothing');
+    await db.releaseOrderLease(orderId, 'pay', 'v1');
+    assert.equal(await db.claimOrderLease(orderId, 'pay', 120_000, t + 70_000, 'v2'), true, 'the owner’s release frees the lease at once');
   });
 
   it('leases a vault checkout on the order so a second instance cannot pay it in parallel', async () => {
@@ -463,14 +465,14 @@ describe('paying an approved order with the card vault', async () => {
     };
     await startFresh({ adapter: countingAdapter, vault: vault(true) });
     const orderId = await placedOrder(true);
-    assert.equal(await db.claimOrderLease(orderId, 'pay_vault', 120_000, Date.now(), 'other_instance'), true);
+    assert.equal(await db.claimOrderLease(orderId, 'pay', 120_000, Date.now(), 'other_instance'), true);
     const busy = await payVault(orderId);
     assert.equal(busy.status, 200, JSON.stringify(busy.body));
     assert.equal(busy.body.status, 'pending');
     assert.match(String(busy.body.next_step), /Another instance is paying this order/);
     assert.equal(starts, 0, 'no second checkout was placed while another instance holds the lease');
     // Once the other instance lets go, the same call pays the order and frees the lease.
-    await db.releaseOrderLease(orderId, 'pay_vault', 'other_instance');
+    await db.releaseOrderLease(orderId, 'pay', 'other_instance');
     const paid = await payVault(orderId);
     assert.equal(paid.status, 200, JSON.stringify(paid.body));
     assert.equal(paid.body.status, 'paid');
@@ -478,7 +480,81 @@ describe('paying an approved order with the card vault', async () => {
     const order = await db.order(developerId, orderId);
     assert.equal(order.status, 'placed');
     assert.equal(order.receipt, 'vault:vault_1');
-    assert.equal(await db.claimOrderLease(orderId, 'pay_vault', 120_000, Date.now(), 'second'), true, 'the lease is released when the call answers');
+    assert.equal(await db.claimOrderLease(orderId, 'pay', 120_000, Date.now(), 'second'), true, 'the lease is released when the call answers');
+  });
+
+  it('fails closed on a lease the store cannot record, for both paying routes', async () => {
+    let starts = 0;
+    let runs = 0;
+    const countingAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      startOrder: async () => {
+        starts += 1;
+        return { merchantOrderId: 'vault_lease', url: 'https://www.chowdeck.com/checkout/' };
+      },
+      payByCard: async () => {
+        runs += 1;
+        return { kind: 'paid', transactionId: 'card_lease', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } };
+      },
+    };
+    await startFresh({ adapter: countingAdapter, vault: vault(true) });
+    const original = db.claimOrderLease.bind(db);
+    db.claimOrderLease = async () => {
+      throw new Error('database unavailable');
+    };
+    try {
+      const cardOrder = await placedOrder(true);
+      const card = await payCard(cardOrder);
+      assert.equal(card.status, 200, JSON.stringify(card.body));
+      assert.match(String(card.body.next_step), /Another instance is paying this order with the card right now/);
+      const vaultOrder = await placedOrder(true);
+      const vaultBusy = await payVault(vaultOrder);
+      assert.equal(vaultBusy.status, 200, JSON.stringify(vaultBusy.body));
+      assert.equal(vaultBusy.body.status, 'pending');
+      assert.match(String(vaultBusy.body.next_step), /Another instance is paying this order/);
+      assert.equal(runs, 0, 'no card run started on a lease that could not be recorded');
+      assert.equal(starts, 0, 'no checkout placed on a lease that could not be recorded');
+      // Nothing was charged, so both orders end failed and hold nothing.
+      for (const unpaid of [cardOrder, vaultOrder]) {
+        await db.recordEvent(developerId, unpaid, { type: 'failed', actor: 'merchant' }, { reason: 'the lease could not be recorded; nothing was charged' });
+      }
+    } finally {
+      db.claimOrderLease = original;
+    }
+  });
+
+  it('holds one order lease across pay_card and pay_vault so one order is never paid twice', async () => {
+    let starts = 0;
+    let runs = 0;
+    const countingAdapter: MerchantAdapter = {
+      ...paidAdapter(),
+      startOrder: async () => {
+        starts += 1;
+        return { merchantOrderId: 'vault_shared', url: 'https://www.chowdeck.com/checkout/' };
+      },
+      payByCard: async () => {
+        runs += 1;
+        return { kind: 'paid', transactionId: 'card_shared', injection: { filled: ['number', 'expiry', 'cvc'], expiryCombined: true } };
+      },
+    };
+    await startFresh({ adapter: countingAdapter, vault: vault(true) });
+    const orderId = await placedOrder(true);
+    assert.equal(await db.claimOrderLease(orderId, 'pay', 120_000, Date.now(), 'other_instance'), true);
+    const card = await payCard(orderId);
+    assert.equal(card.status, 200, JSON.stringify(card.body));
+    assert.match(String(card.body.next_step), /Another instance is paying this order with the card right now/);
+    const vaultBusy = await payVault(orderId);
+    assert.equal(vaultBusy.status, 200, JSON.stringify(vaultBusy.body));
+    assert.equal(vaultBusy.body.status, 'pending');
+    assert.match(String(vaultBusy.body.next_step), /Another instance is paying this order/);
+    assert.equal(runs, 0, 'no card run started while the order lease is held elsewhere');
+    assert.equal(starts, 0, 'no vault checkout placed while the order lease is held elsewhere');
+    await db.releaseOrderLease(orderId, 'pay', 'other_instance');
+    const paid = await payVault(orderId);
+    assert.equal(paid.status, 200, JSON.stringify(paid.body));
+    assert.equal(paid.body.status, 'paid');
+    assert.equal(starts, 1);
+    assert.equal(await db.claimOrderLease(orderId, 'pay', 120_000, Date.now(), 'second'), true, 'the lease is released when the call answers');
   });
 
   it('asks for the person’s approval again when the store’s checkout states a new total, never charging the old approval', async () => {
@@ -1145,6 +1221,9 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(storedCard.links_redacted, true);
     assert.equal(storedCard.approval_link, 'crossmint_verify');
     // A fresh process re-mints the link from the marker for its own origin.
+    // The signature is the second the link was minted in, so wait past that
+    // boundary or a same-second re-mint looks like a replay.
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
     await startFresh({ adapter: crossmintAdapter, vault: crossmintVault });
     const read = await readCardPayment(orderId);
     assert.equal(read.status, 200, JSON.stringify(read.body));

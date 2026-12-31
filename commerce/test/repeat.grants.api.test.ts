@@ -201,11 +201,11 @@ describe('repeat-buy grants', () => {
     const refused = await fetch(`${api.base}/approve/grant/data${forged.search}`);
     assert.equal(refused.status, 410);
 
-    // The page can start passkey enrolment on a valid link.
+    // The grant link is not the passkey link: it cannot enrol a passkey.
     const asked = await call('/approve/grant/passkey/options', { kind: 'register', ...Object.fromEntries(link.searchParams) });
-    assert.equal(asked.status, 200, JSON.stringify(asked.body));
-    assert.equal(asked.body.kind, 'register');
-    assert.ok(asked.body.challengeId);
+    assert.equal(asked.status, 403, JSON.stringify(asked.body));
+    assert.equal(asked.body.error, 'forbidden');
+    assert.match(String(asked.body.message), /passkey link/i);
   });
 
   it('covers a repeat order once approved, with no approval link and one run spent', async () => {
