@@ -7267,8 +7267,33 @@ export function createApiServer(options: ApiOptions) {
   return createHttpServer((request, response) => {
     route(request, response).catch((error: unknown) => {
       const failure = asCommerceError(error);
-      if (!response.headersSent) send(response, failure.status, failure.toJSON());
-      else response.destroy();
+      if (!response.headersSent) {
+        // A store that needs a sign-in names Konga's own login page. The person
+        // signs in on Bailey's link, so the session is saved; Konga's page is
+        // only what the browser opens after that.
+        if (failure.code === 'approval_required' && failure.details.login_required === true) {
+          const merchant = failure.details.merchant;
+          const hash = failure.details.user_ref_hash;
+          if ((merchant === 'konga' || merchant === 'jumia') && typeof hash === 'string' && hash !== '') {
+            const city = typeof failure.details.city === 'string' && failure.details.city.trim() !== '' ? failure.details.city.trim().slice(0, 80) : 'Lagos';
+            const device = failure.details.device === 'mobile' ? 'mobile' : 'desktop';
+            const entry = storeSignin.create({
+              merchant,
+              token: randomBytes(16).toString('hex'),
+              userRefHash: hash,
+              city,
+              device,
+              at: now(),
+            });
+            const url = `${options.reviewBaseUrl.replace(/\/$/, '')}/signin/${merchant}/${entry.token}`;
+            failure.details.login_url = url;
+            failure.details.reconnect_url = url;
+            const signin = failure.details.signin;
+            if (signin !== null && typeof signin === 'object') (signin as { open: string }).open = url;
+          }
+        }
+        send(response, failure.status, failure.toJSON());
+      } else response.destroy();
     });
   });
 }

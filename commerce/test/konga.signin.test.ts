@@ -14,6 +14,7 @@ import { AdapterRegistry, type MerchantAdapter, type MerchantContext } from '../
 import { Store } from '../src/core/store.ts';
 import { parseMoney } from '../src/core/money.ts';
 import { createApiServer } from '../src/api/server.ts';
+import { CommerceError } from '../src/core/errors.ts';
 import { webAppAt } from '../src/api/web.ts';
 import type { BrowserProvider, Run, RunContext } from '../src/browser/session.ts';
 import type { Caps } from '../src/core/limits.ts';
@@ -232,6 +233,19 @@ describe('the Konga sign-in link over the API', async () => {
       modes: ['browser'],
       rails: ['card'],
       allowlist: ['konga.com'],
+      async quote(_request: unknown, ctx: MerchantContext) {
+        throw new CommerceError('approval_required', 'Konga keeps a cart only for a signed-in account', {
+          login_required: true,
+          needs: 'signin',
+          merchant: 'konga',
+          user_ref_hash: ctx.userId,
+          city: ctx.city,
+          device: ctx.device,
+          login_url: 'https://www.konga.com/account/login',
+          reconnect_url: 'https://www.konga.com/account/login',
+          signin: { tool: 'bailey_browse', open: 'https://www.konga.com/account/login', then: 'signin', finish: 'signin_finish' },
+        });
+      },
       async signIn(input: Record<string, unknown>, ctx: MerchantContext) {
         calls.push({ input, context: ctx });
         if (input.code === '123456') return { signedIn: true, needsCode: false, resumeUrl: null };
@@ -387,6 +401,20 @@ describe('the Konga sign-in link over the API', async () => {
     } finally {
       delete process.env.JUMIA_ENABLED;
     }
+  });
+
+  it('returns Bailey\'s sign-in link when Konga needs a login, not Konga\'s own page', async () => {
+    const quoted = await post('/v1/quote', {
+      item_id: 'konga:battery-1',
+      user_ref: 'photon:+2348000000099',
+      delivery: { type: 'coordinates', latitude: 6.5, longitude: 7.5 },
+    });
+    assert.equal(quoted.ok, false);
+    const body = (await quoted.json()) as { login_url?: string; reconnect_url?: string; signin?: { open?: string } };
+    assert.match(body.login_url ?? '', /^https:\/\/review\.bailey\.test\/signin\/konga\/[a-f0-9]{32}$/);
+    assert.equal(body.reconnect_url, body.login_url);
+    assert.equal(body.signin?.open, body.login_url);
+    assert.doesNotMatch(body.login_url ?? '', /konga\.com/);
   });
 
   it('refuses wrong details and expired links', async () => {
