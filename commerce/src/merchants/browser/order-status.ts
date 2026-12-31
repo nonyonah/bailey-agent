@@ -30,7 +30,7 @@ export interface ObservedOrder {
 }
 
 const PAID = /\bpaid\b|\bpayment (?:was |is )?(?:received|confirmed|complete|completed|successful|successfully|succeeded|success|approved)\b|\btransaction (?:was |is )?(?:successful|successfully|complete|completed|approved)\b|\bfully paid\b|\bpaid in full\b|\bamount paid\b|\bsuccessfully paid\b|\bpaid successfully\b/i;
-const NOT_PAID = /\b(?:not|never|un)[- ]?paid\b|\bpayment (?:was |is |has )?(?:not|never)\b|\bno payment (?:was |has been )?(?:received|made|taken)\b|\bamount due\b|\bbalance due\b|\bamount paid\s*[:#-]?\s*(?:₦|ngn|\$|usd)?\s*0(?:\.00)?\b/i;
+const NOT_PAID = /\b(?:not|never|un)[- ]?paid\b|\bnot yet (?:been )?paid\b|\byet to be paid\b|\bpayment (?:is |still )?pending\b|\bawaiting payment\b|\bpayment (?:was |is |has )?(?:not|never)\b|\bno payment (?:was |has been )?(?:received|made|taken)\b|\bamount due\b|\bbalance due\b|\bamount paid\s*[:#-]?\s*(?:₦|ngn|\$|usd)?\s*0(?:\.00)?\b/i;
 const PLACED = /\border (?:was |is |has been )?(?:received|confirmed|placed|accepted|complete|completed)\b|\bthank you for your order\b|\bwe(?:'ve| have) received your order\b|\bbooking (?:was |is |has been )?(?:confirmed|complete|completed|successful)\b|\breservation (?:was |is |has been )?confirmed\b|\border confirmation\b/i;
 const SHIPPED = /\bshipped\b|\bfulfilled\b|\bdispatched\b|out for delivery|in transit|on the way/i;
 const DELIVERED = /\bdelivered\b/i;
@@ -140,20 +140,22 @@ export async function observeOrderPage(input: {
       // the page's own body says little, and the frame says whether it was paid.
       const body = await run.page.locator('body').innerText().catch(() => '');
       const frames = typeof run.page.frames === 'function' ? run.page.frames() : [];
+      const pageUrl = typeof run.page.url === 'function' ? run.page.url() : input.url;
       const frameTexts: string[] = [];
       for (const frame of frames) {
         const frameUrl = typeof frame.url === 'function' ? frame.url() : '';
-        if (frameUrl !== '') {
-          let frameHost = '';
-          try {
-            frameHost = new URL(frameUrl).hostname;
-          } catch {
-            continue;
-          }
-          // A frame with no host is the page's own (about:blank). Any other
-          // frame is read only when it is this store, not a third-party embed.
-          if (frameHost !== '' && frameHost !== host && !allowlist.includes(frameHost) && siteOf(frameHost) !== site) continue;
+        // The page's own body is already read. A frame with no URL, or a
+        // hostless frame (about:blank), is not trusted: an embed can say "paid"
+        // without being the store.
+        if (frameUrl === '' || frameUrl === pageUrl) continue;
+        let frameHost = '';
+        try {
+          frameHost = new URL(frameUrl).hostname;
+        } catch {
+          continue;
         }
+        if (frameHost === '') continue;
+        if (frameHost !== host && !allowlist.includes(frameHost) && siteOf(frameHost) !== site) continue;
         const text = await frame.locator('body').innerText().catch(() => '');
         if (text.trim() !== '') frameTexts.push(text);
       }

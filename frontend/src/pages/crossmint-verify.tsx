@@ -31,9 +31,9 @@ const railsOf = (intent: OrderIntent | null | undefined): Rail[] => {
   return Array.isArray(rails) ? (rails as Rail[]) : [];
 };
 
-/** Whether the card network's own rail has become active. */
+/** Whether the card network's own rail has become active. spt is the same rail under its other name. */
 const networkApproved = (intent: OrderIntent | null | undefined): boolean =>
-  railsOf(intent).some((rail) => rail.rail === "agentic-token" && rail.status === "active");
+  railsOf(intent).some((rail) => (rail.rail === "agentic-token" || rail.rail === "spt") && rail.status === "active");
 
 const CONFIRM_ATTEMPTS = 20;
 const CONFIRM_DELAY_MS = 1_500;
@@ -50,11 +50,13 @@ export function CrossmintVerifyPage() {
   const [session, setSession] = useState<{ clientKey: string; jwt: string; orderIntent: OrderIntent; jwksUrl?: string } | null>(null);
   const alive = useRef(true);
 
+  const linkOpen = until !== "" && Number.isFinite(Number(until)) && Number(until) * 1000 > Date.now();
+
   const readIntent = useCallback(async (): Promise<OrderIntent | null> => {
     try {
       const response = await fetch(
         `/crossmint/order-intents/${encodeURIComponent(intentId)}?${query}`,
-        { headers: { accept: "application/json" } },
+        { headers: { accept: "application/json" }, signal: AbortSignal.timeout(8_000) },
       );
       const body = (await response.json().catch(() => ({}))) as { order_intent?: OrderIntent };
       return response.ok && body.order_intent ? body.order_intent : null;
@@ -65,8 +67,18 @@ export function CrossmintVerifyPage() {
 
   /** Wait for the card network's own record to show its rail active. */
   const confirm = useCallback(async () => {
+    if (!linkOpen) {
+      setProblem("This link has expired. Ask Bailey for a new one. Nothing has been charged.");
+      setStage("closed");
+      return;
+    }
     setStage("confirming");
     for (let attempt = 0; attempt < CONFIRM_ATTEMPTS; attempt += 1) {
+      if (Number(until) * 1000 <= Date.now()) {
+        setProblem("This link has expired. Ask Bailey for a new one. Nothing has been charged.");
+        setStage("closed");
+        return;
+      }
       const intent = await readIntent();
       if (!alive.current) return;
       if (networkApproved(intent)) {
@@ -78,7 +90,7 @@ export function CrossmintVerifyPage() {
       if (!alive.current) return;
     }
     setStage("unconfirmed");
-  }, [readIntent]);
+  }, [readIntent, linkOpen, until]);
 
   useEffect(() => {
     alive.current = true;
@@ -101,10 +113,15 @@ export function CrossmintVerifyPage() {
         setStage("closed");
         return;
       }
+      if (!linkOpen) {
+        setProblem("This link has expired. Ask Bailey for a new one. Nothing has been charged.");
+        setStage("closed");
+        return;
+      }
       try {
         const response = await fetch(
           `/crossmint/order-intents/${encodeURIComponent(intentId)}?${query}`,
-          { headers: { accept: "application/json" } },
+          { headers: { accept: "application/json" }, signal: AbortSignal.timeout(8_000) },
         );
         const body = (await response.json().catch(() => ({}))) as {
           order_intent?: OrderIntent;
@@ -137,7 +154,7 @@ export function CrossmintVerifyPage() {
     return () => {
       live = false;
     };
-  }, [intentId, u, until, sig, query]);
+  }, [intentId, u, until, sig, query, linkOpen]);
 
   return (
     <FlowShell onDismiss={() => setStage("closed")}>

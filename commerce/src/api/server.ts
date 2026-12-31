@@ -46,7 +46,7 @@ import { basescanTx } from '../stocks/chain.ts';
 import { solscanTx } from '../stocks/solana.ts';
 import { buySolanaStock } from '../stocks/solanabuy.ts';
 import type { StockRuntime } from '../config.ts';
-import { attemptView, describePlans, nextRunAt, parseFrequency, planView } from '../stocks/plans.ts';
+import { attemptView, describePlans, installmentFeePreview, nextRunAt, parseFrequency, planView } from '../stocks/plans.ts';
 import { describeTransfers, stockTransferView } from '../stocks/transferlog.ts';
 import { portfolioView } from '../stocks/portfolio.ts';
 import { parseRule, serializeRule } from '../stocks/signals.ts';
@@ -554,7 +554,19 @@ export function createApiServer(options: ApiOptions) {
     const header = String(request.headers['x-approval-signature'] ?? '');
     const payload = canonicalJson({ action, user_ref_hash: userRefHash, terms: body });
     if (!verify(options.approvalSecret, payload, header, now(), APPROVAL_WINDOW_SECONDS)) {
-      throw new CommerceError('approval_required', `this needs the person's passkey approval first (${action}); nothing was changed`);
+      let debitPreview: ReturnType<typeof installmentFeePreview> | undefined;
+      if (action === 'stock_buy' || action === 'stock_plan_create') {
+        try {
+          debitPreview = installmentFeePreview(parseMoney(String(body.amount ?? ''), 'USD').units);
+        } catch {
+          debitPreview = undefined;
+        }
+      }
+      throw new CommerceError(
+        'approval_required',
+        `this needs the person's passkey approval first (${action}); nothing was changed`,
+        debitPreview === undefined ? {} : { debit_preview: debitPreview },
+      );
     }
   };
 
@@ -1352,11 +1364,12 @@ export function createApiServer(options: ApiOptions) {
    * The card allowance this order already has, adopted into the vault before a
    * retry so a restarted process resumes it instead of minting a second one.
    */
-  const adoptStoredCardIntent = (order: StoredOrder, at: number): string | null => {
+  const adoptStoredCardIntent = async (order: StoredOrder, at: number): Promise<string | null> => {
     const stored = order.cardIntent ?? null;
     if (stored === null) return null;
     const vault = crossmintVaultOf();
     if (vault === null || typeof vault.adoptIntent !== 'function') return null;
+    if (typeof vault.hydrateSpentNonces === 'function') await vault.hydrateSpentNonces();
     const consent = cardConsentFor(order, at);
     vault.adoptIntent({
       userRefHash: order.userRefHash,
@@ -1397,8 +1410,23 @@ export function createApiServer(options: ApiOptions) {
         breach,
       };
     }
-    const newTermsHash = terms === null ? null : hashTerms({ ...terms, total });
+    // The old line items described the old total. Keeping them under the new
+    // total would let an approval of the new hash still name the old basket.
+    const pricedTerms = terms === null ? null : {
+      ...terms,
+      unitPrice: total,
+      subtotal: total,
+      fees: {
+        delivery: { currency: total.currency, units: 0 },
+        service: { currency: total.currency, units: 0 },
+        other: [],
+      },
+      total,
+      lines: [{ itemId: terms.itemId, title: terms.title, quantity: terms.quantity, unitPrice: total }],
+    };
+    const newTermsHash = pricedTerms === null ? null : hashTerms(pricedTerms);
     await store.updateOrderTotal(developerId, order.id, total, at, newTermsHash ?? undefined);
+    if (pricedTerms !== null) await store.rememberQuote(developerId, order.quoteId, pricedTerms, at);
     return { ok: true };
   };
 
@@ -4564,6 +4592,15 @@ export function createApiServer(options: ApiOptions) {
       if (mode !== terms.mode) {
         throw new CommerceError('approval_changed', 'the mode no longer matches the quote; prepare a fresh quote');
       }
+      // A store that cannot pay this mode is refused before an order exists.
+      // Konga and Jumia in browser mode otherwise become an awaiting_user order
+      // with no approval link and no page the person can pay on.
+      if (options.registry.has(terms.merchant) && !options.registry.get(terms.merchant).modes.includes(mode)) {
+        throw new CommerceError('merchant_unsupported', `${terms.merchant} does not support ${mode} mode; prepare a fresh quote`);
+      }
+      if ((terms.merchant === 'konga' || terms.merchant === 'jumia') && mode !== 'handoff') {
+        throw new CommerceError('merchant_unsupported', `${terms.merchant} is paid on its own page; quote in handoff mode instead of creating an order that cannot be paid`);
+      }
       const ref = userRefOf(body, true) as string;
       const userRefHash = store.userRefHash(ref, options.userSalt);
       const termsHash = hashTerms(terms);
@@ -4983,7 +5020,7 @@ export function createApiServer(options: ApiOptions) {
       // anything new is started: a charge on it is recorded paid, an unused live
       // allowance needs the explicit retry, and no second allowance is minted.
       if (running === undefined && order.cardIntent !== null && order.cardIntent !== undefined && crossmintVault !== null) {
-        const intentId = adoptStoredCardIntent(order, at);
+        const intentId = await adoptStoredCardIntent(order, at);
         if (intentId !== null) {
           running = { status: 'pending', card_transaction: intentId, started_at: order.cardIntent.at };
         }
@@ -5558,15 +5595,27 @@ export function createApiServer(options: ApiOptions) {
         }
         const handPaying: Record<string, unknown> = { status: 'paying', started_at: at, lease_until: at + CARD_RUN_LEASE_MS, lease_owner: handOwner };
         await rememberCardPayment(developer.id, id, handPaying);
+        let handLeaseLost = false;
         const handRenew = setInterval(() => {
           const until = now() + CARD_RUN_LEASE_MS;
           handPaying.lease_until = until;
-          void store.renewCardRun(developer.id, id, CARD_RUN_LEASE_MS, now(), handOwner).catch(() => undefined);
-          void store.renewOrderLease(id, PAY_LEASE, CARD_RUN_LEASE_MS, now(), handOwner).catch(() => undefined);
+          const lose = () => {
+            handLeaseLost = true;
+            clearInterval(handRenew);
+          };
+          void store.renewCardRun(developer.id, id, CARD_RUN_LEASE_MS, now(), handOwner).then((held) => {
+            if (!held) lose();
+          }).catch(lose);
+          void store.renewOrderLease(id, PAY_LEASE, CARD_RUN_LEASE_MS, now(), handOwner).then((held) => {
+            if (!held) lose();
+          }).catch(lose);
         }, CARD_RUN_LEASE_MS / 3);
         handRenew.unref?.();
         void (async () => {
           try {
+            if (handLeaseLost) {
+              throw new CommerceError('conflict', 'this payment lost its lease before the store was charged; call pay-card again. Nothing was charged by this attempt.');
+            }
             const handed = await handPayment(
               order,
               { userId: order.userRefHash, city: order.city, device: order.device },
@@ -6110,20 +6159,32 @@ export function createApiServer(options: ApiOptions) {
           });
           return;
         }
+        let vaultLeaseLost = false;
         const vaultRenew = setInterval(() => {
-          void store.renewOrderLease(id, PAY_LEASE, VAULT_RUN_LEASE_MS, now(), vaultOwner).catch(() => undefined);
+          void store.renewOrderLease(id, PAY_LEASE, VAULT_RUN_LEASE_MS, now(), vaultOwner).then((held) => {
+            if (!held) {
+              vaultLeaseLost = true;
+              clearInterval(vaultRenew);
+            }
+          }).catch(() => {
+            vaultLeaseLost = true;
+            clearInterval(vaultRenew);
+          });
         }, VAULT_RUN_LEASE_MS / 3);
         vaultRenew.unref?.();
         if (!retrying) await rememberVaultPayment(developer.id, id, entry);
         // The order's one card allowance is adopted before the store is asked to
         // place it: a retry or a restarted process resumes that allowance instead
         // of minting a second one.
-        adoptStoredCardIntent(order, at);
+        await adoptStoredCardIntent(order, at);
         // The shopper's own id in the vault is where an identity check is read for
         // them: without it a `kyc_required` refusal has no page to hand back.
         const vaultUser = await vaultUserFor(order.userRefHash, at).catch(() => null);
         const consent = cardConsentFor(order, at);
         try {
+          if (vaultLeaseLost) {
+            throw new CommerceError('conflict', 'this payment lost its lease before the store was charged; call pay-vault again. Nothing was charged by this attempt.');
+          }
           const placed = await viaQueue(order.merchant, () => adapter.startOrder(
             {
               terms,
@@ -6223,7 +6284,7 @@ export function createApiServer(options: ApiOptions) {
             if (observed.currency !== order.total.currency) throw error;
             const priced = await repriceOrder(await capsFor(order.userRefHash), developer.id, order, observed, terms, at);
             if (!priced.ok) {
-              await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at, reason: priced.message }).catch(() => null);
+              await store.recordEvent(developer.id, id, { type: 'failed', actor: 'rail' }, { now: at, reason: priced.message });
               Object.assign(entry, {
                 status: 'failed',
                 reason: priced.message,
@@ -6234,18 +6295,24 @@ export function createApiServer(options: ApiOptions) {
               return;
             }
             const fresh = await store.order(developer.id, id).catch(() => order);
-            const approval = await pendingOrderApproval(fresh, originOf(request));
+            const origin = originOf(request);
+            const approval = await pendingOrderApproval(fresh, origin) ?? orderApproveLink({
+              secret: options.approvalSecret,
+              origin,
+              userRefHash: fresh.userRefHash,
+              orderId: fresh.id,
+              termsHash: fresh.termsHash,
+              now: at,
+            });
             const shown = `${formatMoney(observed)} ${observed.currency}`;
             const approvedShown = `${formatMoney(order.total)} ${order.total.currency}`;
             Object.assign(entry, {
               status: 'awaiting_approval',
-              approval_url: approval?.url ?? null,
-              approval_expires_at: approval?.expires_at ?? null,
-              ...(approval === null ? {} : { approval_required: true }),
+              approval_url: approval.url,
+              approval_expires_at: approval.expires_at,
+              approval_required: true,
               reason: error.message,
-              next_step: approval === null
-                ? `The store’s checkout states ${shown}, not the ${approvedShown} the person approved. Nothing has been charged; ask the person to approve the new total before paying again.`
-                : `The store’s checkout states ${shown}, not the ${approvedShown} the person approved. Send them the order’s approval link as a message of its own so they approve the new total, then call pay_with_vault with this order id again; nothing has been charged.`,
+              next_step: `The store’s checkout states ${shown}, not the ${approvedShown} the person approved. Send them the order’s approval link as a message of its own so they approve the new total, then call pay_with_vault with this order id again; nothing has been charged.`,
             });
             await rememberVaultPayment(developer.id, id, entry);
             send(response, 200, { order_id: id, ...entry });
@@ -7304,7 +7371,7 @@ export function createApiServer(options: ApiOptions) {
   };
 
   return createHttpServer((request, response) => {
-    route(request, response).catch((error: unknown) => {
+    route(request, response).catch(async (error: unknown) => {
       const failure = asCommerceError(error);
       if (!response.headersSent) {
         // A store that needs a sign-in names Konga's own login page. The person
@@ -7313,16 +7380,23 @@ export function createApiServer(options: ApiOptions) {
         if (failure.code === 'approval_required' && failure.details.login_required === true) {
           const merchant = failure.details.merchant;
           const hash = failure.details.user_ref_hash;
-          if ((merchant === 'konga' || merchant === 'jumia') && typeof hash === 'string' && hash !== '') {
+          // The hash is how a session is filed. It never goes back on the wire,
+          // and a link is minted only for an authenticated call that names one
+          // of our own hashes. An unauthenticated error, or a raw user id in
+          // the details, does not become a bearer link.
+          delete failure.details.user_ref_hash;
+          const developer = await authenticate(request).catch(() => null);
+          if (developer && (merchant === 'konga' || merchant === 'jumia') && typeof hash === 'string' && hash.startsWith('u_')) {
             const city = typeof failure.details.city === 'string' && failure.details.city.trim() !== '' ? failure.details.city.trim().slice(0, 80) : 'Lagos';
             const device = failure.details.device === 'mobile' ? 'mobile' : 'desktop';
-            const entry = storeSignin.create({
+            const at = now();
+            const entry = storeSignin.findLive(merchant, hash, at) ?? storeSignin.create({
               merchant,
               token: randomBytes(16).toString('hex'),
               userRefHash: hash,
               city,
               device,
-              at: now(),
+              at,
             });
             const url = `${options.reviewBaseUrl.replace(/\/$/, '')}/signin/${merchant}/${entry.token}`;
             failure.details.login_url = url;

@@ -11,23 +11,12 @@ import type { BrowserProvider } from '../browser/session.ts';
 import { observeOrderPage, type ObservedOrder } from '../merchants/browser/order-status.ts';
 import { paymentWatchUrl, readPaymentPage } from '../payments/pagewatch.ts';
 
+export { observationIntervalMs } from './interval.ts';
+
 export interface ObservedAdvance {
   readonly order: StoredOrder;
   readonly observed: ObservedOrder;
   readonly advanced: readonly string[];
-}
-
-/**
- * How often a page is worth reading again, by where the order stands. A page the
- * person was just handed to pay on (a payment checkout or a handed-off booking)
- * is read every 15 seconds: they are paying now, and the order should settle
- * while they watch it.
- */
-export function observationIntervalMs(status: string, statusUrl?: string | null, handedOff = false): number | null {
-  if (status === 'awaiting_user' && (paymentWatchUrl(statusUrl) || handedOff)) return 15_000;
-  if (status === 'awaiting_user') return 30 * 60_000;   // the person may still be paying
-  if (status === 'paid' || status === 'placed') return 60 * 60_000;
-  return null;                                          // shipped or terminal: nothing to watch
 }
 
 export async function observeBrowserOrder(input: {

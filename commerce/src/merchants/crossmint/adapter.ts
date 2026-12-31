@@ -151,11 +151,27 @@ const DECLINED_TEXT = /\b(declin\w*|insufficient funds?|not (?:been )?(?:charged
 function isProtectedField(field: CrossmintFormField): boolean {
   if (field.handling === 'protected') return true;
   if (keyCandidates(field.key).some((candidate) => PROTECTED_FIELD.test(candidate))) return true;
-  // A choice field (how to receive a code: email or SMS) is not itself a secret,
-  // even when its label mentions the code it will deliver.
-  if (optionsOf(field).length > 0 || selectionKind(field) !== '') return false;
-  const label = `${field.label ?? ''}`.toLowerCase();
+  const label = `${field.label ?? ''}`;
+  const choice = optionsOf(field).length > 0 || selectionKind(field) !== '';
+  if (choice) {
+    // An email or SMS delivery choice is not a secret, even when its label
+    // mentions the code it will send. A choice whose own label is a secret
+    // (a password, a PIN, a card number) still is.
+    const text = `${label} ${optionsOf(field).join(' ')}`;
+    const delivery = /\b(e-?mail|sms|text message|phone|whatsapp)\b/i.test(text)
+      || /\bhow (?:should|do|to) (?:we|i) (?:send|deliver)\b/i.test(label);
+    if (delivery && !/\b(password|passcode|pin|cvv|cvc|card number|bvn)\b/i.test(label)) return false;
+    return label !== '' && PROTECTED_LABEL.test(label);
+  }
   return label !== '' && PROTECTED_LABEL.test(label);
+}
+
+/** A real decline, not an OTP or 3DS wall that happens to say the payment is unfinished. */
+function paymentWasDeclined(text: string): boolean {
+  if (!DECLINED_TEXT.test(text)) return false;
+  const wall = /\b(one[- ]time(?: code| password)?|otp|3-?d(?:s| secure)|verification code|enter (?:the |your )?code|security code|authenticate your)\b/i.test(text);
+  const hard = /\b(declin\w*|insufficient funds?|rejected|not (?:been )?charged)\b/i.test(text);
+  return !wall || hard;
 }
 
 /** The spellings a key stands for: `billing.postal_code` → billingpostalcode, postalcode. */
@@ -705,6 +721,11 @@ export class CrossmintAdapter implements MerchantAdapter {
     // a fresh checkout for the same purchase is started, so the verified
     // allowance can still pay it instead of asking for a second verification.
     if (run.status === 'failed' && run.reason === 'input_expired' && entry.paymentSubmitted !== true) {
+      // The expired run's answers and allowance belong to that run. Carrying
+      // them onto the fresh checkout would skip a question or pay an intent
+      // the new run never asked for.
+      entry.answered.clear();
+      entry.orderIntent = undefined;
       const fresh = await this.#client.createCheckout(userId, {
         startUrl: entry.startUrl,
         task: entry.task,
@@ -769,56 +790,66 @@ export class CrossmintAdapter implements MerchantAdapter {
           );
         }
       }
-      // A new payment request goes through the vault again with the order's own
-      // key, so the same allowance is reused (or refused if it may be charging)
-      // instead of a second one being minted beside it.
-      let orderIntentId = knownIntent !== undefined && knownIntent.requestId === requestId ? knownIntent.id : undefined;
-      if (!orderIntentId) {
-        const merchantUrl = payment.merchant?.url ?? url;
-        const prepared = await this.#vault.prepare(
-          {
-            domain: new URL(merchantUrl).hostname,
-            merchantName: payment.merchant?.name ?? new URL(url).hostname,
-            countryCode: payment.merchant?.countryCode ?? 'US',
-            pageUrl: url,
-            total,
-            lineItems: [{ title: request.terms.title, quantity: request.terms.quantity, unitAmount: formatMoney(request.terms.unitPrice) }],
-            userRefHash: request.userRefHash,
-            // Paid through Agent Checkouts: Crossmint pays with the order intent
-            // itself and can use the encrypted-card rail inside its vault without
-            // a key of ours. The vault still requires the signed consent below;
-            // checkout does not skip it.
-            checkout: true,
-            // The order and its terms the consent must match: a consent for
-            // another order, another person or earlier terms covers nothing here.
-            ...(request.orderId === undefined ? {} : { orderId: request.orderId }),
-            ...(request.termsHash === undefined ? {} : { termsHash: request.termsHash }),
-            // The person's signed consent to this exact order's total: a store
-            // whose card rail would otherwise ask for its own verification does
-            // not ask again while that consent covers this total.
-            ...(request.cardConsent === undefined ? {} : { cardConsent: request.cardConsent }),
-          },
-          request.maxSpend,
-          // One allowance per order: a retry, a new checkout run or a restart
-          // resumes the order's allowance instead of minting a second one.
-          request.orderId ?? `crossmint_${entry.runId}`,
+      // A payment already submitted may still be charging. It is never
+      // submitted again, whether the store asks at the same total or another.
+      if (entry.paymentSubmitted === true) {
+        throw new CommerceError(
+          'outcome_unknown',
+          knownIntent !== undefined && !sameTotal
+            ? 'the store asked for payment again at a different total after a payment was already submitted; read the order before trying anything else'
+            : 'a payment was already submitted for this checkout; read the order before trying anything else',
+          { run_id: entry.runId, request_id: requestId },
         );
-        orderIntentId = prepared.transactionId;
-        entry.orderIntent = { requestId, id: orderIntentId, total };
-        if (prepared.nextAction === 'verification_required') {
-          throw new CommerceError('approval_required', 'the person must approve this card allowance with their passkey before the checkout can be paid', {
-            order_intent_id: prepared.transactionId,
-            next_action: 'verification_required',
-            total,
-          });
-        }
-        if (prepared.nextAction !== 'payment_ready') {
-          throw new CommerceError('approval_required', 'the card vault has not released the payment yet', {
-            order_intent_id: prepared.transactionId,
-            next_action: prepared.nextAction,
-            total,
-          });
-        }
+      }
+      // Every payment, including a retry of a saved allowance, goes through the
+      // vault again before anything is submitted. That rechecks the allowance
+      // is ready and that this order, this person and this total still have
+      // consent, and it refuses an allowance that already has a charge in
+      // flight. A saved id is not paid on its own.
+      const merchantUrl = payment.merchant?.url ?? url;
+      const prepared = await this.#vault.prepare(
+        {
+          domain: new URL(merchantUrl).hostname,
+          merchantName: payment.merchant?.name ?? new URL(url).hostname,
+          countryCode: payment.merchant?.countryCode ?? 'US',
+          pageUrl: url,
+          total,
+          lineItems: [{ title: request.terms.title, quantity: request.terms.quantity, unitAmount: formatMoney(request.terms.unitPrice) }],
+          userRefHash: request.userRefHash,
+          // Paid through Agent Checkouts: Crossmint pays with the order intent
+          // itself and can use the encrypted-card rail inside its vault without
+          // a key of ours. The vault still requires the signed consent below;
+          // checkout does not skip it.
+          checkout: true,
+          // The order and its terms the consent must match: a consent for
+          // another order, another person or earlier terms covers nothing here.
+          ...(request.orderId === undefined ? {} : { orderId: request.orderId }),
+          ...(request.termsHash === undefined ? {} : { termsHash: request.termsHash }),
+          // The person's signed consent to this exact order's total: a store
+          // whose card rail would otherwise ask for its own verification does
+          // not ask again while that consent covers this total.
+          ...(request.cardConsent === undefined ? {} : { cardConsent: request.cardConsent }),
+        },
+        request.maxSpend,
+        // One allowance per order: a retry, a new checkout run or a restart
+        // resumes the order's allowance instead of minting a second one.
+        request.orderId ?? `crossmint_${entry.runId}`,
+      );
+      const orderIntentId = prepared.transactionId;
+      entry.orderIntent = { requestId, id: orderIntentId, total };
+      if (prepared.nextAction === 'verification_required') {
+        throw new CommerceError('approval_required', 'the person must approve this card allowance with their passkey before the checkout can be paid', {
+          order_intent_id: prepared.transactionId,
+          next_action: 'verification_required',
+          total,
+        });
+      }
+      if (prepared.nextAction !== 'payment_ready') {
+        throw new CommerceError('approval_required', 'the card vault has not released the payment yet', {
+          order_intent_id: prepared.transactionId,
+          next_action: prepared.nextAction,
+          total,
+        });
       }
       // Mark the run before the answer leaves: a timeout may still have been accepted,
       // and a run that may have charged must never be replaced by a second checkout.
@@ -828,7 +859,10 @@ export class CrossmintAdapter implements MerchantAdapter {
         await this.#client.payWithOrderIntent(userId, entry.runId, requestId, orderIntentId);
       } catch (error) {
         // A definite refusal means this answer was not accepted; an ambiguous
-        // timeout keeps the mark. An earlier submission is never rolled back.
+        // timeout keeps the mark. An earlier submission is never rolled back,
+        // and a consent spent on this allowance is never released when the
+        // charge outcome is unknown: releasing it would let a second charge
+        // through on a payment that may already have landed.
         if (error instanceof CommerceError && error.code !== 'outcome_unknown') entry.paymentSubmitted = wasSubmitted;
         throw error;
       }
@@ -931,7 +965,7 @@ export class CrossmintAdapter implements MerchantAdapter {
         // payment was submitted is often reporting the decline in its own words:
         // those words are surfaced as the payment failing instead of being hidden
         // behind a sign-in ask.
-        if (entry.paymentSubmitted === true && DECLINED_TEXT.test(asked)) {
+        if (entry.paymentSubmitted === true && paymentWasDeclined(asked)) {
           throw new CommerceError('payment_failed', `the store says the payment did not go through: ${action.request?.question?.trim() || asked || 'the card payment was declined'}`, {
             run_id: entry.runId,
             request_id: requestId,
@@ -1111,7 +1145,7 @@ export class CrossmintAdapter implements MerchantAdapter {
         return new CommerceError('payment_failed', message, { run_id: runId, code });
       }
       if (code === 'merchant.human_verification_required' || code === 'merchant.access_blocked') {
-        if (paid && DECLINED_TEXT.test(message)) {
+        if (paid && paymentWasDeclined(message)) {
           return new CommerceError('payment_failed', `the store says the payment did not go through: ${message}`, { run_id: runId, code });
         }
         return new CommerceError('merchant_blocked', paid

@@ -118,6 +118,8 @@ describe('how often a page is worth reading', () => {
     assert.equal(observationIntervalMs('awaiting_user', 'https://checkout.nomba.com/checkout/abc'), 15_000);
     assert.equal(observationIntervalMs('awaiting_user', 'https://genesiscinemas.com/internet-ticketing/book', true), 15_000, 'a page handed to the person is read every 15 seconds');
     assert.equal(observationIntervalMs('awaiting_user', null, true), 15_000);
+    assert.equal(observationIntervalMs('awaiting_user', null, true, 10 * minute), minute, 'a handed page is read less often as it ages');
+    assert.equal(observationIntervalMs('awaiting_user', null, true, 24 * 60 * minute), null, 'a handed page is not watched after a day');
     assert.equal(observationIntervalMs('paid'), 60 * minute);
     assert.equal(observationIntervalMs('placed'), 60 * minute);
   });
@@ -206,6 +208,8 @@ describe('reading the store page for an order', () => {
     assert.equal(declined.paid, false);
     const negated = readStatusText('This order is not paid. Amount due ₦5,000.');
     assert.equal(negated.paid, false);
+    assert.equal(readStatusText('This order is not yet paid.').paid, false);
+    assert.equal(readStatusText('Payment is pending.').paid, false);
     assert.equal(readStatusText('Amount paid: ₦0.00. Balance due ₦5,000.').paid, false);
     const both = readStatusText('Payment received. Payment failed.');
     assert.equal(both.paid, false);
@@ -221,6 +225,17 @@ describe('reading the store page for an order', () => {
     const result = await observeBrowserOrder({ store, provider, developerId, order, now: Date.now() });
     assert.equal(result.observed.paid, false);
     assert.deepEqual(result.advanced, []);
+    const hostless = new PageProvider();
+    hostless.text = 'Your cart is empty.';
+    hostless.frames = ['Payment received in full.'];
+    const blank = await observeOrderPage({
+      provider: hostless,
+      url: 'https://www.konga.com/orders/1008',
+      userId: 'user-one',
+      city: 'Enugu',
+      device: 'desktop',
+    });
+    assert.equal(blank.observed.paid, false, 'a frame with no host is not the store saying paid');
     assert.equal(siteOf('shop.github.io'), 'shop.github.io');
     assert.equal(siteOf('www.konga.com'), 'konga.com');
     const shared = new PageProvider();
@@ -238,6 +253,7 @@ describe('reading the store page for an order', () => {
     const provider = new PageProvider();
     provider.text = 'Genesis Cinemas — Booking';
     provider.frames = ['Payment Successful. Your booking is confirmed. Reference GEN123456'];
+    provider.frameUrls = ['https://internet-ticketing.com/checkout'];
     const order = await browserOrder({ statusUrl: 'https://genesiscinemas.com/internet-ticketing/book' });
     const result = await observeBrowserOrder({ store, provider, developerId, order, now: Date.now() });
     assert.deepEqual(result.advanced, ['paid', 'placed']);

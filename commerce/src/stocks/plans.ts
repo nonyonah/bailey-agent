@@ -34,6 +34,36 @@ export interface PlanView {
   readonly active: boolean;
   readonly next_run_at: string;
   readonly created_at: string;
+  /** What the person authorizes, and the provider fee shown separately from that debit. */
+  readonly debit_preview: DebitPreview;
+}
+
+/** Bitpont's provider fee, shown beside the debit. It is not added to what the person authorizes. */
+export const PROVIDER_FEE_BPS = 40;
+export const PROVIDER_FEE_INSTALLMENTS = 52;
+
+export interface DebitPreview {
+  /** The amount the person authorizes. The fee is not included. */
+  readonly debit: string;
+  readonly provider_fee_bps: number;
+  readonly provider_fee: string;
+  readonly provider_fee_over_installments: string;
+  readonly installments: number;
+}
+
+/** The full debit, and the provider fee beside it. 2.00 USDC at 40 bps is 0.008, and 52 of those is 0.416. */
+export function installmentFeePreview(usdcUnits: number): DebitPreview {
+  const major = usdcUnits / 100;
+  const fee = (major * PROVIDER_FEE_BPS) / 10_000;
+  const over = fee * PROVIDER_FEE_INSTALLMENTS;
+  const shown = (value: number) => value.toFixed(3);
+  return {
+    debit: formatMoney(moneyFromUnits(usdcUnits, 'USD')),
+    provider_fee_bps: PROVIDER_FEE_BPS,
+    provider_fee: shown(fee),
+    provider_fee_over_installments: shown(over),
+    installments: PROVIDER_FEE_INSTALLMENTS,
+  };
 }
 
 export function planView(plan: StockPlan): PlanView {
@@ -49,6 +79,7 @@ export function planView(plan: StockPlan): PlanView {
     active: plan.active,
     next_run_at: new Date(plan.nextRunAt).toISOString(),
     created_at: new Date(plan.createdAt).toISOString(),
+    debit_preview: installmentFeePreview(plan.usdcUnits),
   };
 }
 
@@ -86,7 +117,8 @@ export function describePlans(plans: readonly StockPlan[]): string {
       const state = plan.active ? 'on' : 'paused';
       const when = new Date(plan.nextRunAt).toISOString().slice(0, 16).replace('T', ' ');
       const where = plan.chain === 'solana' ? ' on Solana' : '';
-      return `${plan.id} — ${formatMoney(moneyFromUnits(plan.usdcUnits, 'USD'))} of ${plan.symbol}${where} ${plan.frequency}, ${describeRule(storedRule(plan.rule))} (${state}, next ${when} UTC)`;
+      const fee = installmentFeePreview(plan.usdcUnits);
+      return `${plan.id} — ${fee.debit} USDC of ${plan.symbol}${where} ${plan.frequency}, ${describeRule(storedRule(plan.rule))} (${state}, next ${when} UTC). Provider fee ${fee.provider_fee} USDC (${fee.provider_fee_bps} bps), ${fee.provider_fee_over_installments} USDC over ${fee.installments} buys, not added to the ${fee.debit} debit.`;
     })
     .join('\n');
 }

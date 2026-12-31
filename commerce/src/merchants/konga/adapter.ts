@@ -465,8 +465,8 @@ export class KongaAdapter implements MerchantAdapter {
       total: cart.total ?? subtotal,
       totalIsFinal: false,
       // The vault card pays this at the store's own checkout, through its card step.
-      paymentMethod: 'vaulted_card',
-      mode: 'browser',
+      paymentMethod: 'merchant_checkout',
+      mode: 'handoff',
     };
   }
 
@@ -574,8 +574,8 @@ export class KongaAdapter implements MerchantAdapter {
         // Final only when the cart stated both the delivery and the total it adds to.
         totalIsFinal: read.delivery !== null,
         // The vault card pays this at the store's own checkout, through its card step.
-        paymentMethod: 'vaulted_card',
-        mode: 'browser',
+        paymentMethod: 'merchant_checkout',
+        mode: 'handoff',
       };
       await run.audit('quote_read', { total: terms.total.units, final: terms.totalIsFinal });
       await run.saveSession(this.#sessionTtl);

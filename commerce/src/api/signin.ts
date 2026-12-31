@@ -116,6 +116,15 @@ export class StoreSigninRelay {
     }
   }
 
+  /** A live link for this person and store, so a repeated error does not mint another bearer. */
+  findLive(merchant: StoreSigninMerchant, userRefHash: string, at: number): StoreSigninEntry | null {
+    this.prune(at);
+    for (const entry of this.entries.values()) {
+      if (entry.merchant === merchant && entry.userRefHash === userRefHash && entry.expiresAt > at) return entry;
+    }
+    return null;
+  }
+
   create(input: { merchant: StoreSigninMerchant; token: string; userRefHash: string; city: string; device: 'desktop' | 'mobile'; at: number }): StoreSigninEntry {
     this.prune(input.at);
     const entry: StoreSigninEntry = {
