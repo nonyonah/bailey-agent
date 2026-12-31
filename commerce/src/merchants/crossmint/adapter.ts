@@ -786,7 +786,8 @@ export class CrossmintAdapter implements MerchantAdapter {
             userRefHash: request.userRefHash,
             // Paid through Agent Checkouts: Crossmint pays with the order intent
             // itself and can use the encrypted-card rail inside its vault without
-            // a key of ours, so no second card-network approval is asked for.
+            // a key of ours. The vault still requires the signed consent below;
+            // checkout does not skip it.
             checkout: true,
             // The order and its terms the consent must match: a consent for
             // another order, another person or earlier terms covers nothing here.

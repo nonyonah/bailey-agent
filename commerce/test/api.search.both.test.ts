@@ -15,6 +15,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createApiServer } from '../src/api/server.ts';
 import { AdapterRegistry, type MerchantAdapter, type SearchItem, type SearchResult } from '../src/core/merchant.ts';
+import { CommerceError } from '../src/core/errors.ts';
 import { Store } from '../src/core/store.ts';
 
 const SALT = 'search-both-salt-0123456789abcdef';
@@ -154,6 +155,25 @@ describe('a plain search asks both shelves', async () => {
     } finally {
       delete process.env.COMMERCE_SEARCH_SHELF_SECONDS;
     }
+  });
+
+  it('says why the local shelf failed instead of calling an empty list a miss', async () => {
+    const reason = 'this person has not connected their Chowdeck account yet: no connection is filed under "ada" (abcd1234)';
+    const refused: MerchantAdapter = {
+      ...shelf('chowdeck', []),
+      async search() {
+        throw new CommerceError('approval_required', reason);
+      },
+    };
+    await withApi([refused, shelf('opencommerce', [])], async (base) => {
+      const response = await search(base, { query: 'rice', city: 'Enugu' });
+      const body = (await response.json()) as Record<string, any>;
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.equal(body.items.length, 0);
+      assert.equal(body.sources[0].failed, true);
+      assert.equal(body.sources[0].reason, reason);
+      assert.match(body.note, /not connected their Chowdeck account/);
+    });
   });
 
   it('answers within the overall search budget when both shelves are slow', async () => {

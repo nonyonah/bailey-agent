@@ -414,7 +414,7 @@ describe('CrossmintVault', () => {
     try {
       const vault = vaultFor(server.origin);
       const prepared = await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1');
-      assert.deepEqual(prepared, { transactionId: 'oi_1', nextAction: 'payment_ready' });
+      assert.deepEqual(prepared, { transactionId: 'oi_1', nextAction: 'payment_ready', rail: 'agentic-token' });
       const body = server.calls[0]!.body as Record<string, unknown>;
       assert.equal(body.paymentMethodId, 'pm_1');
       assert.deepEqual(body.amount, { value: '42.50', currency: 'USD' });
@@ -446,7 +446,7 @@ describe('CrossmintVault', () => {
     try {
       const vault = vaultFor(server.origin);
       const prepared = await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1');
-      assert.deepEqual(prepared, { transactionId: 'oi_1', nextAction: 'verification_required' });
+      assert.deepEqual(prepared, { transactionId: 'oi_1', nextAction: 'verification_required', rail: 'agentic-token' });
 
       const noCard = vaultFor(server.origin, { paymentMethod: null });
       await assert.rejects(
@@ -607,6 +607,7 @@ describe('CrossmintVault', () => {
       assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
         transactionId: 'oi_1',
         nextAction: 'verification_required',
+        rail: 'agentic-token',
       });
       await assert.rejects(
         () => vault.placeholder('oi_1', moneyFromUnits(4250, 'USD')),
@@ -616,6 +617,7 @@ describe('CrossmintVault', () => {
       assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
         transactionId: 'oi_1',
         nextAction: 'payment_ready',
+        rail: 'agentic-token',
       });
     } finally {
       await server.close();
@@ -654,6 +656,7 @@ describe('CrossmintVault', () => {
       assert.deepEqual(await asking.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
         transactionId: 'oi_1',
         nextAction: 'verification_required',
+        rail: 'agentic-token',
       });
       const expected = { orderId: 'ord_1', termsHash: 'h'.repeat(43), userRefHash: 'user_hash_abc' };
       assert.equal(asking.railReadyForApprovedOrder(intent({ rails }), consentFor(purchase.total), expected), true);
@@ -682,7 +685,7 @@ describe('CrossmintVault', () => {
       // rail charges it: one approval, not two.
       const vault = vaultFor(server.origin, { privateKey: ENCRYPTION_PEM });
       const prepared = await vault.prepare({ ...purchase, cardConsent: consentFor(purchase.total) }, moneyFromUnits(5000, 'USD'), 'order_2');
-      assert.deepEqual(prepared, { transactionId: 'oi_1', nextAction: 'payment_ready' });
+      assert.deepEqual(prepared, { transactionId: 'oi_1', nextAction: 'payment_ready', rail: 'encrypted-card' });
       const card = await vault.placeholder('oi_1', moneyFromUnits(4250, 'USD'));
       assert.deepEqual(card, {
         number: '4242424242424242',
@@ -694,12 +697,16 @@ describe('CrossmintVault', () => {
       const mint = server.calls.find((call) => call.path === '/order-intents/oi_1/credentials');
       assert.equal((mint?.body as { rail: string }).rail, 'encrypted-card');
 
-      // A deployment with no decryption key keeps waiting on the network's own passkey.
+      // A deployment with no decryption key does not send them to approve the
+      // allowance again: the encrypted rail cannot carry the fill, and that is
+      // the answer.
       const noKey = vaultFor(server.origin);
       assert.equal(noKey.railReadyForApprovedOrder(intent({ rails })), false);
       assert.deepEqual(await noKey.prepare({ ...purchase, cardConsent: consentFor(purchase.total) }, moneyFromUnits(5000, 'USD'), 'order_3'), {
         transactionId: 'oi_1',
-        nextAction: 'verification_required',
+        nextAction: 'encrypted_card_unavailable',
+        reason: 'the encrypted-card key is not configured on this deployment, so the vault card cannot be filled',
+        rail: 'encrypted-card',
       });
     } finally {
       await server.close();
@@ -981,30 +988,49 @@ describe('CrossmintVault', () => {
       { rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] },
       { rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] },
     ];
+    let created = 0;
     const server = await fixture((call, response) => {
       if (call.method === 'POST' && call.path === '/order-intents') {
-        json(response, 200, intent({ rails }));
+        created += 1;
+        json(response, 200, intent({ orderIntentId: `oi_${created}`, rails }));
         return;
       }
-      if (call.method === 'GET' && call.path === '/order-intents/oi_1') {
-        json(response, 200, intent({ rails }));
+      if (call.method === 'GET' && call.path.startsWith('/order-intents/oi_')) {
+        json(response, 200, intent({ orderIntentId: call.path.split('/').pop() ?? 'oi_1', rails }));
         return;
       }
       json(response, 404, {});
     });
     try {
-      // Agent Checkouts pays with the order intent itself and uses the
-      // encrypted-card rail inside Crossmint's vault: no key of ours, no second
-      // card-network approval.
-      const checkout = await vaultFor(server.origin).prepare(
-        { ...purchase, checkout: true },
+      const vault = vaultFor(server.origin);
+      // A hosted checkout still needs a current signed consent. Missing, stale,
+      // or already spent on another allowance is not payable, even though
+      // Crossmint holds the encrypted-card rail and no key of ours is required.
+      const missing = await vault.prepare({ ...purchase, checkout: true }, moneyFromUnits(5000, 'USD'), 'order_1');
+      assert.equal(missing.nextAction, 'verification_required');
+      const stale = await vault.prepare(
+        { ...purchase, checkout: true, cardConsent: consentFor(purchase.total, { now: Date.now() - 10 * 60_000 }) },
         moneyFromUnits(5000, 'USD'),
-        'order_1',
+        'order_stale',
       );
-      assert.deepEqual(checkout, { transactionId: 'oi_1', nextAction: 'payment_ready' });
+      assert.equal(stale.nextAction, 'verification_required');
+      const consent = consentFor(purchase.total);
+      const checkout = await vault.prepare(
+        { ...purchase, checkout: true, cardConsent: consent },
+        moneyFromUnits(5000, 'USD'),
+        'order_ok',
+      );
+      assert.match(checkout.transactionId, /^oi_/);
+      assert.equal(checkout.nextAction, 'payment_ready');
+      const spent = await vault.prepare(
+        { ...purchase, checkout: true, cardConsent: consent },
+        moneyFromUnits(5000, 'USD'),
+        'order_other',
+      );
+      assert.equal(spent.nextAction, 'verification_required', 'a spent consent does not approve another allowance');
       // Filling the card into a store's own page still needs the key (or the
       // network's own verification).
-      const fill = await vaultFor(server.origin).prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_2');
+      const fill = await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_2');
       assert.equal(fill.nextAction, 'verification_required');
     } finally {
       await server.close();
@@ -1149,16 +1175,19 @@ describe('CrossmintVault', () => {
       assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
         transactionId: 'oi_1',
         nextAction: 'verification_required',
+        rail: 'agentic-token',
       });
       assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
         transactionId: 'oi_1',
         nextAction: 'verification_required',
+        rail: 'agentic-token',
       });
       assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/order-intents').length, 1);
       railStatus = 'active';
       assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
         transactionId: 'oi_1',
         nextAction: 'payment_ready',
+        rail: 'agentic-token',
       });
       assert.equal(server.calls.filter((call) => call.method === 'POST' && call.path === '/order-intents').length, 1);
     } finally {
@@ -1191,6 +1220,7 @@ describe('CrossmintVault', () => {
       assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
         transactionId: 'oi_1',
         nextAction: 'verification_required',
+        rail: 'agentic-token',
       });
       assert.equal(created, 0, 'the adopted intent was reused, not minted again');
       // The adopted intent still knows its owner and total for a status read.
@@ -1221,16 +1251,18 @@ describe('CrossmintVault', () => {
       assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
         transactionId: 'oi_1',
         nextAction: 'payment_ready',
+        rail: 'agentic-token',
       });
       // The same purchase re-reads the same intent: no second create call.
       assert.deepEqual(await vault.prepare(purchase, moneyFromUnits(5000, 'USD'), 'order_1'), {
         transactionId: 'oi_1',
         nextAction: 'payment_ready',
+        rail: 'agentic-token',
       });
       // A repriced purchase refuses to reuse it and mints a new allowance.
       assert.deepEqual(
         await vault.prepare({ ...purchase, total: moneyFromUnits(6000, 'USD') }, moneyFromUnits(7000, 'USD'), 'order_1'),
-        { transactionId: 'oi_2', nextAction: 'payment_ready' },
+        { transactionId: 'oi_2', nextAction: 'payment_ready', rail: 'agentic-token' },
       );
       const creates = server.calls.filter((call) => call.method === 'POST' && call.path === '/order-intents');
       assert.equal(creates.length, 2);

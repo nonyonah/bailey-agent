@@ -1061,7 +1061,7 @@ export function createApiServer(options: ApiOptions) {
    * Like `within`, but says whether the shelf timed out or refused: a slow shelf
    * is reported as failed and timed out, a broken one only as failed.
    */
-  const withinShelf = async <T>(work: Promise<T>, ms: number): Promise<{ ok: true; value: T } | { ok: false; timedOut: boolean }> => {
+  const withinShelf = async <T>(work: Promise<T>, ms: number): Promise<{ ok: true; value: T } | { ok: false; timedOut: boolean; reason?: string }> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<{ ok: false; timedOut: true }>((resolve) => {
       timer = setTimeout(() => resolve({ ok: false, timedOut: true }), ms);
@@ -1069,7 +1069,11 @@ export function createApiServer(options: ApiOptions) {
     });
     try {
       return await Promise.race([
-        work.then((value) => ({ ok: true as const, value })).catch(() => ({ ok: false as const, timedOut: false })),
+        work.then((value) => ({ ok: true as const, value })).catch((error: unknown) => ({
+          ok: false as const,
+          timedOut: false,
+          reason: error instanceof Error && error.message.trim() !== '' ? error.message : 'the shelf failed',
+        })),
         deadline,
       ]);
     } finally {
@@ -4295,15 +4299,36 @@ export function createApiServer(options: ApiOptions) {
               : [{
                   merchant,
                   count: local?.items.length ?? 0,
-                  ...(localSettled.ok ? {} : { failed: true, ...(localSettled.timedOut ? { timed_out: true } : {}) }),
+                  ...(localSettled.ok
+                    ? {}
+                    : {
+                        failed: true,
+                        ...(localSettled.timedOut ? { timed_out: true } : {}),
+                        ...(localSettled.reason ? { reason: localSettled.reason } : {}),
+                      }),
                 }]),
             {
               merchant: farMerchant,
               count: far.ok ? far.value.items.length : 0,
-              ...(far.ok ? {} : { failed: true, ...(far.timedOut ? { timed_out: true } : {}) }),
+              ...(far.ok
+                ? {}
+                : {
+                    failed: true,
+                    ...(far.timedOut ? { timed_out: true } : {}),
+                    ...(farSettled.reason ? { reason: farSettled.reason } : {}),
+                  }),
             },
           ],
-          ...(merged.length === 0 ? { note: 'neither shelf matched that query; try a product word (rice, milk, tomatoes) or name the store' } : {}),
+          // An empty list used to say the query matched nothing, which hid a
+          // shelf that refused (no connection, no address in the city, the
+          // store's own error). The refusal is the answer.
+          ...(merged.length === 0
+            ? {
+                note: [localSettled.ok || outsideNigeria ? null : localSettled.reason, far.ok ? null : farSettled.reason]
+                  .filter((line): line is string => typeof line === 'string' && line !== '')
+                  .join('; ') || 'neither shelf matched that query; try a product word (rice, milk, tomatoes) or name the store',
+              }
+            : {}),
         });
         return;
       }
@@ -6840,12 +6865,26 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('merchant_unsupported', 'this order is not one the store pays from the person own account');
       }
       const adapter = options.registry.get(order.merchant);
+      // Konga and Jumia hand the cart to the person. Crossmint charges the vault
+      // card inside startOrder, so that place is a charge and needs the same
+      // passkey approval and signed consent as pay-card.
+      const chargesOnPlace = order.merchant === 'crossmint';
+      if (chargesOnPlace) requireOrderApproval(order, originOf(request), 'place');
+      const consent = chargesOnPlace ? cardConsentFor(order, at) : undefined;
       const placed = await viaQueue(order.merchant, () => adapter.startOrder(
         {
           terms,
           approvalUrl: `${originOf(request)}/approve?order=${id}`,
           maxSpend: order.maxSpend,
           userRefHash: order.userRefHash,
+          ...(chargesOnPlace
+            ? {
+                orderId: order.id,
+                termsHash: order.termsHash,
+                approvedTotal: order.total,
+                ...(consent === undefined ? {} : { cardConsent: consent }),
+              }
+            : {}),
         },
         orderContext(order),
       ));

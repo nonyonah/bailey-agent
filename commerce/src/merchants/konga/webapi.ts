@@ -209,7 +209,12 @@ export class KongaWebApi {
       throw new CommerceError('store_unavailable', `Konga did not state that product: ${said[0]}`, { errors: said });
     }
     const product = body.data?.product;
-    if (product === null || typeof product !== 'object') return null;
+    // Null is the store saying the listing is gone. A body with no product
+    // field did not answer, which is a different fact.
+    if (product === null) return null;
+    if (typeof product !== 'object') {
+      throw new CommerceError('store_unavailable', 'Konga did not state that product', { status: body.status });
+    }
     return this.#listedProduct(asRecord(product));
   }
 

@@ -904,15 +904,27 @@ export class CrossmintVault implements CardVault {
       ? this.#consentVerdict(consent, { total: expectedTotal, ...binding })
       : { ok: false, expiresAt: 0 };
     const keyPresent = this.#privateKey !== null;
-    // A hosted Crossmint checkout pays with the order intent itself: Crossmint
-    // uses the encrypted-card rail inside its own vault (no key of ours needed)
-    // beside the card network rails, so any active card rail is payable without
-    // a second approval. Only our own card fill needs the key and the consent.
+    // A hosted checkout can use the encrypted-card rail inside Crossmint's own
+    // vault, so our decryption key is not required. It still needs a current
+    // signed consent for this order: a missing or stale approval is not payable,
+    // including when the network rail is still waiting and the encrypted rail
+    // would otherwise skip it.
+    const checkoutApproved = checkout && verdict.ok;
     const { rail, pending } = usableCardRail(intent, checkout
-      ? { passkeyApproved: true, encryptedCard: true }
+      ? { passkeyApproved: checkoutApproved, encryptedCard: true }
       : { passkeyApproved: verdict.ok && keyPresent, encryptedCard: keyPresent });
+    if (checkout && !verdict.ok) {
+      if (pending || rail !== null) {
+        this.#approvedFallback.delete(intent.orderIntentId);
+        return { transactionId: intent.orderIntentId, nextAction: 'verification_required', rail: pending ? 'agentic-token' : rail?.rail };
+      }
+      throw new CommerceError('merchant_unsupported', 'the saved card has no usable rail for this purchase', {
+        vault: 'crossmint',
+        rails: intent.rails.map((entry) => ({ rail: entry.rail, status: entry.status, error: entry.error?.code ?? null })),
+      });
+    }
     if (rail !== null) {
-      if (!checkout && verdict.ok && consent !== undefined) {
+      if (verdict.ok && consent !== undefined) {
         // Any use of the consent spends it on this one allowance, whichever rail
         // it approved; its fallback lapses when the token would, so it never
         // stands in for a later charge.

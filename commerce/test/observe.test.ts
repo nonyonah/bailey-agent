@@ -15,7 +15,7 @@ import { AdapterRegistry } from '../src/core/merchant.ts';
 import { parseMoney } from '../src/core/money.ts';
 import { Worker } from '../src/jobs/worker.ts';
 import { observeBrowserOrder, observationIntervalMs } from '../src/jobs/observe.ts';
-import { readStatusText } from '../src/merchants/browser/order-status.ts';
+import { observeOrderPage, readStatusText, siteOf } from '../src/merchants/browser/order-status.ts';
 import type { BrowserProvider, RunContext } from '../src/browser/session.ts';
 
 const userSalt = 'o'.repeat(32);
@@ -36,6 +36,7 @@ class PageProvider implements BrowserProvider {
   text = 'Thank you for your order';
   /** What the page's iframes say, one entry per frame (a store's checkout lives in one). */
   frames: string[] = [];
+  frameUrls: string[] = [];
   url = 'https://shop.example/orders/1008';
   opens: string[] = [];
   audits: unknown[] = [];
@@ -46,7 +47,10 @@ class PageProvider implements BrowserProvider {
     self.allowlists.push(context.allowlist);
     const page = {
       locator: () => ({ innerText: async () => self.text }),
-      frames: () => self.frames.map((text) => ({ locator: () => ({ innerText: async () => text }) })),
+      frames: () => self.frames.map((text, index) => ({
+        locator: () => ({ innerText: async () => text }),
+        url: () => self.frameUrls[index] ?? '',
+      })),
       url: () => self.url,
     };
     const run = {
@@ -200,6 +204,34 @@ describe('reading the store page for an order', () => {
     const declined = readStatusText('Your card was declined. Payment was not successful.');
     assert.equal(declined.unsuccessful, true);
     assert.equal(declined.paid, false);
+    const negated = readStatusText('This order is not paid. Amount due ₦5,000.');
+    assert.equal(negated.paid, false);
+    assert.equal(readStatusText('Amount paid: ₦0.00. Balance due ₦5,000.').paid, false);
+    const both = readStatusText('Payment received. Payment failed.');
+    assert.equal(both.paid, false);
+    assert.equal(both.unsuccessful, true);
+  });
+
+  it('does not treat another site’s frame as this order paid, and does not widen a shared host', async () => {
+    const provider = new PageProvider();
+    provider.text = 'Your cart is empty.';
+    provider.frames = ['Payment received in full.'];
+    provider.frameUrls = ['https://evil.example/paid'];
+    const order = await browserOrder({ statusUrl: 'https://www.konga.com/orders/1008' });
+    const result = await observeBrowserOrder({ store, provider, developerId, order, now: Date.now() });
+    assert.equal(result.observed.paid, false);
+    assert.deepEqual(result.advanced, []);
+    assert.equal(siteOf('shop.github.io'), 'shop.github.io');
+    assert.equal(siteOf('www.konga.com'), 'konga.com');
+    const shared = new PageProvider();
+    await observeOrderPage({
+      provider: shared,
+      url: 'https://shop.github.io/orders/1',
+      userId: 'user-one',
+      city: 'Enugu',
+      device: 'desktop',
+    });
+    assert.deepEqual(shared.allowlists[0], ['shop.github.io']);
   });
 
   it('reads the store’s checkout inside its frame and settles a handed-off booking', async () => {

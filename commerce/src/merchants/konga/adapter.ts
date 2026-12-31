@@ -359,6 +359,35 @@ export class KongaAdapter implements MerchantAdapter {
     return this.#provider.run(this.#scope(context), (run) => this.#readProductIn(run, itemId));
   }
 
+  /**
+   * A handoff price from the store's product field, or null when that call did
+   * not state one. A listing the store says is gone is refused here, so a quote
+   * does not sit through a page that will never draw.
+   */
+  async #handoffFromApi(itemId: string): Promise<KongaProduct | null> {
+    const sku = kongaSkuOf(itemId);
+    if (sku === null) return null;
+    const listed = await this.#api().product(sku).catch(() => undefined);
+    if (listed === null) {
+      throw new CommerceError('not_found', 'this Konga listing is no longer on the store', {
+        item: itemId,
+        say_this: 'This Konga listing is no longer on the store. Search Konga again for another listing; do not quote a price for it.',
+        ask: 'This Konga listing is no longer on the store. Search Konga again for another listing.',
+      });
+    }
+    if (listed === undefined || listed.price === null) return null;
+    return {
+      id: itemId,
+      title: listed.name,
+      price: listed.price,
+      wasPrice: null,
+      image: listed.image,
+      url: listed.url,
+      available: listed.inStock,
+      delivery: null,
+    };
+  }
+
   async item(id: string, context: MerchantContext): Promise<ItemDetail> {
     const product = await this.#openProduct(id, context);
     // Konga states size and colour choices on the page, but choosing one changes the
@@ -482,7 +511,11 @@ export class KongaAdapter implements MerchantAdapter {
     };
 
     if (request.mode === 'handoff') {
-      const product = await this.#openProduct(request.itemId, context);
+      // The product page can take longer than the queue will wait, and a listing
+      // whose panel never draws still has a price on the store's own product
+      // field — the same one search already read. Ask that first. The page is
+      // only the fallback when that field has no price.
+      const product = (await this.#handoffFromApi(request.itemId)) ?? (await this.#openProduct(request.itemId, context));
       if (!product.available) {
         throw new CommerceError('merchant_unsupported', `${product.title} cannot be bought on Konga right now`);
       }
