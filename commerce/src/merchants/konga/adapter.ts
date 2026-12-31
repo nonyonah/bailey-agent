@@ -441,11 +441,15 @@ export class KongaAdapter implements MerchantAdapter {
     };
   }
 
-  #loginRequired(detail: string): CommerceError {
+  #loginRequired(detail: string, context?: MerchantContext): CommerceError {
     const handoff = this.loginHandoff();
     return new CommerceError('approval_required', detail, {
       login_required: true,
       needs: 'signin',
+      merchant: 'konga',
+      ...(context === undefined
+        ? {}
+        : { user_ref_hash: context.userId, city: context.city, device: context.device }),
       ask: 'Konga will not take payment until they are signed in. Ask which email or phone Konga should use, and type only that. Send the sign-in link as its own message. They enter the password or code on that link. Never ask for a password, PIN or code in chat, and never invent the email or phone.',
       login_url: handoff.url,
       reconnect_url: handoff.url,
@@ -513,7 +517,7 @@ export class KongaAdapter implements MerchantAdapter {
       if (cart.empty) {
         // Konga keeps a cart only for an account, so an empty cart after adding is
         // the store asking who the person is — not a price we may invent.
-        throw this.#loginRequired('Konga keeps a cart only for a signed-in account; the person signs in and links that session');
+        throw this.#loginRequired('Konga keeps a cart only for a signed-in account; the person signs in and links that session', context);
       }
       const read = parseCart(cart);
       if (read.total === null) {
@@ -554,12 +558,12 @@ export class KongaAdapter implements MerchantAdapter {
       // without a linked session this is a login handoff, never a guest cart.
       return this.#provider.run(this.#scope(context, true), async (run) => {
         if (!run.signedIn) {
-          throw this.#loginRequired('Konga keeps a cart only for a signed-in account; the person signs in and links that session');
+          throw this.#loginRequired('Konga keeps a cart only for a signed-in account; the person signs in and links that session', context);
         }
         await this.#fillCart(run, request.terms.itemId, request.terms.quantity);
         const cart = await this.#readCartPage(run);
         if (cart.empty) {
-          throw this.#loginRequired('the Konga session is no longer signed in; the person signs in again and links that session');
+          throw this.#loginRequired('the Konga session is no longer signed in; the person signs in again and links that session', context);
         }
         await run.saveSession(this.#sessionTtl);
         await run.audit('cart_handed', { item: request.terms.itemId, quantity: request.terms.quantity });
@@ -570,7 +574,7 @@ export class KongaAdapter implements MerchantAdapter {
       });
     }
     return this.#provider.run(this.#scope(context, true), async (run) => {
-      const url = await this.#reachCheckout(run);
+      const url = await this.#reachCheckout(run, undefined, context);
       await run.saveSession(this.#sessionTtl);
       return { merchantOrderId: `browser_${hashTerms(request.terms).slice(0, 20)}`, url };
     });
@@ -583,14 +587,14 @@ export class KongaAdapter implements MerchantAdapter {
    * asking who the person is; a cart that has been emptied since the quote is
    * filled again from the item the order names.
    */
-  async #reachCheckout(run: Run, item?: { readonly id: string; readonly quantity: number }): Promise<string> {
+  async #reachCheckout(run: Run, item?: { readonly id: string; readonly quantity: number }, context?: MerchantContext): Promise<string> {
     let cart = await this.#readCartPage(run);
     if (cart.empty && item !== undefined) {
       await this.#fillCart(run, item.id, item.quantity);
       cart = await this.#readCartPage(run);
     }
     if (cart.empty) {
-      throw this.#loginRequired('the saved cart is empty; the person signs in and links that session');
+      throw this.#loginRequired('the saved cart is empty; the person signs in and links that session', context);
     }
     const checkout = run.page
       .locator('[data-test-id="cart-checkout"], button:has-text("Proceed to Checkout"), button:has-text("Checkout"), a:has-text("Checkout")')
@@ -603,7 +607,7 @@ export class KongaAdapter implements MerchantAdapter {
     await run.page.waitForTimeout(2_000);
     const landing = new URL(run.page.url());
     if (/\/login|\/account\/login|\/signin/i.test(landing.pathname)) {
-      throw this.#loginRequired('the store needs a signed-in session before checkout');
+      throw this.#loginRequired('the store needs a signed-in session before checkout', context);
     }
     await run.audit('checkout_reached', { observed_url: run.page.url() });
     return run.page.url();
@@ -622,7 +626,7 @@ export class KongaAdapter implements MerchantAdapter {
     item?: { readonly id: string; readonly quantity: number },
   ): Promise<{ url: string }> {
     return this.#provider.run(this.#cardScope(context), async (run) => {
-      const checkout = order.checkoutUrl ?? (await this.#reachCheckout(run, item));
+      const checkout = order.checkoutUrl ?? (await this.#reachCheckout(run, item, context));
       if (order.checkoutUrl) await run.open(checkout);
       const cardOption = run.page
         .getByRole('button', { name: /pay with card|card payment|debit.{0,3}credit card/i })
