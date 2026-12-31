@@ -36,6 +36,32 @@ CREATE TABLE IF NOT EXISTS wa_links (
 );
 `;
 
+/**
+ * The digits of the phone number a `wa_id` names, or NULL when the alias names
+ * none. Mirrors `phoneIdentityKey` in identity.ts: a WhatsApp alias is digits
+ * only, a Photon alias carries its handle after the platform (possibly written
+ * with spaces, dashes, dots or a leading `+`), and the canonical `tel:+…` key
+ * is filed as its own alias. Compared for exact equality, never as a suffix: a
+ * shorter number cannot claim the aliases of a longer, different number.
+ */
+const phoneDigits = (column: string): string => `(
+  CASE
+    WHEN regexp_replace(
+      CASE
+        WHEN ${column} ~ '^photon:[^:]*:' THEN regexp_replace(${column}, '^photon:[^:]*:', '')
+        WHEN ${column} LIKE 'tel:+%' THEN substring(${column} from 5)
+        ELSE ${column}
+      END, '[[:space:].()-]', '', 'g') ~ '^\\+?[0-9]{6,15}$'
+    THEN regexp_replace(regexp_replace(
+      CASE
+        WHEN ${column} ~ '^photon:[^:]*:' THEN regexp_replace(${column}, '^photon:[^:]*:', '')
+        WHEN ${column} LIKE 'tel:+%' THEN substring(${column} from 5)
+        ELSE ${column}
+      END, '[[:space:].()-]', '', 'g'), '^\\+', '')
+    ELSE NULL
+  END
+)`;
+
 export interface SessionRecord {
   readonly messages: readonly ChatMessage[];
   readonly lastInboundAt: number | null;
@@ -102,9 +128,9 @@ export class AgentStore {
   async identityByPhone(digits: string): Promise<string | null> {
     const rows = await this.#db.query<{ user_ref: string }>(
       `SELECT user_ref FROM wa_people
-        WHERE wa_id = $1 OR wa_id = $2 OR wa_id LIKE $3 OR wa_id LIKE $4
+        WHERE ${phoneDigits('wa_id')} = $1
         ORDER BY created_at ASC LIMIT 1`,
-      [digits, `tel:+${digits}`, `photon:%:+${digits}`, `photon:%:${digits}`],
+      [digits],
     );
     return rows[0]?.user_ref ?? null;
   }
@@ -116,7 +142,7 @@ export class AgentStore {
   async phoneAliases(digits: string): Promise<Array<{ waId: string; userRef: string; createdAt: number }>> {
     const rows = await this.#db.query<{ wa_id: string; user_ref: string; created_at: unknown }>(
       `SELECT wa_id, user_ref, created_at FROM wa_people
-        WHERE regexp_replace(wa_id, '[^0-9]', '', 'g') LIKE '%' || $1
+        WHERE ${phoneDigits('wa_id')} = $1
         ORDER BY created_at ASC`,
       [digits],
     );
@@ -127,7 +153,7 @@ export class AgentStore {
   async mergePhoneAliases(digits: string, userRef: string): Promise<number> {
     const rows = await this.#db.query<{ wa_id: string }>(
       `UPDATE wa_people SET user_ref = $2
-        WHERE regexp_replace(wa_id, '[^0-9]', '', 'g') LIKE '%' || $1 AND user_ref <> $2
+        WHERE ${phoneDigits('wa_id')} = $1 AND user_ref <> $2
         RETURNING wa_id`,
       [digits, userRef],
     );

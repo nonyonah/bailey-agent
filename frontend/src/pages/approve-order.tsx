@@ -1,4 +1,4 @@
-import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
+import { startAuthentication } from "@simplewebauthn/browser";
 import { useCallback, useEffect, useState } from "react";
 import {
   FlowButton,
@@ -112,51 +112,40 @@ export function ApproveOrderPage() {
     };
   }, [query]);
 
-  const passkey = useCallback(
-    async (kind: "register" | "approve") => {
-      setStage("working");
-      setProblem(null);
-      try {
-        const asked = await fetch("/approve/order/passkey/options", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ kind, ...linkParams(query) }),
-        });
-        const body = (await asked.json()) as { challengeId?: string; options?: never; message?: string };
-        if (!asked.ok || !body.challengeId || !body.options) {
-          setProblem(body.message ?? "The passkey request could not start.");
-          setStage(kind === "register" ? "need-passkey" : "ready");
-          return;
-        }
-        const response =
-          kind === "register"
-            ? await startRegistration({ optionsJSON: body.options })
-            : await startAuthentication({ optionsJSON: body.options });
-        const verified = await fetch("/approve/order/passkey/verify", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ kind, challenge_id: body.challengeId, response, ...linkParams(query) }),
-        });
-        const answer = (await verified.json()) as { enrolled?: boolean; approved?: boolean; message?: string };
-        if (!verified.ok) {
-          setProblem(answer.message ?? "That did not go through.");
-          setStage(kind === "register" ? "need-passkey" : "ready");
-          return;
-        }
-        if (kind === "register") {
-          setData((current) => (current ? { ...current, enrolled: true } : current));
-          setStage("ready");
-          return;
-        }
-        setStage("approved");
-      } catch (error) {
-        const dismissed = error instanceof Error && error.name === "NotAllowedError";
-        setProblem(dismissed ? "The passkey prompt was dismissed." : "The passkey could not be used.");
-        setStage(kind === "register" ? "need-passkey" : "ready");
+  const passkey = useCallback(async () => {
+    setStage("working");
+    setProblem(null);
+    try {
+      const asked = await fetch("/approve/order/passkey/options", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "approve", ...linkParams(query) }),
+      });
+      const body = (await asked.json()) as { challengeId?: string; options?: never; message?: string };
+      if (!asked.ok || !body.challengeId || !body.options) {
+        setProblem(body.message ?? "The passkey request could not start.");
+        setStage("ready");
+        return;
       }
-    },
-    [query],
-  );
+      const response = await startAuthentication({ optionsJSON: body.options });
+      const verified = await fetch("/approve/order/passkey/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "approve", challenge_id: body.challengeId, response, ...linkParams(query) }),
+      });
+      const answer = (await verified.json()) as { enrolled?: boolean; approved?: boolean; message?: string };
+      if (!verified.ok) {
+        setProblem(answer.message ?? "That did not go through.");
+        setStage("ready");
+        return;
+      }
+      setStage("approved");
+    } catch (error) {
+      const dismissed = error instanceof Error && error.name === "NotAllowedError";
+      setProblem(dismissed ? "The passkey prompt was dismissed." : "The passkey could not be used.");
+      setStage("ready");
+    }
+  }, [query]);
 
   const order = data?.order ?? null;
   const otherDomains = (data?.passkeys ?? []).filter((entry) => !entry.current).map((entry) => entry.domain);
@@ -170,21 +159,24 @@ export function ApproveOrderPage() {
 
       {stage === "need-passkey" && order ? (
         <FlowCard
-          title="Create your passkey"
-          lede="Create a passkey with your fingerprint, Face ID or screen lock. It is what approves this order — no password needed, and it stays on this device."
+          title="Create your passkey first"
+          lede="A passkey with your fingerprint, Face ID or screen lock is what approves this order — no password needed, and it stays on this device. It is created from the passkey link Bailey sent you in chat."
         >
           {problem ? <FlowProblem>{problem}</FlowProblem> : null}
           {otherDomains.length > 0 ? (
             <p className="flow-help">
-              You have a passkey on {otherDomains.join(", ")}. A passkey only works on the address it was made on, so create one here to
-              approve this order.
+              You have a passkey on {otherDomains.join(", ")}. A passkey only works on the address it was made on: open your passkey link
+              on this address to create one here, then open this order link again.
             </p>
           ) : null}
           <OrderPanel order={order} delivery={data?.delivery} />
+          <p className="flow-help">
+            Open the passkey link from your chat with Bailey, create your passkey on this address, then come back to this link to approve
+            the order. Ask Bailey for a fresh passkey link if you no longer have one.
+          </p>
           <FlowButtons>
-            <FlowButton onClick={() => void passkey("register")}>Create your passkey</FlowButton>
-            <FlowButton variant="quiet" onClick={() => setStage("ready")}>
-              Not now
+            <FlowButton variant="quiet" onClick={() => window.close()}>
+              Close this page
             </FlowButton>
           </FlowButtons>
         </FlowCard>
@@ -194,12 +186,14 @@ export function ApproveOrderPage() {
         <FlowCard title="Approve this order" lede="Your assistant pays this order with the card in your vault only after you approve it here.">
           {problem ? <FlowProblem>{problem}</FlowProblem> : null}
           <OrderPanel order={order} delivery={data?.delivery} />
+          {data?.enrolled ? null : (
+            <p className="flow-help">
+              This address has no passkey yet. Open your passkey link from Bailey on this address to create one, then open this order link
+              again to approve it.
+            </p>
+          )}
           <FlowButtons>
-            {data?.enrolled ? (
-              <FlowButton onClick={() => void passkey("approve")}>Approve {price(order.total)}</FlowButton>
-            ) : (
-              <FlowButton onClick={() => void passkey("register")}>Create your passkey</FlowButton>
-            )}
+            {data?.enrolled ? <FlowButton onClick={() => void passkey()}>Approve {price(order.total)}</FlowButton> : null}
             <FlowButton variant="danger" onClick={() => setStage("cancelled")}>
               Cancel
             </FlowButton>

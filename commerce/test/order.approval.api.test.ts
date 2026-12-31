@@ -208,11 +208,11 @@ describe('the order passkey approval gate', () => {
     otherPerson.searchParams.set('u', `u_${'b'.repeat(22)}`);
     assert.equal((await fetch(`${base}/approve/order/data${otherPerson.search}`)).status, 410);
 
-    // The page can start passkey enrolment on a valid link.
+    // The order link is not the passkey link: it cannot enrol a passkey.
     const asked = await call('/approve/order/passkey/options', { kind: 'register', ...params });
-    assert.equal(asked.status, 200, JSON.stringify(asked.body));
-    assert.equal(asked.body.kind, 'register');
-    assert.ok(asked.body.challengeId);
+    assert.equal(asked.status, 403, JSON.stringify(asked.body));
+    assert.equal(asked.body.error, 'forbidden');
+    assert.match(String(asked.body.message), /passkey link/i);
 
     // The card is refused with the same approval link, and nothing is charged.
     const refusedVault = await call(`/v1/orders/${orderId}/pay-vault`, { user_ref: USER_REF });

@@ -314,7 +314,7 @@ describe('order lifecycle', async () => {
     assert.equal(approvalCovers(cleared), false);
   });
 
-  it('backfills an approval terms hash that a legacy row stored as NULL', async () => {
+  it('backfills an approval terms hash on a database made before the column existed', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'commerce-legacy-'));
     try {
       const file = path.join(dir, 'legacy.db');
@@ -327,14 +327,44 @@ describe('order lifecycle', async () => {
       });
       await first.close();
       const raw = openDb(file);
-      await raw.query('UPDATE orders SET approval_terms_hash = NULL WHERE id = $1', [order.id]);
+      // A database made before the column existed stored the approval without it.
+      await raw.query('ALTER TABLE orders DROP COLUMN approval_terms_hash');
       await raw.close();
-      // The next boot binds the legacy approval to the terms it was given for.
+      // The next boot adds the column once and binds the legacy approval to the
+      // terms it was given for.
       const reopened = new Store(file);
       try {
         const migrated = await reopened.order(dev.id, order.id);
         assert.equal(migrated.approval?.termsHash, migrated.termsHash);
         assert.equal(approvalCovers(migrated), true);
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never revives an approval that was cleared when the process restarts', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'commerce-cleared-'));
+    try {
+      const file = path.join(dir, 'cleared.db');
+      const first = new Store(file);
+      const dev = await first.registerDeveloper({ name: 'Cleared', testMode: true });
+      const order = await first.createOrder(orderInput({ developerId: dev.id }), caps);
+      await first.recordEvent(dev.id, order.id, { type: 'approval_opened', actor: 'system' });
+      await first.recordEvent(dev.id, order.id, { type: 'approval_verified', actor: 'human' }, {
+        approval: { challengeId: 'apt_' + 'f'.repeat(24), verifiedAt: Date.now(), termsHash: order.termsHash },
+      });
+      // A changed total with no terms to bind it clears the approval outright.
+      await first.updateOrderTotal(dev.id, order.id, naira('5600.00'), Date.now());
+      assert.equal(approvalCovers(await first.order(dev.id, order.id)), false);
+      await first.close();
+      const reopened = new Store(file);
+      try {
+        const after = await reopened.order(dev.id, order.id);
+        assert.equal(after.approval?.termsHash, '', 'the cleared approval keeps no terms hash across a restart');
+        assert.equal(approvalCovers(after), false, 'a restart never revives a cleared approval');
       } finally {
         await reopened.close();
       }
@@ -412,9 +442,9 @@ describe('quotes and usage', async () => {
     assert.equal(await store.crossmintCard(hash), null);
     await store.linkVaultUser({ userRefHash: hash, userId: 'usr_agentcard_1', testMode: false });
     await store.linkCrossmintCard({ userRefHash: hash, paymentMethodId: 'pm_1', at: 1_000 });
-    assert.deepEqual(await store.crossmintCard(hash), { paymentMethodId: 'pm_1', linkedAt: 1_000 });
+    assert.deepEqual(await store.crossmintCard(hash), { paymentMethodId: 'pm_1', linkedAt: 1_000, email: null, countryCode: null });
     assert.equal((await store.vaultUser(hash))?.userId, 'usr_agentcard_1');
     await store.linkCrossmintCard({ userRefHash: hash, paymentMethodId: 'pm_2', at: 2_000 });
-    assert.deepEqual(await store.crossmintCard(hash), { paymentMethodId: 'pm_2', linkedAt: 2_000 });
+    assert.deepEqual(await store.crossmintCard(hash), { paymentMethodId: 'pm_2', linkedAt: 2_000, email: null, countryCode: null });
   });
 });

@@ -153,6 +153,8 @@ describe('the Crossmint vault pages', () => {
       // The deployment's browser rail is off; the Crossmint adapter carries its
       // own vault, and the pages must find it there.
       vault: new DisabledVault(),
+      // The passkey link's ceremonies sit with the stocks routes.
+      stocks: {} as never,
       web: {
         dir: directory,
         index: async () => Buffer.from('<!doctype html><html><body>app</body></html>'),
@@ -196,6 +198,32 @@ describe('the Crossmint vault pages', () => {
       approval: { challengeId: 'test_approval', verifiedAt: Date.now(), termsHash: stored.termsHash },
     });
     return orderId;
+  }
+
+  /** A passkey is created from the passkey management link, never from a card link. */
+  async function enrollFromPasskeyLink(userRef: string): Promise<void> {
+    const link = await call(`/v1/passkeys/link?user_ref=${encodeURIComponent(userRef)}`);
+    assert.equal(link.status, 200, JSON.stringify(link.body));
+    const params = Object.fromEntries(new URL(String(link.body.url)).searchParams);
+    const asked = await fetch(`${base}/approve/passkey/options`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'register', ...params }),
+    });
+    assert.equal(asked.status, 200, await asked.clone().text());
+    const askedBody = (await asked.json()) as Record<string, any>;
+    const options = askedBody.options as { challenge: string; rp: { id: string } };
+    // A request on the API's own loopback has no page host of its own: the
+    // passkey belongs to the public base URL this deployment links people to.
+    assert.equal(options.rp.id, 'review.bailey.test');
+    const made = registerPasskey({ challenge: options.challenge, origin: 'https://review.bailey.test', rpID: 'review.bailey.test' });
+    const verified = await fetch(`${base}/approve/passkey/verify`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'register', challenge_id: askedBody.challengeId, response: made.response, ...params }),
+    });
+    assert.equal(verified.status, 201, await verified.clone().text());
+    assert.equal(((await verified.json()) as Record<string, any>).enrolled, true);
   }
 
   it('hands out the Crossmint card page from vault_status and vault_link', async () => {
@@ -259,8 +287,8 @@ describe('the Crossmint vault pages', () => {
     assert.equal(health.crossmint_jwks, false, 'no signing key is configured on this test deployment');
     assert.equal(sessionBody.enrolled, false, 'no passkey exists yet');
 
-    // A card is not ready for payment until the person has a passkey: the card
-    // page creates it first, and filing without one is refused.
+    // A card is not ready for payment until the person has a passkey: filing
+    // without one is refused.
     const noPasskey = await fetch(`${base}/crossmint/cards`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -271,25 +299,16 @@ describe('the Crossmint vault pages', () => {
     assert.equal(noPasskeyBody.error, 'approval_required');
     assert.equal(noPasskeyBody.next_action, 'create_passkey');
     assert.deepEqual(registered, [], 'nothing was registered with Crossmint');
+    // The card link is not the passkey link: the card page cannot enrol one.
     const asked = await fetch(`${base}/crossmint/passkey/options`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ u, until, sig }),
     });
-    assert.equal(asked.status, 200, await asked.clone().text());
-    const askedBody = (await asked.json()) as Record<string, any>;
-    const options = askedBody.options as { challenge: string; rp: { id: string } };
-    // A request on the API's own loopback has no page host of its own: the
-    // passkey belongs to the public base URL this deployment links people to.
-    assert.equal(options.rp.id, 'review.bailey.test');
-    const made = registerPasskey({ challenge: options.challenge, origin: 'https://review.bailey.test', rpID: 'review.bailey.test' });
-    const verified = await fetch(`${base}/crossmint/passkey/verify`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ u, until, sig, challenge_id: askedBody.challengeId, response: made.response }),
-    });
-    assert.equal(verified.status, 201, await verified.clone().text());
-    assert.equal(((await verified.json()) as Record<string, any>).enrolled, true);
+    assert.equal(asked.status, 403);
+    assert.equal(((await asked.json()) as Record<string, any>).error, 'forbidden');
+    // The passkey link creates the passkey on the public base URL's domain.
+    await enrollFromPasskeyLink(USER_REF);
 
     // A card is registered for Order Intents as its owner and filed with the
     // email and country it was registered under.
@@ -507,20 +526,8 @@ describe('the Crossmint vault pages', () => {
     assert.equal(session.enrolled, false);
     assert.deepEqual(session.cards, [], 'no cards saved yet');
 
-    // A card is not ready until the person has a passkey; create it first.
-    const asked = await fetch(`${base}/crossmint/passkey/options`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ u, until, sig }),
-    });
-    const askedBody = (await asked.json()) as Record<string, any>;
-    const options = askedBody.options as { challenge: string };
-    const made = registerPasskey({ challenge: options.challenge, origin: 'https://review.bailey.test', rpID: 'review.bailey.test' });
-    await fetch(`${base}/crossmint/passkey/verify`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ u, until, sig, challenge_id: askedBody.challengeId, response: made.response }),
-    });
+    // A card is not ready until the person has a passkey; the passkey link creates it.
+    await enrollFromPasskeyLink(person);
 
     const save = async (paymentMethodId: string, brand: string, last4: string, month: number, year: number, email = 'ada@example.com') => {
       const response = await fetch(`${base}/crossmint/cards`, {

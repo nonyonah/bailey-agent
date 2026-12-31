@@ -829,6 +829,65 @@ describe('CrossmintVault', () => {
     }
   });
 
+  it('spends a consent on every path that accepts it, not only the prepare that uses the fallback', async () => {
+    const jwe = await encryptedCard();
+    const rails = [
+      { rail: 'agentic-token', provider: 'vic', status: 'pending_verification', credentialFormats: ['card'] },
+      { rail: 'encrypted-card', status: 'active', credentialFormats: ['card'] },
+    ];
+    const server = await fixture((call, response) => {
+      if (call.method === 'POST' && call.path === '/order-intents') {
+        json(response, 200, intent({ rails }));
+        return;
+      }
+      if (call.method === 'GET' && (call.path === '/order-intents/oi_1' || call.path === '/order-intents/oi_2')) {
+        json(response, 200, intent({ orderIntentId: call.path.endsWith('oi_2') ? 'oi_2' : 'oi_1', rails }));
+        return;
+      }
+      if (call.method === 'POST' && call.path.endsWith('/credentials')) {
+        json(response, 200, {
+          id: 'cred_6',
+          rail: 'encrypted-card',
+          amount: { value: '42.50', currency: 'USD' },
+          credential: { format: 'card', value: jwe },
+        });
+        return;
+      }
+      json(response, 404, {});
+    });
+    try {
+      const expected = { orderId: 'ord_1', termsHash: 'h'.repeat(43), userRefHash: 'user_hash_abc' };
+      const maxSpend = moneyFromUnits(5000, 'USD');
+
+      // Adopting an intent under a consent spends it on that intent: the same
+      // token cannot approve a second allowance, while the grant it made stands.
+      const adopting = vaultFor(server.origin, { privateKey: ENCRYPTION_PEM });
+      const adopted = consentFor(purchase.total);
+      adopting.adoptIntent({ userRefHash: 'user_hash_abc', orderIntentId: 'oi_1', expected: purchase.total, ...expected, cardConsent: adopted, idempotencyKey: 'order_1' });
+      // The same token for the same intent again is the same grant, not a new one.
+      adopting.adoptIntent({ userRefHash: 'user_hash_abc', orderIntentId: 'oi_1', expected: purchase.total, ...expected, cardConsent: adopted, idempotencyKey: 'order_1' });
+      assert.equal((await adopting.placeholder('oi_1', purchase.total)).number, '4242424242424242');
+      const replayed = await adopting.prepare({ ...purchase, cardConsent: adopted }, maxSpend, 'order_2');
+      assert.equal(replayed.nextAction, 'verification_required', 'a consent spent on one intent does not approve another allowance');
+      // The same token cannot arm a different intent either.
+      adopting.adoptIntent({ userRefHash: 'user_hash_abc', orderIntentId: 'oi_2', expected: purchase.total, ...expected, cardConsent: adopted, idempotencyKey: 'order_3' });
+      await assert.rejects(
+        () => adopting.placeholder('oi_2', purchase.total),
+        (error: unknown) => error instanceof CommerceError && error.code === 'approval_required',
+        'a spent consent arms no other intent',
+      );
+
+      // Accepting a consent in the readiness check spends it too.
+      const asking = vaultFor(server.origin, { privateKey: ENCRYPTION_PEM });
+      const ready = consentFor(purchase.total);
+      assert.equal(asking.railReadyForApprovedOrder(intent({ rails }), ready, expected), true);
+      const afterReady = await asking.prepare({ ...purchase, cardConsent: ready }, maxSpend, 'order_4');
+      assert.equal(afterReady.nextAction, 'verification_required', 'a consent spent by the readiness check approves no allowance');
+    } finally {
+      await server.close();
+    }
+  });
+
   it('lets a passkey fallback lapse when the consent that granted it expires', async () => {
     const jwe = await encryptedCard();
     const rails = [
