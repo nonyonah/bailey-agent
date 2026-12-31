@@ -340,6 +340,15 @@ export class CinemaAdapter implements MerchantAdapter {
           status_url: paymentUrl,
         });
       }
+      // A fill that may already have been submitted is not a handoff, and it is
+      // not "nothing charged". Only a fill that never started is handed to the
+      // cinema's page.
+      const uncharged = error.code === 'approval_required'
+        || error.code === 'rail_unavailable'
+        || error.code === 'merchant_unsupported'
+        || error.code === 'invalid_input'
+        || error.code === 'merchant_blocked';
+      if (!uncharged) throw error;
       return {
         kind: 'pending',
         transactionId: `handoff_${created.bookingId}`,

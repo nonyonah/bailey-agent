@@ -617,6 +617,10 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
             ...(crossmintEncryptedKey ? { privateKey: crossmintEncryptedKey } : {}),
             ...(env.CROSSMINT_API_BASE ? { baseUrl: env.CROSSMINT_API_BASE } : {}),
             consentSecret: approvalSecret,
+            spentConsents: {
+              load: () => store.spentConsents(),
+              save: (nonce, until, intentId) => store.rememberSpentConsent(nonce, until, intentId),
+            },
             fetchImpl: fetch,
           })
         : new DisabledVault(),

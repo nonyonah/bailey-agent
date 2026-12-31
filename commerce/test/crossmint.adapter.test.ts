@@ -1156,6 +1156,12 @@ describe('CrossmintAdapter startOrder', () => {
         },
       );
       assert.equal(server.calls.filter((call) => call.path === '/run_1/messages').length, 0);
+      // A retry while verification is still required must not submit the payment.
+      await assert.rejects(
+        () => adapter.startOrder(request, context),
+        (error: unknown) => error instanceof CommerceError && error.code === 'approval_required',
+      );
+      assert.equal(server.calls.filter((call) => call.path === '/run_1/messages').length, 0, 'a saved allowance is not paid while verification is still required');
       verified = true;
       const placed = await adapter.startOrder(request, context);
       assert.equal(placed.merchantOrderId, 'EX-1001');

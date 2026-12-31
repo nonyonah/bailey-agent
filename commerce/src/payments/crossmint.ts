@@ -599,6 +599,11 @@ export interface CrossmintVaultOptions {
   readonly client?: CrossmintOrderIntentsClient;
   /** The secret that signs a card consent: a consent this vault cannot verify is no consent. */
   readonly consentSecret?: string;
+  /** Spent consent nonces, so a restart cannot spend the same token on another allowance. */
+  readonly spentConsents?: {
+    load: () => Promise<ReadonlyArray<{ nonce: string; until: number; intentId: string }>>;
+    save: (nonce: string, until: number, intentId: string) => Promise<void>;
+  };
 }
 
 export class CrossmintVault implements CardVault {
@@ -613,6 +618,9 @@ export class CrossmintVault implements CardVault {
   readonly #now: () => number;
   readonly #intentTtlMs: number;
   readonly #consentSecret: string | undefined;
+  readonly #loadSpent: (() => Promise<ReadonlyArray<{ nonce: string; until: number; intentId: string }>>) | undefined;
+  readonly #saveSpent: ((nonce: string, until: number, intentId: string) => Promise<void>) | undefined;
+  #spentLoaded = false;
   /** Which user an order intent belongs to, so minting and status can sign as them. */
   readonly #owners = new Map<string, string>();
   /** The order intent one purchase already created, so a retry resumes it instead of minting a second allowance. */
@@ -641,6 +649,18 @@ export class CrossmintVault implements CardVault {
     this.#now = options.now ?? Date.now;
     this.#intentTtlMs = options.intentTtlMs ?? 15 * 60 * 1000;
     this.#consentSecret = options.consentSecret;
+    this.#loadSpent = options.spentConsents?.load;
+    this.#saveSpent = options.spentConsents?.save;
+  }
+
+  /** Load spends recorded by an earlier process before this one accepts a consent. */
+  async hydrateSpentNonces(): Promise<void> {
+    if (this.#spentLoaded || this.#loadSpent === undefined) return;
+    this.#spentLoaded = true;
+    const rows = await this.#loadSpent();
+    for (const row of rows) {
+      if (!this.#spentNonces.has(row.nonce)) this.#spentNonces.set(row.nonce, { until: row.until, intentId: row.intentId });
+    }
   }
 
   /**
@@ -733,6 +753,7 @@ export class CrossmintVault implements CardVault {
     if (compareMoney(purchase.total, maxSpend) > 0) {
       throw new CommerceError('spend_cap', 'the purchase total is above the approved ceiling');
     }
+    await this.hydrateSpentNonces();
     const userRefHash = purchase.userRefHash;
     if (!userRefHash) {
       throw new CommerceError('invalid_input', 'the Crossmint vault needs the user the saved card belongs to');
@@ -789,7 +810,7 @@ export class CrossmintVault implements CardVault {
       ) {
         this.#remember(existing.orderIntentId, userRefHash);
         if (binding !== null) this.#rememberBinding(existing.orderIntentId, binding);
-        return this.#prepared(existing, purchase.cardConsent, purchase.total, purchase.checkout === true);
+        return this.#ready(this.#prepared(existing, purchase.cardConsent, purchase.total, purchase.checkout === true), purchase.cardConsent);
       }
       // A live allowance at another total was never charged and never submitted
       // (a submitted payment is never prepared again): the store repriced, so a
@@ -824,7 +845,19 @@ export class CrossmintVault implements CardVault {
         if (oldest !== undefined) this.#intents.delete(oldest);
       }
     }
-    return this.#prepared(intent, purchase.cardConsent, purchase.total, purchase.checkout === true);
+    return this.#ready(this.#prepared(intent, purchase.cardConsent, purchase.total, purchase.checkout === true), purchase.cardConsent);
+  }
+
+  /** A ready allowance is not reported until its consent spend is durable. */
+  async #ready(
+    prepared: { transactionId: string; nextAction: string; reason?: string; rail?: string },
+    consent?: CardConsent,
+  ): Promise<{ transactionId: string; nextAction: string; reason?: string; rail?: string }> {
+    if (prepared.nextAction === 'payment_ready' && consent !== undefined && this.#saveSpent !== undefined) {
+      const spent = this.#spentNonces.get(consent.nonce);
+      if (spent !== undefined) await this.#saveSpent(consent.nonce, spent.until, spent.intentId);
+    }
+    return prepared;
   }
 
   /**
@@ -900,6 +933,8 @@ export class CrossmintVault implements CardVault {
     }
     const expectedTotal = total ?? this.#expected.get(intent.orderIntentId);
     const binding = this.#bindings.get(intent.orderIntentId);
+    // A spent consent never approves another allowance. The spend is not
+    // released when a charge's outcome is unknown.
     const verdict = expectedTotal !== undefined && binding !== undefined
       ? this.#consentVerdict(consent, { total: expectedTotal, ...binding })
       : { ok: false, expiresAt: 0 };

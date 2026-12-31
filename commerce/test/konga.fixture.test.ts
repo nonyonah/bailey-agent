@@ -596,7 +596,7 @@ describe('konga adapter over a local store', async () => {
       },
       user,
     );
-    assert.equal(terms.mode, 'browser');
+    assert.equal(terms.mode, 'handoff');
     assert.equal((await sessionStore.load(user.userId))?.signedIn, true);
     await konga.unlinkSession(user);
   });
@@ -630,9 +630,9 @@ describe('konga adapter over a local store', async () => {
       },
       user,
     );
-    assert.equal(terms.mode, 'browser');
-    // The vault card pays this through Konga's own card step.
-    assert.equal(terms.paymentMethod, 'vaulted_card');
+    assert.equal(terms.mode, 'handoff');
+    // The person pays on Konga's own page. The vault does not type a card here.
+    assert.equal(terms.paymentMethod, 'merchant_checkout');
     assert.equal(terms.title, 'QASA High Power Blender & Grinder - 2L');
     assert.deepEqual(terms.unitPrice, { currency: 'NGN', units: 11_500_000 });
     assert.deepEqual(terms.subtotal, { currency: 'NGN', units: 11_500_000 });
@@ -679,7 +679,7 @@ describe('konga adapter over a local store', async () => {
       user,
     );
     const ref = await konga.startOrder(
-      { terms, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: terms.total, userRefHash: 'u_hash' },
+      { terms: { ...terms, mode: 'browser' }, approvalUrl: 'https://review.invalid/#proposal=one', maxSpend: terms.total, userRefHash: 'u_hash' },
       user,
     );
     assert.match(ref.merchantOrderId, /^browser_/);

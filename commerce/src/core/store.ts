@@ -18,6 +18,7 @@ import { recordApproval, transition, type Approval, type Order, type OrderEvent,
 import type { QuoteTerms } from './merchant.ts';
 import { SOURCES, usageEvent, type EventType, type Source, type UsageEvent } from './events.ts';
 import { paymentWatchUrl } from '../payments/pagewatch.ts';
+import { observationIntervalMs } from '../jobs/interval.ts';
 
 /**
  * How long an order waits on a person before it is ended and its hold released.
@@ -1397,12 +1398,10 @@ export class Store {
     return rows
       .filter((row) => {
         if (now - num(row.created_at) > 14 * 86_400_000) return false;
-        // A page the person was just handed to pay on (a payment checkout, or a
-        // booking handed off to their own page) is read every 15 seconds while
-        // they pay, so the order settles while they watch it.
         const handedOff = handedOffPayment(row.card_payment);
-        const watch = paymentWatchUrl(row.status_url) || handedOff;
-        const interval = row.status === 'awaiting_user' ? (watch ? 15_000 : 30 * 60_000) : 60 * 60_000;
+        const age = now - num(row.created_at);
+        const interval = observationIntervalMs(row.status, row.status_url, handedOff, age);
+        if (interval === null) return false;
         const last = row.observed_at === null ? 0 : num(row.observed_at);
         return last === 0 || now - last >= interval;
       })
@@ -1523,6 +1522,29 @@ export class Store {
       [orderId, developerId, total.units, now, termsHash ?? null],
     );
     await this.#all("UPDATE reservations SET units=$2 WHERE order_id=$1 AND status='held'", [orderId, total.units]);
+  }
+
+  /** A consent nonce already spent, so a restart cannot spend it on a second allowance. */
+  async rememberSpentConsent(nonce: string, until: number, intentId: string): Promise<void> {
+    await this.#all(
+      'INSERT INTO meta(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+      [`consent:${nonce}`, JSON.stringify({ until, intentId })],
+    );
+  }
+
+  async spentConsents(now = Date.now()): Promise<Array<{ nonce: string; until: number; intentId: string }>> {
+    const rows = await this.#all<{ key: string; value: string }>("SELECT key, value FROM meta WHERE key LIKE 'consent:%'");
+    const out: Array<{ nonce: string; until: number; intentId: string }> = [];
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.value) as { until?: number; intentId?: string };
+        if (typeof parsed.until !== 'number' || parsed.until <= now || typeof parsed.intentId !== 'string') continue;
+        out.push({ nonce: row.key.slice('consent:'.length), until: parsed.until, intentId: parsed.intentId });
+      } catch {
+        continue;
+      }
+    }
+    return out;
   }
 
   /** Remember the Nomba or Paystack page a cinema opened, even when a store page was already stored. */
