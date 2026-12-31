@@ -30,6 +30,7 @@ export interface ObservedOrder {
 }
 
 const PAID = /\bpaid\b|\bpayment (?:was |is )?(?:received|confirmed|complete|completed|successful|successfully|succeeded|success|approved)\b|\btransaction (?:was |is )?(?:successful|successfully|complete|completed|approved)\b|\bfully paid\b|\bpaid in full\b|\bamount paid\b|\bsuccessfully paid\b|\bpaid successfully\b/i;
+const NOT_PAID = /\b(?:not|never|un)[- ]?paid\b|\bpayment (?:was |is |has )?(?:not|never)\b|\bno payment (?:was |has been )?(?:received|made|taken)\b|\bamount due\b|\bbalance due\b|\bamount paid\s*[:#-]?\s*(?:₦|ngn|\$|usd)?\s*0(?:\.00)?\b/i;
 const PLACED = /\border (?:was |is |has been )?(?:received|confirmed|placed|accepted|complete|completed)\b|\bthank you for your order\b|\bwe(?:'ve| have) received your order\b|\bbooking (?:was |is |has been )?(?:confirmed|complete|completed|successful)\b|\breservation (?:was |is |has been )?confirmed\b|\border confirmation\b/i;
 const SHIPPED = /\bshipped\b|\bfulfilled\b|\bdispatched\b|out for delivery|in transit|on the way/i;
 const DELIVERED = /\bdelivered\b/i;
@@ -46,28 +47,61 @@ export function readStatusText(text: string): ObservedOrder {
   const flat = text.replace(/\s+/g, ' ').trim();
   const tracking = TRACKING.map((pattern) => pattern.exec(flat)?.[1]).find((found) => found !== undefined) ?? null;
   const carrier = CARRIERS.exec(flat)?.[1]?.toUpperCase() ?? null;
+  const failed = FAILED.test(flat);
+  const paidClaim = PAID.test(flat) && !NOT_PAID.test(flat) && !failed;
   return {
-    paid: PAID.test(flat),
+    paid: paidClaim,
     placed: PLACED.test(flat),
     shipped: SHIPPED.test(flat),
     delivered: DELIVERED.test(flat),
-    unsuccessful: FAILED.test(flat) && !PAID.test(flat),
+    unsuccessful: failed,
     tracking: tracking ? tracking.toUpperCase() : null,
     carrier,
     evidence: flat.slice(0, 400),
   };
 }
 
+/**
+ * Hosts many unrelated sites share. Collapsing to the parent would let a look
+ * at one of them open any other, so the allowlist stays on the host itself.
+ */
+const SHARED_SITES = new Set([
+  'github.io',
+  'vercel.app',
+  'netlify.app',
+  'pages.dev',
+  'herokuapp.com',
+  'cloudfront.net',
+  'amazonaws.com',
+  'azurewebsites.net',
+  'web.app',
+  'firebaseapp.com',
+  'workers.dev',
+  'fly.dev',
+  'onrender.com',
+  'railway.app',
+  'ngrok.io',
+  'ngrok.app',
+  'trycloudflare.com',
+  'myshopify.com',
+  'square.site',
+  'wixsite.com',
+  'webflow.io',
+  'blogspot.com',
+  'wordpress.com',
+]);
+
 /** The site a host belongs to, so another subdomain of the same store is the same site. */
-function siteOf(host: string): string {
+export function siteOf(host: string): string {
   const labels = host.toLowerCase().split('.').filter((label) => label !== '');
   if (labels.length <= 2) return host.toLowerCase();
   const secondLevel = labels[labels.length - 2] ?? '';
   const third = labels[labels.length - 3] ?? '';
-  if (['co', 'com', 'org', 'net', 'gov', 'ac'].includes(secondLevel) && third !== '' && labels.length >= 3) {
-    return labels.slice(-3).join('.');
-  }
-  return labels.slice(-2).join('.');
+  const registrable = ['co', 'com', 'org', 'net', 'gov', 'ac'].includes(secondLevel) && third !== '' && labels.length >= 3
+    ? labels.slice(-3).join('.')
+    : labels.slice(-2).join('.');
+  if (SHARED_SITES.has(registrable)) return host.toLowerCase();
+  return registrable;
 }
 
 /**
@@ -108,6 +142,18 @@ export async function observeOrderPage(input: {
       const frames = typeof run.page.frames === 'function' ? run.page.frames() : [];
       const frameTexts: string[] = [];
       for (const frame of frames) {
+        const frameUrl = typeof frame.url === 'function' ? frame.url() : '';
+        if (frameUrl !== '') {
+          let frameHost = '';
+          try {
+            frameHost = new URL(frameUrl).hostname;
+          } catch {
+            continue;
+          }
+          // A frame with no host is the page's own (about:blank). Any other
+          // frame is read only when it is this store, not a third-party embed.
+          if (frameHost !== '' && frameHost !== host && !allowlist.includes(frameHost) && siteOf(frameHost) !== site) continue;
+        }
         const text = await frame.locator('body').innerText().catch(() => '');
         if (text.trim() !== '') frameTexts.push(text);
       }
