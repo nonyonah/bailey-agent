@@ -69,9 +69,6 @@ export interface ShowingChoice {
 
 const ZERO = { currency: 'NGN' as const, units: 0 };
 
-/** Hosts the Genesis guest steps need: the page's own assets and its reCAPTCHA script. */
-const GENESIS_PAGE_HOSTS = ['taposapp.com', 'google.com', 'gstatic.com'];
-
 export class CinemaAdapter implements MerchantAdapter {
   readonly id = 'cinema';
   readonly modes: readonly OrderMode[] = ['handoff'];
@@ -218,17 +215,15 @@ export class CinemaAdapter implements MerchantAdapter {
     vault: CardVault,
     _item?: { id: string; quantity: number },
     terms?: QuoteTerms,
-    hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void; cardConsent?: CardConsent },
+    hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void; cardConsent?: CardConsent; aborted?: () => boolean },
   ): Promise<CardCheckoutResult> {
     const booking = terms?.cinema;
     if (!booking) throw new CommerceError('merchant_unsupported', 'the cinema quote is gone; quote the showing again');
     if (genesisCinemaId(booking.branchId)) {
-      // Genesis is handoff-only: its own booking steps open the review basket and
-      // the person pays on Genesis's own payment page by card. Nothing is charged
-      // here, whatever card vault the deployment has.
-      const provider = this.#provider;
-      if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to open the Genesis payment page with');
-      return this.#genesisCard(order, context, booking, provider);
+      // Genesis is handoff-only, and the booking steps sit behind a bot wall.
+      // The person gets Genesis's own booking page for this showing. Nothing is
+      // charged here, and the vault is never asked.
+      return this.#genesisCard(order, booking);
     }
     const provider = this.#provider;
     if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to pay a cinema with');
@@ -316,6 +311,7 @@ export class CinemaAdapter implements MerchantAdapter {
             domain: new URL(paymentUrl).hostname,
             ...(hooks?.onTransaction ? { onTransaction: hooks.onTransaction } : {}),
             ...(hooks?.cardConsent === undefined ? {} : { cardConsent: hooks.cardConsent }),
+            ...(hooks?.aborted ? { aborted: hooks.aborted } : {}),
             submit: async () => {
               const pay = run.page.getByRole('button', { name: /^pay\b/i }).first();
               if ((await pay.count().catch(() => 0)) > 0) await pay.click({ timeout: 10_000 }).catch(() => undefined);
@@ -340,15 +336,10 @@ export class CinemaAdapter implements MerchantAdapter {
           status_url: paymentUrl,
         });
       }
-      // A fill that may already have been submitted is not a handoff, and it is
-      // not "nothing charged". Only a fill that never started is handed to the
-      // cinema's page.
-      const uncharged = error.code === 'approval_required'
-        || error.code === 'rail_unavailable'
-        || error.code === 'merchant_unsupported'
-        || error.code === 'invalid_input'
-        || error.code === 'merchant_blocked';
-      if (!uncharged) throw error;
+      // Handoff follows whether the card was submitted, not which error code
+      // the fill threw. A submitted fill may already have charged, so it is
+      // rethrown. Anything that never reached the pay button is the cinema's page.
+      if (error.details.may_have_charged === true) throw error;
       return {
         kind: 'pending',
         transactionId: `handoff_${created.bookingId}`,
@@ -365,27 +356,18 @@ export class CinemaAdapter implements MerchantAdapter {
    * and hands the person that page to pay on. Nothing is charged here: the
    * cinema's page is where the card or the transfer happens.
    */
-  async #genesisCard(
-    order: StoredOrder,
-    context: MerchantContext,
-    booking: CinemaBooking,
-    provider: BrowserProvider,
-  ): Promise<CardCheckoutResult> {
-    return provider.run(
-      { userId: context.userId, city: context.city, device: context.device, allowlist: [...this.allowlist, ...GENESIS_PAGE_HOSTS] },
-      async (run): Promise<CardCheckoutResult> => {
-        const basket = await this.#genesisBasket(run, booking, order);
-        return {
-          kind: 'pending',
-          transactionId: `handoff_${basket.session ?? 'genesis'}`,
-          approvalUrl: basket.url,
-          handedOff: true,
-          merchantOrderRef: basket.session,
-          statusUrl: basket.url,
-          amount: basket.total,
-        };
-      },
-    );
+  async #genesisCard(order: StoredOrder, booking: CinemaBooking): Promise<CardCheckoutResult> {
+    const url = this.#genesisPage(booking);
+    return {
+      kind: 'pending',
+      transactionId: `handoff_${booking.perfcode || 'genesis'}`,
+      approvalUrl: url,
+      handedOff: true,
+      merchantOrderRef: booking.perfcode || null,
+      statusUrl: url,
+      amount: order.total,
+      reason: this.#genesisMessage(booking, order.total),
+    };
   }
 
   /**
@@ -411,7 +393,7 @@ export class CinemaAdapter implements MerchantAdapter {
   }> {
     const booking = terms.cinema;
     if (!booking) throw new CommerceError('merchant_unsupported', 'the cinema quote is gone; quote the showing again');
-    if (genesisCinemaId(booking.branchId)) return this.#genesisTransfer(order, context, booking);
+    if (genesisCinemaId(booking.branchId)) return this.#genesisTransfer(order, booking);
     // A booking already made for this order keeps its own payment page: the
     // account is read from that same page rather than opening a second booking.
     const existing = order.merchantOrderRef !== null && order.statusUrl !== null && nombaCheckoutId(order.statusUrl) !== null
@@ -445,27 +427,33 @@ export class CinemaAdapter implements MerchantAdapter {
     };
   }
 
-  /** Genesis's guest steps, then the review basket the person pays on. */
+  /** Genesis's own booking page for this showing. The person picks seats and pays there. */
+  #genesisPage(booking: CinemaBooking): string {
+    if (!booking.bookUrl) {
+      throw new CommerceError('merchant_unsupported', 'the Genesis booking page is gone; quote the showing again');
+    }
+    return booking.bookUrl;
+  }
+
+  #genesisMessage(booking: CinemaBooking, total: Money): string {
+    const tickets = booking.tickets.map((line) => `${line.quantity} ${line.name}`).join(', ');
+    const when = [booking.date, booking.time].filter((part) => part.trim() !== '').join(' ');
+    const summary = [booking.film, when, tickets, formatMoney(total)].filter((part) => part !== '').join(', ');
+    return `${summary}. The person picks seats and pays on Genesis's own page. There is no passkey step. Nothing is paid until they do.`;
+  }
+
   async #genesisTransfer(
     order: StoredOrder,
-    context: MerchantContext,
     booking: CinemaBooking,
   ): Promise<{
     readonly handoff: { readonly url: string; readonly amount: Money };
     readonly placed: { readonly orderNumber: string | null; readonly confirmed: boolean; readonly statusUrl: string | null };
   }> {
-    const provider = this.#provider;
-    if (!provider) throw new CommerceError('rail_unavailable', 'this deployment has no browser to create the cinema booking with');
-    return provider.run(
-      { userId: context.userId, city: context.city, device: context.device, allowlist: [...this.allowlist, ...GENESIS_PAGE_HOSTS] },
-      async (run) => {
-        const basket = await this.#genesisBasket(run, booking, order);
-        return {
-          handoff: { url: basket.url, amount: basket.total },
-          placed: { orderNumber: basket.session, confirmed: false, statusUrl: basket.url },
-        };
-      },
-    );
+    const url = this.#genesisPage(booking);
+    return {
+      handoff: { url, amount: order.total },
+      placed: { orderNumber: booking.perfcode || null, confirmed: false, statusUrl: url },
+    };
   }
 
   /** Drive Genesis's guest booking to its review basket and read the total it states. */

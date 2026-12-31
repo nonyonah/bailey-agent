@@ -870,14 +870,14 @@ describe('CrossmintVault', () => {
       // token cannot approve a second allowance, while the grant it made stands.
       const adopting = vaultFor(server.origin, { privateKey: ENCRYPTION_PEM });
       const adopted = consentFor(purchase.total);
-      adopting.adoptIntent({ userRefHash: 'user_hash_abc', orderIntentId: 'oi_1', expected: purchase.total, ...expected, cardConsent: adopted, idempotencyKey: 'order_1' });
+      adopting.adoptIntent({ orderIntentId: 'oi_1', expected: purchase.total, ...expected, cardConsent: adopted, idempotencyKey: 'order_1' });
       // The same token for the same intent again is the same grant, not a new one.
-      adopting.adoptIntent({ userRefHash: 'user_hash_abc', orderIntentId: 'oi_1', expected: purchase.total, ...expected, cardConsent: adopted, idempotencyKey: 'order_1' });
+      adopting.adoptIntent({ orderIntentId: 'oi_1', expected: purchase.total, ...expected, cardConsent: adopted, idempotencyKey: 'order_1' });
       assert.equal((await adopting.placeholder('oi_1', purchase.total)).number, '4242424242424242');
       const replayed = await adopting.prepare({ ...purchase, cardConsent: adopted }, maxSpend, 'order_2');
       assert.equal(replayed.nextAction, 'verification_required', 'a consent spent on one intent does not approve another allowance');
       // The same token cannot arm a different intent either.
-      adopting.adoptIntent({ userRefHash: 'user_hash_abc', orderIntentId: 'oi_2', expected: purchase.total, ...expected, cardConsent: adopted, idempotencyKey: 'order_3' });
+      adopting.adoptIntent({ orderIntentId: 'oi_2', expected: purchase.total, ...expected, cardConsent: adopted, idempotencyKey: 'order_3' });
       await assert.rejects(
         () => adopting.placeholder('oi_2', purchase.total),
         (error: unknown) => error instanceof CommerceError && error.code === 'approval_required',

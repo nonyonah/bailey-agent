@@ -302,6 +302,18 @@ describe('paying an approved order with the card vault', async () => {
     assert.equal(waiting.body.total.currency, 'NGN');
     assert.equal(waiting.body.approved, false, 'the old approval does not cover the new total');
     assert.equal(waiting.body.approval_required, true);
+    // The repriced terms describe one item at the new total, not the old line
+    // items stretched over it.
+    const repricedOrder = await db.order(developerId, orderId);
+    const repricedTerms = await db.quoteForOrder(developerId, repricedOrder.quoteId);
+    assert.ok(repricedTerms !== null);
+    assert.equal(repricedTerms.quantity, 1);
+    assert.deepEqual(repricedTerms.unitPrice, { currency: 'NGN', units: 680_000 });
+    assert.deepEqual(repricedTerms.total, { currency: 'NGN', units: 680_000 });
+    const repricedLines = repricedTerms.lines ?? [];
+    assert.equal(repricedLines.length, 1);
+    assert.equal(repricedLines[0]?.quantity, 1);
+    assert.deepEqual(repricedLines[0]?.unitPrice, { currency: 'NGN', units: 680_000 });
     // The person approves the new total: the same charge is recorded, not charged again.
     const latest = await db.order(developerId, orderId);
     await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
@@ -613,11 +625,12 @@ describe('paying an approved order with the card vault', async () => {
     try {
       await payCard(orderId);
       const settled = await settledCardPayment(orderId);
-      assert.equal(settled.body.status, 'failed');
+      assert.equal(settled.body.status, 'pending', 'a lease lost before submit is retryable, not a failed charge');
       assert.match(String(settled.body.reason), /another instance took over/);
+      assert.match(String(settled.body.next_step), /Nothing was charged by this attempt/);
       assert.equal(submitted, false, 'nothing was submitted after the lease was lost');
       const order = await db.order(developerId, orderId);
-      assert.equal(order.status, 'failed');
+      assert.equal(order.status, 'awaiting_user', 'the order stays open so the person can pay it again');
       assert.equal(order.receipt, null);
     } finally {
       (db as unknown as { renewCardRun: unknown }).renewCardRun = original;

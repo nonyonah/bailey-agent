@@ -224,6 +224,8 @@ describe('the Konga sign-in link over the API', async () => {
   let baseUrl: string;
   let apiKey: string;
   const calls: Array<{ input: Record<string, unknown>; context: MerchantContext }> = [];
+  let lastQuoteHash: string | null = null;
+  let leakedHash: string | null = null;
 
   before(async () => {
     directory = await mkdtemp(path.join(tmpdir(), 'commerce-konga-signin-'));
@@ -234,11 +236,12 @@ describe('the Konga sign-in link over the API', async () => {
       rails: ['card'],
       allowlist: ['konga.com'],
       async quote(_request: unknown, ctx: MerchantContext) {
+        lastQuoteHash = ctx.userId;
         throw new CommerceError('approval_required', 'Konga keeps a cart only for a signed-in account', {
           login_required: true,
           needs: 'signin',
           merchant: 'konga',
-          user_ref_hash: ctx.userId,
+          user_ref_hash: leakedHash ?? ctx.userId,
           city: ctx.city,
           device: ctx.device,
           login_url: 'https://www.konga.com/account/login',
@@ -415,6 +418,44 @@ describe('the Konga sign-in link over the API', async () => {
     assert.equal(body.reconnect_url, body.login_url);
     assert.equal(body.signin?.open, body.login_url);
     assert.doesNotMatch(body.login_url ?? '', /konga\.com/);
+  });
+
+  it('mints the sign-in link for the caller, never for a hash the merchant error names', async () => {
+    const quoteFor = (userRef: string) => post('/v1/quote', {
+      item_id: 'konga:battery-1',
+      user_ref: userRef,
+      delivery: { type: 'coordinates', latitude: 6.5, longitude: 7.5 },
+    });
+    // A live link already exists for one person (A).
+    const madeA = await post('/v1/sessions/konga/signin', { user_ref: 'photon:+2348000000001' });
+    const linkA = ((await madeA.json()) as { signin_url: string }).signin_url;
+    const tokenA = linkA.split('/').pop() as string;
+    const quotedA = await quoteFor('photon:+2348000000001');
+    assert.equal(quotedA.ok, false);
+    const hashA = lastQuoteHash;
+    assert.ok(hashA !== null && hashA !== '');
+    // The merchant names A's hash on the error raised for B's quote.
+    leakedHash = hashA;
+    try {
+      const quotedB = await quoteFor('photon:+2348000000002');
+      assert.equal(quotedB.ok, false);
+      const hashB = lastQuoteHash;
+      assert.ok(hashB !== null && hashB !== hashA, 'B is a different person');
+      const body = (await quotedB.json()) as { login_url?: string; user_ref_hash?: string };
+      assert.equal(body.user_ref_hash, undefined, 'the hash never goes back on the wire');
+      const tokenB = String(body.login_url ?? '').split('/').pop() as string;
+      assert.match(tokenB, /^[a-f0-9]{32}$/);
+      assert.notEqual(tokenB, tokenA, 'the other person’s live link is never handed out');
+      // The link B received signs in for B, not for A.
+      const signed = await post(`/signin/konga/${tokenB}`, { username: 'ada@example.com', password: 'secret' });
+      assert.equal(signed.status, 200);
+      assert.equal(calls.at(-1)?.context.userId, hashB);
+      // A's own link still belongs to A and was not spent by B's quote.
+      const stillOpen = await fetch(`${baseUrl}/signin/konga/${tokenA}/data`);
+      assert.equal(stillOpen.status, 200);
+    } finally {
+      leakedHash = null;
+    }
   });
 
   it('refuses wrong details and expired links', async () => {

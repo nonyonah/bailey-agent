@@ -620,6 +620,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
             spentConsents: {
               load: () => store.spentConsents(),
               save: (nonce, until, intentId) => store.rememberSpentConsent(nonce, until, intentId),
+              claim: (nonce, until, intentId) => store.claimSpentConsent(nonce, until, intentId),
             },
             fetchImpl: fetch,
           })

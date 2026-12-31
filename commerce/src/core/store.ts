@@ -1526,10 +1526,30 @@ export class Store {
 
   /** A consent nonce already spent, so a restart cannot spend it on a second allowance. */
   async rememberSpentConsent(nonce: string, until: number, intentId: string): Promise<void> {
-    await this.#all(
-      'INSERT INTO meta(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-      [`consent:${nonce}`, JSON.stringify({ until, intentId })],
+    await this.claimSpentConsent(nonce, until, intentId);
+  }
+
+  /**
+   * Claim a consent spend once. The first instance wins. A later instance is
+   * told no unless it is claiming the same intent, so a replay cannot mint
+   * another allowance.
+   */
+  async claimSpentConsent(nonce: string, until: number, intentId: string): Promise<{ ok: boolean; intentId: string }> {
+    const key = `consent:${nonce}`;
+    const inserted = await this.#all<{ key: string }>(
+      'INSERT INTO meta(key,value) VALUES($1,$2) ON CONFLICT(key) DO NOTHING RETURNING key',
+      [key, JSON.stringify({ until, intentId })],
     );
+    if (inserted.length > 0) return { ok: true, intentId };
+    const row = await this.#one<{ value: string }>('SELECT value FROM meta WHERE key=$1', [key]);
+    if (!row) return { ok: false, intentId };
+    try {
+      const parsed = JSON.parse(row.value) as { intentId?: string };
+      if (parsed.intentId === intentId) return { ok: true, intentId };
+      return { ok: false, intentId: typeof parsed.intentId === 'string' ? parsed.intentId : intentId };
+    } catch {
+      return { ok: false, intentId };
+    }
   }
 
   async spentConsents(now = Date.now()): Promise<Array<{ nonce: string; until: number; intentId: string }>> {
