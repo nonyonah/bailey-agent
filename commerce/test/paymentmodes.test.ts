@@ -40,6 +40,10 @@ describe('payment modes as a person reads them', async () => {
     assert.match(line, /own payment page/);
     assert.doesNotMatch(line, /PIN|wallet in the app/);
     assert.equal(paymentModeChoices('cinema', ['handoff'])[0]?.name, "Pay on the cinema's own payment page");
+    const card = paymentModeStatement('cinema', 'handoff', { card: true });
+    assert.match(card, /vault card is filled into Nomba/);
+    assert.match(card, /passkey/);
+    assert.doesNotMatch(card, /bank transfer/);
   });
 
   it('offers only what the store can actually do', () => {

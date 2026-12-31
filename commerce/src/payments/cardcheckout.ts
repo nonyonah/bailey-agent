@@ -70,6 +70,14 @@ export type CardCheckoutResult =
        * on, rather than filled here: that page is never card-filled later.
        */
       readonly handedOff?: boolean;
+      /**
+       * Why the vault card was not filled, when a second verification would be
+       * the wrong ask — the order is already approved, and the encrypted rail
+       * cannot carry it. Never a link.
+       */
+      readonly reason?: string;
+      /** The rail the vault chose, so a pending result says which one and why. */
+      readonly rail?: string;
     }
   | { readonly kind: 'failed'; readonly transactionId: string; readonly merchantOrderRef?: string | null; readonly statusUrl?: string | null; readonly amount?: Money };
 
@@ -115,8 +123,19 @@ export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutRes
   await deps.onTransaction?.(prepared.transactionId);
 
   if (prepared.nextAction !== 'payment_ready') {
-    await run.audit('card_handoff', { transaction: prepared.transactionId, next_action: prepared.nextAction });
-    return { kind: 'pending', transactionId: prepared.transactionId, approvalUrl: prepared.approvalUrl ?? null };
+    await run.audit('card_handoff', {
+      transaction: prepared.transactionId,
+      next_action: prepared.nextAction,
+      ...(prepared.rail === undefined ? {} : { rail: prepared.rail }),
+      ...(prepared.reason === undefined ? {} : { reason: prepared.reason }),
+    });
+    return {
+      kind: 'pending',
+      transactionId: prepared.transactionId,
+      approvalUrl: prepared.nextAction === 'encrypted_card_unavailable' ? null : (prepared.approvalUrl ?? null),
+      ...(prepared.reason === undefined ? {} : { reason: prepared.reason }),
+      ...(prepared.rail === undefined ? {} : { rail: prepared.rail }),
+    };
   }
 
   const card = await vault.placeholder(prepared.transactionId, order.total);
@@ -138,7 +157,11 @@ export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutRes
       await wait(2_000);
       outcome = await vault.status(prepared.transactionId);
     }
-    await run.audit('card_checkout', { transaction: prepared.transactionId, outcome });
+    await run.audit('card_checkout', {
+      transaction: prepared.transactionId,
+      outcome,
+      ...(prepared.rail === undefined ? {} : { rail: prepared.rail }),
+    });
     if (outcome === 'paid') return { kind: 'paid', transactionId: prepared.transactionId, injection };
     if (outcome === 'failed') return { kind: 'failed', transactionId: prepared.transactionId };
     return { kind: 'pending', transactionId: prepared.transactionId, approvalUrl: null };

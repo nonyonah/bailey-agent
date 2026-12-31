@@ -146,6 +146,8 @@ function browser(store: string): PaymentModeChoice {
 /** A cinema chain's own rules: Genesis takes cards only, on its own payment page. */
 export interface PaymentModeOptions {
   readonly genesis?: boolean;
+  /** Viva card: the vault fills Nomba after the passkey approval. Not a transfer. */
+  readonly card?: boolean;
 }
 
 /** The choices this store actually offers, in the order a person would weigh them. */
@@ -173,7 +175,9 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[], 
     if (CINEMA_STORES.has(merchant)) {
       return options.genesis === true
         ? 'At Genesis you pay on its own payment page by card — Bailey opens that page for you, and Genesis takes no bank transfer here.'
-        : 'At the cinema you pay on its own payment page — by card, or by bank transfer to the account that page states.';
+        : options.card === true
+          ? 'At the cinema you pay by card: after you approve with your passkey, the vault card is filled into Nomba on the cinema\'s own payment page.'
+          : 'At the cinema you pay on its own payment page — by card, or by bank transfer to the account that page states.';
     }
     if (CARD_VAULT_STORES.has(merchant)) {
       return 'Bailey pays by card from your vault: it places the order at the store and pays with the card in your vault — you approve the payment once with your passkey.';
@@ -205,7 +209,9 @@ export function paymentModeStatement(merchant: string, mode: OrderMode, options:
   if (CINEMA_STORES.has(merchant)) {
     return options.genesis === true
       ? 'You are paying Genesis on its own payment page by card — Genesis takes no bank transfer here.'
-      : 'You are paying the cinema on its own payment page — by card, or by bank transfer to the account that page states.';
+      : options.card === true
+        ? 'You are paying the cinema by card: after you approve with your passkey, the vault card is filled into Nomba on the cinema\'s own payment page.'
+        : 'You are paying the cinema on its own payment page — by card, or by bank transfer to the account that page states.';
   }
   if (CARD_VAULT_STORES.has(merchant)) {
     return 'Bailey is paying the store with the card in your vault: you approve the payment once with your passkey on the link Bailey sends, and the order is placed then.';
