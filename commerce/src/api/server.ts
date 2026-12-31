@@ -277,14 +277,14 @@ interface SavedCardView {
  */
 async function savedCardsFor(
   store: Store,
-  vault: CrossmintVault,
+  vault: CrossmintVault | null,
   userRefHash: string,
   defaultPaymentMethodId: string | null,
 ): Promise<SavedCardView[]> {
   const rows = await store.crossmintCards(userRefHash).catch(() => []);
   const needsDetails = rows.some((row) => row.brand === null || row.last4 === null || row.expMonth === null || row.expYear === null);
   let details: CrossmintSavedCard[] = [];
-  if (needsDetails && typeof vault.listPaymentMethods === 'function') {
+  if (needsDetails && vault !== null && typeof vault.listPaymentMethods === 'function') {
     details = await vault.listPaymentMethods(userRefHash).catch(() => []);
   }
   const byId = new Map(details.map((card) => [card.paymentMethodId, card]));
@@ -609,6 +609,7 @@ export function createApiServer(options: ApiOptions) {
     if (approvalCovers(order) || order.status !== 'awaiting_user') return false;
     if (order.merchant === 'konga' || order.merchant === 'jumia') return false;
     const terms = await store.quoteForOrder(order.developerId, order.quoteId).catch(() => null);
+    if (isGenesisTerms(terms)) return false;
     return cardOrderFor(order, terms);
   };
 
@@ -622,7 +623,7 @@ export function createApiServer(options: ApiOptions) {
     if (approvalCovers(order) || order.status !== 'awaiting_user') return null;
     if (order.merchant === 'konga' || order.merchant === 'jumia') return null;
     const terms = await store.quoteForOrder(order.developerId, order.quoteId).catch(() => null);
-    if (terms === null) return null;
+    if (terms === null || isGenesisTerms(terms)) return null;
     if (!cardOrderFor(order, terms)) return null;
     await holdQuoteForLink(order.developerId, order, terms, now());
     return orderApproveLink({
@@ -1117,6 +1118,12 @@ export function createApiServer(options: ApiOptions) {
   // One-time password relay for browser sign-ins: memory only, five minutes, one claim.
   const signin = new SigninRelay();
   const storeSignin = new StoreSigninRelay();
+  // The person this request named, so a sign-in link is minted for them and never for a hash a merchant error carried. */
+  const callerHash = new WeakMap<IncomingMessage, string>();
+  const bindCaller = (request: IncomingMessage, ref: string | null): void => {
+    if (ref === null || ref === '') return;
+    callerHash.set(request, store.userRefHash(ref, options.userSalt));
+  };
   // Jumia is switched off on this deployment until its bot wall is solved: it is
   // not registered, not searched, and its sign-in links are refused.
   const jumiaEnabled = (): boolean => (process.env.JUMIA_ENABLED ?? '').trim().toLowerCase() === 'true';
@@ -1141,6 +1148,10 @@ export function createApiServer(options: ApiOptions) {
     verification_url?: string | null;
     /** Where that verification stands: actionable, pending, rejected or unknown. */
     kyc_status?: string | null;
+    /** card_allowance is the card network's own check; identity is KYC. Never mix them. */
+    verification_kind?: 'card_allowance' | 'identity' | null;
+    /** The state to show beside the link: the KYC status, or pending for a card allowance. */
+    verification_state?: string | null;
     /** The Crossmint order intent the person approves with their passkey. */
     order_intent_id?: string | null;
     /** What the store said, so the caller can relay it instead of inventing a next step. */
@@ -1422,7 +1433,8 @@ export function createApiServer(options: ApiOptions) {
         other: [],
       },
       total,
-      lines: [{ itemId: terms.itemId, title: terms.title, quantity: terms.quantity, unitPrice: total }],
+      quantity: 1,
+      lines: [{ itemId: terms.itemId, title: terms.title, quantity: 1, unitPrice: total }],
     };
     const newTermsHash = pricedTerms === null ? null : hashTerms(pricedTerms);
     await store.updateOrderTotal(developerId, order.id, total, at, newTermsHash ?? undefined);
@@ -4343,7 +4355,7 @@ export function createApiServer(options: ApiOptions) {
                 : {
                     failed: true,
                     ...(far.timedOut ? { timed_out: true } : {}),
-                    ...(farSettled.reason ? { reason: farSettled.reason } : {}),
+                    ...(far.reason ? { reason: far.reason } : {}),
                   }),
             },
           ],
@@ -4352,7 +4364,7 @@ export function createApiServer(options: ApiOptions) {
           // store's own error). The refusal is the answer.
           ...(merged.length === 0
             ? {
-                note: [localSettled.ok || outsideNigeria ? null : localSettled.reason, far.ok ? null : farSettled.reason]
+                note: [localSettled.ok || outsideNigeria ? null : localSettled.reason, far.ok ? null : far.reason]
                   .filter((line): line is string => typeof line === 'string' && line !== '')
                   .join('; ') || 'neither shelf matched that query; try a product word (rice, milk, tomatoes) or name the store',
               }
@@ -4464,6 +4476,7 @@ export function createApiServer(options: ApiOptions) {
           )
         : undefined;
       const ref = userRefOf(body, false);
+      bindCaller(request, ref);
       const runId = typeof body.run_id === 'string' && body.run_id.trim() !== '' ? body.run_id.trim() : undefined;
       // A searched item from a store we reach through the browser answers with its
       // own page's price: the id a search returns is the id a quote takes, so a
@@ -4602,6 +4615,7 @@ export function createApiServer(options: ApiOptions) {
         throw new CommerceError('merchant_unsupported', `${terms.merchant} is paid on its own page; quote in handoff mode instead of creating an order that cannot be paid`);
       }
       const ref = userRefOf(body, true) as string;
+      bindCaller(request, ref);
       const userRefHash = store.userRefHash(ref, options.userSalt);
       const termsHash = hashTerms(terms);
       // A repeat grant is the person's own passkey permission for this exact item
@@ -4705,10 +4719,13 @@ export function createApiServer(options: ApiOptions) {
       // filled in their session and they log in and pay there. No approval page of
       // ours stands in front of it.
       const storeHandoff = terms.paymentMethod === 'merchant_checkout' || stored.merchant === 'konga' || stored.merchant === 'jumia';
+      // Genesis and a store cart handoff are paid by the person on the store's
+      // own page. Bailey charges nothing, so a passkey adds nothing.
+      const personPaysThere = storeHandoff || isGenesisTerms(terms);
       // A card is charged only after the person approved this exact order with
       // their passkey. A repeat grant is that approval already given, so it needs
       // no link of its own.
-      const orderApproval = storeHandoff || usedGrant !== null ? null : await pendingOrderApproval(stored, originOf(request));
+      const orderApproval = personPaysThere || usedGrant !== null ? null : await pendingOrderApproval(stored, originOf(request));
       report(developer.id, client, ref, 'order_created', stored.merchant, stored.total, stored.id);
       report(developer.id, client, ref, 'approval_opened', stored.merchant, stored.total, stored.id);
       notify(stored);
@@ -4733,11 +4750,7 @@ export function createApiServer(options: ApiOptions) {
           : selfPays
           ? handsOff
             ? {
-                next_step: terms.paymentMethod === 'account'
-                  ? 'No approval page is opened for this cinema: call POST /v1/orders/:id/place-transfer to create the booking and get the cinema\'s review basket link. Send that link to the person as a message of its own; they confirm and pay there by card or bank transfer. Nothing is paid until they do.'
-                  : crossmintVaultOf() !== null
-                    ? 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to pay it with the card in the vault. Nothing is paid until the card pays.'
-                    : 'No approval page is opened for this cinema: call POST /v1/orders/:id/pay-card to create the booking and get the cinema\'s payment page link. Send that link to the person as a message of its own; they confirm and pay there by card or bank transfer. Nothing is paid until they do.',
+                next_step: 'No passkey and no approval page: call POST /v1/orders/:id/pay-card. It returns Genesis\'s own booking page for this showing as payment_url, with the showtime, ticket type and total. Send that link to the person as a message of its own; they pick seats and pay on Genesis\'s own page. Nothing is paid until they do.',
               }
             : terms.paymentMethod === 'account'
             ? {
@@ -5264,7 +5277,7 @@ export function createApiServer(options: ApiOptions) {
       const earlyTerms = await store.quoteForOrder(developer.id, order.quoteId).catch(() => null);
       const earlyAdapter = adapterFor(order.merchant);
       const earlyHandoff = earlyAdapter?.selfPays === true && earlyTerms !== null && earlyAdapter.handsOff?.(earlyTerms) === true;
-      if ((vault?.enabled === true || earlyHandoff) && !approvalCovers(order)) {
+      if (vault?.enabled === true && !earlyHandoff && !approvalCovers(order)) {
         const accountOrder = earlyAdapter?.selfPays === true && earlyTerms?.paymentMethod === 'account';
         if (!accountOrder) requireOrderApproval(order, originOf(request), 'pay-card');
       }
@@ -5652,7 +5665,7 @@ export function createApiServer(options: ApiOptions) {
       // a vault that is off only hands the person the merchant's payment page.
       // Only an approval for this order's exact terms is consent to charge it.
       const approved = approvalCovers(order) ? order.approval : null;
-      if (approved === null && vault?.enabled === true) requireOrderApproval(order, originOf(request), 'pay-card');
+      if (approved === null && vault?.enabled === true && !earlyHandoff) requireOrderApproval(order, originOf(request), 'pay-card');
       if (!adapter.payByCard) {
         if (adapter.rails.includes('card_vault')) {
           throw new CommerceError(
@@ -5708,11 +5721,20 @@ export function createApiServer(options: ApiOptions) {
       }
       const paying: Record<string, unknown> = { status: 'paying', started_at: at, lease_until: at + CARD_RUN_LEASE_MS, lease_owner: runOwner };
       await rememberCardPayment(developer.id, id, paying);
+      let leaseLost = false;
       const renewTimer = setInterval(() => {
         const until = now() + CARD_RUN_LEASE_MS;
         paying.lease_until = until;
-        void store.renewCardRun(developer.id, id, CARD_RUN_LEASE_MS, now(), runOwner).catch(() => undefined);
-        void store.renewOrderLease(id, PAY_LEASE, CARD_RUN_LEASE_MS, now(), runOwner).catch(() => undefined);
+        const lose = () => {
+          leaseLost = true;
+          clearInterval(renewTimer);
+        };
+        void store.renewCardRun(developer.id, id, CARD_RUN_LEASE_MS, now(), runOwner).then((held) => {
+          if (!held) lose();
+        }).catch(lose);
+        void store.renewOrderLease(id, PAY_LEASE, CARD_RUN_LEASE_MS, now(), runOwner).then((held) => {
+          if (!held) lose();
+        }).catch(lose);
       }, CARD_RUN_LEASE_MS / 3);
       renewTimer.unref?.();
       void (async () => {
@@ -5725,11 +5747,23 @@ export function createApiServer(options: ApiOptions) {
             terms ?? undefined,
             {
               ...(consent === undefined ? {} : { cardConsent: consent }),
+              aborted: () => leaseLost,
               onTransaction: async (transactionId: string) => {
                 // The lease must still be this process's own before anything is
                 // submitted: a run that lost it to another instance stops here.
+                if (leaseLost) {
+                  throw new CommerceError('conflict', 'this payment lost its lease before the store was charged; call pay-card again. Nothing was charged by this attempt.', {
+                    lease_lost: true,
+                  });
+                }
                 const held = await store.renewCardRun(developer.id, id, CARD_RUN_LEASE_MS, now(), runOwner).catch(() => false);
-                if (!held) throw new CommerceError('conflict', 'another instance took over this card run; nothing was submitted');
+                const orderHeld = await store.renewOrderLease(id, PAY_LEASE, CARD_RUN_LEASE_MS, now(), runOwner).catch(() => false);
+                if (!held || !orderHeld) {
+                  leaseLost = true;
+                  throw new CommerceError('conflict', 'another instance took over this card run; nothing was submitted', {
+                    lease_lost: true,
+                  });
+                }
                 const until = now() + CARD_RUN_LEASE_MS;
                 paying.lease_until = until;
                 const saved = await rememberCardPayment(developer.id, id, {
@@ -5869,9 +5903,9 @@ export function createApiServer(options: ApiOptions) {
             ...(selfPays && result.kind === 'pending'
               ? {
                   next_step: handoffPage !== undefined
-                    ? 'Send payment_url to the person as a message of its own: they pay on Genesis’s own payment page by card. Nothing is paid until they do; do not say it is paid until the order says paid. Watch it with observe_order (POST /v1/orders/:id/observe): it reads the same page and moves the order to paid or failed when the store says so.'
+                    ? `${typeof result.reason === 'string' && result.reason !== '' ? `${result.reason} ` : ''}Send payment_url to the person as a message of its own: they pick seats and pay on Genesis’s own payment page by card. There is no passkey step. Nothing is paid until they do; do not say it is paid until the order says paid.`
                     : fillBlocked
-                      ? `${result.reason}. Nothing was charged, and there is no second verification link to send. Do not ask the person to approve the card allowance again.`
+                      ? `${result.reason}. Nothing was charged. Do not ask the person to approve the card allowance again. Offer a bank transfer instead: call place_transfer with this order id for the account the cinema page states.`
                     : vaultApprovalLink
                       ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call pay_card with this order id again to pay the cinema. Nothing is paid before that.'
                       : typeof result.approvalUrl === 'string' && result.approvalUrl !== ''
@@ -5912,6 +5946,15 @@ export function createApiServer(options: ApiOptions) {
             return;
           }
           const reason = error instanceof Error ? error.message : 'the card payment could not be driven';
+          if (error instanceof CommerceError && error.details.lease_lost === true && error.code === 'conflict') {
+            await rememberCardPayment(developer.id, id, {
+              status: 'pending',
+              reason,
+              next_step: 'This payment lost its lease before the store was charged. Call pay_card with this order id again. Nothing was charged by this attempt.',
+              settled_at: Date.now(),
+            });
+            return;
+          }
           // A card that was already submitted and whose outcome could not be read
           // is never "nothing was charged": the order stays open and the run is
           // recorded so the next pay_card reconciles it from the vault instead of
@@ -6199,6 +6242,7 @@ export function createApiServer(options: ApiOptions) {
               // not ask the person again while the consent covers the total.
               ...(consent === undefined ? {} : { cardConsent: consent }),
               ...(vaultUser === null ? {} : { vaultUserId: vaultUser.userId }),
+              abort: () => vaultLeaseLost,
             },
             orderContext(order),
           ));
@@ -6247,6 +6291,11 @@ export function createApiServer(options: ApiOptions) {
           const kycStatus = error instanceof CommerceError && error.code === 'approval_required' && typeof error.details.kyc_status === 'string'
             ? error.details.kyc_status
             : null;
+          const verificationKind = error instanceof CommerceError && error.code === 'approval_required' && error.details.verification_kind === 'card_allowance'
+            ? 'card_allowance' as const
+            : kycStatus !== null
+              ? 'identity' as const
+              : null;
           // Crossmint's own passkey approval: the person verifies the card
           // allowance on the order intent, and the same order is paid once they
           // have. It is a wait on the person, not a failure.
@@ -6375,14 +6424,19 @@ export function createApiServer(options: ApiOptions) {
           }
           if (orderIntentId !== null && approvalUrl === null && addCardUrl === null && kycStatus === null) {
             await holdQuoteForLink(developer.id, order, terms, at);
+            const allowanceReason = error instanceof CommerceError && typeof error.message === 'string' && error.message !== ''
+              ? error.message
+              : 'The saved card’s network allowance is still waiting. This is a card-allowance check, not an identity check.';
             Object.assign(entry, {
               status: 'awaiting_verification',
               order_intent_id: orderIntentId,
               verification_url: verificationUrl,
+              verification_kind: 'card_allowance' as const,
+              verification_state: 'pending',
               kyc_status: null,
               approval_url: null,
               add_card_url: null,
-              reason: null,
+              reason: allowanceReason,
             });
             await rememberVaultPayment(developer.id, id, entry);
             send(response, 200, {
@@ -6390,8 +6444,8 @@ export function createApiServer(options: ApiOptions) {
               ...entry,
               ...(retrying ? { already: true } : {}),
               next_step: verificationUrl !== null
-                ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
-                : 'The person must approve this card allowance with their passkey on the card page, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.',
+                ? `${allowanceReason} Send this link to the person as a message of its own: it approves the card allowance on the card page, not their identity. Do not call it identity verification. Once they approve it, call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.`
+                : `${allowanceReason} The card page is where they approve the card allowance, not their identity. Do not call it identity verification. Then call POST /v1/orders/:id/pay-vault again.`,
             });
             return;
           }
@@ -6415,7 +6469,16 @@ export function createApiServer(options: ApiOptions) {
               send(response, 200, { order_id: id, ...entry, ...(retrying ? { already: true } : {}), next_step: addCardNextStep });
               return;
             }
-            Object.assign(entry, { status: 'awaiting_verification', verification_url: verificationUrl, kyc_status: kycStatus, approval_url: null, add_card_url: null, reason: null });
+            Object.assign(entry, {
+              status: 'awaiting_verification',
+              verification_url: verificationUrl,
+              verification_kind: verificationKind ?? 'identity',
+              verification_state: kycStatus,
+              kyc_status: kycStatus,
+              approval_url: null,
+              add_card_url: null,
+              reason: null,
+            });
             await rememberVaultPayment(developer.id, id, entry);
             send(response, 200, {
               order_id: id,
@@ -6428,6 +6491,16 @@ export function createApiServer(options: ApiOptions) {
                   : kycStatus === 'unread'
                     ? 'The store says the person must finish identity verification, and the provider did not return a page just now. Do not say their status is unknown. Call POST /v1/orders/:id/pay-vault again to retry; nothing was ordered.'
                     : kycUnknownNextStep,
+            });
+            return;
+          }
+          if (error instanceof CommerceError && error.code === 'conflict' && error.details.lease_lost === true) {
+            Object.assign(entry, { status: 'pending', reason: error.message });
+            await rememberVaultPayment(developer.id, id, entry);
+            send(response, 200, {
+              order_id: id,
+              ...entry,
+              next_step: 'This payment lost its lease before the store was charged. Call pay-vault with this order id again. Nothing was charged by this attempt.',
             });
             return;
           }
@@ -7051,7 +7124,7 @@ export function createApiServer(options: ApiOptions) {
             payment_url: driven.handoff.url,
             confirmed: driven.placed.confirmed,
             next_step: isGenesisTerms(terms)
-              ? 'Send payment_url to the person as a message of its own: they pay on Genesis’s own payment page by card. Nothing is paid until they do; do not say it is paid until the order says paid.'
+              ? 'Send payment_url to the person as a message of its own: they pick seats and pay on Genesis’s own payment page by card. There is no passkey step. Nothing is paid until they do; do not say it is paid until the order says paid.'
               : 'Send this payment page link to the person as a message of its own. They confirm and pay there by card or bank transfer; nothing is paid until they do. Do not say it is paid until the order says paid.',
           });
           return;
@@ -7152,9 +7225,13 @@ export function createApiServer(options: ApiOptions) {
     if (readOrderMatch && method === 'GET') {
       const order = await store.order(developer.id, readOrderMatch[1] as string);
       const approval = await pendingOrderApproval(order, originOf(request));
+      const vaultRun = vaultStateFor(order, originOf(request), at);
       send(response, 200, {
         ...orderView(order, await cardApprovalNeeded(order), cardStateFor(order)),
         ...(approval === null ? {} : { approval_url: approval.url, approval_expires_at: approval.expires_at }),
+        ...(vaultRun?.verification_url ? { verification_url: vaultRun.verification_url } : {}),
+        ...(vaultRun?.verification_kind ? { verification_kind: vaultRun.verification_kind } : {}),
+        ...(vaultRun?.verification_state ? { verification_state: vaultRun.verification_state } : vaultRun?.kyc_status ? { verification_state: vaultRun.kyc_status } : {}),
         merchant_order_ref: order.merchantOrderRef,
         status_url: order.statusUrl,
         checkout_url: order.checkoutUrl,
@@ -7379,21 +7456,19 @@ export function createApiServer(options: ApiOptions) {
         // only what the browser opens after that.
         if (failure.code === 'approval_required' && failure.details.login_required === true) {
           const merchant = failure.details.merchant;
-          const hash = failure.details.user_ref_hash;
-          // The hash is how a session is filed. It never goes back on the wire,
-          // and a link is minted only for an authenticated call that names one
-          // of our own hashes. An unauthenticated error, or a raw user id in
-          // the details, does not become a bearer link.
+          // The hash on the error is not the caller. A merchant that names
+          // another person's hash must not have their live bearer returned.
           delete failure.details.user_ref_hash;
+          const bound = callerHash.get(request);
           const developer = await authenticate(request).catch(() => null);
-          if (developer && (merchant === 'konga' || merchant === 'jumia') && typeof hash === 'string' && hash.startsWith('u_')) {
+          if (developer && (merchant === 'konga' || merchant === 'jumia') && typeof bound === 'string' && bound.startsWith('u_')) {
             const city = typeof failure.details.city === 'string' && failure.details.city.trim() !== '' ? failure.details.city.trim().slice(0, 80) : 'Lagos';
             const device = failure.details.device === 'mobile' ? 'mobile' : 'desktop';
             const at = now();
-            const entry = storeSignin.findLive(merchant, hash, at) ?? storeSignin.create({
+            const entry = storeSignin.findLive(merchant, bound, at) ?? storeSignin.create({
               merchant,
               token: randomBytes(16).toString('hex'),
-              userRefHash: hash,
+              userRefHash: bound,
               city,
               device,
               at,

@@ -39,6 +39,8 @@ export interface CardCheckoutDeps {
    * charged even if this process dies mid-run.
    */
   readonly onTransaction?: (transactionId: string) => Promise<void> | void;
+  /** True once this process has lost the lease, so a charge in flight stops instead of continuing. */
+  readonly aborted?: () => boolean;
 }
 
 export type CardCheckoutResult =
@@ -145,6 +147,11 @@ export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutRes
   // charged". Only the caller can reconcile it by reading the transaction.
   let submitted = false;
   try {
+    if (deps.aborted?.()) {
+      throw new CommerceError('conflict', 'this payment lost its lease before the store was charged; call pay-card again. Nothing was charged by this attempt.', {
+        lease_lost: true,
+      });
+    }
     if (deps.submit) {
       submitted = true;
       await deps.submit();
@@ -154,6 +161,13 @@ export async function payByCard(deps: CardCheckoutDeps): Promise<CardCheckoutRes
     const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     let outcome = await vault.status(prepared.transactionId);
     for (let attempt = 0; attempt < 5 && outcome === 'pending'; attempt += 1) {
+      if (deps.aborted?.()) {
+        throw new CommerceError('outcome_unknown', 'this payment lost its lease after the card was submitted; reconcile it before charging again', {
+          transaction_id: prepared.transactionId,
+          may_have_charged: true,
+          lease_lost: true,
+        });
+      }
       await wait(2_000);
       outcome = await vault.status(prepared.transactionId);
     }

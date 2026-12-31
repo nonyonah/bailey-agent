@@ -599,10 +599,12 @@ export interface CrossmintVaultOptions {
   readonly client?: CrossmintOrderIntentsClient;
   /** The secret that signs a card consent: a consent this vault cannot verify is no consent. */
   readonly consentSecret?: string;
-  /** Spent consent nonces, so a restart cannot spend the same token on another allowance. */
+  /** Spent consent nonces, so a restart or another instance cannot spend the same token again. */
   readonly spentConsents?: {
     load: () => Promise<ReadonlyArray<{ nonce: string; until: number; intentId: string }>>;
     save: (nonce: string, until: number, intentId: string) => Promise<void>;
+    /** Insert the spend if absent. `ok` is false when another instance already spent it on a different intent. */
+    claim?: (nonce: string, until: number, intentId: string) => Promise<{ ok: boolean }>;
   };
 }
 
@@ -620,7 +622,9 @@ export class CrossmintVault implements CardVault {
   readonly #consentSecret: string | undefined;
   readonly #loadSpent: (() => Promise<ReadonlyArray<{ nonce: string; until: number; intentId: string }>>) | undefined;
   readonly #saveSpent: ((nonce: string, until: number, intentId: string) => Promise<void>) | undefined;
-  #spentLoaded = false;
+  readonly #claimSpent: ((nonce: string, until: number, intentId: string) => Promise<{ ok: boolean }>) | undefined;
+  /** The load currently in flight, so a second caller waits instead of accepting a consent the first has not read yet. */
+  #spentLoad: Promise<void> | null = null;
   /** Which user an order intent belongs to, so minting and status can sign as them. */
   readonly #owners = new Map<string, string>();
   /** The order intent one purchase already created, so a retry resumes it instead of minting a second allowance. */
@@ -651,15 +655,30 @@ export class CrossmintVault implements CardVault {
     this.#consentSecret = options.consentSecret;
     this.#loadSpent = options.spentConsents?.load;
     this.#saveSpent = options.spentConsents?.save;
+    this.#claimSpent = options.spentConsents?.claim;
   }
 
-  /** Load spends recorded by an earlier process before this one accepts a consent. */
+  /**
+   * Refresh spends recorded by any instance before this one accepts a consent.
+   * A load in flight is shared, so a second caller cannot accept a token the
+   * first is still reading. A later call reads again: another instance may have
+   * spent a nonce since the last refresh.
+   */
   async hydrateSpentNonces(): Promise<void> {
-    if (this.#spentLoaded || this.#loadSpent === undefined) return;
-    this.#spentLoaded = true;
-    const rows = await this.#loadSpent();
-    for (const row of rows) {
-      if (!this.#spentNonces.has(row.nonce)) this.#spentNonces.set(row.nonce, { until: row.until, intentId: row.intentId });
+    if (this.#loadSpent === undefined) return;
+    while (this.#spentLoad) await this.#spentLoad;
+    const load = this.#loadSpent;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.#spentLoad = gate;
+    try {
+      const rows = await load();
+      for (const row of rows) this.#spentNonces.set(row.nonce, { until: row.until, intentId: row.intentId });
+    } finally {
+      this.#spentLoad = null;
+      release();
     }
   }
 
@@ -848,15 +867,29 @@ export class CrossmintVault implements CardVault {
     return this.#ready(this.#prepared(intent, purchase.cardConsent, purchase.total, purchase.checkout === true), purchase.cardConsent);
   }
 
-  /** A ready allowance is not reported until its consent spend is durable. */
+  /** A ready allowance is not reported until its consent spend is claimed, so another instance cannot replay it. */
   async #ready(
     prepared: { transactionId: string; nextAction: string; reason?: string; rail?: string },
     consent?: CardConsent,
   ): Promise<{ transactionId: string; nextAction: string; reason?: string; rail?: string }> {
-    if (prepared.nextAction === 'payment_ready' && consent !== undefined && this.#saveSpent !== undefined) {
-      const spent = this.#spentNonces.get(consent.nonce);
-      if (spent !== undefined) await this.#saveSpent(consent.nonce, spent.until, spent.intentId);
+    if (prepared.nextAction !== 'payment_ready' || consent === undefined) return prepared;
+    await this.hydrateSpentNonces();
+    const spent = this.#spentNonces.get(consent.nonce);
+    if (spent !== undefined && spent.intentId !== prepared.transactionId && spent.until > this.#now()) {
+      return { ...prepared, nextAction: 'verification_required', reason: 'this consent was already spent' };
     }
+    const until = spent?.until ?? consent.expires_at;
+    const intentId = spent?.intentId ?? prepared.transactionId;
+    if (this.#claimSpent !== undefined) {
+      const claimed = await this.#claimSpent(consent.nonce, until, intentId);
+      if (!claimed.ok) {
+        this.#spentNonces.set(consent.nonce, { until, intentId: `other:${intentId}` });
+        return { ...prepared, nextAction: 'verification_required', reason: 'this consent was already spent' };
+      }
+      this.#spentNonces.set(consent.nonce, { until, intentId });
+      return prepared;
+    }
+    if (this.#saveSpent !== undefined && spent !== undefined) await this.#saveSpent(consent.nonce, spent.until, spent.intentId);
     return prepared;
   }
 
@@ -985,6 +1018,14 @@ export class CrossmintVault implements CardVault {
     }
     if (pending) {
       this.#approvedFallback.delete(intent.orderIntentId);
+      if (verdict.ok) {
+        return {
+          transactionId: intent.orderIntentId,
+          nextAction: 'card_allowance_pending',
+          reason: 'The passkey already approved this order. The saved card’s network allowance is still waiting on the card network, and the encrypted-card rail is not active, so that approval cannot charge it. This is a card-allowance check, not an identity check.',
+          rail: 'agentic-token',
+        };
+      }
       return { transactionId: intent.orderIntentId, nextAction: 'verification_required', rail: 'agentic-token' };
     }
     throw new CommerceError('merchant_unsupported', 'the saved card has no usable rail for this purchase', {

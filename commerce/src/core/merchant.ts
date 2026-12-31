@@ -313,6 +313,8 @@ export interface StartOrderRequest {
    * different total is a new consent: it is never charged on the old approval.
    */
   readonly approvedTotal?: Money;
+  /** True once this process has lost the lease. A charge checks it before it submits. */
+  readonly abort?: () => boolean;
 }
 
 export interface MerchantOrderRef {
@@ -380,7 +382,7 @@ export interface MerchantAdapter {
   payByCard?(order: import('./store.ts').StoredOrder, context: MerchantContext,
               vault: import('../payments/vault.ts').CardVault,
               item?: { id: string; quantity: number }, terms?: QuoteTerms,
-              hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void; cardConsent?: CardConsent }):
+              hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void; cardConsent?: CardConsent; aborted?: () => boolean }):
     Promise<import('../payments/cardcheckout.ts').CardCheckoutResult>;
   /**
    * Optional: true when the merchant's own payment page is handed to the person

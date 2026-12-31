@@ -459,7 +459,7 @@ export class JumiaAdapter implements MerchantAdapter {
    */
   async payByCard(order: StoredOrder, context: MerchantContext, vault: CardVault,
                   item?: { id: string; quantity: number }, _terms?: QuoteTerms,
-                  hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void; cardConsent?: CardConsent }): Promise<CardCheckoutResult> {
+                  hooks?: { onTransaction?: (transactionId: string) => Promise<void> | void; cardConsent?: CardConsent; aborted?: () => boolean }): Promise<CardCheckoutResult> {
     return this.#provider.run(this.#scope(context, true), async (run) => {
       const url = order.checkoutUrl ?? (await this.#reachCheckout(run, item));
       if (order.checkoutUrl) await run.open(url);
@@ -480,6 +480,7 @@ export class JumiaAdapter implements MerchantAdapter {
         domain,
         ...(hooks?.onTransaction ? { onTransaction: hooks.onTransaction } : {}),
         ...(hooks?.cardConsent === undefined ? {} : { cardConsent: hooks.cardConsent }),
+        ...(hooks?.aborted ? { aborted: hooks.aborted } : {}),
         submit: async () => {
           const pay = run.page
             .getByRole('button', { name: /pay now|place order|complete order|make payment|confirm order/i })

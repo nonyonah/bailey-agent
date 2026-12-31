@@ -117,9 +117,9 @@ function cinema(genesis = false): PaymentModeChoice {
       mode: 'handoff',
       name: 'Pay on Genesis\'s own payment page',
       who_pays: 'you',
-      one_liner: 'You pay on Genesis\'s own payment page by card: Bailey opens that page for you; Genesis takes no bank transfer here.',
-      you_need: 'your card',
-      how_it_ends: 'You pay on Genesis\'s own payment page, and Genesis confirms the booking and sends the tickets.',
+      one_liner: 'You book and pay on Genesis\'s own page. Bailey sends that page; there is no passkey step, and Genesis takes no bank transfer here.',
+      you_need: 'your card, on Genesis\'s own page',
+      how_it_ends: 'You pick seats and pay on Genesis\'s own page, and Genesis confirms the booking and sends the tickets.',
     };
   }
   return {
@@ -174,7 +174,7 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[], 
     const only = choices[0] as PaymentModeChoice;
     if (CINEMA_STORES.has(merchant)) {
       return options.genesis === true
-        ? 'At Genesis you pay on its own payment page by card — Bailey opens that page for you, and Genesis takes no bank transfer here.'
+        ? 'At Genesis you book and pay on its own page — Bailey sends that page, there is no passkey step, and Genesis takes no bank transfer here.'
         : options.card === true
           ? 'At the cinema you pay by card: after you approve with your passkey, the vault card is filled into Nomba on the cinema\'s own payment page.'
           : 'At the cinema you pay on its own payment page — by card, or by bank transfer to the account that page states.';
@@ -208,7 +208,7 @@ export function paymentModesLine(merchant: string, modes: readonly OrderMode[], 
 export function paymentModeStatement(merchant: string, mode: OrderMode, options: PaymentModeOptions = {}): string {
   if (CINEMA_STORES.has(merchant)) {
     return options.genesis === true
-      ? 'You are paying Genesis on its own payment page by card — Genesis takes no bank transfer here.'
+      ? 'You are booking and paying on Genesis\'s own page — there is no passkey step, and Genesis takes no bank transfer here.'
       : options.card === true
         ? 'You are paying the cinema by card: after you approve with your passkey, the vault card is filled into Nomba on the cinema\'s own payment page.'
         : 'You are paying the cinema on its own payment page — by card, or by bank transfer to the account that page states.';

@@ -498,7 +498,7 @@ describe('Crossmint form planning', () => {
     assert.deepEqual(plan.protectedFields.map((field) => field.key), ['password']);
   });
 
-  it('answers a channel choice whose label mentions the code it delivers, mapping other spellings of its options', () => {
+  it('protects a choice about sending a verification code, and still answers an ordinary choice', () => {
     const plan = planForm(
       {
         kind: 'form',
@@ -509,14 +509,21 @@ describe('Crossmint form planning', () => {
             required: true,
             input: { kind: 'choice', selection: { kind: 'one' }, options: [{ value: 'EMAIL', label: 'E-mail' }, { value: 'SMS', label: 'Text message' }] },
           },
+          {
+            key: 'size',
+            label: 'Size',
+            required: true,
+            input: { kind: 'choice', selection: { kind: 'one' }, options: [{ value: 'M', label: 'Medium' }] },
+          },
           { key: 'code', label: 'Verification code', required: true, handling: 'protected', input: { kind: 'text', display: 'masked' } },
         ],
       },
-      { ...details, answers: { channel: 'email' } },
+      { ...details, answers: { channel: 'email', size: 'm' } },
     );
-    assert.deepEqual(plan.protectedFields.map((field) => field.key), ['code'], 'the channel choice is not a secret; the code is');
-    assert.equal(plan.answers.channel, 'EMAIL', 'the answer maps to the option by its label or value, whatever the case');
-    assert.deepEqual(plan.missing, [], 'the channel the person chose is answered, not asked again');
+    assert.deepEqual(plan.protectedFields.map((field) => field.key), ['channel', 'code'], 'the channel choice is a code field, not something chat answers');
+    assert.equal(plan.answers.channel, undefined, 'the channel the one-time code arrives on is never answered from chat');
+    assert.equal(plan.answers.size, 'M', 'an ordinary choice still maps the answer to its option, whatever the case');
+    assert.deepEqual(plan.missing, [], 'protected fields are handed to the person, not listed as chat questions');
   });
 });
 

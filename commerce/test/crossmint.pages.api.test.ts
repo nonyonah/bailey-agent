@@ -482,6 +482,12 @@ describe('the Crossmint vault pages', () => {
     const verificationUrl = String(started.body.verification_url);
     assert.match(verificationUrl, /\/crossmint\/verify\?/);
     assert.match(String(started.body.next_step), /Send this link to the person/);
+    // This is the card-allowance page, never identity verification, and the
+    // answer says which it is and where it stands.
+    assert.equal(started.body.verification_kind, 'card_allowance');
+    assert.equal(started.body.verification_state, 'pending');
+    assert.match(String(started.body.next_step), /not their identity/i);
+    assert.doesNotMatch(String(started.body.next_step), /verify their identity/i);
     const link = new URL(verificationUrl);
     const u = link.searchParams.get('u') ?? '';
     const intent = link.searchParams.get('intent') ?? '';
@@ -512,6 +518,12 @@ describe('the Crossmint vault pages', () => {
     assert.equal(again.body.status, 'awaiting_verification');
     assert.equal(again.body.verification_url, verificationUrl);
     assert.match(String(again.body.next_step), /Send this link to the person/);
+    // The order status carries the verification link and its state too.
+    const status = await call(`/v1/orders/${orderId}`);
+    assert.equal(status.status, 200);
+    assert.equal(status.body.verification_url, verificationUrl);
+    assert.equal(status.body.verification_kind, 'card_allowance');
+    assert.equal(status.body.verification_state, 'pending');
   });
 
   it('lists the cards a person saved, lets them pick which pays next, and removes one', async () => {

@@ -154,14 +154,10 @@ function isProtectedField(field: CrossmintFormField): boolean {
   const label = `${field.label ?? ''}`;
   const choice = optionsOf(field).length > 0 || selectionKind(field) !== '';
   if (choice) {
-    // An email or SMS delivery choice is not a secret, even when its label
-    // mentions the code it will send. A choice whose own label is a secret
-    // (a password, a PIN, a card number) still is.
-    const text = `${label} ${optionsOf(field).join(' ')}`;
-    const delivery = /\b(e-?mail|sms|text message|phone|whatsapp)\b/i.test(text)
-      || /\bhow (?:should|do|to) (?:we|i) (?:send|deliver)\b/i.test(label);
-    if (delivery && !/\b(password|passcode|pin|cvv|cvc|card number|bvn)\b/i.test(label)) return false;
-    return label !== '' && PROTECTED_LABEL.test(label);
+    // A choice that asks how to send a code is still a code field. Answering
+    // it in chat chooses the channel the one-time code arrives on.
+    if (label !== '' && (PROTECTED_LABEL.test(label) || /\b(code|otp)\b/i.test(label))) return true;
+    return false;
   }
   return label !== '' && PROTECTED_LABEL.test(label);
 }
@@ -486,6 +482,10 @@ interface RunEntry {
   orderIntent?: { readonly requestId: string; readonly id: string; readonly total: Money };
 }
 
+function paymentWasSubmitted(entry: { paymentSubmitted?: boolean }): boolean {
+  return entry.paymentSubmitted === true;
+}
+
 export interface CrossmintAdapterOptions {
   readonly client: CrossmintCheckoutsClient;
   /** The vault that creates the order intent the checkout is paid with. */
@@ -792,7 +792,7 @@ export class CrossmintAdapter implements MerchantAdapter {
       }
       // A payment already submitted may still be charging. It is never
       // submitted again, whether the store asks at the same total or another.
-      if (entry.paymentSubmitted === true) {
+      if (paymentWasSubmitted(entry)) {
         throw new CommerceError(
           'outcome_unknown',
           knownIntent !== undefined && !sameTotal
@@ -837,12 +837,17 @@ export class CrossmintAdapter implements MerchantAdapter {
       );
       const orderIntentId = prepared.transactionId;
       entry.orderIntent = { requestId, id: orderIntentId, total };
-      if (prepared.nextAction === 'verification_required') {
-        throw new CommerceError('approval_required', 'the person must approve this card allowance with their passkey before the checkout can be paid', {
-          order_intent_id: prepared.transactionId,
-          next_action: 'verification_required',
-          total,
-        });
+      if (prepared.nextAction === 'verification_required' || prepared.nextAction === 'card_allowance_pending') {
+        throw new CommerceError(
+          'approval_required',
+          prepared.reason ?? 'the person must approve this card allowance with their passkey before the checkout can be paid',
+          {
+            order_intent_id: prepared.transactionId,
+            next_action: prepared.nextAction,
+            verification_kind: 'card_allowance',
+            total,
+          },
+        );
       }
       if (prepared.nextAction !== 'payment_ready') {
         throw new CommerceError('approval_required', 'the card vault has not released the payment yet', {
@@ -851,9 +856,16 @@ export class CrossmintAdapter implements MerchantAdapter {
           total,
         });
       }
+      // A lease lost while this checkout was preparing must not submit. Once the
+      // payment has gone out, a lost lease is an unknown outcome, not a retry.
+      if (request.abort?.() && !paymentWasSubmitted(entry)) {
+        throw new CommerceError('conflict', 'this payment lost its lease before the store was charged; call pay-vault again. Nothing was charged by this attempt.', {
+          lease_lost: true,
+        });
+      }
       // Mark the run before the answer leaves: a timeout may still have been accepted,
       // and a run that may have charged must never be replaced by a second checkout.
-      const wasSubmitted = entry.paymentSubmitted === true;
+      const wasSubmitted = paymentWasSubmitted(entry);
       entry.paymentSubmitted = true;
       try {
         await this.#client.payWithOrderIntent(userId, entry.runId, requestId, orderIntentId);

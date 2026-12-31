@@ -40,6 +40,11 @@ export interface VaultPaymentView {
   verification_url?: string | null;
   /** Where that verification stands: actionable, pending, rejected or unknown. */
   kyc_status?: string | null;
+  /** card_allowance is the card network's own check; identity is KYC. */
+  verification_kind?: 'card_allowance' | 'identity' | null;
+  /** The state to show beside the link. */
+  verification_state?: string | null;
+  order_intent_id?: string | null;
   amount_display?: string | null;
   expires_at?: string | null;
   charged_amount?: number | null;

@@ -162,7 +162,7 @@ export const schemas = {
   },
   quote: {
     description:
-      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. A crossmint: item is any store’s page link — a product, a Booking.com or Expedia hotel page, a Wakanow or airline flight page, or any other store the person names: pass crossmint:<url> directly, with the delivery address (and the email and phone the person gave), and the quote answers with the store’s own checkout total and the questions the store still asks. When the store asks questions, ask the person for the answers and quote again with answers { \"field\": \"answer\" } — the same item, delivery and answers; never invent an answer. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. For a cinema, pass the branch they picked as item_id, plus showing (film, date, time, tickets, ticket type, snack) and guest (first name, last name, email, phone). Show that summary and wait for their yes, then ask how they want to pay: for Viva, card or bank transfer (pass payment_method card or account); for Genesis, card only: you pay on Genesis’s own payment page by card — Genesis takes no bank transfer here, so pass payment_method card. Never choose for them. For a hotel on opencommerce, pass the guest and any special request they gave. Every one of those was asked of the person. Never invent a name, email, phone, date, time, or price. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code). When the quote stops asking for one of them, ask the person for it and quote again with it in the address.',
+      'Get an exact quote for one item, including its page-stated delivery and total. Quotes are never cached and expire in about 90 seconds. A crossmint: item is any store’s page link — a product, a Booking.com or Expedia hotel page, a Wakanow or airline flight page, or any other store the person names: pass crossmint:<url> directly, with the delivery address (and the email and phone the person gave), and the quote answers with the store’s own checkout total and the questions the store still asks. When the store asks questions, ask the person for the answers and quote again with answers { \"field\": \"answer\" } — the same item, delivery and answers; never invent an answer. For a flight, pass traveler as well: a seat will not price without the name, date of birth, gender, email and phone the airline asks for, and the delivery is recorded with the order rather than used for the booking. For a cinema, pass the branch they picked as item_id, plus showing (film, date, time, tickets, ticket type, snack) and guest (first name, last name, email, phone). Show that summary and wait for their yes, then ask how they want to pay: for Viva, card or bank transfer (pass payment_method card or account); for Genesis, card only: the person books and pays on Genesis’s own page, there is no passkey step, and Genesis takes no bank transfer, so pass payment_method card. Never choose for them. For a hotel on opencommerce, pass the guest and any special request they gave. Every one of those was asked of the person. Never invent a name, email, phone, date, time, or price. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code). When the quote stops asking for one of them, ask the person for it and quote again with it in the address.',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to quote, unless items names a basket.'),
       items: z
@@ -236,7 +236,7 @@ export const schemas = {
   },
   buy: {
     description:
-      'Start one purchase and return an approval link. A person must open the link and approve with their passkey before anything is paid. Send the link only to the person it is for; never approve from chat. A flight needs the same traveler the airline asks for on the quote; pass it here as well so the seat prices and books for that person. A cinema needs the same showing and guest the quote used, or the quote_id from quote so nothing is asked again: for Viva, card is approved with a passkey on the approval link first, then the vault card is filled into the cinema\'s own payment page, and account (bank transfer) opens no approval page and returns the bank account details that page states; for Genesis, card is paid on Genesis’s own payment page: after the person approves with their passkey, buy returns payment_url — send it to them and they pay there by card; Genesis takes no bank transfer and the vault card is never used. A hotel needs the same guest and special request. When the store’s checkout asked questions, pass the same answers here (or the quote_id) so the checkout is answered before it is placed. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code).',
+      'Start one purchase. A payment Bailey makes itself (Crossmint, a Viva card fill, a flight) needs the person to approve with their passkey before anything is charged: send that approval link only to the person it is for, and never approve from chat. A handoff does not: Genesis and a Konga cart are paid by the person on the store\'s own page, so buy sends no approval link and approval_required is false. A cinema needs the same showing and guest the quote used, or the quote_id from quote so nothing is asked again: for Viva, card is approved with a passkey first, then the vault card is filled into the cinema\'s own payment page, and if that fill cannot use the encrypted card the result says so and offers a bank transfer instead of a second approval; account (bank transfer) opens no approval page and returns the bank account details that page states. For Genesis, buy returns payment_url for Genesis\'s own booking page, with the showtime, ticket type and total: send that link, they pick seats and pay there, there is no passkey step, and the vault card is never used. A hotel needs the same guest and special request. When the store’s checkout asked questions, pass the same answers here (or the quote_id) so the checkout is answered before it is placed. A store abroad often needs the email the receipt goes to and the postal code it geocodes the address with before it prices: pass both in delivery.address (email, postal_code).',
     inputSchema: z.object({
       item_id: z.string().min(1).optional().describe('The one item to buy, unless items names a basket.'),
       quote_id: z
@@ -398,7 +398,7 @@ export const schemas = {
   },
   pay_card: {
     description:
-      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid. For a Viva cinema, it creates the booking and fills the vault card into Nomba after the passkey approval; do not send a second Crossmint verification link. If the encrypted card cannot be filled, the result says why and nothing is charged. For Genesis it is handoff-only: after the person\'s passkey approval, pay_card opens the booking to Genesis\'s own payment page and returns it as payment_url for the person to pay there by card; the vault card is never filled into Genesis, and nothing is paid until the order says paid. A Crossmint store order (a product link quoted through the store\'s own checkout) is paid with pay_with_vault; pay_card on one answers through that path instead of failing.',
+      'Pay an approved order with the card in the vault, on the store\'s own checkout. The store is driven in a browser, so the first call answers "paying" and the same call again reads the outcome — paid, with the store\'s order PIN when it states one, or pending with a link the person must open. Nothing is paid until it says paid. For a Viva cinema, it creates the booking and fills the vault card into Nomba after the passkey approval; do not send a second Crossmint verification link. If the encrypted card cannot be filled, say why plainly, do not ask for a second approval, and offer a bank transfer. For Genesis there is no passkey: pay_card returns Genesis\'s own booking page as payment_url, with the showtime, ticket type and total, and the person picks seats and pays there. The vault card is never used, and the order is handed off, not failed. A Crossmint store order (a product link quoted through the store\'s own checkout) is paid with pay_with_vault; pay_card on one answers through that path instead of failing.',
     inputSchema: z.object({
       order_id: z.string().min(1).max(64),
       user_ref: z.string().min(1).max(256).optional().describe('The person the order belongs to, when this service serves more than one.'),
@@ -761,11 +761,15 @@ export function createToolHandlers(options: {
         : paid.add_card_url
           ? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_with_vault with this order id again.'
           : paid.verification_url
-            ? `${IDENTITY_WHY} Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.`
+            ? paid.verification_kind === 'card_allowance' || (paid.kyc_status == null && paid.order_intent_id != null)
+              ? `${paid.reason ?? 'The passkey approved this order, but the saved card’s network allowance is still waiting. This is a card-allowance check, not an identity check.'} Send this link to the person as a message of its own: it approves the card allowance on the card page, not their identity. Do not call it identity verification. Once the allowance is approved, call pay_with_vault with this order id again.`
+              : `${IDENTITY_WHY} Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.`
             : paid.status === 'awaiting_verification'
-              ? paid.kyc_status === 'pending'
-                ? `${IDENTITY_WHY} The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.`
-                : `${IDENTITY_WHY} The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.`
+              ? paid.verification_kind === 'card_allowance'
+                ? `${paid.reason ?? 'The saved card’s network allowance is still waiting. This is a card-allowance check, not an identity check.'} Do not call it identity verification. Call pay_with_vault with this order id again once it is approved.`
+                : paid.kyc_status === 'pending'
+                  ? `${IDENTITY_WHY} The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.`
+                  : `${IDENTITY_WHY} The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.`
               : paid.merchant_order_ref
                 ? `The vault card paid the store and the order is placed. Give the person the order number ${paid.merchant_order_ref} and tell them the store will send tracking.${relayStore(paid.reply)} If they also asked for another item, buy that one now and send its own approval link. Do not say a second link appears after they pay this one.`
                 : paid.status === 'placing'
@@ -880,7 +884,7 @@ export function createToolHandlers(options: {
                       ask: 'Which cinema, which film, which date and time, which ticket types and how many of each, and which snacks and how many of each? One of each is fine. None is an answer for snacks. Then ask first name, last name, email and phone. Do not fill any of those yourself.',
                       items: found.items.map((item) => ({ item_id: item.id, title: item.title })),
                       next_step:
-                        'If a line names a film and a time, state it. That is this week\'s schedule. Do not add a film or a time that is not listed. When they pick one, ask the ticket types and how many of each, and the snacks and how many of each. One of each is fine. None is an answer for snacks. Then ask first name, last name, email and phone. Show that summary and wait for their yes. Then ask how they want to pay: for Viva, card or the account on the Nomba page the cinema opened (card is filled by the vault, including the CVV; account is the details on that page, not one you invent); for Genesis, card only: the person pays on Genesis\'s own payment page by card — Bailey sends that page after their passkey approval; Genesis takes no bank transfer and the vault card is not used. Never ask for a card in chat. Watch until paid or unsuccessful and say which. The only link you send is approval_url (or payment_url for Genesis) when they pay by card.',
+                        'If a line names a film and a time, state it. That is this week\'s schedule. Do not add a film or a time that is not listed. When they pick one, ask the ticket types and how many of each, and the snacks and how many of each. One of each is fine. None is an answer for snacks. Then ask first name, last name, email and phone. Show that summary and wait for their yes. Then ask how they want to pay: for Viva, card or the account on the Nomba page the cinema opened (card is filled by the vault after a passkey approval, including the CVV; if the encrypted card cannot be filled, say why and offer a bank transfer, do not ask for a second approval; account is the details on that page, not one you invent); for Genesis, card only: the person books and pays on Genesis\'s own page, Bailey sends that page as payment_url with the showtime, ticket type and total, there is no passkey step, and the vault card is not used. Never ask for a card in chat. Watch until paid or unsuccessful and say which. The only link you send for Viva card is approval_url; for Genesis it is payment_url.',
                     }
                   : travel
                     ? {
@@ -1173,7 +1177,7 @@ export function createToolHandlers(options: {
                 : 'The vault card paid the store. Read the order to see it placed, and do not say the money moved until the order says paid.'
               : paid.status === 'pending'
                 ? (paid.next_step ?? (paymentUrl !== undefined
-                    ? 'Send payment_url to the person as a message of its own: they pay on Genesis’s own payment page by card. Nothing is paid until they do; do not say it is paid until the order says paid.'
+                    ? 'Send payment_url to the person as a message of its own: they pick seats and pay on Genesis’s own payment page by card. There is no passkey step. Nothing is paid until they do; do not say it is paid until the order says paid.'
                     : addCardUrl !== undefined
                       ? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_card with this order id again to pay the store.'
                       : 'Send this payment page to the person as a message of its own. They finish the card payment there; nothing is paid until they do.'))
@@ -1624,15 +1628,29 @@ export function createToolHandlers(options: {
         }
         if (approvalUrl === undefined && vault?.verification_url) {
           await options.deliverLink?.({ orderId: order.order_id, url: vault.verification_url });
+          const cardAllowance = vault.verification_kind === 'card_allowance' || (vault.kyc_status == null && vault.order_intent_id != null);
           return ok({
             ...order,
             vault,
             verification_url: vault.verification_url,
-            why: IDENTITY_WHY,
-            next_step: `${IDENTITY_WHY} Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.`,
+            verification_kind: cardAllowance ? 'card_allowance' : 'identity',
+            verification_state: vault.verification_state ?? vault.kyc_status ?? 'pending',
+            ...(cardAllowance ? {} : { why: IDENTITY_WHY }),
+            next_step: cardAllowance
+              ? `${vault.reason ?? 'The passkey approved this order, but the saved card’s network allowance is still waiting. This is a card-allowance check, not an identity check.'} Send this link to the person as a message of its own: it approves the card allowance on the card page, not their identity. Do not call it identity verification. Once the allowance is approved, call pay_with_vault with this order id again.`
+              : `${IDENTITY_WHY} Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.`,
           });
         }
         if (approvalUrl === undefined && vault?.status === 'awaiting_verification') {
+          if (vault.verification_kind === 'card_allowance') {
+            return ok({
+              ...order,
+              vault,
+              verification_kind: 'card_allowance',
+              verification_state: vault.verification_state ?? 'pending',
+              next_step: `${vault.reason ?? 'The saved card’s network allowance is still waiting. This is a card-allowance check, not an identity check.'} Do not call it identity verification.`,
+            });
+          }
           return ok({
             ...order,
             vault,
