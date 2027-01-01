@@ -462,6 +462,23 @@ function fieldSummary(field: CrossmintFormField): Record<string, unknown> {
   };
 }
 
+/**
+ * A question field as the person's page receives it: what to show and how to
+ * collect it, never a value. A protected field is always marked protected so
+ * Crossmint's own input collects it.
+ */
+function fieldDescriptor(field: CrossmintFormField, protectedField = false): Record<string, unknown> {
+  const handling = protectedField || field.handling === 'protected' ? 'protected' : field.handling;
+  return {
+    key: field.key,
+    label: field.label ?? field.key,
+    required: field.required !== false,
+    ...(handling ? { handling } : {}),
+    ...(field.input ? { input: field.input } : { input: { kind: 'text' } }),
+    ...(field.selection ? { selection: field.selection } : {}),
+  };
+}
+
 interface RunEntry {
   /** The checkout run; a fresh one replaces it when the store's question expired. */
   runId: string;
@@ -903,6 +920,23 @@ export class CrossmintAdapter implements MerchantAdapter {
     return null;
   }
 
+  /**
+   * Answer a checkout question whose protected field the person filled in on
+   * Bailey's page: Crossmint collected the value itself and the page holds only
+   * the reference, which is all this server sends back. The same run resumes
+   * and its payment finishes after the store accepts the answer.
+   */
+  async submitProtectedInput(
+    userId: string,
+    runId: string,
+    requestId: string,
+    answers: Readonly<Record<string, unknown>>,
+  ): Promise<void> {
+    const entry = [...this.#runs.values()].find((candidate) => candidate.runId === runId);
+    await this.#client.answerForm(userId, runId, requestId, answers);
+    if (entry !== undefined) entry.answered.add(requestId);
+  }
+
   #key(context: MerchantContext, itemId: string): string {
     return `${context.userId}:${itemId}`;
   }
@@ -984,9 +1018,30 @@ export class CrossmintAdapter implements MerchantAdapter {
             code: 'merchant.payment_declined',
           });
         }
-        throw new CommerceError('merchant_blocked', entry.paymentSubmitted === true
-          ? 'the store asked for a password or one-time code after the card payment was submitted; the payment may have been declined or the store wants the account signed in — the person must sign in there themselves'
-          : 'the store asked for a password or one-time code; the person must sign in there themselves', {
+        if (entry.paymentSubmitted === true) {
+          // The bank's one-time code after the card payment was submitted: the
+          // person types it into Crossmint's own protected input on Bailey's
+          // page, so the code never reaches this server; Crossmint gives the
+          // page a reference and the same checkout resumes with it. The order
+          // stays open until the code is entered or the question expires.
+          const question = action.request?.question?.trim() || null;
+          const fields = interaction.fields ?? plan.protectedFields;
+          throw new CommerceError(
+            'approval_required',
+            question ?? 'the store’s bank asked for a one-time verification code after the card payment was submitted; the person enters it on Bailey’s page and the payment finishes after that',
+            {
+              run_id: entry.runId,
+              request_id: requestId,
+              next_action: 'protected_input',
+              ...(question === null ? {} : { question }),
+              fields: fields.map((field) => fieldDescriptor(field, plan.protectedFields.includes(field))),
+              protected_keys: plan.protectedFields.map((field) => field.key),
+              known_answers: plan.answers,
+              expires_at: action.request?.expiresAt ?? action.expiresAt ?? null,
+            },
+          );
+        }
+        throw new CommerceError('merchant_blocked', 'the store asked for a password or one-time code; the person must sign in there themselves', {
           run_id: entry.runId,
           request_id: requestId,
           next_action: 'sign_in_required',

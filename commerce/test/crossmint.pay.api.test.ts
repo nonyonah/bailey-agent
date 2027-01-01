@@ -102,14 +102,49 @@ function succeededRun(): CrossmintCheckoutRun {
   };
 }
 
+function otpRun(): CrossmintCheckoutRun {
+  return {
+    runId: 'run_1',
+    status: 'awaiting_input',
+    requiredAction: {
+      requestId: 'req_otp',
+      expiresAt: '2027-01-01T16:30:00.000Z',
+      request: {
+        question: 'Your bank sent a one-time verification code to your email for the $42.50 Example Shop payment. Please enter the 6-digit code.',
+        expiresAt: '2027-01-01T16:30:00.000Z',
+        interaction: {
+          kind: 'form',
+          fields: [
+            {
+              key: 'otp',
+              label: 'Verification code sent to your email',
+              required: true,
+              handling: 'protected',
+              input: { kind: 'text', placeholder: 'Code' },
+            },
+          ],
+        },
+      },
+    },
+  };
+}
+
 interface Recorded {
   method: string;
   path: string;
   body: any;
 }
 
-async function checkoutFixture(): Promise<{ origin: string; calls: Recorded[]; close: () => Promise<void> }> {
+interface FixtureScript {
+  /** What the run becomes after the payment request is answered. */
+  onPayment?: (orderIntentId: string | undefined) => CrossmintCheckoutRun | null;
+  /** What the run becomes after a form answer is accepted. */
+  onForm?: (answers: Record<string, unknown>) => CrossmintCheckoutRun | null;
+}
+
+async function checkoutFixture(): Promise<{ origin: string; calls: Recorded[]; close: () => Promise<void>; script: FixtureScript }> {
   const calls: Recorded[] = [];
+  const script: FixtureScript = {};
   let current: CrossmintCheckoutRun = paymentRun('req_pay1');
   const server: Server = createServer((request, response) => {
     let raw = '';
@@ -127,6 +162,7 @@ async function checkoutFixture(): Promise<{ origin: string; calls: Recorded[]; c
         return;
       }
       if (request.method === 'POST' && path === '/') {
+        current = paymentRun('req_pay1');
         json(200, { runId: 'run_1' });
         return;
       }
@@ -135,12 +171,12 @@ async function checkoutFixture(): Promise<{ origin: string; calls: Recorded[]; c
         return;
       }
       if (request.method === 'POST' && path === '/run_1/messages') {
-        const part = (body as { parts?: Array<{ response?: { kind?: string; orderIntentId?: string } }> })?.parts?.[0];
+        const part = (body as { parts?: Array<{ response?: { kind?: string; orderIntentId?: string; answers?: Record<string, unknown> } }> })?.parts?.[0];
         const kind = part?.response?.kind;
         if (kind === 'payment') {
-          current = part?.response?.orderIntentId === 'oi_2' ? succeededRun() : billingRun();
+          current = script.onPayment?.(part?.response?.orderIntentId) ?? (part?.response?.orderIntentId === 'oi_2' ? succeededRun() : billingRun());
         } else if (kind === 'form') {
-          current = paymentRun('req_pay2');
+          current = script.onForm?.(part?.response?.answers ?? {}) ?? paymentRun('req_pay2');
         }
         json(200, { messageId: 'msg_1', status: 'accepted' });
         return;
@@ -154,6 +190,7 @@ async function checkoutFixture(): Promise<{ origin: string; calls: Recorded[]; c
     origin: `http://127.0.0.1:${port}`,
     calls,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    script,
   };
 }
 
@@ -163,7 +200,7 @@ describe('paying a Crossmint store order through pay-vault', () => {
   let base: string;
   let apiKey: string;
   let developerId: string;
-  let fixture: { origin: string; calls: Recorded[]; close: () => Promise<void> };
+  let fixture: { origin: string; calls: Recorded[]; close: () => Promise<void>; script: FixtureScript };
   let server: ReturnType<typeof createApiServer>;
   let vault: CardVault;
   let registry: AdapterRegistry;
@@ -180,6 +217,8 @@ describe('paying a Crossmint store order through pay-vault', () => {
     vault = {
       id: 'crossmint' as const,
       enabled: true,
+      clientKey: 'ck_test',
+      userToken: async () => 'jwt_test',
       merchantCheck: async () => 'supported',
       prepare: async (purchase: CardVaultPurchase, maxSpend: unknown, key: string) => {
         prepared.push({ purchase, maxSpend, key });
@@ -388,5 +427,110 @@ describe('paying a Crossmint store order through pay-vault', () => {
     const stored = await db.order(developerId, orderId);
     assert.equal(stored.status, 'awaiting_user');
     assert.equal(stored.approval, null);
+  });
+
+  it('keeps the order open when the bank asks for a one-time code, sends a page for it, and finishes the same order once the code is entered', async () => {
+    fixture.script.onPayment = () => otpRun();
+    fixture.script.onForm = (answers) => {
+      const otp = answers.otp as { protectedInputId?: string } | undefined;
+      return otp?.protectedInputId === 'pi_1' ? succeededRun() : otpRun();
+    };
+    try {
+      const quoted = await call('/v1/quote', {
+        item_id: 'crossmint:https://shop.example.com/products/otp-shoes',
+        quantity: 1,
+        delivery: DELIVERY,
+        user_ref: USER_REF,
+      });
+      assert.equal(quoted.status, 200, JSON.stringify(quoted.body));
+      assert.equal(quoted.body.total.amount, '42.50');
+      const created = await call('/v1/orders', {
+        quote_id: quoted.body.quote_id,
+        idempotency_key: 'crossmint-code-1',
+        max_spend: { amount: '50.00', currency: 'USD' },
+        user_ref: USER_REF,
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      const orderId = String(created.body.order_id);
+      const stored = await db.order(developerId, orderId);
+      await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+        approval: { challengeId: 'test_approval', verifiedAt: Date.now(), termsHash: stored.termsHash },
+      });
+
+      // The card payment is submitted, the store's bank asks for a one-time
+      // code, and the order stays open instead of failing.
+      const asked = await call(`/v1/orders/${orderId}/pay-vault`, { user_ref: USER_REF });
+      assert.equal(asked.status, 200, JSON.stringify(asked.body));
+      assert.equal(asked.body.status, 'awaiting_verification', JSON.stringify(asked.body));
+      assert.equal(asked.body.verification_kind, 'one_time_code');
+      assert.equal(asked.body.verification_state, 'pending');
+      assert.equal(asked.body.request_id, 'req_otp');
+      assert.equal(asked.body.run_id, 'run_1');
+      assert.match(String(asked.body.question), /one-time verification code/);
+      assert.match(String(asked.body.verification_url), /\/crossmint\/code\?/);
+      assert.match(String(asked.body.next_step), /one-time code/);
+      assert.match(String(asked.body.next_step), /nothing is charged twice/);
+      assert.equal((await db.order(developerId, orderId)).status, 'awaiting_user', 'the order stays open while the code waits');
+      const codeUrl = new URL(String(asked.body.verification_url));
+      const codeQuery = codeUrl.search.slice(1);
+
+      // The page reads the open question and gets the vault's own client key and user token.
+      const page = await fetch(`${base}/crossmint/code/request?${codeQuery}`, { headers: { accept: 'application/json' } });
+      assert.equal(page.status, 200, await page.clone().text());
+      const pageBody = (await page.json()) as Record<string, any>;
+      assert.equal(pageBody.client_key, 'ck_test');
+      assert.equal(pageBody.jwt, 'jwt_test');
+      assert.equal(pageBody.state, 'pending');
+      assert.equal(pageBody.request_id, undefined, 'the request id stays in the signed link');
+      assert.deepEqual(pageBody.protected_keys, ['otp']);
+      assert.deepEqual(pageBody.fields, [
+        {
+          key: 'otp',
+          label: 'Verification code sent to your email',
+          required: true,
+          handling: 'protected',
+          input: { kind: 'text', placeholder: 'Code' },
+        },
+      ]);
+
+      // A tampered link opens nothing.
+      const tampered = new URLSearchParams(codeQuery);
+      tampered.set('sig', '0'.repeat(40));
+      const refused = await fetch(`${base}/crossmint/code/request?${tampered.toString()}`, { headers: { accept: 'application/json' } });
+      assert.equal(refused.status, 410, await refused.clone().text());
+
+      // A plain code is not an answer: only Crossmint's own reference is.
+      const messagesBefore = fixture.calls.filter((entry) => entry.path === '/run_1/messages').length;
+      const plain = await fetch(`${base}/crossmint/code/submit?${codeQuery}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ request_id: 'req_otp', answers: { otp: '123456' } }),
+      });
+      assert.equal(plain.status, 400, await plain.clone().text());
+      assert.equal(fixture.calls.filter((entry) => entry.path === '/run_1/messages').length, messagesBefore, 'nothing was sent for a plain code');
+
+      // The code itself never reaches Bailey: only the reference Crossmint gave the page does.
+      const submitted = await fetch(`${base}/crossmint/code/submit?${codeQuery}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ request_id: 'req_otp', answers: { otp: { protectedInputId: 'pi_1' } } }),
+      });
+      assert.equal(submitted.status, 200, await submitted.clone().text());
+      const answer = fixture.calls.find((entry) => entry.path === '/run_1/messages' && entry.body?.parts?.[0]?.response?.answers?.otp !== undefined);
+      assert.deepEqual(answer?.body.parts[0].response, { kind: 'form', answers: { otp: { protectedInputId: 'pi_1' } } });
+
+      // Reading the order again finishes it on the same checkout run.
+      const paid = await call(`/v1/orders/${orderId}/pay-vault`, { user_ref: USER_REF });
+      assert.equal(paid.status, 200, JSON.stringify(paid.body));
+      assert.equal(paid.body.status, 'paid', JSON.stringify(paid.body));
+      assert.equal(paid.body.merchant_order_ref, 'EX-2001');
+      const placed = await db.order(developerId, orderId);
+      assert.equal(placed.status, 'placed');
+      assert.equal(placed.receipt, 'vault:EX-2001');
+      assert.equal(placed.merchantOrderRef, 'EX-2001');
+    } finally {
+      delete fixture.script.onPayment;
+      delete fixture.script.onForm;
+    }
   });
 });

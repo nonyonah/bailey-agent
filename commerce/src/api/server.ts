@@ -60,7 +60,7 @@ import {
   rulesForPerson,
   sendCaps,
 } from '../stocks/personlimits.ts';
-import { approveLink, crossmintCardLink, crossmintVerifyLink, grantLink, isPasskeyLinkTerms, limitsLink, orderApproveLink, passkeyLink, readApproveLink, readCrossmintCardLink, readCrossmintVerifyLink, readGrantLink, readLimitsLink, readOrderApproveLink, readVaultPageLink } from './limitslink.ts';
+import { approveLink, crossmintCardLink, crossmintCodeLink, crossmintVerifyLink, grantLink, isPasskeyLinkTerms, limitsLink, orderApproveLink, passkeyLink, readApproveLink, readCrossmintCardLink, readCrossmintCodeLink, readCrossmintVerifyLink, readGrantLink, readLimitsLink, readOrderApproveLink, readVaultPageLink } from './limitslink.ts';
 import { grantSubject, grantTerms, grantTermsHash, grantView, readGrantRequest } from '../core/grants.ts';
 import { CARD_LIMIT, cardPresetName, readCardLimit, type VaultCardView, type VaultPresets } from '../payments/vaultpreset.ts';
 import type { VaultCheckouts } from '../payments/vaultcheckout.ts';
@@ -487,6 +487,9 @@ export function createApiServer(options: ApiOptions) {
     if (signed(out.verification_url, /\/crossmint\/verify\?/)) {
       out.verification_link = 'crossmint_verify';
       delete out.verification_url;
+    } else if (signed(out.verification_url, /\/crossmint\/code\?/)) {
+      out.verification_link = 'crossmint_code';
+      delete out.verification_url;
     }
     if (signed(out.add_card_url, /\/crossmint\/card\?/)) {
       out.add_card_link = 'crossmint_card';
@@ -514,6 +517,9 @@ export function createApiServer(options: ApiOptions) {
     }
     if (out.verification_link === 'crossmint_verify' && intentId !== '') {
       out.verification_url = crossmintVerifyLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, orderIntentId: intentId, now: at }).url;
+    }
+    if (out.verification_link === 'crossmint_code' && typeof out.request_id === 'string' && out.request_id !== '') {
+      out.verification_url = crossmintCodeLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, orderId: order.id, requestId: out.request_id, now: at }).url;
     }
     if (out.add_card_link === 'crossmint_card') {
       out.add_card_url = crossmintCardLink({ secret: options.approvalSecret, origin, userRefHash: order.userRefHash, now: at }).url;
@@ -1148,8 +1154,8 @@ export function createApiServer(options: ApiOptions) {
     verification_url?: string | null;
     /** Where that verification stands: actionable, pending, rejected or unknown. */
     kyc_status?: string | null;
-    /** card_allowance is the card network's own check; identity is KYC. Never mix them. */
-    verification_kind?: 'card_allowance' | 'identity' | null;
+    /** card_allowance is the card network's own check; identity is KYC; one_time_code is the store's bank asking for a code. Never mix them. */
+    verification_kind?: 'card_allowance' | 'identity' | 'one_time_code' | null;
     /** The state to show beside the link: the KYC status, or pending for a card allowance. */
     verification_state?: string | null;
     /** The Crossmint order intent the person approves with their passkey. */
@@ -1160,6 +1166,14 @@ export function createApiServer(options: ApiOptions) {
     run_id?: string | null;
     /** The fields the store's checkout asked for, when it waits on the person's answers. */
     fields?: unknown[];
+    /** The store's checkout question a one-time code answers. */
+    request_id?: string | null;
+    /** The keys of that question's fields the person types into Crossmint's protected input. */
+    protected_keys?: string[];
+    /** Answers already known for the question's other fields. */
+    known_answers?: Record<string, unknown>;
+    /** When the store's question expires, ISO 8601. */
+    request_expires_at?: string | null;
     /** The keys of those fields, as the store named them. */
     missing_fields?: string[];
     /** The store's own question, when it asked one. */
@@ -1709,7 +1723,7 @@ export function createApiServer(options: ApiOptions) {
     // the person by hash and nothing else, and it expires after a week.
     // The limits page is the React app; these two routes are everything it
     // needs. The link is the credential, so neither asks for an API key.
-    if ((path === '/' || path === '/limits' || path === '/approve' || path === '/passkey' || path === '/vault' || path === '/crossmint/card' || path === '/crossmint/verify' || /^\/signin\/(konga|jumia)\/[a-f0-9]{32}$/.test(path)) && method === 'GET') {
+    if ((path === '/' || path === '/limits' || path === '/approve' || path === '/passkey' || path === '/vault' || path === '/crossmint/card' || path === '/crossmint/verify' || path === '/crossmint/code' || /^\/signin\/(konga|jumia)\/[a-f0-9]{32}$/.test(path)) && method === 'GET') {
       // Every approval page is the React app: an order link, a transfer link, a
       // repeat-buy grant and a passkey setup all read their own terms out of the
       // query and render the same flow card.
@@ -1916,6 +1930,121 @@ export function createApiServer(options: ApiOptions) {
         return;
       }
       throw new CommerceError('not_found', 'no such route');
+    }
+
+    // The page where a person enters the one-time code a store's bank sent for
+    // a card payment already submitted: the code goes from the person into
+    // Crossmint's own protected field, never through this server, and the page
+    // answers the open checkout question with the reference Crossmint gives it.
+    if (path === '/crossmint/code/request' || path === '/crossmint/code/submit') {
+      const body = method === 'POST' ? await readBody(request) : {};
+      const pick = (name: 'u' | 'order' | 'request' | 'until' | 'sig'): string => {
+        const fromQuery = url.searchParams.get(name);
+        if (fromQuery !== null) return fromQuery;
+        const fromBody = body[name];
+        return typeof fromBody === 'string' ? fromBody : '';
+      };
+      const link = readCrossmintCodeLink({
+        secret: options.approvalSecret,
+        userRefHash: pick('u'),
+        orderId: pick('order'),
+        requestId: pick('request'),
+        until: pick('until'),
+        sig: pick('sig'),
+        now: at,
+      });
+      if (!link.ok) {
+        send(response, 410, { error: 'not_found', message: link.reason, status: 410 });
+        return;
+      }
+      const order = await store.orderByAnyDeveloper(link.orderId).catch(() => null);
+      if (order === null || order.userRefHash !== link.userRefHash) {
+        send(response, 404, { error: 'not_found', message: 'no such order', status: 404 });
+        return;
+      }
+      const state = vaultStateFor(order, originOf(request), at);
+      const runId = state?.run_id;
+      const waiting = state !== undefined
+        && state.status === 'awaiting_verification'
+        && state.verification_kind === 'one_time_code'
+        && state.request_id === link.requestId
+        && typeof runId === 'string' && runId !== '';
+      if (method === 'GET') {
+        if (!waiting) {
+          send(response, 409, { error: 'conflict', message: 'This payment is not waiting for a code. Go back to Bailey and read the order.', status: 409 });
+          return;
+        }
+        const requestExpiresAt = typeof state.request_expires_at === 'string' ? Date.parse(state.request_expires_at) : NaN;
+        if (Number.isFinite(requestExpiresAt) && requestExpiresAt <= at) {
+          send(response, 410, { error: 'not_found', message: 'This code request has expired. Ask Bailey for a new link.', status: 410 });
+          return;
+        }
+        const vault = crossmintVaultOf();
+        if (!vault) throw new CommerceError('merchant_unsupported', 'the card vault is not configured on this deployment');
+        send(response, 200, {
+          order: {
+            order_id: order.id,
+            merchant: order.merchant,
+            title: order.title,
+            quantity: order.quantity,
+            total: asAmount(order.total),
+          },
+          question: state.question ?? null,
+          fields: state.fields ?? [],
+          protected_keys: state.protected_keys ?? [],
+          known_answers: state.known_answers ?? {},
+          expires_at: state.request_expires_at ?? null,
+          state: state.verification_state ?? 'pending',
+          client_key: vault.clientKey,
+          jwt: await vault.userToken(order.userRefHash),
+        });
+        return;
+      }
+      if (!waiting) {
+        send(response, 409, { error: 'conflict', message: 'This payment is not waiting for a code. Go back to Bailey and read the order.', status: 409 });
+        return;
+      }
+      if (state.verification_state === 'submitted') {
+        send(response, 200, { submitted: true, already: true, order_id: order.id });
+        return;
+      }
+      const submitted = body.answers !== null && typeof body.answers === 'object' && !Array.isArray(body.answers)
+        ? (body.answers as Record<string, unknown>)
+        : null;
+      if (submitted === null) throw new CommerceError('invalid_input', 'answers are required');
+      const fields = Array.isArray(state.fields) ? (state.fields as Array<{ key?: unknown; label?: unknown; required?: unknown; handling?: unknown }>) : [];
+      const protectedKeys = new Set((state.protected_keys ?? []).filter((key): key is string => typeof key === 'string'));
+      const known = state.known_answers !== null && typeof state.known_answers === 'object' ? (state.known_answers as Record<string, unknown>) : {};
+      const answers: Record<string, unknown> = {};
+      for (const field of fields) {
+        const key = typeof field.key === 'string' ? field.key : '';
+        if (key === '') continue;
+        const value = submitted[key] !== undefined ? submitted[key] : known[key];
+        const isProtected = protectedKeys.has(key) || field.handling === 'protected';
+        const label = typeof field.label === 'string' && field.label !== '' ? field.label : key;
+        if (isProtected) {
+          const id = value !== null && typeof value === 'object' && typeof (value as { protectedInputId?: unknown }).protectedInputId === 'string'
+            ? (value as { protectedInputId: string }).protectedInputId.trim()
+            : '';
+          if (id === '') throw new CommerceError('invalid_input', `enter ${label} before continuing`);
+          answers[key] = { protectedInputId: id };
+        } else if (value !== undefined && value !== null && value !== '') {
+          answers[key] = value;
+        } else if (field.required !== false) {
+          throw new CommerceError('invalid_input', `${label} is required`);
+        }
+      }
+      if (Object.keys(answers).length === 0) throw new CommerceError('invalid_input', 'answers are required');
+      const adapter = options.registry.has('crossmint') ? options.registry.get('crossmint') : null;
+      const submit = adapter !== null && typeof (adapter as { submitProtectedInput?: unknown }).submitProtectedInput === 'function'
+        ? (adapter as unknown as { submitProtectedInput: (userId: string, runId: string, requestId: string, answers: Readonly<Record<string, unknown>>) => Promise<void> }).submitProtectedInput.bind(adapter)
+        : null;
+      if (submit === null) throw new CommerceError('merchant_unsupported', 'the Crossmint checkout is not configured on this deployment');
+      await submit(order.userRefHash, runId as string, link.requestId, answers);
+      Object.assign(state, { verification_state: 'submitted' });
+      await rememberVaultPayment(order.developerId, order.id, state);
+      send(response, 200, { submitted: true, order_id: order.id });
+      return;
     }
 
     // A repeat-buy grant: the person's explicit permission for their agent to buy
@@ -6023,6 +6152,8 @@ export function createApiServer(options: ApiOptions) {
         return cardThroughStore ? `${words}${otherPurchase}` : words;
       };
       const addCardNextStep = 'Send this link to the person: they add a card in the vault, then call POST /v1/orders/:id/pay-vault again to place the order. Nothing is ordered before that.';
+      const codeNextStep = 'Send this link to the person as a message of its own: their bank sent a one-time code for this payment, and they enter it there — the code goes straight to the card vault, never through Bailey. The store finishes the payment once they do. When they say they entered it, call POST /v1/orders/:id/pay-vault with this order id again to finish the order; nothing is charged twice.';
+      const codeSubmittedNextStep = 'The person entered the one-time code. Call POST /v1/orders/:id/pay-vault with this order id again to read the outcome; nothing is charged twice.';
       const verificationNextStep = 'Send this link to the person as a message of its own: they verify their identity with the provider there, and nothing is ordered until it passes. Once they say it is done, call POST /v1/orders/:id/pay-vault again to place the order.';
       const kycPendingNextStep = 'The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call POST /v1/orders/:id/pay-vault again to place the order.';
       const kycUnknownNextStep = 'The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call POST /v1/orders/:id/pay-vault again to retry; nothing was ordered.';
@@ -6048,15 +6179,21 @@ export function createApiServer(options: ApiOptions) {
                   ? addCardNextStep
                   : 'No card is saved in the vault for this person: POST /v1/crossmint/cards with the payment method id from their save-card flow, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
                 : running.status === 'awaiting_verification'
-                  ? running.order_intent_id
-                    ? running.verification_url
-                      ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
-                      : 'The person must approve this card allowance with their passkey on the card page, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
-                    : running.verification_url
-                      ? verificationNextStep
-                      : running.kyc_status === 'pending'
-                        ? kycPendingNextStep
-                        : kycUnknownNextStep
+                  ? running.verification_kind === 'one_time_code'
+                    ? running.verification_state === 'submitted'
+                      ? codeSubmittedNextStep
+                      : running.verification_url
+                        ? codeNextStep
+                        : 'The store’s bank asked for a one-time code. Read the order for the code link, send it to the person, and call POST /v1/orders/:id/pay-vault again once they have entered it; nothing is charged twice.'
+                    : running.order_intent_id
+                      ? running.verification_url
+                        ? 'Send this link to the person as a message of its own: they approve the card allowance with their passkey on the card page, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
+                        : 'The person must approve this card allowance with their passkey on the card page, then call POST /v1/orders/:id/pay-vault again. Nothing is ordered before that.'
+                      : running.verification_url
+                        ? verificationNextStep
+                        : running.kyc_status === 'pending'
+                          ? kycPendingNextStep
+                          : kycUnknownNextStep
                   : 'The vault card is paying the store; read this again for the outcome.',
           });
           return;
@@ -6366,6 +6503,59 @@ export function createApiServer(options: ApiOptions) {
             await rememberVaultPayment(developer.id, id, entry);
             send(response, 200, { order_id: id, ...entry });
             return;
+          }
+          // The store's bank asked for a one-time code after the card payment was
+          // submitted: the person types it into Crossmint's own protected field
+          // on Bailey's page and the same checkout finishes the payment once
+          // they do. The order stays open and nothing is charged twice.
+          if (error instanceof CommerceError && error.code === 'approval_required' && error.details.next_action === 'protected_input') {
+            const inputRunId = typeof error.details.run_id === 'string' ? error.details.run_id : null;
+            const requestId = typeof error.details.request_id === 'string' ? error.details.request_id : null;
+            if (inputRunId !== null && requestId !== null && crossmintVault !== null) {
+              await holdQuoteForLink(developer.id, order, terms, at);
+              const requestExpiresAt = typeof error.details.expires_at === 'string' ? Date.parse(error.details.expires_at) : NaN;
+              const ttlSeconds = Number.isFinite(requestExpiresAt)
+                ? Math.min(3600, Math.max(60, Math.floor((requestExpiresAt - at) / 1000)))
+                : undefined;
+              const codeLink = crossmintCodeLink({
+                secret: options.approvalSecret,
+                origin: originOf(request),
+                userRefHash: order.userRefHash,
+                orderId: order.id,
+                requestId,
+                now: at,
+                ...(ttlSeconds === undefined ? {} : { ttlSeconds }),
+              });
+              const question = typeof error.details.question === 'string' ? error.details.question : null;
+              Object.assign(entry, {
+                status: 'awaiting_verification',
+                verification_url: codeLink.url,
+                verification_kind: 'one_time_code' as const,
+                verification_state: 'pending',
+                order_intent_id: null,
+                kyc_status: null,
+                approval_url: null,
+                add_card_url: null,
+                run_id: inputRunId,
+                request_id: requestId,
+                ...(question === null ? {} : { question }),
+                fields: Array.isArray(error.details.fields) ? error.details.fields : [],
+                protected_keys: Array.isArray(error.details.protected_keys) ? error.details.protected_keys : [],
+                known_answers: error.details.known_answers !== null && typeof error.details.known_answers === 'object' && !Array.isArray(error.details.known_answers)
+                  ? (error.details.known_answers as Record<string, unknown>)
+                  : {},
+                request_expires_at: Number.isFinite(requestExpiresAt) ? new Date(requestExpiresAt).toISOString() : null,
+                reason: error.message,
+              });
+              await rememberVaultPayment(developer.id, id, entry);
+              send(response, 200, {
+                order_id: id,
+                ...entry,
+                ...(retrying ? { already: true } : {}),
+                next_step: codeNextStep,
+              });
+              return;
+            }
           }
           // The store's checkout asked for details it does not have yet (a billing
           // form that appears after the payment request): a wait on the person, not

@@ -7,6 +7,7 @@ import { LimitsPage } from "@/pages/limits";
 import { PasskeyPage } from "@/pages/passkey";
 import { VaultPage } from "@/pages/vault";
 import { CrossmintCardPage } from "@/pages/crossmint-card";
+import { CrossmintCodePage } from "@/pages/crossmint-code";
 import { CrossmintVerifyPage } from "@/pages/crossmint-verify";
 
 const path = window.location.pathname.replace(/\/+$/, "") || "/";
@@ -26,6 +27,7 @@ export function App() {
   if (path === "/vault") return <VaultPage />;
   if (path === "/crossmint/card") return <CrossmintCardPage />;
   if (path === "/crossmint/verify") return <CrossmintVerifyPage />;
+  if (path === "/crossmint/code") return <CrossmintCodePage />;
   return (
     <main className="mx-auto w-full max-w-[720px] px-6 py-20">
       <h1 className="type-title">Nothing here</h1>

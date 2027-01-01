@@ -415,6 +415,80 @@ export function readCrossmintVerifyLink(input: {
 }
 
 /**
+ * The page where a person enters the one-time code a store's bank sent for a
+ * card payment already submitted.
+ *
+ * The code goes from the person into Crossmint's own protected field and never
+ * through this server: the page only answers the open checkout question with
+ * the reference Crossmint gives it. The link names the person, the order and
+ * the one question, so it cannot answer anything else.
+ */
+const CROSSMINT_CODE_TTL_SECONDS = 20 * 60;
+
+function crossmintCodeSignature(secret: string, userRefHash: string, orderId: string, requestId: string, expiresAt: number): string {
+  return createHmac('sha256', secret)
+    .update(`crossmint-code.${userRefHash}.${orderId}.${requestId}.${expiresAt}`)
+    .digest('hex')
+    .slice(0, 40);
+}
+
+export function crossmintCodeLink(input: {
+  secret: string;
+  origin: string;
+  userRefHash: string;
+  orderId: string;
+  requestId: string;
+  now?: number;
+  ttlSeconds?: number;
+}): { url: string; expires_at: string } {
+  const at = input.now ?? Date.now();
+  const expiresAt = Math.floor(at / 1000) + (input.ttlSeconds ?? CROSSMINT_CODE_TTL_SECONDS);
+  const sig = crossmintCodeSignature(input.secret, input.userRefHash, input.orderId, input.requestId, expiresAt);
+  const query = new URLSearchParams({
+    u: input.userRefHash,
+    order: input.orderId,
+    request: input.requestId,
+    until: String(expiresAt),
+    sig,
+  });
+  return {
+    url: `${input.origin.replace(/\/$/, '')}/crossmint/code?${query.toString()}`,
+    expires_at: new Date(expiresAt * 1000).toISOString(),
+  };
+}
+
+export function readCrossmintCodeLink(input: {
+  secret: string;
+  userRefHash: string | null;
+  orderId: string | null;
+  requestId: string | null;
+  until: string | null;
+  sig: string | null;
+  now?: number;
+}): { ok: true; userRefHash: string; orderId: string; requestId: string } | { ok: false; reason: string } {
+  const userRefHash = String(input.userRefHash ?? '');
+  if (!HASH.test(userRefHash)) return { ok: false, reason: 'This link is missing who it is for.' };
+  const orderId = String(input.orderId ?? '');
+  if (!/^ord_[0-9a-f]{24}$/.test(orderId)) return { ok: false, reason: 'This link is missing which order it is for.' };
+  const requestId = String(input.requestId ?? '');
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(requestId)) return { ok: false, reason: 'This link is missing which question it answers.' };
+  const expiresAt = Number(input.until ?? '');
+  if (!Number.isSafeInteger(expiresAt)) return { ok: false, reason: 'This link is malformed.' };
+  if (expiresAt * 1000 <= (input.now ?? Date.now())) {
+    return { ok: false, reason: 'This link has expired. Ask Bailey for a fresh one.' };
+  }
+  const presented = String(input.sig ?? '');
+  if (!/^[0-9a-f]{40}$/.test(presented)) return { ok: false, reason: 'This link is malformed.' };
+  const expected = crossmintCodeSignature(input.secret, userRefHash, orderId, requestId, expiresAt);
+  const a = Buffer.from(presented, 'hex');
+  const b = Buffer.from(expected, 'hex');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { ok: false, reason: 'This link was not made here. Ask Bailey for a fresh one.' };
+  }
+  return { ok: true, userRefHash, orderId, requestId };
+}
+
+/**
  * The page where a person approves one order with their passkey before a card
  * is charged for it.
  *

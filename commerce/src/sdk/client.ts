@@ -40,8 +40,8 @@ export interface VaultPaymentView {
   verification_url?: string | null;
   /** Where that verification stands: actionable, pending, rejected or unknown. */
   kyc_status?: string | null;
-  /** card_allowance is the card network's own check; identity is KYC. */
-  verification_kind?: 'card_allowance' | 'identity' | null;
+  /** card_allowance is the card network's own check; identity is KYC; one_time_code is the store's bank asking for a code. */
+  verification_kind?: 'card_allowance' | 'identity' | 'one_time_code' | null;
   /** The state to show beside the link. */
   verification_state?: string | null;
   order_intent_id?: string | null;
@@ -63,6 +63,10 @@ export interface VaultPaymentView {
   question?: string | null;
   /** The store's checkout run, when it is still open. */
   run_id?: string | null;
+  /** The store's checkout question a one-time code answers. */
+  request_id?: string | null;
+  /** When that question expires, ISO 8601. */
+  request_expires_at?: string | null;
   next_step: string;
 }
 
