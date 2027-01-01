@@ -351,4 +351,42 @@ describe('paying a Crossmint store order through pay-vault', () => {
     assert.equal(placed.receipt, 'vault:EX-2001');
     assert.equal(placed.merchantOrderRef, 'EX-2001');
   });
+
+  it('stops an order with no passkey approval at the approval step and never calls the vault', async () => {
+    const before = prepared.length;
+    const quoted = await call('/v1/quote', {
+      item_id: 'crossmint:https://shop.example.com/products/travis-scott',
+      quantity: 1,
+      delivery: DELIVERY,
+      user_ref: USER_REF,
+    });
+    assert.equal(quoted.status, 200, JSON.stringify(quoted.body));
+    const created = await call('/v1/orders', {
+      quote_id: quoted.body.quote_id,
+      idempotency_key: 'crossmint-unapproved-1',
+      max_spend: { amount: '50.00', currency: 'USD' },
+      user_ref: USER_REF,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const orderId = String(created.body.order_id);
+    assert.equal(created.body.approval_required, true);
+    assert.match(String(created.body.approval_url), /\/approve\?order=/, 'the person approves the order with their passkey first');
+
+    const refusedVault = await call(`/v1/orders/${orderId}/pay-vault`, { user_ref: USER_REF });
+    assert.equal(refusedVault.status, 409, JSON.stringify(refusedVault.body));
+    assert.equal(refusedVault.body.error, 'approval_required');
+    assert.match(String(refusedVault.body.message), /approve this order with their passkey/);
+    assert.match(String(refusedVault.body.approval_url), /\/approve\?order=/);
+    assert.equal(prepared.length, before, 'the vault was never asked to prepare a card for an unapproved order');
+
+    const refusedCard = await call(`/v1/orders/${orderId}/pay-card`, { user_ref: USER_REF });
+    assert.equal(refusedCard.status, 409, JSON.stringify(refusedCard.body));
+    assert.equal(refusedCard.body.error, 'approval_required');
+    assert.match(String(refusedCard.body.approval_url), /\/approve\?order=/);
+    assert.equal(prepared.length, before, 'no card allowance or consent was minted');
+
+    const stored = await db.order(developerId, orderId);
+    assert.equal(stored.status, 'awaiting_user');
+    assert.equal(stored.approval, null);
+  });
 });

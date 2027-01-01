@@ -8,11 +8,14 @@ import { AdapterRegistry, type MerchantAdapter, type MerchantContext, type Merch
 import type { Address, CinemaBooking } from '../src/core/merchant.ts';
 import { parseMoney, type Money } from '../src/core/money.ts';
 import { CommerceError } from '../src/core/errors.ts';
-import { verifyCardConsent, type CardConsent } from '../src/core/consent.ts';
+import { mintCardConsent, verifyCardConsent, type CardConsent } from '../src/core/consent.ts';
+import { approvalCovers } from '../src/core/order.ts';
 import { Worker } from '../src/jobs/worker.ts';
 import {
   formatSmokeReport,
   runCheckoutsSmoke,
+  smokeConfigFromEnv,
+  smokeEnabled,
   type CheckoutsSmokeDeps,
   type CheckoutsSmokeReport,
   type SmokeConfig,
@@ -96,18 +99,14 @@ function cinemaFor(request: QuoteRequest, bookUrl = GENESIS_BOOK_URL, perfcode =
 class FakeVault implements CardVault {
   readonly id: CardVault['id'];
   readonly enabled = true;
-  readonly prepareResult: { transactionId: string; nextAction: string; approvalUrl?: string; reason?: string; rail?: string };
+  readonly prepareResult: { transactionId: string; nextAction: string; approvalUrl?: string; reason?: string; rail?: string } | null;
   prepares = 0;
   placeholders = 0;
   lastPurchase: CardVaultPurchase | null = null;
 
   constructor(
     id: CardVault['id'] = 'sapiom',
-    prepareResult: { transactionId: string; nextAction: string; approvalUrl?: string; reason?: string; rail?: string } = {
-      transactionId: 'tx_1',
-      nextAction: 'payment_ready',
-      rail: 'encrypted-card',
-    },
+    prepareResult: { transactionId: string; nextAction: string; approvalUrl?: string; reason?: string; rail?: string } | null = null,
   ) {
     this.id = id;
     this.prepareResult = prepareResult;
@@ -120,7 +119,14 @@ class FakeVault implements CardVault {
   async prepare(purchase: CardVaultPurchase): Promise<{ transactionId: string; nextAction: string; approvalUrl?: string; reason?: string; rail?: string }> {
     this.prepares += 1;
     this.lastPurchase = purchase;
-    return this.prepareResult;
+    if (this.prepareResult !== null) return this.prepareResult;
+    // The Crossmint vault only releases the card under a signed card consent;
+    // without one it stops at the approval step. The issued-card vault has no
+    // consent gate of its own and is ready at once.
+    if (this.id === 'crossmint' && purchase.cardConsent === undefined) {
+      return { transactionId: 'oi_1', nextAction: 'verification_required', approvalUrl: 'https://www.crossmint.com/verify?intent=oi_1', rail: 'encrypted-card' };
+    }
+    return { transactionId: 'tx_1', nextAction: 'payment_ready', rail: 'encrypted-card' };
   }
 
   async placeholder(): Promise<never> {
@@ -153,7 +159,16 @@ class FakeCrossmint implements MerchantAdapter {
     quote?: (request: QuoteRequest) => Promise<QuoteTerms>,
   ) {
     this.vault = vault;
-    this.#start = start ?? (async () => {
+    this.#start = start ?? (async (request) => {
+      // The real adapter asks the vault to prepare the card under the order's
+      // consent; with no consent the vault stops at the approval step.
+      if (request.cardConsent === undefined) {
+        throw new CommerceError('approval_required', 'the person must approve this card allowance with their passkey before the checkout can be paid', {
+          order_intent_id: 'oi_1',
+          next_action: 'verification_required',
+          verification_kind: 'card_allowance',
+        });
+      }
       throw new CommerceError('conflict', 'this payment lost its lease before the store was charged; call pay-vault again. Nothing was charged by this attempt.', { lease_lost: true });
     });
     this.#quote = quote ?? (async (request) => termsFor(request, { merchant: 'crossmint', total: dollars('19.99'), title: 'Latte Mug - Woodland Critters', paymentMethod: 'vaulted_card' }));
@@ -208,6 +223,8 @@ class FakeCinema implements MerchantAdapter {
   lastVault: CardVault | null = null;
   genesisBookUrl: string;
   quoteRequests: QuoteRequest[] = [];
+  /** Model the real cinema adapter, which refuses the card step for an order with no passkey approval and hands its page back. */
+  checksApproval = true;
 
   constructor(genesisBookUrl = GENESIS_BOOK_URL) {
     this.genesisBookUrl = genesisBookUrl;
@@ -258,6 +275,17 @@ class FakeCinema implements MerchantAdapter {
     if (terms?.cinema?.branchId.includes(':genesis:') === true) {
       const url = terms.cinema.bookUrl!;
       return { kind: 'pending', transactionId: 'handoff_genesis', approvalUrl: url, handedOff: true, merchantOrderRef: terms.cinema.perfcode ?? null, statusUrl: url, amount: order.total };
+    }
+    if (this.checksApproval && !approvalCovers(order)) {
+      return {
+        kind: 'pending',
+        transactionId: 'handoff_bk_1',
+        approvalUrl: 'https://checkout.nomba.com/pay/abc12345',
+        handedOff: true,
+        merchantOrderRef: 'bk_1',
+        statusUrl: 'https://checkout.nomba.com/pay/abc12345',
+        amount: order.total,
+      };
     }
     const check = await vault.merchantCheck('checkout.nomba.com');
     if (check !== 'supported') throw new CommerceError('merchant_unsupported', 'the card vault refused the cinema domain');
@@ -365,7 +393,6 @@ function smokeDeps(store: Store, registry: AdapterRegistry, overrides: Partial<C
     registry,
     store,
     userSalt,
-    approvalSecret,
     vault: new FakeVault('crossmint'),
     provider: {} as BrowserProvider,
     config: SMOKE_CONFIG,
@@ -399,7 +426,7 @@ describe('the daily must-pass checkout smoke', () => {
     await rm(directory, { recursive: true, force: true });
   });
 
-  it('runs flows 1–5 up to just before any charge and stops each one safely', async () => {
+  it('runs flows 1–5 with no card consent, stopping the card flows at the approval step', async () => {
     const hash = await linkCard(store);
     const vault = new FakeVault('crossmint');
     const crossmint = new FakeCrossmint(vault);
@@ -416,37 +443,25 @@ describe('the daily must-pass checkout smoke', () => {
     assert.deepEqual(report.flows.map((flow) => flow.flow), ['crossmint_card', 'viva_card', 'genesis_handoff', 'konga_handoff', 'viva_transfer']);
     assert.deepEqual(report.flows.map((flow) => flow.status), ['ok', 'ok', 'ok', 'ok', 'ok']);
 
-    // Flow 1: the consent covers this order, its terms and its exact total, and
-    // the abort guard was present and true.
+    // Flow 1: no passkey approval was given, so no card consent is minted; the
+    // vault stops at the approval step and the abort guard stays armed.
     assert.equal(crossmint.quotes, 1);
     assert.equal(crossmint.orders, 1);
     assert.equal(crossmint.abortSeen, true);
-    assert.equal(crossmint.consentVerdict?.ok, true, crossmint.consentVerdict?.ok === false ? crossmint.consentVerdict.reason : 'no consent');
+    assert.equal(crossmint.lastRequest?.cardConsent, undefined, 'the smoke never mints a card consent');
+    assert.equal(crossmint.consentVerdict, null);
     assert.equal(crossmint.lastRequest?.userRefHash, hash);
-    assert.equal(crossmint.lastRequest?.approvedTotal?.units, crossmint.lastRequest?.terms.total.units);
-    assert.match(report.flows[0]!.detail, /no second verification/);
+    assert.match(report.flows[0]!.detail, /no passkey approval and no card consent/);
+    assert.match(report.flows[0]!.detail, /approval step \(verification_required\)/);
+    assert.match(report.flows[0]!.detail, /nothing was charged or filled/);
 
-    // Flow 2: the real vault prepared the card under the order's signed consent,
-    // and the run stopped at the sentinel before the card was filled.
+    // Flow 2: the cinema adapter refuses the card step for the unapproved order
+    // before the vault is asked, and hands its own page back; nothing is prepared.
     assert.equal(cinema.cardCalls, 2, 'one Viva card booking and one Genesis handoff');
-    assert.equal(vault.prepares, 1);
+    assert.equal(vault.prepares, 0);
     assert.equal(vault.placeholders, 0);
-    assert.ok(vault.lastPurchase?.cardConsent !== undefined);
-    const cardConsent = vault.lastPurchase!.cardConsent;
-    const cardVerdict = verifyCardConsent({
-      secret: approvalSecret,
-      consent: cardConsent,
-      expected: {
-        total: naira('7500.00'),
-        orderId: vault.lastPurchase!.orderId ?? '',
-        termsHash: vault.lastPurchase!.termsHash ?? '',
-        userRefHash: hash,
-        now: NOW,
-      },
-    });
-    assert.equal(cardVerdict.ok, true, cardVerdict.ok === false ? cardVerdict.reason : 'no consent');
-    assert.match(report.flows[1]!.detail, /prepared the card on the encrypted-card rail/);
-    assert.match(report.flows[1]!.detail, /stopped before filling or submitting/);
+    assert.match(report.flows[1]!.detail, /refused before the vault was asked/);
+    assert.match(report.flows[1]!.detail, /nothing was prepared, filled or charged/);
 
     // Flow 3: Genesis's own page, no vault call, right host and performance code.
     assert.match(report.flows[2]!.detail, /no passkey and no vault call/);
@@ -464,18 +479,14 @@ describe('the daily must-pass checkout smoke', () => {
     assert.match(report.flows[4]!.detail, /worker watches/);
   });
 
-  it('fails flow 1 when the vault wants a second verification, and still runs the rest', async () => {
+  it('fails flow 1 when the vault releases the card or the checkout places the order without a passkey approval', async () => {
     await linkCard(store);
     const vault = new FakeVault('crossmint');
-    const crossmint = new FakeCrossmint(vault, async () => {
-      throw new CommerceError('approval_required', 'The passkey already approved this order. The saved card’s network allowance is still waiting on the card network.', {
-        order_intent_id: 'oi_1',
-        next_action: 'card_allowance_pending',
-        verification_kind: 'card_allowance',
-      });
+    const released = new FakeCrossmint(vault, async () => {
+      throw new CommerceError('conflict', 'this payment lost its lease before the store was charged; call pay-vault again. Nothing was charged by this attempt.', { lease_lost: true });
     });
     const registry = new AdapterRegistry();
-    registry.register(crossmint);
+    registry.register(released);
     registry.register(new FakeCinema());
     registry.register(new FakeKonga());
 
@@ -483,31 +494,48 @@ describe('the daily must-pass checkout smoke', () => {
 
     assert.equal(report.ok, false);
     assert.equal(report.flows[0]!.status, 'failed');
-    assert.match(report.flows[0]!.detail, /card_allowance_pending/);
-    assert.match(report.flows[0]!.detail, /did not accept the order's signed consent/);
+    assert.match(report.flows[0]!.detail, /released the card without a passkey approval/);
     assert.deepEqual(report.flows.slice(1).map((flow) => flow.status), ['ok', 'ok', 'ok', 'ok']);
+
+    const placed = new FakeCrossmint(vault, async () => ({ merchantOrderId: 'EX-1' }));
+    const placedRegistry = new AdapterRegistry();
+    placedRegistry.register(placed);
+    placedRegistry.register(new FakeCinema());
+    placedRegistry.register(new FakeKonga());
+    const placedReport = await runCheckoutsSmoke(smokeDeps(store, placedRegistry, { vault }));
+    assert.equal(placedReport.flows[0]!.status, 'failed');
+    assert.match(placedReport.flows[0]!.detail, /without a passkey approval/);
   });
 
-  it('passes flow 2 with the reason when the vault cannot fill the card, and fails a second approval', async () => {
-    const reason = 'the encrypted-card key is not configured on this deployment, so the vault card cannot be filled';
-    const fallbackVault = new FakeVault('sapiom', { transactionId: 'oi_2', nextAction: 'encrypted_card_unavailable', reason, rail: 'encrypted-card' });
+  it('stops flow 2 at the approval step when the vault itself refuses the card, and fails it when the vault releases the card without a passkey approval', async () => {
+    await linkCard(store);
+    const cinema = new FakeCinema();
+    cinema.checksApproval = false;
     const registry = new AdapterRegistry();
-    registry.register(new FakeCinema());
-    const report = await runCheckoutsSmoke(smokeDeps(store, registry, { vault: fallbackVault, provider: {} as BrowserProvider }));
+    registry.register(cinema);
+
+    // The Crossmint vault has no consent for this order: it stops at the
+    // approval step and returns the approval link, and nothing is filled.
+    const vault = new FakeVault('crossmint');
+    const report = await runCheckoutsSmoke(smokeDeps(store, registry, { vault }));
     const card = report.flows.find((flow) => flow.flow === 'viva_card');
     assert.equal(card?.status, 'ok', formatSmokeReport(report));
-    assert.match(card?.detail ?? '', /did not fill the card and said why/);
-    assert.match(card?.detail ?? '', /encrypted-card key is not configured/);
-    assert.match(card?.detail ?? '', /no second approval was asked/);
+    assert.match(card?.detail ?? '', /approval step \(verification_required\)/);
+    assert.match(card?.detail ?? '', /nothing was prepared, filled or charged/);
+    assert.equal(vault.prepares, 1);
+    assert.equal(vault.placeholders, 0);
+    assert.equal(vault.lastPurchase?.cardConsent, undefined, 'the smoke never mints a card consent');
     assert.equal(report.flows.find((flow) => flow.flow === 'crossmint_card')?.status, 'skipped');
     assert.equal(report.flows.find((flow) => flow.flow === 'konga_handoff')?.status, 'skipped');
     assert.equal(report.ok, true);
 
-    const approvalVault = new FakeVault('sapiom', { transactionId: 'oi_3', nextAction: 'verification_required', approvalUrl: 'https://www.crossmint.com/verify?intent=oi_3' });
-    const second = await runCheckoutsSmoke(smokeDeps(store, registry, { vault: approvalVault }));
+    // A vault that releases the card anyway (the issued-card vault has no
+    // consent gate) reaches the fill: the smoke stops it and fails the flow.
+    const released = new FakeVault('sapiom', { transactionId: 'tx_2', nextAction: 'payment_ready', rail: 'issued-card' });
+    const second = await runCheckoutsSmoke(smokeDeps(store, registry, { vault: released }));
     const failedCard = second.flows.find((flow) => flow.flow === 'viva_card');
     assert.equal(failedCard?.status, 'failed');
-    assert.match(failedCard?.detail ?? '', /asked for a second approval \(verification_required\)/);
+    assert.match(failedCard?.detail ?? '', /reached the card fill without a passkey approval/);
   });
 
   it('skips the Konga flow when the session is signed out and still reports the rest', async () => {
@@ -646,7 +674,32 @@ describe('the daily must-pass checkout smoke', () => {
     assert.match(report.flows.find((flow) => flow.flow === 'viva_card')?.detail ?? '', /Bestie 2027-01-01 15:25/);
   });
 
-  it('skips the flows that need a person when no Crossmint card is saved', async () => {
+  it('skips the account flows when COMMERCE_SMOKE_USER_REF is not set, even when someone has a saved card', async () => {
+    // A card is saved for the smoke user in this store, but the smoke must not
+    // default to whoever saved the newest card: no user ref means no account flows.
+    await linkCard(store);
+    const crossmint = new FakeCrossmint(new FakeVault('crossmint'));
+    const cinema = new FakeCinema();
+    const konga = new FakeKonga();
+    const registry = new AdapterRegistry();
+    registry.register(crossmint);
+    registry.register(cinema);
+    registry.register(konga);
+    const report = await runCheckoutsSmoke(smokeDeps(store, registry, { config: { ...SMOKE_CONFIG, userRef: undefined } }));
+    assert.equal(report.ok, true, formatSmokeReport(report));
+    for (const flow of ['crossmint_card', 'viva_card', 'konga_handoff']) {
+      const result = report.flows.find((entry) => entry.flow === flow);
+      assert.equal(result?.status, 'skipped', flow);
+      assert.match(result?.detail ?? '', /COMMERCE_SMOKE_USER_REF/);
+    }
+    assert.equal(crossmint.orders, 0, 'no store checkout was started for a person the smoke was not given');
+    assert.equal(cinema.cardCalls, 1, 'only the Genesis handoff ran; no Viva card booking was made');
+    assert.equal(konga.orders, 0);
+    assert.equal(report.flows.find((flow) => flow.flow === 'genesis_handoff')?.status, 'ok');
+    assert.equal(report.flows.find((flow) => flow.flow === 'viva_transfer')?.status, 'ok');
+  });
+
+  it('skips the card flows when the smoke test account has no saved Crossmint card', async () => {
     const emptyDir = await mkdtemp(path.join(tmpdir(), 'commerce-smoke-empty-'));
     const empty = new Store(path.join(emptyDir, 'smoke.db'));
     try {
@@ -654,17 +707,57 @@ describe('the daily must-pass checkout smoke', () => {
       registry.register(new FakeCrossmint(new FakeVault('crossmint')));
       registry.register(new FakeCinema());
       registry.register(new FakeKonga());
-      const report = await runCheckoutsSmoke(smokeDeps(empty, registry, { config: { ...SMOKE_CONFIG, userRef: undefined } }));
+      const report = await runCheckoutsSmoke(smokeDeps(empty, registry));
       assert.equal(report.ok, true, formatSmokeReport(report));
       assert.equal(report.flows.find((flow) => flow.flow === 'crossmint_card')?.status, 'skipped');
+      assert.match(report.flows.find((flow) => flow.flow === 'crossmint_card')?.detail ?? '', /no Crossmint card is saved for the smoke test account/);
       assert.equal(report.flows.find((flow) => flow.flow === 'viva_card')?.status, 'skipped');
-      assert.equal(report.flows.find((flow) => flow.flow === 'konga_handoff')?.status, 'skipped');
+      assert.equal(report.flows.find((flow) => flow.flow === 'konga_handoff')?.status, 'ok');
       assert.equal(report.flows.find((flow) => flow.flow === 'genesis_handoff')?.status, 'ok');
       assert.equal(report.flows.find((flow) => flow.flow === 'viva_transfer')?.status, 'ok');
     } finally {
       await empty.close();
       await rm(emptyDir, { recursive: true, force: true });
     }
+  });
+
+  it('never mints a card consent without a passkey approval', () => {
+    const order = {
+      id: 'ord_1',
+      termsHash: 'h'.repeat(43),
+      userRefHash: 'u'.repeat(43),
+      total: dollars('19.99'),
+    };
+    assert.equal(
+      mintCardConsent({ secret: approvalSecret, order: { ...order, approval: null }, now: NOW }),
+      null,
+      'no approval means no consent',
+    );
+    assert.equal(
+      mintCardConsent({ secret: approvalSecret, order: { ...order, approval: { challengeId: `smoke_${NOW}`, verifiedAt: NOW, termsHash: order.termsHash } }, now: NOW }),
+      null,
+      'the smoke’s synthetic approval never mints a consent',
+    );
+    assert.equal(
+      mintCardConsent({ secret: approvalSecret, order: { ...order, approval: { challengeId: 'vault_coa_1', verifiedAt: NOW, termsHash: order.termsHash } }, now: NOW }),
+      null,
+      'a vault-recorded approval never mints a consent',
+    );
+    const real = mintCardConsent({ secret: approvalSecret, order: { ...order, approval: { challengeId: 'pk_challenge_1', verifiedAt: NOW, termsHash: order.termsHash } }, now: NOW });
+    assert.ok(real, 'a passkey approval mints a consent');
+    const verdict = verifyCardConsent({ secret: approvalSecret, consent: real, expected: { total: order.total, orderId: order.id, termsHash: order.termsHash, userRefHash: order.userRefHash, now: NOW } });
+    assert.equal(verdict.ok, true, verdict.ok === false ? verdict.reason : 'no consent');
+  });
+
+  it('keeps the daily worker smoke opt-in and requires COMMERCE_SMOKE_USER_REF with no default', () => {
+    assert.equal(smokeEnabled({}), false);
+    assert.equal(smokeEnabled({ COMMERCE_SMOKE: 'off' }), false);
+    assert.equal(smokeEnabled({ COMMERCE_SMOKE: '0' }), false);
+    assert.equal(smokeEnabled({ COMMERCE_SMOKE: 'on' }), true);
+    assert.equal(smokeEnabled({ COMMERCE_SMOKE: '1' }), true);
+    assert.equal(smokeConfigFromEnv({}).userRef, undefined);
+    assert.equal(smokeConfigFromEnv({ COMMERCE_SMOKE_USER_REF: '  ' }).userRef, undefined);
+    assert.equal(smokeConfigFromEnv({ COMMERCE_SMOKE_USER_REF: ' smoke-test ' }).userRef, 'smoke-test');
   });
 });
 
@@ -749,11 +842,12 @@ describe('the smoke against the real cinema adapter', () => {
     assert.equal(report.flows.find((flow) => flow.flow === 'genesis_handoff')?.status, 'ok');
     assert.equal(report.flows.find((flow) => flow.flow === 'viva_transfer')?.status, 'ok');
     assert.deepEqual(opened, ['https://checkout.nomba.com/pay/abc12345']);
-    assert.equal(vault.prepares, 1);
+    assert.equal(vault.prepares, 0, 'without a passkey approval the card step stops before the vault is asked');
     assert.equal(vault.placeholders, 0);
     assert.equal(transfers.length, 1);
     assert.ok(audits.includes('card_handoff') === false, 'the run stops before any handoff audit');
-    assert.match(report.flows.find((flow) => flow.flow === 'viva_card')?.detail ?? '', /encrypted-card|issued-card|sapiom/);
+    assert.match(report.flows.find((flow) => flow.flow === 'viva_card')?.detail ?? '', /refused before the vault was asked/);
+    assert.match(report.flows.find((flow) => flow.flow === 'viva_card')?.detail ?? '', /nothing was prepared, filled or charged/);
   });
 });
 
@@ -825,7 +919,11 @@ describe('the worker runs the daily smoke once a day', () => {
     const slow = new FakeCrossmint(new FakeVault('crossmint'), async () => {
       entered();
       await gate;
-      throw new CommerceError('conflict', 'stopped', { lease_lost: true });
+      throw new CommerceError('approval_required', 'the person must approve this card allowance with their passkey before the checkout can be paid', {
+        order_intent_id: 'oi_1',
+        next_action: 'verification_required',
+        verification_kind: 'card_allowance',
+      });
     });
     registry.register(slow);
     registry.register(new FakeCinema());

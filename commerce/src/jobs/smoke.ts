@@ -3,13 +3,11 @@
  * before any money would move, so a regression shows up before a person hits it.
  *
  *   1. Crossmint card order on a global store: quote, then start the order
- *      under the signed consent an order passkey would grant. The vault must
- *      report the card ready with no second verification, and the run stops
- *      before the payment is submitted.
- *   2. Viva card: quote, create the booking, open the Nomba page and let the
- *      vault prepare the card. The run stops before the card is filled or the
- *      pay button is pressed. A vault that cannot fill the card must say why
- *      (no second approval) — that is the bank-transfer fallback.
+ *      with no passkey approval and no card consent. The vault must stop at the
+ *      approval step and release no card; nothing is charged or filled.
+ *   2. Viva card: quote, create the booking and open the Nomba page with no
+ *      passkey approval and no card consent. The card step must refuse before
+ *      the vault prepares or fills anything; nothing is charged.
  *   3. Genesis handoff: quote, then the cinema's own booking page for that
  *      film and showtime, with no passkey and no vault call.
  *   4. Konga handoff: quote, then fill the cart in the signed-in Konga session
@@ -18,13 +16,12 @@
  *   5. Viva bank transfer: quote, create the booking and read the bank account
  *      the Nomba page states, plus the page the worker watches until paid.
  *
- * Nothing here ever submits a card charge or pays a merchant. Flow 1 stops on
- * the order's own abort guard, flow 2 on a sentinel before the card fill, and
- * flows 3–5 are handoffs that never charge on their own.
+ * Nothing here ever mints a card consent, submits a card charge or pays a
+ * merchant. The account flows only run for the dedicated test account named by
+ * COMMERCE_SMOKE_USER_REF; nothing defaults to a real person's saved card.
  */
 import { randomBytes } from 'node:crypto';
 import type { BrowserProvider } from '../browser/session.ts';
-import { mintCardConsent } from '../core/consent.ts';
 import { CommerceError } from '../core/errors.ts';
 import { hashTerms } from '../core/ids.ts';
 import type { Address, MerchantAdapter, MerchantContext, QuoteTerms } from '../core/merchant.ts';
@@ -86,7 +83,6 @@ export interface CheckoutsSmokeDeps {
   readonly registry: AdapterRegistry;
   readonly store: Store;
   readonly userSalt: string;
-  readonly approvalSecret: string;
   /** The deployment's card vault: the one the cinema card flow would fill. */
   readonly vault: CardVault;
   readonly provider?: BrowserProvider;
@@ -217,15 +213,15 @@ class SmokeStop extends Error {
   }
 }
 
-/** A vault that behaves normally up to the card fill, then stops the run. */
-class StopBeforeFillVault implements CardVault {
+/** What the card flow asked of the vault: a fill is never allowed, and stops the run. */
+class SmokeCardVault implements CardVault {
   readonly #inner: CardVault;
-  readonly #stop: SmokeStop;
+  prepares = 0;
+  placeholders = 0;
   prepared: { transactionId: string; nextAction: string; approvalUrl?: string; reason?: string; rail?: string } | null = null;
 
-  constructor(inner: CardVault, stop: SmokeStop) {
+  constructor(inner: CardVault) {
     this.#inner = inner;
-    this.#stop = stop;
   }
 
   get id(): CardVault['id'] {
@@ -241,13 +237,15 @@ class StopBeforeFillVault implements CardVault {
   }
 
   async prepare(purchase: CardVaultPurchase, maxSpend: Money, idempotencyKey: string) {
+    this.prepares += 1;
     const prepared = await this.#inner.prepare(purchase, maxSpend, idempotencyKey);
     this.prepared = prepared;
     return prepared;
   }
 
   async placeholder(): Promise<never> {
-    throw this.#stop;
+    this.placeholders += 1;
+    throw new SmokeStop();
   }
 
   status(transactionId: string) {
@@ -294,7 +292,7 @@ const FLOWS: ReadonlyArray<readonly [SmokeFlowId, string, (ctx: SmokeContext) =>
 export async function runCheckoutsSmoke(deps: CheckoutsSmokeDeps): Promise<CheckoutsSmokeReport> {
   const now = deps.now?.() ?? Date.now();
   const config = deps.config ?? {};
-  const identity = await resolveIdentity(deps, config).catch(() => null);
+  const identity = resolveIdentity(deps, config);
   const ctx: SmokeContext = { deps, config, now, identity };
   const flows: SmokeFlowResult[] = [];
   for (const [flow, title, run] of FLOWS) {
@@ -322,12 +320,20 @@ export function formatSmokeReport(report: CheckoutsSmokeReport): string {
   return lines.length === 0 ? head : `${head}\n${lines.join('\n')}`;
 }
 
-async function resolveIdentity(deps: CheckoutsSmokeDeps, config: SmokeConfig): Promise<SmokeIdentity | null> {
+/** Whether the operator opted the worker into the daily smoke (COMMERCE_SMOKE=on). */
+export function smokeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return /^(on|1|true|yes)$/i.test((env.COMMERCE_SMOKE ?? '').trim());
+}
+
+/**
+ * The dedicated test account named by COMMERCE_SMOKE_USER_REF. Nothing is
+ * guessed: without it the flows that need an account are skipped, never run
+ * against whoever saved a card most recently.
+ */
+function resolveIdentity(deps: CheckoutsSmokeDeps, config: SmokeConfig): SmokeIdentity | null {
   const ref = (config.userRef ?? '').trim();
-  if (ref !== '') return { userRefHash: deps.store.userRefHash(ref, deps.userSalt), source: 'COMMERCE_SMOKE_USER_REF' };
-  const latest = await deps.store.latestCrossmintCardUser();
-  if (latest !== null && latest !== '') return { userRefHash: latest, source: 'the newest saved Crossmint card' };
-  return null;
+  if (ref === '') return null;
+  return { userRefHash: deps.store.userRefHash(ref, deps.userSalt), source: 'COMMERCE_SMOKE_USER_REF' };
 }
 
 /**
@@ -394,8 +400,9 @@ async function quoteCrossmint(
 }
 
 /**
- * Flow 1: a Crossmint card order on a global store, stopped right after the
- * vault says the card is ready and before the payment is submitted.
+ * Flow 1: a Crossmint card order on a global store with no passkey approval
+ * and no card consent. The vault must stop at the approval step and release
+ * no card; nothing is charged or filled.
  */
 async function crossmintCardFlow(ctx: SmokeContext): Promise<FlowOutcome> {
   const { deps, config, now, identity } = ctx;
@@ -405,9 +412,9 @@ async function crossmintCardFlow(ctx: SmokeContext): Promise<FlowOutcome> {
   if (vault === undefined || vault.enabled !== true) {
     return skip('the Crossmint card vault is not configured (CROSSMINT_CLIENT_API_KEY, CROSSMINT_PROJECT_ID and CROSSMINT_JWT_PRIVATE_KEY)');
   }
-  if (identity === null) return skip('no smoke user: save a card in the Crossmint vault or set COMMERCE_SMOKE_USER_REF');
+  if (identity === null) return skip('no smoke test account: set COMMERCE_SMOKE_USER_REF to the dedicated test account');
   const card = await deps.store.crossmintCard(identity.userRefHash);
-  if (card === null) return skip(`no Crossmint card is saved for the smoke user (${identity.source})`);
+  if (card === null) return skip(`no Crossmint card is saved for the smoke test account (${identity.source})`);
   const context: MerchantContext = { userId: identity.userRefHash, city: config.city ?? SMOKE_DEFAULTS.city, device: 'desktop' };
   const quote = await quoteCrossmint(adapter, config, context);
   if (quote.terms === null) return failed(quote.reason ?? 'the store checkout did not reach a price');
@@ -418,18 +425,8 @@ async function crossmintCardFlow(ctx: SmokeContext): Promise<FlowOutcome> {
   const answered = quote.answered.length === 0 ? '' : ` (answered the store's questions: ${quote.answered.join(', ')})`;
   const orderId = `smoke_${now}_${randomBytes(4).toString('hex')}`;
   const termsHash = hashTerms(terms);
-  const consent = mintCardConsent({
-    secret: deps.approvalSecret,
-    order: {
-      id: orderId,
-      termsHash,
-      userRefHash: identity.userRefHash,
-      total: terms.total,
-      approval: { challengeId: `smoke_${now}`, verifiedAt: now, termsHash },
-    },
-    now,
-  });
-  if (consent === null) return failed('the smoke could not mint a card consent; COMMERCE_APPROVAL_SECRET is missing or too short');
+  // No passkey approval was given for this order, so no card consent is
+  // minted: the vault must keep the card at the approval step.
   try {
     const placed = await adapter.startOrder(
       {
@@ -440,31 +437,34 @@ async function crossmintCardFlow(ctx: SmokeContext): Promise<FlowOutcome> {
         orderId,
         termsHash,
         approvedTotal: terms.total,
-        cardConsent: consent,
         abort: () => true,
       },
       context,
     );
-    return failed(`the checkout returned ${placed.merchantOrderId} without the abort guard stopping it; check that no charge was submitted`);
+    return failed(`the checkout returned ${placed.merchantOrderId} without a passkey approval; check that no charge was submitted`);
   } catch (error) {
-    if (error instanceof CommerceError && error.code === 'conflict' && error.details.lease_lost === true) {
-      return ok(
-        `quoted ${formatMoney(terms.total)} ${terms.total.currency}${answered}; the card vault accepted the order's signed consent as ready with no second verification, and the smoke stopped before submitting`,
-      );
-    }
     if (error instanceof CommerceError && error.code === 'approval_required') {
       const next = typeof error.details.next_action === 'string' ? error.details.next_action : '';
-      if (next === 'save_card') return failed(`no card is saved in the Crossmint vault for the smoke user: ${error.message}`);
-      return failed(`the vault did not accept the order's signed consent as ready (${next || 'approval_required'}): ${error.message}`);
+      if (next === 'save_card') return failed(`no card is saved in the Crossmint vault for the smoke test account: ${error.message}`);
+      if (next === 'verification_required' || next === 'card_allowance_pending') {
+        return ok(
+          `quoted ${formatMoney(terms.total)} ${terms.total.currency}${answered}; with no passkey approval and no card consent the vault stopped at the approval step (${next}) and nothing was charged or filled`,
+        );
+      }
+      return failed(`the vault stopped at an unexpected step (${next || 'approval_required'}): ${error.message}`);
+    }
+    if (error instanceof CommerceError && error.code === 'conflict' && error.details.lease_lost === true) {
+      return failed('the vault released the card without a passkey approval; the abort guard stopped the smoke before submitting');
     }
     return failed(describeError(error));
   }
 }
 
 /**
- * Flow 2: a Viva card booking. The real booking and the real Nomba page are
- * opened, the vault prepares the card under the order's signed consent, and the
- * run stops before any card is filled or the pay button is pressed.
+ * Flow 2: a Viva card booking with no passkey approval and no card consent.
+ * The booking and the cinema's payment page are opened; the card step must
+ * refuse or the vault must stop at the approval step before anything is
+ * prepared, filled or charged.
  */
 async function vivaCardFlow(ctx: SmokeContext): Promise<FlowOutcome> {
   const { deps, config, now, identity } = ctx;
@@ -473,10 +473,10 @@ async function vivaCardFlow(ctx: SmokeContext): Promise<FlowOutcome> {
   if (typeof adapter.payByCard !== 'function') return skip('the cinema adapter does not take card payments here');
   if (deps.vault.enabled !== true) return skip('the card vault is off (COMMERCE_CARD_VAULT); the cinema card flow needs it');
   if (deps.provider === undefined) return skip('this deployment has no browser to open the cinema payment page with');
-  if (identity === null) return skip('no smoke user: save a card in the Crossmint vault or set COMMERCE_SMOKE_USER_REF');
+  if (identity === null) return skip('no smoke test account: set COMMERCE_SMOKE_USER_REF to the dedicated test account');
   if (deps.vault.id === 'crossmint') {
     const card = await deps.store.crossmintCard(identity.userRefHash);
-    if (card === null) return skip(`no Crossmint card is saved for the smoke user (${identity.source})`);
+    if (card === null) return skip(`no Crossmint card is saved for the smoke test account (${identity.source})`);
   }
   const context: MerchantContext = { userId: identity.userRefHash, city: config.city ?? SMOKE_DEFAULTS.city, device: 'desktop' };
   const { quoted, reason } = await quoteFirstViva(adapter, ctx, 'card', context);
@@ -486,18 +486,9 @@ async function vivaCardFlow(ctx: SmokeContext): Promise<FlowOutcome> {
   if (terms.cinema === undefined) return failed('the cinema quote carried no booking to pay for');
   const orderId = `smoke_${now}_${randomBytes(4).toString('hex')}`;
   const termsHash = hashTerms(terms);
-  const consent = mintCardConsent({
-    secret: deps.approvalSecret,
-    order: {
-      id: orderId,
-      termsHash,
-      userRefHash: identity.userRefHash,
-      total: terms.total,
-      approval: { challengeId: `smoke_${now}`, verifiedAt: now, termsHash },
-    },
-    now,
-  });
-  if (consent === null) return failed('the smoke could not mint a card consent; COMMERCE_APPROVAL_SECRET is missing or too short');
+  const quotedLine = `quoted ${showing.film} ${slot.date} ${slot.time} at ${formatMoney(terms.total)} ${terms.total.currency}`;
+  // No passkey approval was given for this order, so no card consent is
+  // minted: the card step must stop at the approval step.
   const order = smokeOrder({
     id: orderId,
     merchant: 'cinema',
@@ -506,13 +497,12 @@ async function vivaCardFlow(ctx: SmokeContext): Promise<FlowOutcome> {
     total: terms.total,
     maxSpend: terms.total,
     termsHash,
-    approval: { challengeId: `smoke_${now}`, verifiedAt: now, termsHash },
+    approval: null,
     userRefHash: identity.userRefHash,
     city: config.city ?? SMOKE_DEFAULTS.city,
     at: now,
   });
-  const stop = new SmokeStop();
-  const vault = new StopBeforeFillVault(deps.vault, stop);
+  const vault = new SmokeCardVault(deps.vault);
   try {
     const result = await adapter.payByCard(
       order,
@@ -520,30 +510,34 @@ async function vivaCardFlow(ctx: SmokeContext): Promise<FlowOutcome> {
       vault,
       { id: terms.itemId, quantity: terms.quantity },
       terms,
-      { cardConsent: consent, aborted: () => false, onTransaction: () => undefined },
+      { aborted: () => false, onTransaction: () => undefined },
     );
-    if (
-      result.kind === 'pending'
-      && typeof result.reason === 'string'
-      && result.reason !== ''
-      && (result.approvalUrl === null || result.approvalUrl === undefined)
-    ) {
+    if (vault.placeholders > 0) return failed('the vault reached the card fill without a passkey approval; the smoke stopped it before anything was submitted');
+    if (result.kind === 'paid') return failed('the cinema was paid without a passkey approval');
+    if (result.kind === 'failed') return failed('the card step failed without a passkey approval; nothing was submitted');
+    const next = vault.prepared?.nextAction ?? '';
+    if (vault.prepares > 0 && (next === 'verification_required' || next === 'card_allowance_pending')) {
       return ok(
-        `the booking was made; the vault did not fill the card and said why: ${result.reason} Nothing was charged, no second approval was asked, and bank transfer is the fallback`,
+        `${quotedLine}; with no passkey approval and no card consent the vault stopped at the approval step (${next}) and nothing was prepared, filled or charged`,
       );
     }
-    const next = vault.prepared?.nextAction ?? 'unknown';
-    if (result.kind === 'pending' && typeof result.approvalUrl === 'string' && result.approvalUrl !== '' && result.handedOff !== true) {
-      return failed(`the vault asked for a second approval (${next}) instead of accepting the order's signed consent: ${result.approvalUrl}`);
+    if (vault.prepares === 0 && result.kind === 'pending') {
+      return ok(
+        `${quotedLine}; without a passkey approval the card step refused before the vault was asked${result.handedOff === true ? ' and the cinema’s own page was handed back' : ''}; nothing was prepared, filled or charged`,
+      );
     }
     return failed(
-      `the card fill did not reach the smoke's stop before submitting (kind=${result.kind}, next_action=${next}${result.kind === 'pending' && result.handedOff === true ? ', handed_off' : ''})`,
+      `the card step did not stop at the approval step (kind=${result.kind}, next_action=${next || 'none'}, prepares=${vault.prepares}, placeholders=${vault.placeholders})`,
     );
   } catch (error) {
-    if (error === stop) {
-      const rail = vault.prepared?.rail === undefined ? '' : ` on the ${vault.prepared.rail} rail`;
+    if (error instanceof SmokeStop) {
+      return failed('the vault reached the card fill without a passkey approval; the smoke stopped it before anything was submitted');
+    }
+    if (error instanceof CommerceError && error.code === 'approval_required') {
+      const next = typeof error.details.next_action === 'string' ? error.details.next_action : '';
+      if (next === 'save_card') return failed(`no card is saved in the Crossmint vault for the smoke test account: ${error.message}`);
       return ok(
-        `booking for ${showing.film} ${slot.date} ${slot.time} at ${formatMoney(terms.total)} ${terms.total.currency}; the vault prepared the card${rail} under the order's signed consent and the smoke stopped before filling or submitting`,
+        `${quotedLine}; without a passkey approval the card step stopped at the approval step${next === '' ? '' : ` (${next})`}; nothing was prepared, filled or charged`,
       );
     }
     return failed(describeError(error));
@@ -661,7 +655,7 @@ async function kongaHandoffFlow(ctx: SmokeContext): Promise<FlowOutcome> {
   if (!deps.registry.has('konga')) return skip('the konga adapter is not configured on this deployment');
   const adapter = deps.registry.get('konga');
   if (identity === null) {
-    return skip('no smoke user: save a card in the Crossmint vault or set COMMERCE_SMOKE_USER_REF so the smoke knows whose Konga session to use');
+    return skip('no smoke test account: set COMMERCE_SMOKE_USER_REF to the dedicated test account so the smoke knows whose Konga session to use');
   }
   const context: MerchantContext = { userId: identity.userRefHash, city: config.city ?? SMOKE_DEFAULTS.city, device: 'desktop' };
   try {
