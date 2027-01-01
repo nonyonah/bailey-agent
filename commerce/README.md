@@ -75,10 +75,12 @@ console.log(order.approval_url, order.status);      // awaiting_user, never paid
 | `src/core/carddata.ts` | The edge's refusal: card data never arrives over HTTP |
 | `src/api/` | `/v1` HTTP API, signed `order.updated` webhooks |
 | `src/jobs/reconcile.ts` | One look at a merchant, stepped through the state machine, for the route and the worker alike |
-| `src/jobs/worker.ts` | The per-merchant worker: settles transfers, advances paid orders, drains webhooks |
+| `src/jobs/worker.ts` | The per-merchant worker: settles transfers, advances paid orders, drains webhooks, runs the daily smoke |
+| `src/jobs/smoke.ts` | The must-pass checkout smoke: flows 1–5 driven to just before any charge |
 | `src/config.ts` | One boot from the environment, for the API and the worker alike |
 | `src/api/console.ts` | The console: a signed cookie, no key stored, every value escaped |
 | `scripts/serve.ts`, `scripts/worker.ts` | The two processes |
+| `scripts/checkouts-smoke.ts` | Runs the five must-pass checkouts up to just before any charge and exits 1 on a failure |
 | `src/sdk/`, `src/mcp/` | `buyTool` and the MCP server (`search`, `quote`, `buy`, `status`) |
 | `scripts/jumia-smoke.ts` | Step 1 diagnostic: what Jumia actually does with a headless run |
 | `scripts/jumia-login.ts` | The person's half of the login handoff: visible sign-in, then a private storage state |
@@ -227,8 +229,16 @@ function the observe route uses, so a worker run and a caller's poll cannot
 disagree.
 
 The worker is a module, not a process: `new Worker({...}).start()` returns a stop
-function. It is not yet wired to an entry point, because the API has no run entry
-either — both need the same runtime config, and that is the next piece.
+function. `scripts/worker.ts` wires it to `src/config.ts` and runs the daily
+checkout smoke beside the tick: flows 1–5 (Crossmint card, Viva card on Nomba,
+Genesis handoff, Konga cart handoff, Viva bank transfer) up to just before any
+charge, once a day (`COMMERCE_SMOKE_INTERVAL_HOURS`, off with `COMMERCE_SMOKE=off`,
+report posted to `COMMERCE_SMOKE_NOTIFY_URL` when set). The last run is kept in
+the store's `meta` table so a restart does not run it again before it is due.
+`npm run smoke:checkouts` runs the same smoke by hand and exits 1 on a failure.
+A flow that cannot run on the deployment — a missing vault key, a signed-out
+Konga session — is reported as skipped with the reason; the smoke never submits
+a card charge or pays a merchant.
 
 ## JForce commission
 
@@ -272,6 +282,7 @@ npm run serve     # the API, and the console at /console
 npm run worker    # the process that moves orders
 
 node scripts/jumia-smoke.ts --out ./local/jumia-smoke
+npm run smoke:checkouts                  # the five must-pass checkouts, up to before any charge
 node scripts/rails-verify.ts             # both rails against the sandboxes
 node scripts/rails-verify.ts --page      # plus why the hosted pages cannot be read
 node scripts/jforce-link.ts <product-url> --from <resolved jforce link>   # one link to click

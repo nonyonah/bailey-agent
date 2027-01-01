@@ -18,6 +18,7 @@ import type { MerchantQueue } from './queue.ts';
 import { reconcileOrder } from './reconcile.ts';
 import { runDuePlans, type DcaDeps, type DcaReport } from './dca.ts';
 import { observeBrowserOrder } from './observe.ts';
+import { runCheckoutsSmoke, type CheckoutsSmokeDeps, type CheckoutsSmokeReport } from './smoke.ts';
 import { paymentWatchUrl } from '../payments/pagewatch.ts';
 import type { BrowserProvider } from '../browser/session.ts';
 
@@ -51,6 +52,17 @@ export interface WorkerOptions {
   readonly browser?: BrowserProvider;
   /** Called after each tick's observation pass, for an operator log. */
   readonly onObserve?: (report: ObserveReport) => void;
+  /** The daily must-pass checkout smoke. Absent when the operator turned it off. */
+  readonly smoke?: WorkerSmokeOptions;
+}
+
+export interface WorkerSmokeOptions {
+  readonly deps: CheckoutsSmokeDeps;
+  /** How often the smoke runs; default one day. */
+  readonly intervalMs?: number;
+  /** How often the worker checks whether the smoke is due; default one minute. */
+  readonly checkMs?: number;
+  readonly onReport?: (report: CheckoutsSmokeReport) => void;
 }
 
 export interface ObserveReport {
@@ -79,6 +91,7 @@ export interface TickReport {
 
 export class Worker {
   readonly #options: WorkerOptions;
+  #smokeBusy = false;
 
   constructor(options: WorkerOptions) {
     this.#options = options;
@@ -272,6 +285,39 @@ export class Worker {
   }
 
   /**
+   * Runs the must-pass checkout smoke when a day has passed since the last run.
+   * The last run is kept in the store, so a restart does not run it again before
+   * it is due. Returns null when it is not due or another run is still going.
+   */
+  async runSmokeIfDue(): Promise<CheckoutsSmokeReport | null> {
+    const smoke = this.#options.smoke;
+    if (!smoke || this.#smokeBusy) return null;
+    const now = this.#now();
+    // A store that cannot say when the last run was skips this check instead of
+    // running the smoke again on every interval.
+    const last = await this.#options.store.checkoutsSmoke();
+    const interval = Math.max(60_000, smoke.intervalMs ?? 24 * 60 * 60_000);
+    if (last !== null && now - last.at < interval) return null;
+    this.#smokeBusy = true;
+    let report: CheckoutsSmokeReport;
+    try {
+      report = await runCheckoutsSmoke(smoke.deps);
+    } catch (error) {
+      report = {
+        at: now,
+        ok: false,
+        flows: [],
+        error: `the smoke could not run: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    } finally {
+      this.#smokeBusy = false;
+    }
+    await this.#options.store.rememberCheckoutsSmoke(report, now).catch(() => undefined);
+    smoke.onReport?.(report);
+    return report;
+  }
+
+  /**
    * Runs a tick now and then every `intervalMs`. A tick that is still running is
    * skipped rather than queued, so a slow store cannot pile work up.
    */
@@ -288,6 +334,21 @@ export class Worker {
     const timer = setInterval(run, Math.max(1_000, this.#options.intervalMs ?? 30_000));
     // The worker never holds the process open on its own.
     timer.unref?.();
-    return () => clearInterval(timer);
+    let smokeTimer: ReturnType<typeof setInterval> | null = null;
+    const smoke = this.#options.smoke;
+    if (smoke) {
+      // The smoke runs beside the tick, never inside it: a slow store or a slow
+      // cinema must not hold up a payment reconcile.
+      const check = () => {
+        void this.runSmokeIfDue().catch(() => undefined);
+      };
+      check();
+      smokeTimer = setInterval(check, Math.max(1_000, smoke.checkMs ?? 60_000));
+      smokeTimer.unref?.();
+    }
+    return () => {
+      clearInterval(timer);
+      if (smokeTimer !== null) clearInterval(smokeTimer);
+    };
   }
 }
