@@ -8,6 +8,7 @@
  */
 import { loadRuntimeConfig } from '../src/config.ts';
 import { Worker } from '../src/jobs/worker.ts';
+import { formatSmokeReport, smokeConfigFromEnv, type CheckoutsSmokeReport } from '../src/jobs/smoke.ts';
 
 const config = loadRuntimeConfig();
 
@@ -26,6 +27,43 @@ const notify = async (notice: unknown) => {
     signal: AbortSignal.timeout(5_000),
   }).catch(() => undefined);
 };
+
+/**
+ * The daily must-pass checkout smoke: flows 1–5 up to just before any charge,
+ * so a regression shows up before a person hits it. Turned off with
+ * COMMERCE_SMOKE=off; the interval defaults to a day.
+ */
+const smokeNotifyUrl = process.env.COMMERCE_SMOKE_NOTIFY_URL ?? '';
+const notifySmoke = async (report: CheckoutsSmokeReport) => {
+  if (smokeNotifyUrl === '') return;
+  await fetch(smokeNotifyUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(report),
+    signal: AbortSignal.timeout(5_000),
+  }).catch(() => undefined);
+};
+const smokeOff = /^(off|0|false|no)$/i.test((process.env.COMMERCE_SMOKE ?? '').trim());
+const smokeHours = Number(process.env.COMMERCE_SMOKE_INTERVAL_HOURS ?? 24);
+const smokeIntervalMs = (Number.isFinite(smokeHours) && smokeHours > 0 ? smokeHours : 24) * 60 * 60_000;
+const smoke = smokeOff
+  ? undefined
+  : {
+      deps: {
+        registry: config.registry,
+        store: config.store,
+        userSalt: config.userSalt,
+        approvalSecret: config.approvalSecret,
+        vault: config.vault,
+        provider: config.provider,
+        config: smokeConfigFromEnv(process.env),
+      },
+      intervalMs: smokeIntervalMs,
+      onReport: (report: CheckoutsSmokeReport) => {
+        process.stdout.write(`${formatSmokeReport(report)}\n`);
+        void notifySmoke(report);
+      },
+    };
 
 const worker = new Worker({
   store: config.store,
@@ -59,6 +97,7 @@ const worker = new Worker({
     if (report.failed > 0) parts.push(`failed=${report.failed}`);
     process.stdout.write(`tick ${new Date().toISOString()} ${parts.join(' ')}\n`);
   },
+  ...(smoke === undefined ? {} : { smoke }),
 });
 
 const stop = worker.start();

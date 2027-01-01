@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "smoke:jumia": "node scripts/jumia-smoke.ts",
     "smoke:opencommerce": "node scripts/opencommerce-smoke.ts",
+    "smoke:checkouts": "node scripts/checkouts-smoke.ts",
     "serve": "node scripts/serve.ts",
     "worker": "node scripts/worker.ts",
     "jumia:login": "node scripts/jumia-login.ts"

@@ -1609,6 +1609,29 @@ export class Store {
     }
   }
 
+  /**
+   * The last daily checkout smoke run, so a restarted worker does not run it
+   * again before it is due.
+   */
+  async checkoutsSmoke(): Promise<{ at: number; report: unknown } | null> {
+    const row = await this.#one<{ value: string }>('SELECT value FROM meta WHERE key=$1', ['checkouts_smoke']);
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value) as { at?: unknown; report?: unknown };
+      if (typeof parsed.at !== 'number' || !Number.isFinite(parsed.at)) return null;
+      return { at: parsed.at, report: parsed.report ?? null };
+    } catch {
+      return null;
+    }
+  }
+
+  async rememberCheckoutsSmoke(report: unknown, at = Date.now()): Promise<void> {
+    await this.#all(
+      'INSERT INTO meta(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+      ['checkouts_smoke', JSON.stringify({ at, report })],
+    );
+  }
+
   /** Salted consumer hash, so a caller's user_ref never lands in storage. */
   userRefHash(userRef: string, salt: string): string {
     return hashUserRef(userRef, salt);
@@ -2474,6 +2497,14 @@ export class Store {
          email=COALESCE(excluded.email, crossmint_cards.email), country_code=COALESCE(excluded.country_code, crossmint_cards.country_code)`,
       [input.userRefHash, input.paymentMethodId, at, email, countryCode],
     );
+  }
+
+  /** The newest person to save a card in the Crossmint vault, for the daily checkout smoke. */
+  async latestCrossmintCardUser(): Promise<string | null> {
+    const row = await this.#one<{ user_ref_hash: string }>(
+      'SELECT user_ref_hash FROM crossmint_cards ORDER BY linked_at DESC LIMIT 1',
+    );
+    return row?.user_ref_hash ?? null;
   }
 
   /** The card a person's next Crossmint purchase pays with: the one they picked last. */
