@@ -140,17 +140,23 @@ class FakeCrossmint implements MerchantAdapter {
   readonly allowlist: readonly string[] = [];
   readonly vault: CardVault;
   readonly #start: (request: StartOrderRequest) => Promise<MerchantOrderRef>;
+  readonly #quote: (request: QuoteRequest) => Promise<QuoteTerms>;
   quotes = 0;
   orders = 0;
   lastRequest: StartOrderRequest | null = null;
   consentVerdict: ReturnType<typeof verifyCardConsent> | null = null;
   abortSeen = false;
 
-  constructor(vault: CardVault, start?: (request: StartOrderRequest) => Promise<MerchantOrderRef>) {
+  constructor(
+    vault: CardVault,
+    start?: (request: StartOrderRequest) => Promise<MerchantOrderRef>,
+    quote?: (request: QuoteRequest) => Promise<QuoteTerms>,
+  ) {
     this.vault = vault;
     this.#start = start ?? (async () => {
       throw new CommerceError('conflict', 'this payment lost its lease before the store was charged; call pay-vault again. Nothing was charged by this attempt.', { lease_lost: true });
     });
+    this.#quote = quote ?? (async (request) => termsFor(request, { merchant: 'crossmint', total: dollars('19.99'), title: 'Latte Mug - Woodland Critters', paymentMethod: 'vaulted_card' }));
   }
 
   async search(): Promise<SearchResult> {
@@ -163,7 +169,7 @@ class FakeCrossmint implements MerchantAdapter {
 
   async quote(request: QuoteRequest): Promise<QuoteTerms> {
     this.quotes += 1;
-    return termsFor(request, { merchant: 'crossmint', total: dollars('19.99'), title: 'Latte Mug - Woodland Critters', paymentMethod: 'vaulted_card' });
+    return this.#quote(request);
   }
 
   async startOrder(request: StartOrderRequest, _context: MerchantContext): Promise<MerchantOrderRef> {
@@ -201,6 +207,7 @@ class FakeCinema implements MerchantAdapter {
   transferCalls = 0;
   lastVault: CardVault | null = null;
   genesisBookUrl: string;
+  quoteRequests: QuoteRequest[] = [];
 
   constructor(genesisBookUrl = GENESIS_BOOK_URL) {
     this.genesisBookUrl = genesisBookUrl;
@@ -215,6 +222,7 @@ class FakeCinema implements MerchantAdapter {
   }
 
   async quote(request: QuoteRequest): Promise<QuoteTerms> {
+    this.quoteRequests.push(request);
     const cinema = cinemaFor(request, this.genesisBookUrl);
     return termsFor(request, {
       merchant: 'cinema',
@@ -338,9 +346,18 @@ class FakeKonga implements MerchantAdapter {
 const SMOKE_CONFIG: SmokeConfig = {
   userRef: 'smoke-user',
   crossmintUrl: 'https://www.naturallife.com/products/latte-mug-woodland-critters',
-  vivaBranchId: 'cinema:viva:ikeja',
+  vivaBranchIds: ['cinema:viva:ikeja'],
   genesisBranchId: 'cinema:genesis:lekki-purple',
-  kongaItemId: 'konga:qasa-high-power-blender-and-grinder-2l-6665365',
+  kongaItemId: 'konga:itel-micro-usb-cable-1-m-icd-m20-5899176',
+};
+
+const VIVA_SHOWTIME: VivaShowtime = {
+  id: 'st_1',
+  cinemaId: 'viv-27fd41dc',
+  cinema: 'Viva Ikeja',
+  film: VIVA_SHOWING.film,
+  startTime: VIVA_SHOWING.startTime!,
+  tickets: [{ id: 't1', ticketId: 'tk1', ticketName: 'Regular', shortName: 'Reg', price: 7500, ticketPackage: null }],
 };
 
 function smokeDeps(store: Store, registry: AdapterRegistry, overrides: Partial<CheckoutsSmokeDeps> & { config?: SmokeConfig } = {}): CheckoutsSmokeDeps {
@@ -354,6 +371,7 @@ function smokeDeps(store: Store, registry: AdapterRegistry, overrides: Partial<C
     config: SMOKE_CONFIG,
     now: () => NOW,
     vivaWeek: async () => [VIVA_SHOWING],
+    vivaShowtime: async () => VIVA_SHOWTIME,
     genesisWeek: async () => [GENESIS_SHOWING],
     genesisQuote: async () => ({ tickets: [{ name: 'Regular', naira: '7500.00', code: 'REG' }], perfcode: '998877', bookUrl: GENESIS_BOOK_URL }),
     fetch: async () => new Response('<html>genesis</html>', { status: 200 }),
@@ -521,6 +539,111 @@ describe('the daily must-pass checkout smoke', () => {
     const flow = report.flows.find((entry) => entry.flow === 'genesis_handoff');
     assert.equal(flow?.status, 'failed');
     assert.match(flow?.detail ?? '', /not https on Genesis's own hosts/);
+  });
+
+  it('answers a store checkout question from its own options and reads a preparing run again', async () => {
+    await linkCard(store);
+    const answersSeen: Array<Record<string, string> | undefined> = [];
+    const runIds: Array<string | undefined> = [];
+    let calls = 0;
+    const crossmint = new FakeCrossmint(new FakeVault('crossmint'), undefined, async (request) => {
+      calls += 1;
+      answersSeen.push(request.answers as Record<string, string> | undefined);
+      runIds.push(request.runId);
+      if (calls === 1) {
+        throw new CommerceError('invalid_input', 'the store\'s checkout asks for Color: quote again with answers { "color": "..." }', {
+          run_id: 'run_1',
+          missing: ['color'],
+          fields: [{
+            key: 'color',
+            label: 'Color',
+            required: true,
+            kind: 'choice',
+            selection: 'one',
+            options: [{ value: 'Woodland Critters', label: 'Woodland Critters' }, { value: 'Rainbow', label: 'Rainbow' }],
+          }],
+        });
+      }
+      if (calls === 2) {
+        throw new CommerceError('store_unavailable', 'the checkout is still preparing; quote the same item and delivery again to keep reading it', {
+          run_id: 'run_1',
+          pending: true,
+          status: 'running',
+        });
+      }
+      return termsFor(request, { merchant: 'crossmint', total: dollars('18.78'), title: 'Latte Mug - Woodland Critters', paymentMethod: 'vaulted_card' });
+    });
+    const registry = new AdapterRegistry();
+    registry.register(crossmint);
+    registry.register(new FakeCinema());
+    registry.register(new FakeKonga());
+
+    const report = await runCheckoutsSmoke(smokeDeps(store, registry));
+
+    const flow = report.flows.find((entry) => entry.flow === 'crossmint_card');
+    assert.equal(flow?.status, 'ok', formatSmokeReport(report));
+    assert.match(flow?.detail ?? '', /answered the store's questions: color/);
+    assert.match(flow?.detail ?? '', /18\.78 USD/);
+    assert.deepEqual(answersSeen[1], { color: 'Woodland Critters' });
+    assert.equal(runIds[1], 'run_1');
+    assert.equal(runIds[2], 'run_1');
+    assert.equal(report.ok, true);
+  });
+
+  it('picks a Viva branch whose ticket is a single ticket, not a package that asks which type', async () => {
+    await linkCard(store);
+    const ikejaShowing: VivaShowing = { ...VIVA_SHOWING, tickets: [{ name: 'Popcorn blockbouster', naira: 14000 }], showtimeId: 'st_pkg' };
+    const otaSlot = { date: '2027-01-01', time: '15:25' };
+    const otaShowing: VivaShowing = {
+      branchId: 'cinema:viva:ota',
+      film: 'Bestie',
+      when: lagosLabel(otaSlot.date, otaSlot.time),
+      screen: 'Screen 1',
+      tickets: [{ name: 'BLUCK BUSTER MOVIE', naira: 6000 }],
+      showtimeId: 'st_single',
+      startTime: '2027-01-01T14:25:00Z',
+    };
+    const showtimes: Record<string, VivaShowtime> = {
+      st_pkg: {
+        id: 'st_pkg',
+        cinemaId: 'viv-27fd41dc',
+        cinema: 'Viva Ikeja',
+        film: ikejaShowing.film,
+        startTime: ikejaShowing.startTime!,
+        tickets: [{
+          id: 't1',
+          ticketId: 'tk1',
+          ticketName: 'Popcorn blockbouster',
+          shortName: 'Popcorn blockbouster',
+          price: 14000,
+          ticketPackage: { items: [], itemParents: [{ id: 'parent_1' }], tickets: [] },
+        }],
+      },
+      st_single: {
+        id: 'st_single',
+        cinemaId: 'viv-f55b99bf',
+        cinema: 'Viva Ota',
+        film: otaShowing.film,
+        startTime: otaShowing.startTime!,
+        tickets: [{ id: 't2', ticketId: 'tk2', ticketName: 'BLUCK BUSTER MOVIE', shortName: 'BTK MOVIE', price: 6000, ticketPackage: null }],
+      },
+    };
+    const cinema = new FakeCinema();
+    const registry = new AdapterRegistry();
+    registry.register(cinema);
+
+    const report = await runCheckoutsSmoke(smokeDeps(store, registry, {
+      config: { ...SMOKE_CONFIG, vivaBranchIds: ['cinema:viva:ikeja', 'cinema:viva:ota'] },
+      vivaWeek: async (branchId) => (branchId === 'cinema:viva:ota' ? [otaShowing] : [ikejaShowing]),
+      vivaShowtime: async (id) => showtimes[id] ?? null,
+    }));
+
+    assert.equal(report.ok, true, formatSmokeReport(report));
+    const vivaQuotes = cinema.quoteRequests.filter((request) => request.itemId.startsWith('cinema:viva:'));
+    assert.ok(vivaQuotes.length >= 2, 'the card and transfer flows both quoted');
+    assert.ok(vivaQuotes.every((request) => request.itemId === 'cinema:viva:ota'));
+    assert.ok(vivaQuotes.every((request) => request.showing?.ticketType === 'BLUCK BUSTER MOVIE'));
+    assert.match(report.flows.find((flow) => flow.flow === 'viva_card')?.detail ?? '', /Bestie 2027-01-01 15:25/);
   });
 
   it('skips the flows that need a person when no Crossmint card is saved', async () => {

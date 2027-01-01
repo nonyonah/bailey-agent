@@ -15,7 +15,8 @@
  *                                 saved Crossmint card)
  *   COMMERCE_SMOKE_CITY           default Lagos
  *   COMMERCE_SMOKE_CROSSMINT_URL  the global store product (default: the mug)
- *   COMMERCE_SMOKE_VIVA_BRANCH    default cinema:viva:ikeja
+ *   COMMERCE_SMOKE_VIVA_BRANCH    comma-separated Viva branches to try in order
+ *                                 (default: Ikeja, Lekki, Ota, Ilorin, Ibadan, Enugu)
  *   COMMERCE_SMOKE_GENESIS_BRANCH default cinema:genesis:lekki-purple
  *   COMMERCE_SMOKE_KONGA_ITEM     default SMOKE_DEFAULTS.kongaItemId
  *   COMMERCE_SMOKE_GUEST_NAME / _EMAIL / _PHONE   the guest the quotes use

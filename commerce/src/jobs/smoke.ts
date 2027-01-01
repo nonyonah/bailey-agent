@@ -27,14 +27,14 @@ import type { BrowserProvider } from '../browser/session.ts';
 import { mintCardConsent } from '../core/consent.ts';
 import { CommerceError } from '../core/errors.ts';
 import { hashTerms } from '../core/ids.ts';
-import type { Address, MerchantContext, QuoteTerms } from '../core/merchant.ts';
+import type { Address, MerchantAdapter, MerchantContext, QuoteTerms } from '../core/merchant.ts';
 import type { AdapterRegistry } from '../core/merchant.ts';
 import { formatMoney, type Money } from '../core/money.ts';
 import type { Approval } from '../core/order.ts';
 import type { StoredOrder, Store } from '../core/store.ts';
 import { crossmintItemId } from '../merchants/crossmint/adapter.ts';
 import { readGenesisQuote, readGenesisWeek, type GenesisTicket } from '../merchants/cinema/genesis.ts';
-import { lagosLabel, readVivaWeek, weekDates, type VivaShowing } from '../merchants/cinema/viva.ts';
+import { lagosLabel, readVivaShowtime, readVivaWeek, weekDates, type VivaShowing, type VivaShowtime } from '../merchants/cinema/viva.ts';
 import { paymentWatchUrl } from '../payments/pagewatch.ts';
 import type { CardVault, CardVaultPurchase } from '../payments/vault.ts';
 
@@ -76,7 +76,8 @@ export interface SmokeConfig {
     readonly email: string;
     readonly phone: string;
   };
-  readonly vivaBranchId?: string;
+  /** Viva branches tried in order; the first with a bookable single ticket is used. */
+  readonly vivaBranchIds?: readonly string[];
   readonly genesisBranchId?: string;
   readonly kongaItemId?: string;
 }
@@ -94,6 +95,7 @@ export interface CheckoutsSmokeDeps {
   readonly fetch?: typeof fetch;
   /** Injectable schedule readers, so the smoke can be tested without the cinemas. */
   readonly vivaWeek?: (branchId: string, now: Date) => Promise<VivaShowing[]>;
+  readonly vivaShowtime?: (showtimeId: string) => Promise<VivaShowtime | null>;
   readonly genesisWeek?: (branchId: string, now: Date) => Promise<VivaShowing[]>;
   readonly genesisQuote?: (
     branchId: string,
@@ -105,9 +107,9 @@ export interface CheckoutsSmokeDeps {
 
 export const SMOKE_DEFAULTS = {
   crossmintUrl: 'https://www.naturallife.com/products/latte-mug-woodland-critters',
-  vivaBranchId: 'cinema:viva:ikeja',
+  vivaBranchIds: ['cinema:viva:ikeja', 'cinema:viva:lekki', 'cinema:viva:ota', 'cinema:viva:ilorin', 'cinema:viva:ibadan', 'cinema:viva:enugu'],
   genesisBranchId: 'cinema:genesis:lekki-purple',
-  kongaItemId: 'konga:qasa-high-power-blender-and-grinder-2l-6665365',
+  kongaItemId: 'konga:itel-micro-usb-cable-1-m-icd-m20-5899176',
   city: 'Lagos',
 } as const;
 
@@ -157,7 +159,9 @@ export function smokeConfigFromEnv(env: NodeJS.ProcessEnv = process.env): SmokeC
     ...(pick(env.COMMERCE_SMOKE_USER_REF) === '' ? {} : { userRef: pick(env.COMMERCE_SMOKE_USER_REF) }),
     ...(pick(env.COMMERCE_SMOKE_CITY) === '' ? {} : { city: pick(env.COMMERCE_SMOKE_CITY) }),
     ...(pick(env.COMMERCE_SMOKE_CROSSMINT_URL) === '' ? {} : { crossmintUrl: pick(env.COMMERCE_SMOKE_CROSSMINT_URL) }),
-    ...(pick(env.COMMERCE_SMOKE_VIVA_BRANCH) === '' ? {} : { vivaBranchId: pick(env.COMMERCE_SMOKE_VIVA_BRANCH) }),
+    ...(pick(env.COMMERCE_SMOKE_VIVA_BRANCH) === ''
+      ? {}
+      : { vivaBranchIds: pick(env.COMMERCE_SMOKE_VIVA_BRANCH).split(',').map((branch) => branch.trim()).filter((branch) => branch !== '') }),
     ...(pick(env.COMMERCE_SMOKE_GENESIS_BRANCH) === '' ? {} : { genesisBranchId: pick(env.COMMERCE_SMOKE_GENESIS_BRANCH) }),
     ...(pick(env.COMMERCE_SMOKE_KONGA_ITEM) === '' ? {} : { kongaItemId: pick(env.COMMERCE_SMOKE_KONGA_ITEM) }),
     guest,
@@ -190,6 +194,19 @@ interface SmokeContext {
   readonly config: SmokeConfig;
   readonly now: number;
   readonly identity: SmokeIdentity | null;
+  viva?: Promise<VivaSearch>;
+}
+
+interface VivaPick {
+  readonly branchId: string;
+  readonly showing: VivaShowing;
+  readonly slot: ShowingSlot;
+  readonly ticketName: string;
+}
+
+interface VivaSearch {
+  readonly picks: readonly VivaPick[];
+  readonly error: string | null;
 }
 
 /** Stops the run the moment the vault would fill the card, before the pay button can exist. */
@@ -314,6 +331,69 @@ async function resolveIdentity(deps: CheckoutsSmokeDeps, config: SmokeConfig): P
 }
 
 /**
+ * The store's checkout, read until it states a price: a preparing checkout is
+ * read again on the same run, and a question the store asks is answered from
+ * its own options (a choice field's first option is the one the page already
+ * selected). A question with no options is never invented: the flow reports it.
+ */
+async function quoteCrossmint(
+  adapter: MerchantAdapter,
+  config: SmokeConfig,
+  context: MerchantContext,
+): Promise<{ terms: QuoteTerms | null; answered: readonly string[]; reason?: string }> {
+  const itemId = crossmintItemId(config.crossmintUrl ?? SMOKE_DEFAULTS.crossmintUrl);
+  const delivery = { type: 'address' as const, address: config.crossmintAddress ?? SMOKE_CROSSMINT_ADDRESS };
+  const guest = config.guest ?? SMOKE_GUEST;
+  const answers: Record<string, string> = {};
+  const answered: string[] = [];
+  let runId: string | undefined;
+  let reason: string | undefined;
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      const terms = await adapter.quote(
+        {
+          itemId,
+          quantity: 1,
+          delivery,
+          guest,
+          mode: 'handoff',
+          ...(Object.keys(answers).length === 0 ? {} : { answers }),
+          ...(runId === undefined ? {} : { runId }),
+        },
+        context,
+      );
+      return { terms, answered };
+    } catch (error) {
+      if (!(error instanceof CommerceError)) throw error;
+      if (error.details.pending === true && typeof error.details.run_id === 'string') {
+        runId = error.details.run_id;
+        reason = error.message;
+        await sleep(1_000);
+        continue;
+      }
+      const fields = Array.isArray(error.details.fields)
+        ? (error.details.fields as Array<Record<string, unknown>>)
+        : [];
+      const missing = fields.filter((field) => typeof field.key === 'string' && !(field.key in answers));
+      const optionsOf = (field: Record<string, unknown>): string[] =>
+        (Array.isArray(field.options) ? field.options : [])
+          .map((option) => (typeof option === 'object' && option !== null ? (option as { value?: unknown }).value : undefined))
+          .filter((value): value is string => typeof value === 'string' && value !== '');
+      const choice = missing.filter((field) => optionsOf(field).length > 0);
+      if (choice.length === 0) return { terms: null, answered, reason: describeError(error) };
+      for (const field of choice) {
+        const key = field.key as string;
+        answers[key] = optionsOf(field)[0]!;
+        if (!answered.includes(key)) answered.push(key);
+      }
+      if (typeof error.details.run_id === 'string') runId = error.details.run_id;
+      reason = error.message;
+    }
+  }
+  return { terms: null, answered, reason: reason === undefined ? 'the store checkout never reached a price' : `the store checkout did not reach a price: ${reason}` };
+}
+
+/**
  * Flow 1: a Crossmint card order on a global store, stopped right after the
  * vault says the card is ready and before the payment is submitted.
  */
@@ -329,19 +409,13 @@ async function crossmintCardFlow(ctx: SmokeContext): Promise<FlowOutcome> {
   const card = await deps.store.crossmintCard(identity.userRefHash);
   if (card === null) return skip(`no Crossmint card is saved for the smoke user (${identity.source})`);
   const context: MerchantContext = { userId: identity.userRefHash, city: config.city ?? SMOKE_DEFAULTS.city, device: 'desktop' };
-  const terms = await adapter.quote(
-    {
-      itemId: crossmintItemId(config.crossmintUrl ?? SMOKE_DEFAULTS.crossmintUrl),
-      quantity: 1,
-      delivery: { type: 'address', address: config.crossmintAddress ?? SMOKE_CROSSMINT_ADDRESS },
-      guest: config.guest ?? SMOKE_GUEST,
-      mode: 'handoff',
-    },
-    context,
-  );
+  const quote = await quoteCrossmint(adapter, config, context);
+  if (quote.terms === null) return failed(quote.reason ?? 'the store checkout did not reach a price');
+  const terms = quote.terms;
   if (!Number.isSafeInteger(terms.total.units) || terms.total.units <= 0) {
     return failed(`the quote stated no total (${formatMoney(terms.total)} ${terms.total.currency})`);
   }
+  const answered = quote.answered.length === 0 ? '' : ` (answered the store's questions: ${quote.answered.join(', ')})`;
   const orderId = `smoke_${now}_${randomBytes(4).toString('hex')}`;
   const termsHash = hashTerms(terms);
   const consent = mintCardConsent({
@@ -375,7 +449,7 @@ async function crossmintCardFlow(ctx: SmokeContext): Promise<FlowOutcome> {
   } catch (error) {
     if (error instanceof CommerceError && error.code === 'conflict' && error.details.lease_lost === true) {
       return ok(
-        `quoted ${formatMoney(terms.total)} ${terms.total.currency}; the card vault accepted the order's signed consent as ready with no second verification, and the smoke stopped before submitting`,
+        `quoted ${formatMoney(terms.total)} ${terms.total.currency}${answered}; the card vault accepted the order's signed consent as ready with no second verification, and the smoke stopped before submitting`,
       );
     }
     if (error instanceof CommerceError && error.code === 'approval_required') {
@@ -404,47 +478,11 @@ async function vivaCardFlow(ctx: SmokeContext): Promise<FlowOutcome> {
     const card = await deps.store.crossmintCard(identity.userRefHash);
     if (card === null) return skip(`no Crossmint card is saved for the smoke user (${identity.source})`);
   }
-  const branchId = config.vivaBranchId ?? SMOKE_DEFAULTS.vivaBranchId;
-  const nowDate = new Date(now);
-  const week = await (deps.vivaWeek ?? readVivaWeek)(branchId, nowDate);
-  const candidates = bookableShowings(week, nowDate)
-    .filter((showing) => typeof showing.showtimeId === 'string' && showing.showtimeId !== '' && (showing.tickets[0]?.name ?? '').trim() !== '')
-    .slice(0, 3);
-  if (candidates.length === 0) return failed(`${branchId} has no bookable showtime with a stated ticket price in the next week`);
   const context: MerchantContext = { userId: identity.userRefHash, city: config.city ?? SMOKE_DEFAULTS.city, device: 'desktop' };
-  let quoted: { terms: QuoteTerms; showing: VivaShowing; slot: ShowingSlot } | null = null;
-  let lastError: unknown = null;
-  for (const showing of candidates) {
-    const slot = showingSlot(showing, nowDate);
-    if (slot === null) continue;
-    try {
-      const terms = await adapter.quote(
-        {
-          itemId: branchId,
-          quantity: 1,
-          delivery: { type: 'address', address: config.address ?? SMOKE_ADDRESS },
-          showing: {
-            film: showing.film,
-            date: slot.date,
-            time: slot.time,
-            tickets: 1,
-            ticketType: showing.tickets[0]!.name,
-            snack: 'none',
-          },
-          guest: config.guest ?? SMOKE_GUEST,
-          mode: 'handoff',
-          paymentMethod: 'card',
-        },
-        context,
-      );
-      quoted = { terms, showing, slot };
-      break;
-    } catch (error) {
-      lastError = error;
-    }
-  }
-  if (quoted === null) return failed(`no Viva showing could be quoted: ${describeError(lastError)}`);
-  const { terms, showing, slot } = quoted;
+  const { quoted, reason } = await quoteFirstViva(adapter, ctx, 'card', context);
+  if (quoted === null) return failed(reason);
+  const { terms, pick } = quoted;
+  const { showing, slot } = pick;
   if (terms.cinema === undefined) return failed('the cinema quote carried no booking to pay for');
   const orderId = `smoke_${now}_${randomBytes(4).toString('hex')}`;
   const termsHash = hashTerms(terms);
@@ -670,51 +708,15 @@ async function vivaTransferFlow(ctx: SmokeContext): Promise<FlowOutcome> {
   if (!deps.registry.has('cinema')) return skip('the cinema adapter is not configured on this deployment');
   const adapter = deps.registry.get('cinema');
   if (typeof adapter.placeTransfer !== 'function') return skip('the cinema adapter does not place bank-transfer bookings here');
-  const branchId = config.vivaBranchId ?? SMOKE_DEFAULTS.vivaBranchId;
-  const nowDate = new Date(now);
-  const week = await (deps.vivaWeek ?? readVivaWeek)(branchId, nowDate);
-  const candidates = bookableShowings(week, nowDate)
-    .filter((showing) => typeof showing.showtimeId === 'string' && showing.showtimeId !== '' && (showing.tickets[0]?.name ?? '').trim() !== '')
-    .slice(0, 3);
-  if (candidates.length === 0) return failed(`${branchId} has no bookable showtime with a stated ticket price in the next week`);
   const context: MerchantContext = {
     userId: identity?.userRefHash ?? SMOKE_USER_ID,
     city: config.city ?? SMOKE_DEFAULTS.city,
     device: 'desktop',
   };
-  let quoted: { terms: QuoteTerms; showing: VivaShowing; slot: ShowingSlot } | null = null;
-  let lastError: unknown = null;
-  for (const showing of candidates) {
-    const slot = showingSlot(showing, nowDate);
-    if (slot === null) continue;
-    try {
-      const terms = await adapter.quote(
-        {
-          itemId: branchId,
-          quantity: 1,
-          delivery: { type: 'address', address: config.address ?? SMOKE_ADDRESS },
-          showing: {
-            film: showing.film,
-            date: slot.date,
-            time: slot.time,
-            tickets: 1,
-            ticketType: showing.tickets[0]!.name,
-            snack: 'none',
-          },
-          guest: config.guest ?? SMOKE_GUEST,
-          mode: 'handoff',
-          paymentMethod: 'account',
-        },
-        context,
-      );
-      quoted = { terms, showing, slot };
-      break;
-    } catch (error) {
-      lastError = error;
-    }
-  }
-  if (quoted === null) return failed(`no Viva showing could be quoted: ${describeError(lastError)}`);
-  const { terms, showing, slot } = quoted;
+  const { quoted, reason } = await quoteFirstViva(adapter, ctx, 'account', context);
+  if (quoted === null) return failed(reason);
+  const { terms, pick } = quoted;
+  const { showing, slot } = pick;
   const order = smokeOrder({
     id: `smoke_${now}_${randomBytes(4).toString('hex')}`,
     merchant: 'cinema',
@@ -754,6 +756,124 @@ async function vivaTransferFlow(ctx: SmokeContext): Promise<FlowOutcome> {
   return ok(
     `${showing.film} ${slot.date} ${slot.time}: booking ${orderNumber} states ${instruction.bank} account ${maskAccount(instruction.accountNumber)} for ${amount}${note}; the page is one the worker watches until it says paid`,
   );
+}
+
+/** The Viva showings the smoke can actually book, cached for this run. */
+function vivaPicks(ctx: SmokeContext): Promise<VivaSearch> {
+  ctx.viva ??= findVivaPicks(ctx);
+  return ctx.viva;
+}
+
+async function findVivaPicks(ctx: SmokeContext): Promise<VivaSearch> {
+  const branches = ctx.config.vivaBranchIds ?? SMOKE_DEFAULTS.vivaBranchIds;
+  const nowDate = new Date(ctx.now);
+  const readWeek = ctx.deps.vivaWeek ?? readVivaWeek;
+  const readShowtime = ctx.deps.vivaShowtime ?? readVivaShowtime;
+  const picks: VivaPick[] = [];
+  let lastError: string | null = null;
+  for (const branchId of branches) {
+    let week: VivaShowing[];
+    try {
+      week = await readWeek(branchId, nowDate);
+    } catch (error) {
+      lastError = `${branchId}: ${describeError(error)}`;
+      continue;
+    }
+    for (const showing of bookableShowings(week, nowDate).slice(0, 6)) {
+      if (typeof showing.showtimeId !== 'string' || showing.showtimeId === '') continue;
+      const slot = showingSlot(showing, nowDate);
+      if (slot === null) continue;
+      let showtime: VivaShowtime | null = null;
+      try {
+        showtime = await readShowtime(showing.showtimeId);
+      } catch {
+        showtime = null;
+      }
+      const ticketName = bookableVivaTicket(showing, showtime);
+      if (ticketName === null) continue;
+      picks.push({ branchId, showing, slot, ticketName });
+      if (picks.length >= 3) return { picks, error: lastError };
+    }
+  }
+  return { picks, error: lastError };
+}
+
+/**
+ * A ticket the cinema will book from here: the showtime lists it without a
+ * package that asks which type (itemParents). The week price card names the
+ * ticket the quote prices, so its name is the one the quote takes.
+ */
+function bookableVivaTicket(showing: VivaShowing, showtime: VivaShowtime | null): string | null {
+  if (showtime === null) return showing.tickets[0]?.name ?? null;
+  const fold = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  for (const weekTicket of showing.tickets) {
+    const match = showtime.tickets.find((ticket) =>
+      fold(ticket.ticketName) === fold(weekTicket.name) || fold(ticket.shortName) === fold(weekTicket.name));
+    if (match === undefined) continue;
+    if (match.ticketPackage !== null && match.ticketPackage.itemParents.length > 0) continue;
+    return weekTicket.name;
+  }
+  return null;
+}
+
+async function quoteViva(
+  adapter: MerchantAdapter,
+  ctx: SmokeContext,
+  pick: VivaPick,
+  paymentMethod: string,
+  context: MerchantContext,
+): Promise<QuoteTerms> {
+  return adapter.quote(
+    {
+      itemId: pick.branchId,
+      quantity: 1,
+      delivery: { type: 'address', address: ctx.config.address ?? SMOKE_ADDRESS },
+      showing: {
+        film: pick.showing.film,
+        date: pick.slot.date,
+        time: pick.slot.time,
+        tickets: 1,
+        ticketType: pick.ticketName,
+        snack: 'none',
+      },
+      guest: ctx.config.guest ?? SMOKE_GUEST,
+      mode: 'handoff',
+      paymentMethod,
+    },
+    context,
+  );
+}
+
+async function quoteFirstViva(
+  adapter: MerchantAdapter,
+  ctx: SmokeContext,
+  paymentMethod: string,
+  context: MerchantContext,
+): Promise<{ quoted: { terms: QuoteTerms; pick: VivaPick } | null; reason: string }> {
+  const search = await vivaPicks(ctx);
+  if (search.picks.length === 0) {
+    const branches = (ctx.config.vivaBranchIds ?? SMOKE_DEFAULTS.vivaBranchIds).join(', ');
+    return {
+      quoted: null,
+      reason: search.error === null
+        ? `no bookable Viva showtime with a single ticket in the next week at ${branches}`
+        : `no Viva schedule could be read: ${search.error}`,
+    };
+  }
+  let lastError: unknown = null;
+  for (const pick of search.picks) {
+    try {
+      const terms = await quoteViva(adapter, ctx, pick, paymentMethod, context);
+      return { quoted: { terms, pick }, reason: '' };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  return { quoted: null, reason: `no Viva showing could be quoted: ${describeError(lastError)}` };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function smokeOrder(input: {
