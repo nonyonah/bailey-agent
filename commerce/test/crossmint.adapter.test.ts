@@ -1315,6 +1315,96 @@ describe('CrossmintAdapter startOrder', () => {
     }
   });
 
+  it('asks the person for the bank’s one-time code after the card payment was submitted, and finishes the same order once it is entered', async () => {
+    const otpRun: CrossmintCheckoutRun = {
+      runId: 'run_1',
+      status: 'awaiting_input',
+      requiredAction: {
+        requestId: 'req_otp',
+        expiresAt: '2027-01-01T15:24:59.778Z',
+        request: {
+          question: 'Your bank sent a one-time verification code to your email for the $42.50 Example Shop payment. Please enter the 6-digit code.',
+          expiresAt: '2027-01-01T15:24:59.778Z',
+          interaction: {
+            kind: 'form',
+            fields: [
+              {
+                key: 'otp',
+                label: 'Verification code sent to your email',
+                required: true,
+                handling: 'protected',
+                input: { kind: 'text', placeholder: 'Code' },
+              },
+            ],
+          },
+        },
+      },
+    };
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) => {
+        const part = body.parts[0];
+        if (part?.response?.kind === 'payment') return otpRun;
+        if (part?.response?.kind === 'form') {
+          const otp = part.response.answers?.otp as { protectedInputId?: string } | undefined;
+          return otp?.protectedInputId === 'pi_1' ? succeededRun() : otpRun;
+        }
+        return null;
+      },
+    });
+    try {
+      const vaultCalls: Array<{ purchase: unknown; maxSpend: unknown; key: string }> = [];
+      const adapter = adapterFor(server.origin, readyVault(vaultCalls));
+      const terms = await adapter.quote(quoteRequest(), context);
+      const request: StartOrderRequest = {
+        terms,
+        approvalUrl: 'https://bailey.example/approve?order=ord_1',
+        maxSpend: moneyFromUnits(5000, 'USD'),
+        userRefHash: 'user_hash_abc',
+        orderId: 'ord_1',
+        approvedTotal: terms.total,
+      };
+      await assert.rejects(
+        () => adapter.startOrder(request, context),
+        (error: unknown) => {
+          assert.ok(error instanceof CommerceError);
+          assert.equal(error.code, 'approval_required');
+          assert.equal(error.details.next_action, 'protected_input');
+          assert.equal(error.details.run_id, 'run_1');
+          assert.equal(error.details.request_id, 'req_otp');
+          assert.deepEqual(error.details.protected_keys, ['otp']);
+          assert.deepEqual(error.details.fields, [
+            {
+              key: 'otp',
+              label: 'Verification code sent to your email',
+              required: true,
+              handling: 'protected',
+              input: { kind: 'text', placeholder: 'Code' },
+            },
+          ]);
+          assert.equal(error.details.expires_at, '2027-01-01T15:24:59.778Z');
+          assert.match(error.message, /one-time verification code/);
+          return true;
+        },
+      );
+      assert.equal(vaultCalls.length, 1, 'no second allowance was minted for the same payment');
+
+      // The code never reaches this server: the page posts the reference Crossmint gave it.
+      await adapter.submitProtectedInput('user_hash_abc', 'run_1', 'req_otp', { otp: { protectedInputId: 'pi_1' } });
+      const answer = server.calls.find((call) => call.path === '/run_1/messages' && (call.body as { parts?: Array<{ response?: { kind?: string } }> }).parts?.[0]?.response?.kind === 'form');
+      assert.deepEqual((answer?.body as { parts: Array<{ response: unknown }> }).parts[0]?.response, {
+        kind: 'form',
+        answers: { otp: { protectedInputId: 'pi_1' } },
+      });
+
+      const placed = await adapter.startOrder(request, context);
+      assert.equal(placed.merchantOrderId, 'EX-1001');
+      assert.equal(vaultCalls.length, 1, 'the same allowance carried the payment');
+    } finally {
+      await server.close();
+    }
+  });
+
   it('reuses the order intent when the checkout is read again after a timeout', async () => {
     let paid = false;
     const server = await fixture({

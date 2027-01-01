@@ -744,6 +744,8 @@ export function createToolHandlers(options: {
    * The answer pay_with_vault gave, with the one next step that fits it: a link
    * to send, the fields the store's checkout still asks for, or the placed order.
    */
+  const CODE_WHY = 'The store’s bank asked for a one-time code after the card payment was submitted.';
+  const CODE_SEND = `${CODE_WHY} Send this link to the person as a message of its own: they enter the code their bank sent there, and the code goes straight to the card vault, never through Bailey. The store finishes the payment once they do. When they say they entered it, call pay_with_vault with this order id again to finish the order; nothing is charged twice.`;
   const vaultPaymentResult = (paid: Awaited<ReturnType<CommerceClient['payVault']>>): ToolResult => {
     if (paid.status === 'awaiting_input') {
       return ok({
@@ -761,15 +763,21 @@ export function createToolHandlers(options: {
         : paid.add_card_url
           ? 'Send this add-card link to the person as a message of its own. Nothing is ordered until they add a card; then call pay_with_vault with this order id again.'
           : paid.verification_url
-            ? paid.verification_kind === 'card_allowance' || (paid.kyc_status == null && paid.order_intent_id != null)
-              ? `${paid.reason ?? 'The passkey approved this order, but the saved card’s network allowance is still waiting. This is a card-allowance check, not an identity check.'} Send this link to the person as a message of its own: it approves the card allowance on the card page, not their identity. Do not call it identity verification. Once the allowance is approved, call pay_with_vault with this order id again.`
-              : `${IDENTITY_WHY} Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.`
+            ? paid.verification_kind === 'one_time_code'
+              ? CODE_SEND
+              : paid.verification_kind === 'card_allowance' || (paid.kyc_status == null && paid.order_intent_id != null)
+                ? `${paid.reason ?? 'The passkey approved this order, but the saved card’s network allowance is still waiting. This is a card-allowance check, not an identity check.'} Send this link to the person as a message of its own: it approves the card allowance on the card page, not their identity. Do not call it identity verification. Once the allowance is approved, call pay_with_vault with this order id again.`
+                : `${IDENTITY_WHY} Send this verification link to the person as a message of its own. They verify their identity with the provider there; nothing is ordered until it passes. Once they say it is done, call pay_with_vault with this order id again to place the order.`
             : paid.status === 'awaiting_verification'
-              ? paid.verification_kind === 'card_allowance'
-                ? `${paid.reason ?? 'The saved card’s network allowance is still waiting. This is a card-allowance check, not an identity check.'} Do not call it identity verification. Call pay_with_vault with this order id again once it is approved.`
-                : paid.kyc_status === 'pending'
-                  ? `${IDENTITY_WHY} The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.`
-                  : `${IDENTITY_WHY} The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.`
+              ? paid.verification_kind === 'one_time_code'
+                ? paid.verification_state === 'submitted'
+                  ? 'The person entered the one-time code. Call pay_with_vault with this order id again to read the outcome; nothing is charged twice.'
+                  : `${CODE_WHY} Read the order for the code link, send it to the person, and call pay_with_vault with this order id again once they say they entered it; nothing is charged twice.`
+                : paid.verification_kind === 'card_allowance'
+                  ? `${paid.reason ?? 'The saved card’s network allowance is still waiting. This is a card-allowance check, not an identity check.'} Do not call it identity verification. Call pay_with_vault with this order id again once it is approved.`
+                  : paid.kyc_status === 'pending'
+                    ? `${IDENTITY_WHY} The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.`
+                    : `${IDENTITY_WHY} The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.`
               : paid.merchant_order_ref
                 ? `The vault card paid the store and the order is placed. Give the person the order number ${paid.merchant_order_ref} and tell them the store will send tracking.${relayStore(paid.reply)} If they also asked for another item, buy that one now and send its own approval link. Do not say a second link appears after they pay this one.`
                 : paid.status === 'placing'
@@ -1628,6 +1636,16 @@ export function createToolHandlers(options: {
         }
         if (approvalUrl === undefined && vault?.verification_url) {
           await options.deliverLink?.({ orderId: order.order_id, url: vault.verification_url });
+          if (vault.verification_kind === 'one_time_code') {
+            return ok({
+              ...order,
+              vault,
+              verification_url: vault.verification_url,
+              verification_kind: 'one_time_code',
+              verification_state: vault.verification_state ?? 'pending',
+              next_step: CODE_SEND,
+            });
+          }
           const cardAllowance = vault.verification_kind === 'card_allowance' || (vault.kyc_status == null && vault.order_intent_id != null);
           return ok({
             ...order,
@@ -1642,6 +1660,17 @@ export function createToolHandlers(options: {
           });
         }
         if (approvalUrl === undefined && vault?.status === 'awaiting_verification') {
+          if (vault.verification_kind === 'one_time_code') {
+            return ok({
+              ...order,
+              vault,
+              verification_kind: 'one_time_code',
+              verification_state: vault.verification_state ?? 'pending',
+              next_step: vault.verification_state === 'submitted'
+                ? 'The person entered the one-time code. Call pay_with_vault with this order id again to read the outcome; nothing is charged twice.'
+                : `${CODE_WHY} Read the order for the code link, send it to the person, and call pay_with_vault with this order id again once they say they entered it; nothing is charged twice.`,
+            });
+          }
           if (vault.verification_kind === 'card_allowance') {
             return ok({
               ...order,
