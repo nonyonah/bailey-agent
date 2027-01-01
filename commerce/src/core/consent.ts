@@ -33,10 +33,14 @@ function signature(secret: string, body: Omit<CardConsent, 'sig'>): string {
     .digest('base64url');
 }
 
+/** Approval ids that never come from a passkey challenge: the vault's own record and the smoke's synthetic one. */
+const NON_PASSKEY_APPROVAL_PREFIXES = ['vault_', 'smoke_'] as const;
+
 /**
  * The consent a fresh passkey approval of this order grants, or null when the
  * order carries no real, fresh approval for its exact terms. A vault-recorded
- * approval is not the person's passkey and never mints a consent.
+ * approval or a synthetic one (the smoke's) is not the person's passkey and
+ * never mints a consent.
  */
 export function mintCardConsent(input: {
   readonly secret: string;
@@ -53,7 +57,7 @@ export function mintCardConsent(input: {
   const now = input.now ?? Date.now();
   const approval = input.order.approval;
   if (approval === null) return null;
-  if (approval.challengeId.startsWith('vault_')) return null;
+  if (NON_PASSKEY_APPROVAL_PREFIXES.some((prefix) => approval.challengeId.startsWith(prefix))) return null;
   if (approval.termsHash !== input.order.termsHash) return null;
   if (input.order.userRefHash === '') return null;
   const verifiedAt = approval.verifiedAt;

@@ -2499,14 +2499,6 @@ export class Store {
     );
   }
 
-  /** The newest person to save a card in the Crossmint vault, for the daily checkout smoke. */
-  async latestCrossmintCardUser(): Promise<string | null> {
-    const row = await this.#one<{ user_ref_hash: string }>(
-      'SELECT user_ref_hash FROM crossmint_cards ORDER BY linked_at DESC LIMIT 1',
-    );
-    return row?.user_ref_hash ?? null;
-  }
-
   /** The card a person's next Crossmint purchase pays with: the one they picked last. */
   async crossmintCard(userRefHash: string): Promise<{ paymentMethodId: string; linkedAt: number; email: string | null; countryCode: string | null } | null> {
     const row = await this.#one<{ payment_method_id: string; linked_at: string | number; email: string | null; country_code: string | null }>(

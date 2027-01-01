@@ -10,9 +10,10 @@
  * reported as skipped with the reason instead of failing.
  *
  * Environment:
- *   COMMERCE_SMOKE_USER_REF       the user_ref whose Crossmint card and Konga
- *                                 session the smoke uses (default: the newest
- *                                 saved Crossmint card)
+ *   COMMERCE_SMOKE_USER_REF       the dedicated test account's user_ref whose
+ *                                 Crossmint card and Konga session the smoke
+ *                                 uses; without it the flows that need an
+ *                                 account are skipped (never defaulted)
  *   COMMERCE_SMOKE_CITY           default Lagos
  *   COMMERCE_SMOKE_CROSSMINT_URL  the global store product (default: the mug)
  *   COMMERCE_SMOKE_VIVA_BRANCH    comma-separated Viva branches to try in order
@@ -29,7 +30,6 @@ const report = await runCheckoutsSmoke({
   registry: config.registry,
   store: config.store,
   userSalt: config.userSalt,
-  approvalSecret: config.approvalSecret,
   vault: config.vault,
   provider: config.provider,
   config: smokeConfigFromEnv(process.env),

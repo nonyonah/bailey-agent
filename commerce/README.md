@@ -230,15 +230,18 @@ disagree.
 
 The worker is a module, not a process: `new Worker({...}).start()` returns a stop
 function. `scripts/worker.ts` wires it to `src/config.ts` and runs the daily
-checkout smoke beside the tick: flows 1–5 (Crossmint card, Viva card on Nomba,
-Genesis handoff, Konga cart handoff, Viva bank transfer) up to just before any
-charge, once a day (`COMMERCE_SMOKE_INTERVAL_HOURS`, off with `COMMERCE_SMOKE=off`,
-report posted to `COMMERCE_SMOKE_NOTIFY_URL` when set). The last run is kept in
-the store's `meta` table so a restart does not run it again before it is due.
-`npm run smoke:checkouts` runs the same smoke by hand and exits 1 on a failure.
-A flow that cannot run on the deployment — a missing vault key, a signed-out
-Konga session — is reported as skipped with the reason; the smoke never submits
-a card charge or pays a merchant.
+checkout smoke beside the tick when the operator opts in with `COMMERCE_SMOKE=on`:
+flows 1–5 (Crossmint card, Viva card on Nomba, Genesis handoff, Konga cart
+handoff, Viva bank transfer) up to the approval step, once a day
+(`COMMERCE_SMOKE_INTERVAL_HOURS`, report posted to `COMMERCE_SMOKE_NOTIFY_URL`
+when set). The last run is kept in the store's `meta` table so a restart does
+not run it again before it is due. `npm run smoke:checkouts` runs the same smoke
+by hand and exits 1 on a failure. The account flows use only the dedicated test
+account named by `COMMERCE_SMOKE_USER_REF`; without it they are skipped rather
+than run against whoever saved a card most recently. A flow that cannot run on
+the deployment — a missing vault key, a signed-out Konga session — is reported
+as skipped with the reason; the smoke never mints a card consent, submits a card
+charge or pays a merchant.
 
 ## JForce commission
 
