@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  CrossmintPaymentMethodManagement,
-  CrossmintProvider,
-  type CrossmintPaymentMethod,
-  type CrossmintPaymentMethodManagementRef,
-  type PaymentMethodManagementAppearance,
-} from "@crossmint/client-sdk-react-ui";
 import { FlowButton, FlowCard, FlowDone, FlowProblem } from "@/flow/parts";
 import { FlowShell } from "@/flow/shell";
 import { explainVault } from "@/lib/crossmint";
+import {
+  CrossmintCardForm,
+  crossmintCardFormUrl,
+  type CrossmintCardPaymentMethod,
+} from "@/lib/crossmintCardForm";
 
 /**
  * The page a person opens to manage the cards Bailey can pay with: add one,
@@ -72,7 +70,7 @@ const cardMeta = (card: SavedCard) => {
 };
 
 /** The vault's own form, dressed in the flow's palette so it sits in the card. */
-const FORM_APPEARANCE: PaymentMethodManagementAppearance = {
+const FORM_APPEARANCE = {
   variables: {
     fontFamily: '"Allo", ui-sans-serif, system-ui, sans-serif',
     borderRadius: "10px",
@@ -123,17 +121,16 @@ function PlusIcon() {
 }
 
 export function CrossmintCardPage() {
-  const form = useRef<CrossmintPaymentMethodManagementRef>(null);
   const link = linkFromQuery();
   const query = new URLSearchParams({ u: link.u, until: link.until, sig: link.sig }).toString();
   const [stage, setStage] = useState<Stage>("loading");
   const [problem, setProblem] = useState<string | null>(null);
-  const [session, setSession] = useState<{ clientKey: string; jwt: string; jwksUrl?: string } | null>(null);
+  const [session, setSession] = useState<{ clientKey: string; jwt: string; jwksUrl?: string; countryCode?: string } | null>(null);
   const [cards, setCards] = useState<SavedCard[]>([]);
   const [email, setEmail] = useState("");
-  const [countryCode, setCountryCode] = useState("NG");
   const [ready, setReady] = useState(false);
   const [complete, setComplete] = useState(false);
+  const [frameHeight, setFrameHeight] = useState(420);
   const [saving, setSaving] = useState(false);
   const [adding, setAdding] = useState(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
@@ -143,6 +140,8 @@ export function CrossmintCardPage() {
   const [otherDomains, setOtherDomains] = useState<string[]>([]);
   const menuRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const frameRef = useRef<CrossmintCardForm | null>(null);
   const stored = useRef(new Set<string>());
 
   useEffect(() => {
@@ -184,11 +183,15 @@ export function CrossmintCardPage() {
           return;
         }
         const saved = Array.isArray(body.cards) ? body.cards : [];
-        setSession({ clientKey: body.client_key, jwt: body.jwt, ...(body.jwks_url ? { jwksUrl: body.jwks_url } : {}) });
+        setSession({
+          clientKey: body.client_key,
+          jwt: body.jwt,
+          ...(body.jwks_url ? { jwksUrl: body.jwks_url } : {}),
+          ...(typeof body.country_code === "string" && body.country_code !== "" ? { countryCode: body.country_code } : {}),
+        });
         setCards(saved);
         setAdding(saved.length === 0);
         if (typeof body.email === "string" && body.email !== "") setEmail(body.email);
-        setCountryCode(initialCountry(body.country_code));
         setOtherDomains((body.passkeys ?? []).filter((entry) => !entry.current).map((entry) => entry.domain));
         setStage(body.enrolled === false ? "passkey" : "cards");
       } catch {
@@ -239,23 +242,20 @@ export function CrossmintCardPage() {
   }, [menuFor, confirming]);
 
   const store = useCallback(
-    async (paymentMethod: CrossmintPaymentMethod) => {
+    async (paymentMethod: CrossmintCardPaymentMethod) => {
       if (session === null) return;
       if (stored.current.has(paymentMethod.paymentMethodId)) return;
       const buyerEmail = email.trim();
-      const country = countryCode.trim().toUpperCase();
+      const card = paymentMethod.type === "card" ? paymentMethod.card : null;
+      const stated = card?.billing?.address?.country;
+      const country = (typeof stated === "string" && /^[A-Za-z]{2}$/.test(stated) ? stated : initialCountry(session.countryCode)).toUpperCase();
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(buyerEmail)) {
         setProblem("Enter the email this card should be registered under, then press Save card.");
-        return;
-      }
-      if (!/^[A-Z]{2}$/.test(country)) {
-        setProblem("Enter a two-letter country code, such as NG or US.");
         return;
       }
       stored.current.add(paymentMethod.paymentMethodId);
       setSaving(true);
       setProblem(null);
-      const card = paymentMethod.type === "card" ? paymentMethod.card : null;
       try {
         // The vault only mints an order intent for a card registered for Order
         // Intents. The server registers it as the card's owner with the person's
@@ -276,8 +276,8 @@ export function CrossmintCardPage() {
               ? {
                   brand: card.brand,
                   last4: card.last4,
-                  expiry_month: Number(card.expiration.month),
-                  expiry_year: Number(card.expiration.year),
+                  expiry_month: Number(card.expiration?.month),
+                  expiry_year: Number(card.expiration?.year),
                 }
               : {}),
           }),
@@ -302,17 +302,55 @@ export function CrossmintCardPage() {
         setSaving(false);
       }
     },
-    [link.u, link.until, link.sig, session, email, countryCode],
+    [link.u, link.until, link.sig, session, email],
   );
+
+  const storeRef = useRef(store);
+  storeRef.current = store;
+
+  const frameUrl = useMemo(() => {
+    if (session === null) return null;
+    return crossmintCardFormUrl({
+      clientKey: session.clientKey,
+      jwt: session.jwt,
+      appearance: FORM_APPEARANCE,
+      defaultValues: { billingDetails: { address: { country: initialCountry(session.countryCode) } } },
+    });
+  }, [session]);
+
+  useEffect(() => {
+    if (stage !== "cards" || !adding || frameUrl === null) return;
+    const iframe = iframeRef.current;
+    if (iframe === null) return;
+    const frame = new CrossmintCardForm(iframe, {
+      onReady: () => setReady(true),
+      onChange: (change) => {
+        setComplete(change.complete);
+        setProblem(null);
+      },
+      onSelected: (paymentMethod) => void storeRef.current(paymentMethod),
+      onHeight: (height) => setFrameHeight(Math.max(160, Math.min(2000, Math.round(height)))),
+    });
+    frameRef.current = frame;
+    return () => {
+      if (frameRef.current === frame) frameRef.current = null;
+      frame.destroy();
+    };
+  }, [stage, adding, frameUrl]);
 
   const submit = useCallback(async () => {
     setProblem(null);
-    const result = await form.current?.submit();
-    if (result?.status === "selected" || result?.status === "saved") {
+    const frame = frameRef.current;
+    if (frame === null) {
+      setProblem("The card form is still opening. Try again in a moment.");
+      return;
+    }
+    const result = await frame.submit();
+    if (result.status === "selected" || result.status === "saved") {
       await store(result.paymentMethod);
       return;
     }
-    if (result?.status === "invalid" || result?.status === "failed" || result?.status === "unavailable") {
+    if (result.status === "invalid" || result.status === "failed" || result.status === "unavailable") {
       setProblem(explainVault(result.message, session?.jwksUrl));
     }
   }, [store, session?.jwksUrl]);
@@ -371,8 +409,6 @@ export function CrossmintCardPage() {
     },
     [link.u, link.until, link.sig],
   );
-
-  const appearance = useMemo(() => FORM_APPEARANCE, []);
 
   return (
     <FlowShell onDismiss={() => setStage("closed")}>
@@ -518,39 +554,24 @@ export function CrossmintCardPage() {
                     />
                   </span>
                 </label>
-                <label className="flow-field">
-                  <span className="flow-label">Country</span>
-                  <span className="flow-input-shell">
-                    <input
-                      className="flow-input"
-                      type="text"
-                      name="country"
-                      autoComplete="country"
-                      autoCapitalize="characters"
-                      spellCheck={false}
-                      placeholder="NG"
-                      maxLength={2}
-                      value={countryCode}
-                      onChange={(event) => setCountryCode(event.target.value.replace(/[^A-Za-z]/g, "").toUpperCase().slice(0, 2))}
-                      required
-                    />
-                  </span>
-                </label>
               </div>
-              <CrossmintProvider apiKey={session.clientKey}>
-                <CrossmintPaymentMethodManagement
-                  ref={form}
-                  jwt={session.jwt}
-                  allowedModes={["new"]}
-                  appearance={appearance}
-                  onReady={() => setReady(true)}
-                  onChange={(event) => {
-                    setComplete(event.complete);
-                    setProblem(null);
+              {frameUrl !== null ? (
+                <iframe
+                  ref={iframeRef}
+                  src={frameUrl}
+                  id="crossmint-payment-method-management.iframe"
+                  title="Card details"
+                  allow="payment *; microphone; camera"
+                  style={{
+                    border: "none",
+                    width: "100%",
+                    height: `${frameHeight}px`,
+                    display: "block",
+                    backgroundColor: "transparent",
                   }}
-                  onPaymentMethodSelected={(paymentMethod) => void store(paymentMethod)}
                 />
-              </CrossmintProvider>
+              ) : null}
+              {ready ? null : <p className="flow-help">Opening the card vault’s secure form…</p>}
               {problem !== null ? <FlowProblem>{problem}</FlowProblem> : null}
               <div className="flow-buttons">
                 <FlowButton onClick={() => void submit()} disabled={!ready || !complete} busy={saving}>
