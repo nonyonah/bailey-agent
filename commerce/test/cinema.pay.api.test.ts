@@ -197,6 +197,81 @@ describe('the cinema adapter pays on the cinema payment page', () => {
     assert.ok(clicked.some((entry) => entry.startsWith('button:/^pay\\b/i')));
     assert.ok(audits.includes('card_injected'));
   });
+  it('never hands the page over when the fill lost its lease or its outcome is unknown', async () => {
+    const clicked: string[] = [];
+    const run = {
+      page: {
+        url: () => 'https://checkout.nomba.com/pay/lease12345',
+        waitForLoadState: async () => undefined,
+        waitForTimeout: async () => undefined,
+        getByRole: (role: string, options?: { name?: RegExp }) => ({
+          first: () => ({
+            count: async () => 1,
+            click: async () => {
+              clicked.push(`${role}:${String(options?.name ?? '')}`);
+            },
+          }),
+        }),
+        getByText: () => ({ first: () => ({ click: async () => undefined }) }),
+        locator: (selector: string) => ({
+          first: () => ({
+            count: async () => (/cc-name|cardholder/i.test(selector) ? 0 : 1),
+            isVisible: async () => !/cc-name|cardholder/i.test(selector),
+            waitFor: async () => undefined,
+            evaluate: async () => 'input',
+            fill: async () => undefined,
+          }),
+        }),
+        frames: () => [],
+      },
+      open: async () => undefined,
+      audit: async () => undefined,
+    } as unknown as Run;
+    const provider: BrowserProvider = { run: async (_context, work) => work(run) };
+    let booked = 0;
+    const cinema = new CinemaAdapter({
+      provider,
+      showtime: async () => SHOWTIME,
+      booking: async () => {
+        booked += 1;
+        return { bookingId: 'bk_lease', paymentUrl: 'https://checkout.nomba.com/pay/lease12345' };
+      },
+    });
+    const order = {
+      id: `ord_${'e'.repeat(24)}`,
+      merchant: 'cinema',
+      title: 'Viva Enugu. The Angry Birds Movie 3.',
+      quantity: 2,
+      total: naira('20000.00'),
+      maxSpend: naira('20000.00'),
+      termsHash: 'h'.repeat(43),
+      approval: { challengeId: 'vault_ord', verifiedAt: Date.now(), termsHash: 'h'.repeat(43) },
+    } as unknown as Parameters<CinemaAdapter['payByCard']>[0];
+    // The card run lost its lease before anything was submitted: another
+    // instance may still submit the card, so the page is never handed off too.
+    await assert.rejects(
+      () => cinema.payByCard(order, { userId: 'u', city: 'Enugu', device: 'desktop' }, { ...vault, id: 'sapiom' }, undefined, termsFor('card'), { aborted: () => true }),
+      (error: unknown) => error instanceof CommerceError && error.code === 'conflict' && error.details.lease_lost === true,
+    );
+    assert.equal(booked, 1, 'the booking was made once');
+    assert.equal(clicked.some((entry) => /^button:\/\^pay/.test(entry)), false, 'the pay button was never pressed');
+    // An unknown outcome is never turned into a handoff either.
+    const unknownVault: CardVault = {
+      id: 'sapiom',
+      enabled: true,
+      merchantCheck: async () => 'supported',
+      prepare: async () => {
+        throw new CommerceError('outcome_unknown', 'the vault could not read the allowance', { transaction_id: 'card_unknown' });
+      },
+      placeholder: async () => CARD,
+      status: async () => 'pending',
+    };
+    await assert.rejects(
+      () => cinema.payByCard(order, { userId: 'u', city: 'Enugu', device: 'desktop' }, unknownVault, undefined, termsFor('card')),
+      (error: unknown) => error instanceof CommerceError && error.code === 'outcome_unknown',
+    );
+    assert.equal(booked, 2, 'the second attempt made its own booking and did not hand it off');
+  });
   it('reuses the booking the order already carries instead of opening a second one', async () => {
     const opened: string[] = [];
     const fakeRun = {

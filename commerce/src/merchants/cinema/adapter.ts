@@ -337,9 +337,11 @@ export class CinemaAdapter implements MerchantAdapter {
         });
       }
       // Handoff follows whether the card was submitted, not which error code
-      // the fill threw. A submitted fill may already have charged, so it is
-      // rethrown. Anything that never reached the pay button is the cinema's page.
-      if (error.details.may_have_charged === true) throw error;
+      // the fill threw. A submitted fill may already have charged, a lost lease
+      // means another instance may still submit it, and an unknown outcome must
+      // be reconciled — none of those is ever turned into a handoff. Anything
+      // that never reached the pay button is the cinema's page.
+      if (error.details.may_have_charged === true || error.code === 'outcome_unknown' || error.details.lease_lost === true) throw error;
       return {
         kind: 'pending',
         transactionId: `handoff_${created.bookingId}`,
