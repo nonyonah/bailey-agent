@@ -10,6 +10,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { CommerceError, asCommerceError } from '../core/errors.ts';
 import { paymentModeChoices, paymentModeStatement, paymentModesLine } from '../core/paymentmodes.ts';
+import { cardDeclineNext, cardDeclineSay, type CardDeclineChoice } from '../core/carddecline.ts';
 import { genesisCinemaId } from '../merchants/cinema/genesis.ts';
 import { IDENTITY_WHY, identityNextStep } from '../core/identityprompt.ts';
 import { searchSupermart } from '../merchants/supermart/search.ts';
@@ -1178,6 +1179,16 @@ export function createApiServer(options: ApiOptions) {
     missing_fields?: string[];
     /** The store's own question, when it asked one. */
     question?: string | null;
+    /** True when the store's checkout rejected the card payment and asked how to proceed. */
+    payment_declined?: boolean;
+    /** The store's own words for the rejected payment. */
+    decline_message?: string | null;
+    /** The choices the checkout offered after rejecting the card, by value and label. */
+    choices?: CardDeclineChoice[];
+    /** The store's own page, for a person who would rather pay there themselves. */
+    handoff_url?: string | null;
+    /** A message for the person, ready to send as it stands. */
+    say_this?: string | null;
     /** What the caller should do next, when the run waits on the person. */
     next_step?: string | null;
   };
@@ -6558,9 +6569,10 @@ export function createApiServer(options: ApiOptions) {
             }
           }
           // The store's checkout asked for details it does not have yet (a billing
-          // form that appears after the payment request): a wait on the person, not
-          // a failure. The order stays open and the same checkout run keeps the
-          // answers the next quote carries.
+          // form that appears after the payment request), or rejected the card and
+          // asked how to proceed: a wait on the person, not a failure. The order
+          // stays open and the same checkout run keeps the answers the next quote
+          // carries.
           if (error instanceof CommerceError && error.code === 'invalid_input' && Array.isArray(error.details.fields)) {
             await holdQuoteForLink(developer.id, order, terms, at);
             const missingKeys = Array.isArray(error.details.missing)
@@ -6568,12 +6580,42 @@ export function createApiServer(options: ApiOptions) {
               : [];
             const question = typeof error.details.question === 'string' ? error.details.question : null;
             const inputRunId = typeof error.details.run_id === 'string' ? error.details.run_id : null;
+            const declined = error.details.payment_declined === true;
+            const choices: CardDeclineChoice[] = declined && Array.isArray(error.details.choices)
+              ? error.details.choices.flatMap((choice) => {
+                  if (choice === null || typeof choice !== 'object') return [];
+                  const record = choice as Record<string, unknown>;
+                  return typeof record.value === 'string' && record.value !== ''
+                    ? [{ value: record.value, label: typeof record.label === 'string' && record.label !== '' ? record.label : record.value }]
+                    : [];
+                })
+              : [];
+            const declineMessage = typeof error.details.decline_message === 'string' && error.details.decline_message.trim() !== ''
+              ? error.details.decline_message.trim()
+              : null;
+            const handoffUrl = typeof error.details.handoff_url === 'string' && /^https?:\/\//i.test(error.details.handoff_url)
+              ? error.details.handoff_url
+              : null;
+            // Another card in the vault is one of the ways the checkout offers to
+            // proceed after a rejected card: the add-card link is sent as its own
+            // message, and the store's own link is handed over for paying there.
+            const declinedAddCardUrl = declined && crossmintVault !== null
+              ? crossmintCardLink({ secret: options.approvalSecret, origin: originOf(request), userRefHash: order.userRefHash, now: at }).url
+              : null;
             const listed = missingKeys.length > 0 ? missingKeys.join(', ') : 'more details';
             const askNext = `The store’s checkout asks for ${listed} before it can be paid. Ask the person for those details, quote the same link again with them in answers { ${missingKeys.map((key) => `"${key}": "..."`).join(', ')} }, then call POST /v1/orders/:id/pay-vault again with this same order id. Nothing was ordered and the order is still open; do not start a new order.`;
+            const declineInput = {
+              declineMessage,
+              question,
+              choices,
+              handoffUrl,
+              addCardUrl: declinedAddCardUrl,
+              answerKey: missingKeys[0] ?? 'payment_choice',
+            };
             Object.assign(entry, {
               status: 'awaiting_input',
               approval_url: null,
-              add_card_url: null,
+              add_card_url: declinedAddCardUrl,
               verification_url: null,
               kyc_status: null,
               order_intent_id: null,
@@ -6582,8 +6624,23 @@ export function createApiServer(options: ApiOptions) {
               ...(question === null ? {} : { question }),
               ...(inputRunId === null ? {} : { run_id: inputRunId }),
               reason: error.message,
-              next_step: askNext,
+              next_step: declined ? cardDeclineNext(declineInput) : askNext,
             });
+            if (declined) {
+              Object.assign(entry, {
+                payment_declined: true,
+                choices,
+                decline_message: declineMessage,
+                handoff_url: handoffUrl,
+                say_this: cardDeclineSay(declineInput),
+              });
+            } else {
+              delete entry.payment_declined;
+              delete entry.choices;
+              delete entry.decline_message;
+              delete entry.handoff_url;
+              delete entry.say_this;
+            }
             await rememberVaultPayment(developer.id, id, entry);
             send(response, 200, {
               order_id: id,

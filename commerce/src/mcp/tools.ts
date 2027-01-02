@@ -414,7 +414,7 @@ export const schemas = {
   },
   pay_with_vault: {
     description:
-      'After the person approved a store order and stores a card in the vault: pay the store’s own checkout with that card and return the vault’s approval link. Nothing is paid until the person approves the store and the amount with their passkey; the card pays the store then, and the order reads paid when it does. Calling it again while the approval is still open answers the same link; calling it once the person says they approved reads the outcome — the placed order, or plainly that nothing was charged and no order was placed. A Crossmint store order is paid here. When the store’s checkout then asks for billing or contact details it did not have, the answer is awaiting_input with the fields it asks for: ask the person for those details, quote the same product link again with them in answers (the store’s key names, e.g. first_name, last_name, postal or zip), then call pay_with_vault with this same order id — do not start a new order; nothing was ordered before the details are given.',
+      'After the person approved a store order and stores a card in the vault: pay the store’s own checkout with that card and return the vault’s approval link. Nothing is paid until the person approves the store and the amount with their passkey; the card pays the store then, and the order reads paid when it does. Calling it again while the approval is still open answers the same link; calling it once the person says they approved reads the outcome — the placed order, or plainly that nothing was charged and no order was placed. A Crossmint store order is paid here. When the store’s checkout then asks for billing or contact details it did not have, the answer is awaiting_input with the fields it asks for: ask the person for those details, quote the same product link again with them in answers (the store’s key names, e.g. first_name, last_name, postal or zip), then call pay_with_vault with this same order id — do not start a new order; nothing was ordered before the details are given. When the store’s checkout rejects the card payment, the answer is awaiting_input with payment_declined: the store’s own words, the choices it offered (try the same card again, use a different card, or another payment method), the vault’s add-card link and the store’s own link for paying there. Tell the person the card was rejected, quote the store’s words and list the choices; they add another card to the vault with the add-card link, or pay on the store’s own page with the store link. When they pick a choice, quote the same product link again with answers { "payment_choice": "<value>" } and call pay_with_vault with this same order id.',
     inputSchema: z.object({
       order_id: z.string().min(1).max(64),
       delivery: deliverySchema,
@@ -1687,6 +1687,20 @@ export function createToolHandlers(options: {
             next_step: vault.kyc_status === 'pending'
               ? `${IDENTITY_WHY} The person’s identity verification is under review with the provider. Ask them to wait; once it is approved, call pay_with_vault with this order id again to place the order.`
               : `${IDENTITY_WHY} The store says the person must finish identity verification before this order can be paid, but the verification link could not be read just now. Call pay_with_vault with this order id again to retry; nothing was ordered.`,
+          });
+        }
+        // The store's checkout asked the person something before it can be paid
+        // (billing details, or how to proceed after the card was rejected): the
+        // answer carries the fields, the store's words and the links to hand over.
+        if (approvalUrl === undefined && vault?.status === 'awaiting_input') {
+          const addCardUrl = vault.add_card_url ?? undefined;
+          const handoffUrl = vault.handoff_url ?? undefined;
+          if (addCardUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: addCardUrl });
+          if (handoffUrl !== undefined) await options.deliverLink?.({ orderId: order.order_id, url: handoffUrl });
+          return ok({
+            ...order,
+            vault,
+            next_step: vault.next_step ?? 'The store’s checkout asked for details it does not have yet. Ask the person for them, quote the same link again with them in answers, then call pay_with_vault with this same order id. Nothing was ordered.',
           });
         }
         if (approvalUrl === undefined && vault?.add_card_url) {

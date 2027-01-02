@@ -26,6 +26,9 @@ export const LINK_FIELDS: ReadonlySet<string> = new Set([
   'page_url',
   'limits_url',
   'passkey_url',
+  // The store's own page, handed over when the person would rather pay there
+  // themselves after their card was rejected.
+  'handoff_url',
 ]);
 
 export interface LinkedResult {

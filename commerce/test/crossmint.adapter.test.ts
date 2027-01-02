@@ -1405,6 +1405,88 @@ describe('CrossmintAdapter startOrder', () => {
     }
   });
 
+  it('says the card was rejected, with the checkout’s own words, its choices and the store’s link, when it asks how to proceed', async () => {
+    const declinedRun: CrossmintCheckoutRun = {
+      runId: 'run_1',
+      status: 'awaiting_input',
+      requiredAction: {
+        requestId: 'req_choice',
+        expiresAt: '2027-01-02T08:43:57.819Z',
+        request: {
+          question: 'The $42.50 card payment for the Canvas tote was not accepted — the checkout says "There was an issue processing your payment. Try again with a different payment method." How would you like to proceed?',
+          expiresAt: '2027-01-02T08:43:57.819Z',
+          interaction: {
+            kind: 'form',
+            fields: [
+              {
+                key: 'payment_choice',
+                label: 'Payment method',
+                required: true,
+                handling: 'standard',
+                input: {
+                  kind: 'choice',
+                  selection: { kind: 'one' },
+                  options: [
+                    { value: 'same_card', label: 'Try the same Visa card again ($42.50)' },
+                    { value: 'other_card', label: 'Use a different card' },
+                    { value: 'shop_pay', label: 'Shop Pay' },
+                    { value: 'apple_pay', label: 'Apple Pay' },
+                    { value: 'paypal', label: 'PayPal' },
+                    { value: 'afterpay', label: 'Afterpay' },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+    };
+    const server = await fixture({
+      run: paymentRun(),
+      onMessage: (body) => (body.parts[0]?.response?.kind === 'payment' ? declinedRun : null),
+    });
+    try {
+      const adapter = adapterFor(server.origin, readyVault());
+      const terms = await adapter.quote(quoteRequest(), context);
+      await assert.rejects(
+        () =>
+          adapter.startOrder(
+            {
+              terms,
+              approvalUrl: 'https://bailey.example/approve?order=ord_1',
+              maxSpend: moneyFromUnits(5000, 'USD'),
+              userRefHash: 'user_hash_abc',
+              orderId: 'ord_1',
+              approvedTotal: terms.total,
+            },
+            context,
+          ),
+        (error: unknown) => {
+          assert.ok(error instanceof CommerceError);
+          assert.equal(error.code, 'invalid_input');
+          assert.equal(error.details.payment_declined, true);
+          assert.equal(error.details.decline_message, 'There was an issue processing your payment. Try again with a different payment method.');
+          assert.equal(error.details.question, declinedRun.requiredAction?.request?.question);
+          assert.deepEqual(error.details.missing, ['payment_choice']);
+          assert.equal((error.details.fields as Array<{ key: string }>)[0]?.key, 'payment_choice');
+          assert.deepEqual(error.details.choices, [
+            { value: 'same_card', label: 'Try the same Visa card again ($42.50)' },
+            { value: 'other_card', label: 'Use a different card' },
+            { value: 'shop_pay', label: 'Shop Pay' },
+            { value: 'apple_pay', label: 'Apple Pay' },
+            { value: 'paypal', label: 'PayPal' },
+            { value: 'afterpay', label: 'Afterpay' },
+          ]);
+          assert.equal(error.details.handoff_url, 'https://shop.example.com/products/sticker-pack');
+          assert.equal(error.details.expires_at, '2027-01-02T08:43:57.819Z');
+          return true;
+        },
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
   it('reuses the order intent when the checkout is read again after a timeout', async () => {
     let paid = false;
     const server = await fixture({

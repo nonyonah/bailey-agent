@@ -61,6 +61,16 @@ export interface VaultPaymentView {
   missing_fields?: string[];
   /** The store's own question, when it asked one. */
   question?: string | null;
+  /** True when the store's checkout rejected the card payment and asked how to proceed. */
+  payment_declined?: boolean;
+  /** The store's own words for the rejected payment. */
+  decline_message?: string | null;
+  /** The choices the checkout offered after rejecting the card, by value and label. */
+  choices?: Array<{ value: string; label: string }>;
+  /** The store's own page, for a person who would rather pay there themselves. */
+  handoff_url?: string | null;
+  /** A message for the person, ready to send as it stands. */
+  say_this?: string | null;
   /** The store's checkout run, when it is still open. */
   run_id?: string | null;
   /** The store's checkout question a one-time code answers. */

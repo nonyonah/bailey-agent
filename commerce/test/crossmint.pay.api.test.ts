@@ -102,16 +102,55 @@ function succeededRun(): CrossmintCheckoutRun {
   };
 }
 
+function declinedRun(): CrossmintCheckoutRun {
+  return {
+    runId: 'run_1',
+    status: 'awaiting_input',
+    requiredAction: {
+      requestId: 'req_choice',
+      expiresAt: '2027-01-02T08:43:57.819Z',
+      request: {
+        question: 'The $42.50 card payment for the Travis Scott shoes was not accepted — the checkout says "There was an issue processing your payment. Try again with a different payment method." How would you like to proceed?',
+        expiresAt: '2027-01-02T08:43:57.819Z',
+        interaction: {
+          kind: 'form',
+          fields: [
+            {
+              key: 'payment_choice',
+              label: 'Payment method',
+              required: true,
+              handling: 'standard',
+              input: {
+                kind: 'choice',
+                selection: { kind: 'one' },
+                options: [
+                  { value: 'same_card', label: 'Try the same Visa card again ($42.50)' },
+                  { value: 'other_card', label: 'Use a different card' },
+                  { value: 'shop_pay', label: 'Shop Pay' },
+                  { value: 'apple_pay', label: 'Apple Pay' },
+                  { value: 'paypal', label: 'PayPal' },
+                  { value: 'afterpay', label: 'Afterpay' },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    },
+  };
+}
+
 function otpRun(): CrossmintCheckoutRun {
+  const expiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
   return {
     runId: 'run_1',
     status: 'awaiting_input',
     requiredAction: {
       requestId: 'req_otp',
-      expiresAt: '2027-01-01T16:30:00.000Z',
+      expiresAt,
       request: {
         question: 'Your bank sent a one-time verification code to your email for the $42.50 Example Shop payment. Please enter the 6-digit code.',
-        expiresAt: '2027-01-01T16:30:00.000Z',
+        expiresAt,
         interaction: {
           kind: 'form',
           fields: [
@@ -531,6 +570,102 @@ describe('paying a Crossmint store order through pay-vault', () => {
     } finally {
       delete fixture.script.onPayment;
       delete fixture.script.onForm;
+    }
+  });
+
+  it('tells the person the card was rejected, with the checkout’s choices, an add-card link and the store’s own link to pay manually', async () => {
+    fixture.script.onPayment = () => declinedRun();
+    try {
+      const quoted = await call('/v1/quote', {
+        item_id: 'crossmint:https://shop.example.com/products/declined-shoes',
+        quantity: 1,
+        delivery: DELIVERY,
+        user_ref: USER_REF,
+      });
+      assert.equal(quoted.status, 200, JSON.stringify(quoted.body));
+      const created = await call('/v1/orders', {
+        quote_id: quoted.body.quote_id,
+        idempotency_key: 'crossmint-declined-1',
+        max_spend: { amount: '43.00', currency: 'USD' },
+        user_ref: USER_REF,
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      const orderId = String(created.body.order_id);
+      const stored = await db.order(developerId, orderId);
+      await db.recordEvent(developerId, orderId, { type: 'approval_verified', actor: 'human' }, {
+        approval: { challengeId: 'test_approval', verifiedAt: Date.now(), termsHash: stored.termsHash },
+      });
+
+      // The checkout rejects the card and asks how to proceed: the order stays
+      // open, and the answer carries the store's words, its choices and the links.
+      const asked = await call(`/v1/orders/${orderId}/pay-vault`, { user_ref: USER_REF });
+      assert.equal(asked.status, 200, JSON.stringify(asked.body));
+      assert.equal(asked.body.status, 'awaiting_input', JSON.stringify(asked.body));
+      assert.equal(asked.body.payment_declined, true);
+      assert.equal(asked.body.decline_message, 'There was an issue processing your payment. Try again with a different payment method.');
+      assert.match(String(asked.body.question), /not accepted/);
+      assert.deepEqual(asked.body.missing_fields, ['payment_choice']);
+      assert.deepEqual(asked.body.choices, [
+        { value: 'same_card', label: 'Try the same Visa card again ($42.50)' },
+        { value: 'other_card', label: 'Use a different card' },
+        { value: 'shop_pay', label: 'Shop Pay' },
+        { value: 'apple_pay', label: 'Apple Pay' },
+        { value: 'paypal', label: 'PayPal' },
+        { value: 'afterpay', label: 'Afterpay' },
+      ]);
+      assert.match(String(asked.body.add_card_url), /\/crossmint\/card\?/);
+      assert.equal(asked.body.handoff_url, 'https://shop.example.com/products/declined-shoes');
+      // What the person reads: the card was rejected, the store's own words, the
+      // choices, the add-card link and the option to pay on the store's own page.
+      const said = String(asked.body.say_this);
+      assert.match(said, /The card was rejected\. The store’s checkout says: “There was an issue processing your payment\. Try again with a different payment method\.”/);
+      assert.match(said, /- \*\*Try the same Visa card again \(\$42\.50\)\*\*/);
+      assert.match(said, /- \*\*Use a different card\*\* \(add one to your vault first — I sent you a link\)/);
+      assert.match(said, /- \*\*Shop Pay\*\*, \*\*Apple Pay\*\*, \*\*PayPal\*\*, \*\*Afterpay\*\*/);
+      assert.match(said, /- \*\*Pay on the store’s own page yourself\*\* — I sent you the store’s link/);
+      assert.match(String(asked.body.next_step), /The card was rejected\. The store’s checkout says: “There was an issue processing your payment\. Try again with a different payment method\.”/);
+      assert.match(String(asked.body.next_step), /Crossmint then asked how to proceed, with these choices: Try the same Visa card again \(\$42\.50\) \(same_card\); Use a different card \(other_card\)/);
+      assert.match(String(asked.body.next_step), /add-card link \(add_card_url\)/);
+      assert.match(String(asked.body.next_step), /store link \(handoff_url\)/);
+      assert.equal((await db.order(developerId, orderId)).status, 'awaiting_user', 'the order stays open');
+
+      // Reading the order again repeats the same answer, with the links re-minted.
+      const read = await call(`/v1/orders/${orderId}/pay-vault`);
+      assert.equal(read.status, 200, JSON.stringify(read.body));
+      assert.equal(read.body.status, 'awaiting_input');
+      assert.equal(read.body.payment_declined, true);
+      assert.match(String(read.body.add_card_url), /\/crossmint\/card\?/);
+      assert.equal(read.body.handoff_url, 'https://shop.example.com/products/declined-shoes');
+      assert.equal(read.body.say_this, asked.body.say_this);
+
+      // A restarted process still knows the card was rejected and keeps the links.
+      const restarted = createApiServer({
+        store: db,
+        registry,
+        userSalt,
+        approvalSecret,
+        reviewBaseUrl: 'https://review.bailey.test/approve',
+        caps: () => caps,
+        vault: vault as unknown as CardVault & CrossmintVault,
+      });
+      await new Promise<void>((resolve) => restarted.listen(0, '127.0.0.1', resolve));
+      try {
+        const port = (restarted.address() as { port: number }).port;
+        const reread = await fetch(`http://127.0.0.1:${port}/v1/orders/${orderId}/pay-vault`, { headers: { 'x-api-key': apiKey } });
+        assert.equal(reread.status, 200, await reread.clone().text());
+        const rereadBody = (await reread.json()) as Record<string, any>;
+        assert.equal(rereadBody.status, 'awaiting_input');
+        assert.equal(rereadBody.payment_declined, true);
+        assert.equal(rereadBody.decline_message, 'There was an issue processing your payment. Try again with a different payment method.');
+        assert.equal(rereadBody.choices.length, 6);
+        assert.equal(rereadBody.handoff_url, 'https://shop.example.com/products/declined-shoes');
+        assert.match(String(rereadBody.add_card_url), /\/crossmint\/card\?/);
+        assert.equal(rereadBody.say_this, asked.body.say_this);
+      } finally {
+        await new Promise<void>((resolve) => restarted.close(() => resolve()));
+      }
+    } finally {
+      delete fixture.script.onPayment;
     }
   });
 });

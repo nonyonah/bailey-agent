@@ -54,6 +54,28 @@ describe('the link policy', () => {
     });
   });
 
+  it('lifts the store’s own page handed over after a rejected card, beside the add-card link', () => {
+    const { clean, links } = takeLinks({
+      order_id: 'ord_3',
+      status: 'awaiting_input',
+      payment_declined: true,
+      add_card_url: 'https://bailey.test/crossmint/card?u=u_1&until=1&sig=abc',
+      handoff_url: 'https://shop.example.com/products/mug',
+      next_step: 'The card was rejected.',
+    });
+    assert.deepEqual(links, [
+      { field: 'add_card_url', url: 'https://bailey.test/crossmint/card?u=u_1&until=1&sig=abc' },
+      { field: 'handoff_url', url: 'https://shop.example.com/products/mug' },
+    ]);
+    assert.deepEqual(clean, {
+      order_id: 'ord_3',
+      status: 'awaiting_input',
+      payment_declined: true,
+      next_step: 'The card was rejected.',
+      link_sent: true,
+    });
+  });
+
   it('lifts a passkey link once even when the result names it as both url and passkey_url', () => {
     const url = 'https://bailey.riftlabs.xyz/passkey?u=u_1&until=1&sig=abc';
     const { clean, links } = takeLinks({ url, passkey_url: url, enrolled: false, expires_at: '2027-01-28T00:00:00.000Z' });
