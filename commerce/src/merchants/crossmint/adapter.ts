@@ -145,7 +145,7 @@ function sectionOf(key: string): AddressSection | null {
 const PROTECTED_FIELD = /^(password|passwd|passcode|pin|pincode|otp|code|onetimecode|verificationcode|authcode|smscode|bvn|cvc|cvv|securitycode|cardnumber|cardnumberconfirm|pan|expiry|expirydate|expiration|expirationdate|expmonth|expyear|cvv2|cvc2)$/i;
 const PROTECTED_LABEL = /\b(cvv|cvc|password|passcode|pin|otp|one[- ]time code|verification code|security code|card number|card expiry|expiry date|expiration date|bvn)\b/i;
 /** A store's own words for a payment that did not go through. */
-const DECLINED_TEXT = /\b(declin\w*|insufficient funds?|not (?:been )?(?:charged|approved|successful|completed)|rejected|failed|unsuccessful|could not (?:be )?(?:processed|completed))\b/i;
+const DECLINED_TEXT = /\b(declin\w*|insufficient funds?|not (?:been )?(?:accepted|charged|approved|successful|completed)|rejected|failed|unsuccessful|could not (?:be )?(?:processed|completed)|(?:issue|problem|error)s? (?:processing|with) (?:your |the )?payment|different payment method)\b/i;
 
 /** Whether this form field asks for a secret the person must never be asked for in chat. */
 function isProtectedField(field: CrossmintFormField): boolean {
@@ -165,9 +165,17 @@ function isProtectedField(field: CrossmintFormField): boolean {
 /** A real decline, not an OTP or 3DS wall that happens to say the payment is unfinished. */
 function paymentWasDeclined(text: string): boolean {
   if (!DECLINED_TEXT.test(text)) return false;
-  const wall = /\b(one[- ]time(?: code| password)?|otp|3-?d(?:s| secure)|verification code|enter (?:the |your )?code|security code|authenticate your)\b/i.test(text);
+  const wall = /\b(one[- ]time(?: code| password)?|otp|3-?d(?:s| secure)|verification code|enter (?:the |your )?code|security code|authenticate your|password|passcode|sign[- ]?in|log[- ]?in)\b/i.test(text);
   const hard = /\b(declin\w*|insufficient funds?|rejected|not (?:been )?charged)\b/i.test(text);
   return !wall || hard;
+}
+
+/** The store's own words for the rejected payment, when its question quotes them. */
+function declineMessageOf(question: string | null): string | null {
+  if (question === null) return null;
+  const said = /checkout says\s*[:—-]?\s*["“]([^"”]+)["”]/i.exec(question);
+  const text = said?.[1]?.trim();
+  return text !== undefined && text !== '' ? text : null;
 }
 
 /** The spellings a key stands for: `billing.postal_code` → billingpostalcode, postalcode. */
@@ -1050,6 +1058,29 @@ export class CrossmintAdapter implements MerchantAdapter {
       }
       if (plan.missing.length > 0) {
         const labels = plan.missing.map((field) => field.label ?? field.key);
+        const asked = `${action.request?.question ?? ''} ${labels.join(' ')}`.trim();
+        const choices = plan.missing.flatMap((field) => optionsOf(field).map((option) => ({ value: option.value, label: option.label ?? option.value })));
+        const question = action.request?.question?.trim() ?? null;
+        // The checkout itself says the card payment was not accepted and asks how
+        // to proceed: the person chooses another try, another card or another way.
+        // The store's own link is handed over for a person who would rather pay
+        // there themselves.
+        if (entry.paymentSubmitted === true && choices.length > 0 && paymentWasDeclined(asked)) {
+          const said = declineMessageOf(question);
+          const expiresAt = action.request?.expiresAt ?? action.expiresAt ?? null;
+          throw new CommerceError('invalid_input', question ?? 'the card payment was rejected', {
+            run_id: entry.runId,
+            request_id: requestId,
+            missing: plan.missing.map((field) => field.key),
+            fields: plan.missing.map(fieldSummary),
+            ...(question === null ? {} : { question }),
+            ...(said === null ? {} : { decline_message: said }),
+            payment_declined: true,
+            choices,
+            handoff_url: entry.startUrl,
+            ...(expiresAt === null ? {} : { expires_at: expiresAt }),
+          });
+        }
         throw new CommerceError(
           'invalid_input',
           `the store's checkout asks for ${labels.join(', ')}: quote again with answers { ${plan.missing.map((field) => `"${field.key}": "..."`).join(', ')} }`,
